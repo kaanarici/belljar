@@ -358,12 +358,17 @@ describe("doctor CLI", () => {
         expect.objectContaining({ name: "state_dir", ok: false, reason: "state_dir_read_only" }),
       );
 
-      // A missing fd helper must fail: owners could not keep client sockets across an agent restart.
-      const noHelper = runCliProc(["doctor", "--json"], {
+      // A missing fd helper must fail with session owners on: they could not keep client sockets across
+      // an agent restart. With them off nothing uses it, and a clean host without a compiler is healthy.
+      const withoutHelper = {
         HOME: home,
         BELLJAR_RUNTIME_DIR: join(home, "run"),
         BELLJAR_FDPASS_LIB: join(home, "missing-libfdpass"),
-      });
+      };
+      const ownersOff = runCliProc(["doctor", "--json"], withoutHelper);
+      expect(ownersOff.status, ownersOff.stdout).toBe(0);
+      expect(JSON.parse(ownersOff.stdout).warnings.join()).toContain("Install a C compiler");
+      const noHelper = runCliProc(["doctor", "--json"], { ...withoutHelper, BELLJAR_SESSION_OWNERS: "1" });
       expect(noHelper.status).toBe(1);
       expect(noHelper.elapsedMs).toBeLessThan(3_000);
       expect(JSON.parse(noHelper.stdout).checks).toContainEqual(

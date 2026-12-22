@@ -30,6 +30,7 @@ import {
   probeManagedNetnsHelper,
   probeOwnerState,
   probeStateDir,
+  usesSessionOwners,
   verifyProcessGroupReap,
 } from "./doctor-probes.ts";
 
@@ -58,6 +59,19 @@ export function ownerStateCheck(
   if (check.ok || check.reason !== "stale_owner_tombstones") return check;
   if (check.hint) warnings.push(`owner_state: ${check.hint}`);
   return { name: check.name, ok: true, detail: check.detail, ms: check.ms };
+}
+
+/** Without session owners nothing uses the helper, so a host that cannot build it is still healthy. */
+async function fdHandoffCheck(stateDir: string, warnings: string[]): Promise<DoctorCheck> {
+  const check = await probeFdHandoff();
+  if (check.ok || usesSessionOwners(stateDir)) return check;
+  if (check.hint) warnings.push(`Optional: ${check.hint}`);
+  return {
+    name: check.name,
+    ok: true,
+    detail: "unavailable, not needed (session owners are off)",
+    ms: check.ms,
+  };
 }
 
 export function extractUpstreamProxyError(tree: string): string | null {
@@ -270,7 +284,7 @@ export async function runDoctor(optionsOrJsonOnly: boolean | DoctorOptions = fal
   const stateDir = resolveRuntimeDir();
   checks.push(probeStateDir(stateDir));
   checks.push(ownerStateCheck(stateDir, warnings));
-  checks.push(await probeFdHandoff());
+  checks.push(await fdHandoffCheck(stateDir, warnings));
 
   let managedBlocked = false;
   if (managed) {
