@@ -73,7 +73,7 @@ const SECRET_LIKE = /PROXY|KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|COOKIE|AUTH|DATA
 export function buildChromeEnv(
   source: NodeJS.ProcessEnv,
   { timeZone, locale }: Pick<RenderProfile, "timeZone" | "locale"> = {},
-  { caBundlePath, home }: { caBundlePath?: string; home?: string } = {},
+  { caBundlePath, home, temp }: { caBundlePath?: string; home?: string; temp?: string } = {},
   platform: NodeJS.Platform = process.platform,
 ): NodeJS.ProcessEnv {
   const passed = Object.entries(source).filter(
@@ -85,7 +85,19 @@ export function buildChromeEnv(
     ...(locale && platform === "linux" && { LANG: `${locale.replaceAll("-", "_")}.UTF-8` }),
     ...(caBundlePath && { SSL_CERT_FILE: caBundlePath }),
     ...(home && { HOME: home }),
+    ...(temp && { TMPDIR: temp }),
   };
+}
+
+/** The longest path Linux gives a socket. */
+const MAX_SOCKET_PATH = 107;
+/**
+ * Where Chrome puts its temporary files: with the profile, so that they go when it goes. Chrome removes them only when
+ * it closes itself, and it is killed here. One is a socket, so a long path leaves them where they were.
+ */
+export function chromeTempDir(userDataDir: string): string | undefined {
+  const socket = join(userDataDir, "com.google.Chrome.XXXXXX", "SingletonSocket");
+  return socket.length <= MAX_SOCKET_PATH ? userDataDir : undefined;
 }
 
 const modeOf = ({ displayMode, profile }: ChromeOptions) =>
@@ -172,6 +184,7 @@ function spawnChrome(options: ChromeOptions, userDataDir: string) {
   const env = buildChromeEnv(process.env, profile, {
     caBundlePath: caBundlePem && writeCaBundleFile(userDataDir, caBundlePem),
     home: isSeeded ? userDataDir : undefined,
+    temp: chromeTempDir(userDataDir),
   });
   const { width = 0, height = 0 } = profile.viewport ?? {};
   const screen = `-screen 0 ${Math.max(1440, width)}x${Math.max(900, height)}x24`;
