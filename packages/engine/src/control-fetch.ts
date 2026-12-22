@@ -28,7 +28,9 @@ type FetchState = Pick<
   | "ownedSessions"
   | "childSessions"
   | "heldWorkers"
-  | "heldSessions"
+  | "tabSessions"
+  | "sessionId"
+  | "guardsRequests"
   | "pausedOnBrowser"
   | "interceptsEveryRequest"
   | "role"
@@ -52,6 +54,9 @@ type FetchState = Pick<
   | "addUnsubscriber"
 >;
 
+/** Past this the oldest are forgotten, and only checked twice. */
+const MAX_CHECKED = 4_096;
+
 interface PausedRequest {
   url?: string;
   method?: string;
@@ -70,10 +75,20 @@ function mergeHookHeaders(base: Record<string, string>, extra: Record<string, st
   return [...merged.values()];
 }
 
+/** One paused request and where to answer it. */
+interface Pause {
+  readonly requestId: string;
+  /** Absent when it paused on the browser's own session. */
+  readonly session?: string | undefined;
+  /** The tab, frame or worker it is from. */
+  readonly sid: string;
+  /** Called when it may leave. Until then it counts as unseen: Chrome lets it go when its tab closes. */
+  readonly pass?: () => void;
+}
+
 async function handleRequestStage(
   ctx: FetchState,
-  sid: string,
-  requestId: string,
+  at: Pause,
   req: PausedRequest | undefined,
   resourceType: Contracts.ResourceType,
   networkId: string | undefined,
@@ -82,6 +97,7 @@ async function handleRequestStage(
   sent: SentHeaders,
   worker: HeldWorker | undefined,
 ): Promise<void> {
+  const { requestId, sid } = at;
   const rawUrl = req?.url ?? "";
   let requestHeaders = req?.headers;
   const parsed = rawUrl ? parseTargetUrl(rawUrl) : null;
@@ -94,7 +110,7 @@ async function handleRequestStage(
       blockedReason,
       requestHeaders,
     });
-    resolvePaused(ctx, sid, requestId, "Fetch.failRequest", { errorReason });
+    resolvePaused(ctx, at, "Fetch.failRequest", { errorReason });
   };
   // Its script never loads, so the page is told that registering it failed and goes on without it.
   if (worker?.script === rawUrl && ctx.interceptsEveryRequest) {
@@ -102,7 +118,8 @@ async function handleRequestStage(
     return;
   }
   // Secrets can be registered after a page loads: refresh this session's socket rules before it proceeds.
-  if (ctx.socketGuardActive && (!worker || ctx.childSessions.has(sid))) await ctx.armSocketGuard(sid);
+  if (ctx.socketGuardActive && (ctx.ownedSessions.has(sid) || ctx.childSessions.has(sid)))
+    await ctx.armSocketGuard(sid);
   const vault = ctx.secretVault;
   let exfil: Contracts.ExfilAttemptEvent | null = null;
   if (req && vault?.guards(rawUrl)) {
@@ -144,7 +161,7 @@ async function handleRequestStage(
     return;
   }
   if (!parsed) {
-    resolvePaused(ctx, sid, requestId, "Fetch.continueRequest");
+    resolvePaused(ctx, at, "Fetch.continueRequest");
     return;
   }
   let validated = false;
@@ -157,11 +174,11 @@ async function handleRequestStage(
       return;
     }
     validated = true;
-    const outcome = await runRequestHook(ctx, sid, requestId, req, resourceType, hook, refuse);
+    const outcome = await runRequestHook(ctx, at, req, resourceType, hook, refuse);
     if (!outcome) return;
     hookHeaders = outcome.headers;
   }
-  await continueWithBlindSecrets(ctx, sid, requestId, req, parsed, {
+  await continueWithBlindSecrets(ctx, at, req, parsed, {
     hookHeaders,
     validated,
     refuse,
@@ -174,8 +191,7 @@ async function handleRequestStage(
 /** Runs the hook on the page's own headers; returns how to continue, or null once it resolved the request. */
 async function runRequestHook(
   ctx: FetchState,
-  sid: string,
-  requestId: string,
+  at: Pause,
   req: PausedRequest | undefined,
   resourceType: Contracts.ResourceType,
   hook: Contracts.RequestHookHandler,
@@ -215,7 +231,7 @@ async function runRequestHook(
           : decision.body instanceof Uint8Array
             ? Buffer.from(decision.body)
             : Buffer.alloc(0);
-      resolvePaused(ctx, sid, requestId, "Fetch.fulfillRequest", {
+      resolvePaused(ctx, at, "Fetch.fulfillRequest", {
         responseCode: decision.status,
         responseHeaders,
         body: body.toString("base64"),
@@ -250,8 +266,7 @@ function frameInitiatorOrigin(
 
 async function continueWithBlindSecrets(
   ctx: FetchState,
-  sid: string,
-  requestId: string,
+  at: Pause,
   req: PausedRequest | undefined,
   parsed: ParsedTarget,
   opts: {
@@ -272,7 +287,7 @@ async function continueWithBlindSecrets(
   const initiatorOrigin =
     opts.resourceType === "document"
       ? undefined
-      : frameInitiatorOrigin(ctx, sid, opts.frameId, opts.frameOrigins);
+      : frameInitiatorOrigin(ctx, at.sid, opts.frameId, opts.frameOrigins);
   const injected =
     entries.length > 0
       ? applyBlindInjectionsToFetchHeaders(
@@ -292,7 +307,7 @@ async function continueWithBlindSecrets(
     }
   }
   const headers = injected ?? opts.hookHeaders;
-  resolvePaused(ctx, sid, requestId, "Fetch.continueRequest", headers ? { headers } : {});
+  resolvePaused(ctx, at, "Fetch.continueRequest", headers ? { headers } : {});
 }
 
 /**
@@ -342,13 +357,12 @@ async function inspectPausedRequest(
 /** Resolves a paused request; if Chrome rejects the command, fail it rather than leave it hung. */
 function resolvePaused(
   ctx: FetchState,
-  sid: string | undefined,
-  requestId: string,
+  { requestId, session, pass }: Pick<Pause, "requestId" | "session" | "pass">,
   method: "Fetch.continueRequest" | "Fetch.continueResponse" | "Fetch.fulfillRequest" | "Fetch.failRequest",
   params: Record<string, unknown> = {},
 ): void {
-  const session = sid === undefined || ctx.heldSessions.has(sid) ? undefined : sid;
-  ctx.pausedOnBrowser.delete(requestId);
+  if (session === undefined) ctx.pausedOnBrowser.delete(requestId);
+  if (method === "Fetch.continueRequest") pass?.();
   void ctx.cdp.send(method, { requestId, ...params }, session).catch((error: unknown) => {
     if (error instanceof CdpConnectionClosedError || method === "Fetch.failRequest") return;
     return ctx.cdp
@@ -360,12 +374,11 @@ function resolvePaused(
 /** Lets a request go on as it was when it paused on the browser's own session. */
 function passOn(ctx: FetchState, requestId: string, params: Record<string, unknown>): void {
   const { responseErrorReason: errorReason, responseStatusCode } = params;
-  if (errorReason) resolvePaused(ctx, undefined, requestId, "Fetch.failRequest", { errorReason });
+  if (errorReason) resolvePaused(ctx, { requestId }, "Fetch.failRequest", { errorReason });
   else
     resolvePaused(
       ctx,
-      undefined,
-      requestId,
+      { requestId },
       responseStatusCode === undefined ? "Fetch.continueRequest" : "Fetch.continueResponse",
     );
 }
@@ -396,6 +409,8 @@ export function installFetchInterceptor(ctx: FetchState): void {
   const blockOffsiteHttpsRedirects = !ctx.egressPolicy.followOffsiteRedirects;
   const frameOrigins = new Map<string, string>();
   const sent = new SentHeaders();
+  /** Network ids of the requests that paused on their own tab or frame and may leave. */
+  const checked = new Set<string>();
   if (ctx.secretVault)
     ctx.addUnsubscriber(
       ctx.cdp.on("Network.requestWillBeSent", (params, sid) => {
@@ -406,7 +421,12 @@ export function installFetchInterceptor(ctx: FetchState): void {
       }),
     );
   for (const ended of ["Network.loadingFinished", "Network.loadingFailed"])
-    ctx.addUnsubscriber(ctx.cdp.on(ended, ({ requestId }) => sent.drop(String(requestId))));
+    ctx.addUnsubscriber(
+      ctx.cdp.on(ended, ({ requestId }) => {
+        sent.drop(String(requestId));
+        checked.delete(String(requestId));
+      }),
+    );
   ctx.addUnsubscriber(
     ctx.cdp.on("Target.detachedFromTarget", ({ sessionId }) => sent.leave(String(sessionId))),
   );
@@ -434,43 +454,50 @@ export function installFetchInterceptor(ctx: FetchState): void {
   const off = ctx.cdp.on("Fetch.requestPaused", (params, session) => {
     const requestId = typeof params.requestId === "string" ? params.requestId : "";
     if (!requestId) return;
-    // The browser's own session reports every request. Other than these workers', each pauses on its page's too.
-    const worker = session === undefined ? ctx.heldWorkers.get(String(params.frameId)) : undefined;
-    if (session === undefined && !worker) {
-      if (ctx.role === "owner") passOn(ctx, requestId, params);
-      return;
+    const networkId = typeof params.networkId === "string" ? params.networkId : undefined;
+    const frameId = typeof params.frameId === "string" ? params.frameId : undefined;
+    const requesting = typeof params.responseStatusCode !== "number";
+    // The browser's own session reports every request, after the tab or frame it is from. What was not let through
+    // there is from a shared or service worker, or from a tab that has closed. That can be another tab's request:
+    // until a popup loads a page of its own, it sends through its opener and pauses there.
+    const worker = session === undefined ? ctx.heldWorkers.get(frameId ?? "") : undefined;
+    if (session === undefined) {
+      if (ctx.role !== "owner") return;
+      if (!worker && (!ctx.guardsRequests || (networkId && checked.has(networkId)))) {
+        passOn(ctx, requestId, params);
+        return;
+      }
+      ctx.pausedOnBrowser.add(requestId);
+    } else {
+      if (!ctx.ownedSessions.has(session) && !ctx.childSessions.has(session)) return;
+      // A redirect keeps the id, and is another request to allow.
+      if (requesting && networkId) checked.delete(networkId);
     }
-    if (worker) ctx.pausedOnBrowser.add(requestId);
-    const sid = session ?? (worker as HeldWorker).sessionId;
-    if (!worker && !ctx.ownedSessions.has(sid) && !ctx.childSessions.has(sid)) return;
+    const sid = session ?? worker?.sessionId ?? ctx.tabSessions.get(frameId ?? "") ?? ctx.sessionId;
+    const pass = () => {
+      if (session === undefined || !networkId) return;
+      checked.add(networkId);
+      const [oldest] = checked;
+      if (checked.size > MAX_CHECKED && oldest) checked.delete(oldest);
+    };
+    const at = { requestId, session, sid, pass };
     const req = params.request as PausedRequest | undefined;
     const resourceType = mapCdpResourceType(params.resourceType);
     if (typeof params.responseErrorReason === "string") {
-      resolvePaused(ctx, sid, requestId, "Fetch.failRequest", { errorReason: params.responseErrorReason });
+      resolvePaused(ctx, at, "Fetch.failRequest", { errorReason: params.responseErrorReason });
       return;
     }
-    if (typeof params.responseStatusCode !== "number") {
-      const networkId = typeof params.networkId === "string" ? params.networkId : undefined;
-      const frameId = typeof params.frameId === "string" ? params.frameId : undefined;
-      handleRequestStage(
-        ctx,
-        sid,
-        requestId,
-        req,
-        resourceType,
-        networkId,
-        frameId,
-        frameOrigins,
-        sent,
-        worker,
-      ).catch(() => {
-        resolvePaused(ctx, sid, requestId, "Fetch.failRequest", { errorReason: "BlockedByClient" });
-      });
+    if (requesting) {
+      handleRequestStage(ctx, at, req, resourceType, networkId, frameId, frameOrigins, sent, worker).catch(
+        () => {
+          resolvePaused(ctx, at, "Fetch.failRequest", { errorReason: "BlockedByClient" });
+        },
+      );
       return;
     }
     const blocked = blockOffsiteHttpsRedirects ? offsiteRedirect(params, req?.url ?? "") : null;
     if (!blocked) {
-      resolvePaused(ctx, sid, requestId, "Fetch.continueResponse");
+      resolvePaused(ctx, at, "Fetch.continueResponse");
       return;
     }
     if (resourceType === "document") ctx.recordBlockedNavRedirect(sid, blocked.reason);
@@ -484,7 +511,7 @@ export function installFetchInterceptor(ctx: FetchState): void {
       requestHeaders: req?.headers,
       responseHeaders: blocked.headers,
     });
-    resolvePaused(ctx, sid, requestId, "Fetch.failRequest", { errorReason: "BlockedByClient" });
+    resolvePaused(ctx, at, "Fetch.failRequest", { errorReason: "BlockedByClient" });
   });
   ctx.addUnsubscriber(offNav);
   ctx.addUnsubscriber(offDetach);

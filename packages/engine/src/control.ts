@@ -6,13 +6,20 @@ import * as ControlFrames from "./control-frames.ts";
 import { installNetworkListeners } from "./control-network.ts";
 import { printPdf } from "./control-pdf.ts";
 import { ControlState, type QuietBrowserControlOptions } from "./control-state.ts";
-import { closeTab, listTabs, openTab, switchTab } from "./control-tabs.ts";
+import {
+  adoptOpenedTab,
+  closeEarlierPopups,
+  closeTab,
+  listTabs,
+  openTab,
+  switchTab,
+} from "./control-tabs.ts";
 import { dispatchGuardedCdp, type GuardedCdpSendOptions, subscribeGuardedEvents } from "./guarded-cdp.ts";
 import { callIsolatedModule } from "./isolated-lib.ts";
 import { navigate } from "./navigation.ts";
 import type { ReadOnlyDomProbe } from "./read-only-probes.ts";
 import { SharedScreencast } from "./screencast-hub.ts";
-import { BROWSER_WORKER_AUTO_ATTACH, EXTENSION_AUTO_ATTACH } from "./target-policy.ts";
+import { BROWSER_AUTO_ATTACH, EXTENSION_AUTO_ATTACH } from "./target-policy.ts";
 import { WriterGate } from "./writer-gate.ts";
 
 export interface GuardedControlBridge {
@@ -85,7 +92,6 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
   /** Request-stage Fetch, socket rules and worker custody are on every session (from attach, or a late secret). */
   #secretGuardsArmed = false;
   #browserWorkerGuard = false;
-  #earlierWorkersClosed = false;
   #takePreAttachedExtensionTargets?: QuietBrowserControlOptions["takePreAttachedExtensionTargets"];
   readonly #state: ControlState;
   private get sessionId() {
@@ -135,7 +141,7 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
       enableCalls.push(state.cdp.send("Fetch.enable", { patterns: state.fetchPatterns }, sid));
     }
     if (state.fetchPatterns.length > 0 || (state.identity && state.renderProfile) || state.hasExtensions) {
-      enableCalls.push(this.guardBrowserWorkers());
+      enableCalls.push(this.guardBrowser().then(() => this.closeEarlier()));
     }
     if (state.readOnly) {
       enableCalls.push(state.armReadOnlyPage(sid));
@@ -148,24 +154,34 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
   }
 
   /**
-   * Owner only: holds the context's browser-level workers (and extension targets) until armed. While requests are
-   * guarded it resolves once no such worker is left that began before the browser's own Fetch was on.
+   * Owner only: holds the context's new tabs and browser-level workers (and extension targets) until armed. Comes
+   * before Fetch on a tab's own session, which renews the tab's connections: they then have the browser's rules too.
    */
-  private async guardBrowserWorkers(): Promise<void> {
+  private async guardBrowser(): Promise<void> {
     if (this.role !== "owner") return;
     await this.#state.armWorkerFetch();
     if (!this.#browserWorkerGuard) await this.attachBrowserWorkers();
-    if (!this.#state.guardsRequests || this.#earlierWorkersClosed) return;
-    await ControlFrames.closeEarlierWorkers(this.#state);
-    this.#earlierWorkersClosed = true;
+  }
+
+  /** While requests are guarded, resolves once nothing is left that began earlier and cannot be put under the rules. */
+  private async closeEarlier(): Promise<void> {
+    const state = this.#state;
+    if (this.role !== "owner" || !state.guardsRequests || state.earlierClosed) return;
+    await ControlFrames.closeEarlierWorkers(state);
+    await closeEarlierPopups(state);
+    state.earlierClosed = true;
   }
 
   private async attachBrowserWorkers(): Promise<void> {
     this.#browserWorkerGuard = true;
     const preAttached = this.#takePreAttachedExtensionTargets?.() ?? [];
     this.#takePreAttachedExtensionTargets = undefined;
-    ControlFrames.installBrowserWorkerGuard(this.#state, preAttached);
-    const params = this.#state.hasExtensions ? EXTENSION_AUTO_ATTACH : BROWSER_WORKER_AUTO_ATTACH;
+    ControlFrames.installBrowserGuard(
+      this.#state,
+      (sid, targetId, waiting) => adoptOpenedTab(this.#state, sid, targetId, waiting),
+      preAttached,
+    );
+    const params = this.#state.hasExtensions ? EXTENSION_AUTO_ATTACH : BROWSER_AUTO_ATTACH;
     await this.#state.cdp
       .send("Target.setAutoAttach", params)
       .catch(() => debuglog("belljar")("control: Browser worker auto-attach unavailable"));
@@ -210,13 +226,23 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
     // A child (OOPIF or worker) can detach mid-arm or not speak Fetch; only tab sessions must arm.
     const child = (sid: string) =>
       arm(sid).catch(() => debuglog("belljar")("control: Child secret guard failed"));
+    // Sent first, and Chrome takes them in order.
+    const browser = firstArm ? this.guardBrowser() : undefined;
     await Promise.all([
-      ...[...state.ownedSessions].map(arm),
+      browser,
+      ...[...state.ownedSessions].map((sid) => arm(sid).catch(this.unlessClosed(sid))),
       ...[...state.childSessions].map(child),
-      firstArm ? this.guardBrowserWorkers() : undefined,
     ]);
+    await this.closeEarlier();
     if (state.pendingChildArms.size > 0) await Promise.all([...state.pendingChildArms]);
     this.#secretGuardsArmed = true;
+  }
+
+  /** A tab may close itself at any moment, which is no failure to guard it. */
+  private unlessClosed(sid: string): (error: unknown) => void {
+    return (error) => {
+      if (this.#state.ownedSessions.has(sid)) throw error;
+    };
   }
 
   /** Guards a late secret still needs before a CDP-sending op; null (no await) when they already hold. */
@@ -255,15 +281,17 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
       patterns.length > 0
         ? state.cdp.send("Fetch.enable", { patterns }, sid)
         : state.cdp.send("Fetch.disable", undefined, sid);
+    const browser = patterns.length > 0 || this.#browserWorkerGuard ? this.guardBrowser() : undefined;
     await Promise.all([
-      ...[...state.ownedSessions].map(toggleFetch),
+      browser,
+      ...[...state.ownedSessions].map((sid) => toggleFetch(sid).catch(this.unlessClosed(sid))),
       ...[...state.childSessions]
         .filter((sid) => !state.heldSessions.has(sid))
         .map((sid) =>
           toggleFetch(sid).catch(() => debuglog("belljar")("control: Child Fetch toggle failed")),
         ),
-      patterns.length > 0 || this.#browserWorkerGuard ? this.guardBrowserWorkers() : undefined,
     ]);
+    await this.closeEarlier();
   }
 
   dialogEvents(tab?: string): Contracts.JavaScriptDialogEvent[] {

@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { type CdpTransport, QuietCdpClient } from "../src/cdp.ts";
 import { getGuardedControlBridge, QuietBrowserControl } from "../src/control.ts";
 import { SecretVault } from "../src/egress.ts";
-import { BROWSER_WORKER_AUTO_ATTACH, REQUEST_HOOK_PATTERNS } from "../src/target-policy.ts";
+import { BROWSER_AUTO_ATTACH, REQUEST_HOOK_PATTERNS } from "../src/target-policy.ts";
 
 type Sent = { id: number; method: string; params?: Record<string, unknown>; sessionId?: string };
 type AttachOptions = Parameters<typeof QuietBrowserControl.attach>[0];
@@ -21,11 +21,15 @@ async function fakeControl(
   const sent: Sent[] = [];
   const holding = new Set<string>();
   const ignored = new Set<string | undefined>();
+  const failing = new Set<string>();
   const held: Array<() => void> = [];
   let deliver: ((raw: string) => void) | undefined;
   /** Workers Chrome lists, by target id. */
   const workers = new Map<string, string>();
-  const reply = (msg: Sent): Record<string, unknown> => {
+  /** Tabs a page opened, by target id, with their address. */
+  const popups = new Map<string, string>();
+  const closed = new Set<string>();
+  const reply = (msg: Sent): Record<string, unknown> | undefined => {
     switch (msg.method) {
       case "Target.getTargets": {
         const list = [...workers].map(([targetId, type]) => ({
@@ -33,10 +37,28 @@ async function fakeControl(
           type,
           url: `https://${targetId}.test/`,
         }));
-        return { targetInfos: list.map((target) => ({ ...target, browserContextId: "context" })) };
+        const tabs = [...popups].map(([targetId, url]) => ({
+          targetId,
+          type: "page",
+          url,
+          openerId: "main",
+        }));
+        const targets = [
+          ...list,
+          ...tabs,
+          { targetId: "main", type: "page", url: "https://login.example.org/" },
+        ];
+        return { targetInfos: targets.map((target) => ({ ...target, browserContextId: "context" })) };
       }
-      case "Target.getTargetInfo":
-        return { targetInfo: { browserContextId: "context" } };
+      case "Target.getTargetInfo": {
+        const targetId = String(msg.params?.targetId ?? "main");
+        if (closed.has(targetId)) return undefined;
+        return { targetInfo: { targetId, type: "page", url: "", title: "", browserContextId: "context" } };
+      }
+      case "Target.closeTarget":
+        closed.add(String(msg.params?.targetId));
+        popups.delete(String(msg.params?.targetId));
+        return {};
       case "Page.getFrameTree":
         return { frameTree: { frame: { id: `frame-${msg.sessionId}` } } };
       case "Page.createIsolatedWorld":
@@ -51,7 +73,11 @@ async function fakeControl(
     send(raw: string) {
       const msg = JSON.parse(raw) as Sent;
       sent.push(msg);
-      const respond = () => deliver?.(JSON.stringify({ id: msg.id, result: reply(msg) }));
+      const respond = () => {
+        const result = failing.has(`${msg.method} ${msg.sessionId}`) ? undefined : reply(msg);
+        const answer = result ? { result } : { error: { code: -32_000, message: "refused" } };
+        deliver?.(JSON.stringify({ id: msg.id, ...answer }));
+      };
       if (ignored.has(msg.sessionId)) return;
       if (holding.has(msg.method)) held.push(respond);
       else queueMicrotask(respond);
@@ -90,9 +116,11 @@ async function fakeControl(
     bridge,
     sent,
     workers,
+    popups,
     of,
     hold: (method: string) => holding.add(method),
     ignore: (sessionId: string) => ignored.add(sessionId),
+    fail: (method: string, sessionId: string) => failing.add(`${method} ${sessionId}`),
     release: async () => {
       holding.clear();
       for (const respond of held.splice(0)) respond();
@@ -107,9 +135,7 @@ async function fakeControl(
     socketRules: () => of("Network.emulateNetworkConditionsByRule"),
     browserWorkerAttach: () =>
       of("Target.setAutoAttach").filter(
-        (m) =>
-          m.sessionId === undefined &&
-          JSON.stringify(m.params) === JSON.stringify(BROWSER_WORKER_AUTO_ATTACH),
+        (m) => m.sessionId === undefined && JSON.stringify(m.params) === JSON.stringify(BROWSER_AUTO_ATTACH),
       ),
   };
 }
@@ -178,7 +204,8 @@ describe("late vault.register() arms the live control", () => {
     const reload = t.bridge.dispatchGuardedCdp("Page.reload");
     const evaluated = t.control.evaluateIsolated<number>("40 + 2");
     await flush();
-    expect(t.requestStageEnables().map((m) => m.sessionId)).toEqual([SID, "child-1"]);
+    // The browser's first: what follows renews each tab's connections, which then have both.
+    expect(t.requestStageEnables().map((m) => m.sessionId)).toEqual([undefined, SID, "child-1"]);
     expect(t.of("Page.reload")).toHaveLength(0);
     expect(t.of("Runtime.evaluate")).toHaveLength(0);
 
@@ -204,7 +231,7 @@ describe("late vault.register() arms the live control", () => {
     await flush();
     vault.register("B", "value-bbbbbb", { allowedOrigins: ["https://other.example.org"] });
     await flush();
-    expect(t.requestStageEnables()).toHaveLength(1);
+    expect(t.requestStageEnables().map((m) => m.sessionId)).toEqual([undefined, SID]);
     expect(t.browserWorkerAttach()).toHaveLength(1);
     expect(t.socketRules()).toHaveLength(2);
   });
@@ -245,9 +272,8 @@ describe("a shared or service worker's first request", () => {
         mode === "secret" ? { vault: vaultWithSecret() } : mode === "read-only" ? { readOnly: true } : {},
       );
       if (mode === "request hook") await t.control.setRequestHook(async () => ({ kind: "block" as const }));
-      // On, but for nothing, so a page without such workers pays nothing for it.
       expect(onBrowser(t).map((m) => JSON.stringify(m.params?.patterns))).toEqual([
-        JSON.stringify([{ urlPattern: "belljar-none:" }]),
+        expect.stringContaining('"https://*"'),
       ]);
       const [enabled] = onBrowser(t);
       const [attached] = t.browserWorkerAttach();
@@ -264,11 +290,8 @@ describe("a shared or service worker's first request", () => {
       expect(t.of("Fetch.enable").some((m) => m.sessionId === "worker-session")).toBe(false);
 
       t.emit("Fetch.requestPaused", request("first", "worker", "https://1.1.1.1/first"));
-      t.emit("Fetch.requestPaused", request("of-page", "frame-of-a-page", "https://1.1.1.1/page"));
       await flush();
       expect(answers(t, "first")).toEqual([["Fetch.failRequest", undefined]]);
-      // A page's request has already paused on the page's session.
-      expect(answers(t, "of-page")).toEqual([["Fetch.continueRequest", undefined]]);
       // It may still be paused when its worker has ended.
       t.emit("Target.detachedFromTarget", { sessionId: "worker-session" });
       t.emit("Fetch.requestPaused", request("last", "worker", "https://1.1.1.1/last"));
@@ -396,6 +419,191 @@ describe("a shared or service worker's first request", () => {
     await flush();
     expect(onBrowser(t)).toEqual([]);
     expect(running(t)).toEqual(["worker-session"]);
+  });
+});
+
+describe("a tab that a page opens", () => {
+  type Control = Awaited<ReturnType<typeof fakeControl>>;
+  const tab = (targetId: string, waitingForDebugger = true) => ({
+    sessionId: `${targetId}-session`,
+    waitingForDebugger,
+    targetInfo: { type: "page", targetId, url: "", openerId: "main", browserContextId: "context" },
+  });
+  const sentTo = (t: Control, sessionId: string) =>
+    t.sent.filter((m) => m.sessionId === sessionId).map((m) => m.method);
+  const running = (t: Control) => sentTo(t, "popup-session").includes("Runtime.runIfWaitingForDebugger");
+  const guarded = async (mode: string) => {
+    const t = await fakeControl(
+      mode === "secret" ? { vault: vaultWithSecret() } : mode === "read-only" ? { readOnly: true } : {},
+    );
+    if (mode === "request hook") await t.control.setRequestHook(async () => ({ kind: "block" as const }));
+    return t;
+  };
+
+  for (const mode of ["secret", "read-only", "request hook"]) {
+    test(`${mode}: it runs only once its pauses, sockets, frames and workers are held, whatever else is unanswered`, async () => {
+      const t = await guarded(mode);
+      // Chrome answers these only when the tab runs.
+      for (const method of ["Page.enable", "Network.enable", "Network.setBypassServiceWorker"])
+        t.hold(method);
+      const rules = ["Fetch.enable", "Target.setAutoAttach"];
+      if (mode !== "request hook") rules.push("Network.emulateNetworkConditionsByRule");
+      for (const last of rules) {
+        const fresh = await guarded(mode);
+        fresh.hold(last);
+        fresh.emit("Target.attachedToTarget", tab("popup"));
+        await flush();
+        expect([last, sentTo(fresh, "popup-session").includes(last), running(fresh)]).toEqual([
+          last,
+          true,
+          false,
+        ]);
+        await fresh.release();
+        expect([last, running(fresh)]).toEqual([last, true]);
+      }
+      t.emit("Target.attachedToTarget", tab("popup"));
+      await flush();
+      expect(running(t)).toBe(true);
+      expect(sentTo(t, "popup-session").at(-1)).toBe("Runtime.runIfWaitingForDebugger");
+
+      t.emit(
+        "Fetch.requestPaused",
+        {
+          requestId: "first",
+          resourceType: "XHR",
+          request: { url: "https://1.1.1.1/", method: "POST", headers: {}, postData: "p=hunter2-secret" },
+        },
+        "popup-session",
+      );
+      await flush();
+      expect(
+        t.sent.filter((m) => m.params?.requestId === "first").map((m) => [m.method, m.sessionId]),
+      ).toEqual([["Fetch.failRequest", "popup-session"]]);
+    });
+
+    test(`${mode}: one that cannot be put under the rules is closed, and the receipt says so`, async () => {
+      for (const rule of ["Fetch.enable", "Target.setAutoAttach"]) {
+        const t = await guarded(mode);
+        t.fail(rule, "popup-session");
+        t.emit("Target.attachedToTarget", tab("popup"));
+        await flush(10);
+        expect([rule, running(t)]).toEqual([rule, false]);
+        expect(t.of("Target.closeTarget").map((m) => m.params?.targetId)).toEqual(["popup"]);
+        expect(t.control.networkReceipts().map((r) => r.blockedReason)).toEqual(["new_tab_closed"]);
+      }
+    });
+  }
+
+  test("one that closes itself first is no failure", async () => {
+    const t = await guarded("secret");
+    t.ignore("popup-session");
+    t.emit("Target.attachedToTarget", tab("popup"));
+    await flush();
+    t.emit("Target.detachedFromTarget", { sessionId: "popup-session" });
+    await flush();
+    expect(t.of("Target.closeTarget")).toEqual([]);
+    expect(t.control.networkReceipts()).toEqual([]);
+    await t.control.ensureSecretGuardsArmed();
+  });
+
+  test("the lease's own tab is not taken on twice, and another lease's is let go", async () => {
+    const t = await guarded("secret");
+    const own = { ...tab("main", false), sessionId: "again" };
+    const foreign = tab("elsewhere");
+    t.emit("Target.attachedToTarget", own);
+    t.emit("Target.attachedToTarget", {
+      ...foreign,
+      targetInfo: { ...foreign.targetInfo, browserContextId: "other" },
+    });
+    await flush();
+    expect(t.of("Target.detachFromTarget").map((m) => m.params?.sessionId)).toEqual([
+      "again",
+      "elsewhere-session",
+    ]);
+    expect(sentTo(t, "again")).toEqual([]);
+    expect(sentTo(t, "elsewhere-session")).toEqual(["Runtime.runIfWaitingForDebugger"]);
+  });
+
+  test("without a guard it gets its look and is let go; a guard added later covers it", async () => {
+    const vault = new SecretVault();
+    const t = await fakeControl({ vault, stripResourceTypes: ["image"] });
+    t.emit("Target.attachedToTarget", tab("popup"));
+    await flush();
+    expect(running(t)).toBe(true);
+    expect(sentTo(t, "popup-session")).not.toContain("Network.emulateNetworkConditionsByRule");
+    vault.register("PASSWORD", "hunter2-secret", SECRET_OPTIONS);
+    await t.control.ensureSecretGuardsArmed();
+    expect(t.requestStageEnables().map((m) => m.sessionId)).toContain("popup-session");
+    expect(t.socketRules().map((m) => m.sessionId)).toContain("popup-session");
+  });
+
+  test("a late guard closes a popup still on its first, blank page, and no other", async () => {
+    const vault = new SecretVault();
+    const t = await fakeControl({ vault, stripResourceTypes: ["image"] });
+    t.popups.set("blank", "about:blank").set("loaded", "https://login.example.org/popup");
+    for (const id of ["blank", "loaded"]) t.emit("Target.attachedToTarget", tab(id));
+    await flush();
+    vault.register("PASSWORD", "hunter2-secret", SECRET_OPTIONS);
+    await t.control.ensureSecretGuardsArmed();
+    expect(t.of("Target.closeTarget").map((m) => m.params?.targetId)).toEqual(["blank"]);
+    expect(t.control.networkReceipts().map((r) => r.blockedReason)).toEqual(["new_tab_closed"]);
+    // One that opens from now on sends through a connection under the browser's rules.
+    t.popups.set("later", "about:blank");
+    t.emit("Target.attachedToTarget", tab("later"));
+    await flush();
+    vault.register("SECOND", "correct-horse", SECRET_OPTIONS);
+    await t.control.ensureSecretGuardsArmed();
+    expect(t.of("Target.closeTarget")).toHaveLength(1);
+  });
+
+  test("what a closing tab had not been allowed to send is checked on the browser's own session", async () => {
+    const t = await fakeControl({});
+    const decide: Array<(decision: { kind: "continue" }) => void> = [];
+    await t.control.setRequestHook(async (request) => {
+      if (request.url.endsWith("/refused")) return { kind: "block" };
+      return new Promise((resolve) => {
+        decide.push(resolve);
+      });
+    });
+    const paused = (requestId: string, networkId: string, path: string, sessionId?: string) =>
+      t.emit(
+        "Fetch.requestPaused",
+        {
+          requestId,
+          networkId,
+          frameId: "main",
+          resourceType: "XHR",
+          request: { url: `https://1.1.1.1${path}`, method: "GET", headers: {} },
+        },
+        sessionId,
+      );
+    const answers = (requestId: string) =>
+      t.sent.filter((m) => m.params?.requestId === requestId).map((m) => [m.method, m.sessionId]);
+    // Still undecided when its tab closed: Chrome lets it go on to the browser's own session.
+    paused("undecided", "n1", "/refused-later", SID);
+    await flush();
+    paused("after", "n1", "/refused");
+    await flush();
+    expect(answers("after")).toEqual([["Fetch.failRequest", undefined]]);
+    // One that was allowed is not asked about again.
+    paused("allowed", "n2", "/fine", SID);
+    await flush();
+    decide.at(-1)?.({ kind: "continue" });
+    await flush();
+    const asked = decide.length;
+    paused("again", "n2", "/fine");
+    await flush();
+    expect([answers("allowed"), answers("again"), decide.length]).toEqual([
+      [["Fetch.continueRequest", SID]],
+      [["Fetch.continueRequest", undefined]],
+      asked,
+    ]);
+    // A redirect repeats the id. Undecided when its tab closes, it is no more allowed than any other.
+    paused("redirected", "n2", "/elsewhere", SID);
+    await flush();
+    paused("let go", "n2", "/refused");
+    await flush();
+    expect(answers("let go")).toEqual([["Fetch.failRequest", undefined]]);
   });
 });
 

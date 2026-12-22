@@ -110,6 +110,12 @@ export class ControlState {
   readonly cdp: QuietCdpClient;
   /** Every tab session this control attached, keyed by targetId; all keep Fetch/Network custody. */
   readonly tabSessions = new Map<string, string>();
+  /** Whether requests are guarded and nothing that began before that is left outside the rules. */
+  earlierClosed = false;
+  /** Tabs that opened before that. */
+  readonly earlyTabs = new Set<string>();
+  /** Tabs being put under this lease's rules, by target id; settles once each has everything a tab gets. */
+  readonly openingTabs = new Map<string, Promise<unknown>>();
   readonly ownedSessions = new Set<string>();
   /** OOPIF and worker sessions auto-attached under lease tabs; guarded ones run the same Fetch gate. */
   readonly childSessions = new Set<string>();
@@ -424,12 +430,13 @@ export class ControlState {
   /**
    * Chrome reads the pause rules of a shared or service worker's own session when it sets the worker's connections up,
    * which may be before Belljar can send any: its first requests then go straight out. The rules of the browser's own
-   * session hold for every connection made once it is on. So it is turned on before such a worker can start, for
-   * nothing at all, and for every pattern when there is one. It ends with this control: see `releaseWorkerFetch`.
+   * session hold for every connection made once it is on. So it is turned on before such a worker can start. It also
+   * catches what a closing tab leaves behind, whose own rules end with it. It ends with this control: see
+   * `releaseWorkerFetch`.
    */
   async armWorkerFetch(): Promise<void> {
     if (!this.browserFetch && !this.guardsRequests) return;
-    const patterns = this.heldWorkers.size > 0 ? this.fetchPatterns : [];
+    const patterns = this.guardsRequests || this.heldWorkers.size > 0 ? this.fetchPatterns : [];
     await this.cdp.send("Fetch.enable", {
       patterns: patterns.length > 0 ? patterns : TargetPolicy.NO_REQUESTS,
     });
