@@ -8,7 +8,8 @@
   },
   "exports": {
     ".": "./src/index.ts",
-    "./fdpass": "./src/fdpass.ts"
+    "./fdpass": "./src/fdpass.ts",
+    "./profile-dir": "./src/profile-dir.ts"
   },
   "dependencies": {
     "@belljar/bridge": "workspace:*",

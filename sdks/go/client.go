@@ -343,6 +343,9 @@ func (b *Belljar) Open(ctx context.Context, opts OpenOptions) (*BrowserSession, 
 		}
 		payload["profileId"] = opts.Profile.ProfileID
 		if len(opts.Profile.AllowedOrigins) > 0 {
+			if err := checkLoginOrigins(opts.Profile.AllowedOrigins); err != nil {
+				return nil, err
+			}
 			payload["profileAllowedOrigins"] = opts.Profile.AllowedOrigins
 		}
 	}

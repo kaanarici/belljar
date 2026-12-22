@@ -9,7 +9,7 @@ import {
   type ProfileBundleData,
   profileArtifactKey,
 } from "@belljar/contracts";
-import { ProfileAuthError, ProfileVersionConflictError } from "./profile-storage.ts";
+import { ProfileAuthError, ProfileRefusedError, ProfileVersionConflictError } from "./profile-storage.ts";
 
 const log = debuglog("belljar");
 const encoder = new TextEncoder();
@@ -62,16 +62,17 @@ export interface ProfileRecordCodec {
   decryptRecord(record: EncryptedProfileRecord, context: LoadProfileParams): ProfileBundleData;
 }
 
+/** The origins of full http(s) addresses. Cookies are looked up by these, so anything else would find none. */
 export function normalizeAllowedOrigins(allowedOrigins: readonly string[]): string[] {
   const unique = new Set<string>();
   for (const raw of allowedOrigins) {
-    const trimmed = raw.trim();
-    if (!trimmed) continue;
-    try {
-      unique.add(new URL(trimmed).origin);
-    } catch {
-      unique.add(trimmed);
-    }
+    const url = URL.parse(raw.trim());
+    if (!url || !/^https?:$/.test(url.protocol) || url.hostname.includes("*"))
+      throw new ProfileRefusedError(
+        "invalid_origin",
+        `The allowed origin ${JSON.stringify(raw)} is not a full address such as https://example.com or http://127.0.0.1:8080.`,
+      );
+    unique.add(url.origin);
   }
   return [...unique].sort();
 }
@@ -83,7 +84,7 @@ export function buildProfileAad(
   allowedOrigins: readonly string[],
 ): Buffer {
   return Buffer.from(
-    `${principalId}|${profileId}|${version}|${normalizeAllowedOrigins(allowedOrigins).join(",")}`,
+    `${principalId}|${profileId}|${version}|${[...allowedOrigins].sort().join(",")}`,
     "utf8",
   );
 }

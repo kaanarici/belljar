@@ -22,6 +22,7 @@ import {
   relayHandlers,
   serveControl,
 } from "./owner-wire.ts";
+import type { LoginPlace } from "./profile-dir.ts";
 
 /** A process's state and start time, `gone` when it no longer exists, `unknown` when it cannot be read. */
 export type ProcessStart = { zombie: boolean; startedMs: number } | "gone" | "unknown";
@@ -330,6 +331,8 @@ export async function runOwner(params: {
   slot: string;
   origin: string;
   daemon: CreateDaemonOptions;
+  /** Called with where the server keeps its logins, each time one takes this session on. */
+  onServer?: (logins: LoginPlace) => void;
   maxLingerMs?: number;
 }): Promise<number> {
   const { dir, slot, origin } = params;
@@ -433,6 +436,7 @@ export async function runOwner(params: {
           bell.close();
           return;
         }
+        if (msg.logins) params.onServer?.(msg.logins as LoginPlace);
         if (typeof msg.createKey === "string" && !record.createKey) {
           record.createKey = msg.createKey;
           writeRecord();

@@ -24,6 +24,7 @@ import {
   type RelayData,
   serveControl,
 } from "./owner-wire.ts";
+import type { LoginPlace } from "./profile-dir.ts";
 
 const MAX_HEAD_BYTES = 16 * 1024;
 const HEAD_TIMEOUT_MS = 10_000;
@@ -36,6 +37,8 @@ export interface AgentOptions {
   /** argv that runs this binary's daemon as an owner; the agent appends the owner flags. */
   ownerCommand: readonly string[];
   ownerEnv: Record<string, string | undefined>;
+  /** Told to every owner, also those an earlier agent started. */
+  logins?: LoginPlace;
   daemon: CreateDaemonOptions;
   drainGraceMs?: number;
   /** Accepted connections still waiting for a request head; past this, new ones get an immediate 503. */
@@ -378,7 +381,7 @@ export async function startAgent(options: AgentOptions): Promise<Agent> {
   const owners = new OwnerRegistry(
     dir,
     debug,
-    { command: options.ownerCommand, env: options.ownerEnv },
+    { command: options.ownerCommand, env: options.ownerEnv, logins: options.logins },
     options.maxOwners,
   );
   sweepAgentSockets(dir);

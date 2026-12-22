@@ -13,6 +13,7 @@ import * as Handoff from "./handoff.ts";
 import { dispatchHumanInput, joinLiveView, type LiveViewerHandle, removeLiveViewers } from "./live-view.ts";
 import { NetworkCapture } from "./network-capture.ts";
 import { redactVaultValue } from "./network-redaction.ts";
+import { ProfileRefusedError } from "./profile-storage.ts";
 import { normalizeAllowedOrigins } from "./profiles.ts";
 import { prepareReceiptEvidence, signPreparedReceiptEvidence } from "./receipts.ts";
 import { HeadlessScreencastRecorder, type RecordingVideoExportOptions } from "./recorder.ts";
@@ -198,6 +199,11 @@ export abstract class SessionResources {
     allowedOrigins: string[];
   }> {
     const state = await this.handoffCtrl.exportState();
+    if (!/^https?:/.test(state.url))
+      throw new ProfileRefusedError(
+        "no_page",
+        "Nothing was saved: the session is not on a website. Open the site and sign in first.",
+      );
     const resolvedOrigins =
       allowedOrigins && allowedOrigins.length > 0
         ? normalizeAllowedOrigins(allowedOrigins)

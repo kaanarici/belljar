@@ -518,6 +518,16 @@ func TestProfilesOpenOptionAndSaveProfile(t *testing.T) {
 		t.Fatalf("expected 409 profile_version_conflict, got %v", err)
 	}
 
+	for _, partial := range []string{"127.0.0.1:9000", "example.com", "ftp://example.com", "https://*.example.com", ""} {
+		origins := []string{partial}
+		if _, err := sess.SaveProfile(ctx, SaveProfileOptions{ProfileID: "acct-1", AllowedOrigins: origins}); err == nil || !strings.Contains(err.Error(), "not a full address") {
+			t.Fatalf("SaveProfile with origin %q: %v", partial, err)
+		}
+		if _, err := browser.Open(ctx, OpenOptions{Profile: &ProfileOptions{ProfileID: "acct-1", AllowedOrigins: origins}}); err == nil || !strings.Contains(err.Error(), "not a full address") {
+			t.Fatalf("Open with origin %q: %v", partial, err)
+		}
+	}
+
 	if _, err := browser.Open(ctx, OpenOptions{Profile: &ProfileOptions{ProfileID: ""}}); err == nil {
 		t.Fatal("expected error for empty ProfileID")
 	}

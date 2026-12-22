@@ -19,8 +19,9 @@ import {
 } from "@belljar/contracts";
 import type { AuditService } from "@belljar/contracts/audit";
 import type { ControlStore } from "@belljar/contracts/control-store";
-import type { EncryptedProfileStore } from "@belljar/runtime";
+import { type EncryptedProfileStore, normalizeAllowedOrigins } from "@belljar/runtime";
 import { type DaemonAuthStore, extractBearerToken } from "./auth.ts";
+import { profileHttpError } from "./lease-model.ts";
 import type * as Leases from "./leases.ts";
 import { DaemonHttpError, getPreencodedJson } from "./ops.ts";
 
@@ -330,7 +331,11 @@ export function decodeProfileRequest(
   ) {
     throw badRequest("invalid_allowedOrigins");
   }
-  return { profileId, allowedOrigins };
+  try {
+    return { profileId, allowedOrigins: normalizeAllowedOrigins(allowedOrigins) };
+  } catch (error) {
+    throw profileHttpError(error);
+  }
 }
 
 /** Splits the optional `profileId`/`profileAllowedOrigins` extension off a create body before the wire decoder. */

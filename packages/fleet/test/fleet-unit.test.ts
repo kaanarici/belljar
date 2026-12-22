@@ -264,6 +264,21 @@ describe("packages/fleet unit tests: intent stores, keyring, WS limits, transpor
       ),
     ).toBe(1);
 
+    // Nodes keep their operator's own logins under this name.
+    expect(
+      await runRouterMain(
+        [
+          "--nodes",
+          `node-1=${nodeOrigin}`,
+          "--port",
+          "0",
+          "--allow-ephemeral-intents",
+          "--allow-ephemeral-secret",
+        ],
+        { BELLJAR_FLEET_API_KEYS: "tenant-1:k1:secret-key-1,local-user:k2:secret-key-2" },
+      ),
+    ).toBe(1);
+
     const nodes = [{ nodeId: "node-1", origin: nodeOrigin, capacityKey: capKey }];
     expect(() => new FleetRouter({ nodes, keyring })).toThrow(/intentStore|intentsDbPath/);
     expect(() => new FleetRouter({ nodes, intentStore: new SqliteCreateIntentStore(":memory:") })).toThrow(

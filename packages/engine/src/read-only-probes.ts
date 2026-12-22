@@ -208,9 +208,11 @@ export function buildDetectHandoffExpression(httpStatus?: number): string {
 }
 
 export const READ_PORTABLE_STORAGE_EXPR = `(() => {
-  const readStore = (store) => {
+  // A page that is no website, such as about:blank, throws when asked for any of these.
+  const readStore = (name) => {
     const out = {};
     try {
+      const store = window[name];
       for (let i = 0; i < store.length; i++) {
         const k = store.key(i);
         if (k !== null) out[k] = store.getItem(k) ?? "";
@@ -218,12 +220,19 @@ export const READ_PORTABLE_STORAGE_EXPR = `(() => {
     } catch {}
     return out;
   };
+  const readCookie = () => {
+    try {
+      return document.cookie;
+    } catch {
+      return "";
+    }
+  };
   return {
     url: location.href,
     origin: location.origin,
-    localStorage: readStore(window.localStorage),
-    sessionStorage: readStore(window.sessionStorage),
-    documentCookie: document.cookie || "",
+    localStorage: readStore("localStorage"),
+    sessionStorage: readStore("sessionStorage"),
+    documentCookie: readCookie(),
   };
 })()`;
 

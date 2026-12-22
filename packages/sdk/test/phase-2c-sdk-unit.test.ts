@@ -50,7 +50,7 @@ function fakeControl(leaseId = "lease-1"): Contracts.BrowserControl {
         origin: "https://example.org",
         url: "https://example.org/",
         cookie: "",
-        localStorage: {},
+        localStorage: { login: "x" },
         sessionStorage: {},
       }) as T,
     waitForSelector: async () => true,

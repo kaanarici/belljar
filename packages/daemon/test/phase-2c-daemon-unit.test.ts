@@ -137,9 +137,9 @@ function syntheticBackend(specs: SessionSpec[]) {
           networkReceipts: () => [],
           async evaluateIsolated() {
             return {
-              url: "about:blank",
-              origin: "null",
-              localStorage: {},
+              url: "https://app.example.test/",
+              origin: "https://app.example.test",
+              localStorage: { login: "x" },
               sessionStorage: {},
               documentCookie: "",
             };

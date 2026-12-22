@@ -20,6 +20,31 @@ export function isProcessAlive(pid: number): boolean {
   }
 }
 
+/**
+ * Whether the process now numbered `pid` was already running at `atMs`. Numbers are reused, quickly so in a
+ * container, so a process that is alive may still not be the one that wrote its number down. True when unsure.
+ */
+export function wasRunningAt(pid: number, atMs: number): boolean {
+  if (pid === process.pid) return Date.now() - process.uptime() * 1000 <= atMs;
+  try {
+    if (process.platform === "linux") {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      // Field 22, counted after the command's closing bracket, in hundredths of a second since boot.
+      const startedSec = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]) / 100;
+      const runningMs = (Number(readFileSync("/proc/uptime", "utf8").split(" ")[0]) - startedSec) * 1000;
+      return Number.isNaN(runningMs) || Date.now() - runningMs - 20 <= atMs;
+    }
+    const elapsed = execFileSync("/bin/ps", ["-o", "etime=", "-p", String(pid)], { encoding: "utf8" }).trim();
+    const [seconds = 0, minutes = 0, hours = 0, days = 0] = elapsed.split(/[-:]/).reverse().map(Number);
+    const runningSec = ((days * 24 + hours) * 60 + minutes) * 60 + seconds;
+    // `ps` rounds down to a whole second.
+    return Number.isNaN(runningSec) || Date.now() - (runningSec + 1) * 1000 <= atMs;
+  } catch (error) {
+    debuglog("belljar")(`process-group: start time of ${pid} unreadable: ${String(error)}`);
+    return true;
+  }
+}
+
 export function isProcessGroupAlive(pgid: number): boolean {
   if (!Number.isInteger(pgid) || pgid <= 0) return false;
   try {
