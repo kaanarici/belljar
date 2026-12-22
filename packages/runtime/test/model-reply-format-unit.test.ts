@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterAll, beforeEach, expect, test } from "bun:test";
 import type { ActionStep, ActReceipt } from "@belljar/contracts";
-import { type AgentDriver, createAgentRunner, createOpenAICompatibleModel } from "../src/index.ts";
+import {
+  type AgentDriver,
+  createAgentRunner,
+  createOpenAICompatibleModel,
+  SpendingCapLedger,
+} from "../src/index.ts";
 
 interface Body {
   readonly messages: { role: string; content: string }[];
@@ -91,9 +96,20 @@ test("a server that rejects the reply format is asked in words, and remembered",
     body.response_format
       ? new Response("response_format is not supported", { status: 400 })
       : say(replies.shift() ?? "");
-  const run = await createAgentRunner(page().driver, model()).start("Click Send").result;
+  // Counts every request that asks to pass, refused ones included.
+  let holds = 0;
+  const ledger = new SpendingCapLedger({ maxTokens: 1_000_000 });
+  const reserve = ledger.reserve.bind(ledger);
+  ledger.reserve = (hold) => {
+    holds++;
+    return reserve(hold);
+  };
+  const run = await createAgentRunner(page().driver, model(), { budget: { ledger } }).start("Click Send")
+    .result;
   expect(run.status).toBe("completed");
   expect(bodies.map((b) => b.response_format !== undefined)).toEqual([true, false, false]);
+  expect(holds).toBe(bodies.length);
+  expect(run.metrics.calls).toBe(2);
 });
 
 test("a slow model is called slow, not unreachable", async () => {

@@ -7,7 +7,13 @@ import {
   type ModelPricing,
   type SpendingCapLedger,
 } from "../budget/index.ts";
-import { type ModelMessage, type ModelPort, type ModelUsage, SemanticError } from "./model.ts";
+import {
+  type ModelMessage,
+  type ModelPort,
+  type ModelUsage,
+  ReplySchemaRejectedError,
+  SemanticError,
+} from "./model.ts";
 import type { ReplySchema } from "./reply-schema.ts";
 
 export interface SemanticBudgetOptions {
@@ -187,6 +193,7 @@ export function createModelMeter(
         if (!unbilled)
           record(key, held, error instanceof SemanticError ? error.billing?.usage : undefined, extra);
         else if (budget && key !== undefined) budget.ledger.cancel(key);
+        if (error instanceof ReplySchemaRejectedError) return this.invoke(model, request, signal, extra);
         throw error;
       }
       const costMicroUsd = record(key, held, completion.usage, extra);

@@ -5,7 +5,7 @@
 //   BELLJAR_API_KEY=... bun check.ts --site-ip 1.2.3.4 [--out report.json]
 // Routed sessions never reach the host itself, so the site needs a public-looking address bound on it.
 import { execFileSync } from "node:child_process";
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { createBrowser } from "@belljar/sdk";
 
@@ -51,6 +51,8 @@ interface JobResult {
   readonly ok: boolean;
   readonly openMs?: number;
   readonly totalMs: number;
+  /** How long each step took, to name what a slow job waited for. */
+  readonly steps: Readonly<Record<string, number>>;
   readonly error?: string;
 }
 
@@ -60,6 +62,13 @@ async function runJob(phase: string, waitMs = 0, onOpen?: () => Promise<void>): 
   const started = performance.now();
   const since = () => Math.round(performance.now() - started);
   let openMs: number | undefined;
+  const steps: Record<string, number> = {};
+  let stepStarted = started;
+  const mark = (step: string) => {
+    const now = performance.now();
+    steps[step] = Math.round(now - stepStarted);
+    stepStarted = now;
+  };
   const browser = createBrowser({ endpoint, apiKey });
   const work = async () => {
     const session = await browser.open({
@@ -68,32 +77,39 @@ async function runJob(phase: string, waitMs = 0, onOpen?: () => Promise<void>): 
       waitMs,
     });
     openMs = since();
+    mark("open");
     try {
       await session.goto(`${origin}/?job=${job}`);
+      mark("goto");
       await onOpen?.();
       const page = await session.snapshot();
+      mark("snapshot");
       const name = page.find({ role: "textbox", name: "Full name" });
       const send = page.find({ role: "button", name: "Send application" });
       if (!name || !send) throw new Error("form not found");
       await session.act({ op: "fill", target: name, value: job }, { throwOnRefusal: true });
+      mark("fill");
       await session.act({ op: "click", target: send }, { throwOnRefusal: true });
+      mark("click");
       const deadline = Date.now() + 10_000;
       while (!(await session.snapshot({ diff: false })).tree.includes("Application received")) {
         if (Date.now() > deadline) throw new Error("no confirmation on the page");
         await Bun.sleep(50);
       }
+      mark("confirm");
     } finally {
       await session.close("completed");
+      mark("close");
     }
   };
   const timeout = Promise.withResolvers<never>();
   const timer = setTimeout(() => timeout.reject(new Error("job timed out")), JOB_TIMEOUT_MS);
   try {
     await Promise.race([work(), timeout.promise]);
-    return { job, ok: received.get(job) === 1, openMs, totalMs: since() };
+    return { job, ok: received.get(job) === 1, openMs, totalMs: since(), steps };
   } catch (error) {
     const text = error instanceof Error ? `${error.name}: ${error.message}` : String(error);
-    return { job, ok: false, openMs, totalMs: since(), error: text.slice(0, 200) };
+    return { job, ok: false, openMs, totalMs: since(), steps, error: text.slice(0, 200) };
   } finally {
     clearTimeout(timer);
     await browser.close().catch(() => {});
@@ -106,7 +122,43 @@ const systemctl = (...args: string[]) =>
   execFileSync("sudo", ["systemctl", ...args], { encoding: "utf8" }).trim();
 /** The daemon's cgroup, which includes every Chrome it started. */
 const daemonMiB = () =>
-  Math.round(Number(systemctl("show", "-p", "MemoryCurrent", "--value", "belljar-daemon")) / 2 ** 20);
+  Math.round(
+    Number(readFileSync("/sys/fs/cgroup/system.slice/belljar-daemon.service/memory.current", "utf8")) /
+      2 ** 20,
+  );
+
+/** Longest pauses while jobs ran: in each service, in this process, and CPU time the host took away. */
+function watchStalls() {
+  const cpu = () =>
+    readFileSync("/proc/stat", "utf8").split("\n", 1)[0]?.trim().split(/\s+/).slice(1).map(Number) ?? [];
+  const before = cpu();
+  const worst = { daemonMs: 0, routerMs: 0, selfMs: 0 };
+  let running = true;
+  const probe = async (name: "daemonMs" | "routerMs", port: number) => {
+    while (running) {
+      const started = performance.now();
+      await fetch(`http://127.0.0.1:${port}/livez`).catch(() => {});
+      worst[name] = Math.max(worst[name], Math.round(performance.now() - started));
+      await Bun.sleep(50);
+    }
+  };
+  const self = async () => {
+    while (running) {
+      const started = performance.now();
+      await Bun.sleep(20);
+      worst.selfMs = Math.max(worst.selfMs, Math.round(performance.now() - started - 20));
+    }
+  };
+  const done = Promise.all([probe("daemonMs", 8790), probe("routerMs", 8780), self()]);
+  return async () => {
+    running = false;
+    await done;
+    const spent = cpu().map((v, i) => v - (before[i] ?? 0));
+    const total = spent.slice(0, 8).reduce((a, b) => a + b, 0) || 1;
+    const percent = (i: number) => Math.round(((spent[i] ?? 0) / total) * 100);
+    return { ...worst, cpuIdlePct: percent(3), cpuDiskWaitPct: percent(4), cpuStolenPct: percent(7) };
+  };
+}
 const chromeCount = () => {
   try {
     return Number(execFileSync("pgrep", ["-u", "belljar", "-fc", "user-data-dir"], { encoding: "utf8" }));
@@ -135,6 +187,7 @@ function summarize(phase: string, results: JobResult[], extra: Record<string, un
     .filter((r) => r.ok)
     .map((r) => r.totalMs)
     .sort((a, b) => a - b);
+  const slowest = results.toSorted((a, b) => b.totalMs - a.totalMs)[0];
   const errors: Record<string, number> = {};
   for (const r of results) if (r.error) errors[r.error] = (errors[r.error] ?? 0) + 1;
   return {
@@ -147,6 +200,7 @@ function summarize(phase: string, results: JobResult[], extra: Record<string, un
     openP95Ms: quantile(opens, 0.95),
     jobP50Ms: quantile(totals, 0.5),
     jobP95Ms: quantile(totals, 0.95),
+    slowest: slowest?.steps,
     ...extra,
     ...(Object.keys(errors).length > 0 ? { errors } : {}),
   };
@@ -159,6 +213,7 @@ async function load(concurrency: number, total: number, waitMs = 0) {
   const sampler = setInterval(() => {
     peakMiB = Math.max(peakMiB, daemonMiB());
   }, 250);
+  const stalls = watchStalls();
   const results: JobResult[] = [];
   const started = performance.now();
   let left = total;
@@ -169,11 +224,13 @@ async function load(concurrency: number, total: number, waitMs = 0) {
   );
   const seconds = (performance.now() - started) / 1_000;
   clearInterval(sampler);
+  const longestPauses = await stalls();
   await Bun.sleep(2_000);
   return summarize(`${concurrency} at once${waitMs > 0 ? ", waiting" : ""}`, results, {
     jobsPerMinute: Math.round((results.filter((r) => r.ok).length / seconds) * 60),
     idleMiB,
     peakMiB,
+    longestPauses,
     chromeLeft: chromeCount(),
   });
 }

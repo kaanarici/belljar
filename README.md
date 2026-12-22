@@ -89,9 +89,9 @@ console.log(receipt.effect);
 Point it at any OpenAI-compatible server. This uses [Ollama](https://ollama.com) on your own machine, with no account or API key:
 
 ```bash
-ollama pull qwen3:4b
+ollama pull qwen2.5:7b
 bun run belljar browse open https://news.ycombinator.com --allow https://news.ycombinator.com
-bun run belljar browse task "Open the comments of the top story" --model-url http://localhost:11434/v1 --model qwen3:4b
+bun run belljar browse task "Open the comments of the top story" --model-url http://localhost:11434/v1 --model qwen2.5:7b
 bun run belljar browse close
 ```
 
@@ -100,7 +100,7 @@ From the SDK, the same bounded loop takes any model. Each step is validated and 
 ```ts
 import { createBrowser, createOpenAICompatibleModel, runAgentTask } from "@belljar/sdk";
 
-const model = createOpenAICompatibleModel({ baseUrl: "http://localhost:11434/v1", model: "qwen3:4b" });
+const model = createOpenAICompatibleModel({ baseUrl: "http://localhost:11434/v1", model: "qwen2.5:7b" });
 await using browser = createBrowser();
 await using session = await browser.open({ allow: ["https://news.ycombinator.com"] });
 await session.goto("https://news.ycombinator.com");

@@ -32,6 +32,9 @@ export class SemanticError extends Error {
   }
 }
 
+/** The server refused the reply schema before generating. Ask again without it; the port no longer sends it. */
+export class ReplySchemaRejectedError extends SemanticError {}
+
 export interface ModelMessage {
   readonly role: "system" | "user";
   readonly content: string;
@@ -156,12 +159,10 @@ export function createOpenAICompatibleModel(options: OpenAICompatibleModelOption
     }
     if (!res.ok) {
       const detail = await res.text().catch(() => "");
-      // Some servers reject a schema, or parts of one, before generating. Ask those in words only.
-      if (replySchema && res.status === 400) {
-        structured = false;
-        return completeWithUsage(messages, signal, callOptions);
-      }
-      throw new SemanticError(
+      // Thrown, not retried here, so that every request passes the caller's budget.
+      if (replySchema && res.status === 400) structured = false;
+      const Failure = replySchema && res.status === 400 ? ReplySchemaRejectedError : SemanticError;
+      throw new Failure(
         "model_unavailable",
         `model ${endpoint} answered ${res.status}: ${detail.slice(0, 200)}`,
       );
