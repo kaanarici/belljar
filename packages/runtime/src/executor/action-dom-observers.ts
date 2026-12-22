@@ -128,8 +128,8 @@ export const RESET_PAGE_AMBIENT_EXPRESSION = `(() => {
  * target check and the press, and the press would land on whatever sits there now.
  *
  * Only our press is judged, by where it lands. It is kept from the page on proof alone: the target's row has a new
- * place in its list and the press lands on one of the others, or a list redrawn in place now shows this row's own
- * text in another row. Anything less passes. Things that slide, flip or cover on hover keep their place.
+ * place in its list and the press lands on a control of another entry that does not lead to the same address, or a
+ * list redrawn in place now shows this row's own text in another row. Anything less passes.
  */
 const PRESS_GUARD = `
   const guardPress = (entry, rect, target, report) => {
@@ -178,7 +178,11 @@ const PRESS_GUARD = `
     const landsInAnotherRow = (ev) => {
       if (!list || row.parentNode !== list || placeOf(row) === place) return false;
       const path = ev.composedPath();
-      return !path.includes(row) && path.some((n) => n.parentNode === list);
+      const entryAt = path.findIndex((n) => n.parentNode === list);
+      if (entryAt < 0 || path[entryAt] === row) return false;
+      const control = path.slice(0, entryAt + 1).find((n) => n.nodeType === 1 && __pIsInteractive(n, __pInferRole(n)));
+      const address = entry.el.closest("a[href]")?.href;
+      return Boolean(control) && (!address || control.closest("a[href]")?.href !== address);
     };
 
     let state = "armed";

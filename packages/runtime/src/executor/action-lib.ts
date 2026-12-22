@@ -244,6 +244,7 @@ const DOM_IMPORTS = [
   "__pDisabled",
   "__pStrictlyVisible",
   "__pInferRole",
+  "__pIsInteractive",
   "__pLabelFor",
   "__pNodeValue",
   "__pRowTextNodes",

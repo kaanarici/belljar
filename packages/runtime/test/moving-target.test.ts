@@ -106,6 +106,17 @@ if (how === "stacked" || how === "menu" || how === "tooltip" || how === "details
   document.body.insertAdjacentHTML("beforeend", "<div id=tile>" + inside + "</div>");
   tile.onclick = () => say("Rome");
 }
+if (how === "deck" || how === "preview" || how === "highlight") {
+  document.head.insertAdjacentHTML("beforeend", "<style>#deck{position:fixed;left:600px;top:0;width:200px;height:60px;overflow:hidden}#deck>div{height:60px}#deck a{display:block;height:60px}#deck .cover{position:absolute;inset:0;z-index:1}</style>");
+  const item = (text) => "<div><a href='#rome'>" + text + "</a></div>";
+  document.body.insertAdjacentHTML("beforeend", "<section id=deck>" + item("Trip to Rome") + item("Second photo") + "</section>");
+  deck.onclick = () => say("Rome");
+  deck.addEventListener("mouseenter", () => {
+    if (how === "deck") deck.append(deck.firstElementChild);
+    if (how === "preview") deck.insertAdjacentHTML("afterbegin", "<div class=cover><a href='#rome'>Preview</a></div>");
+    if (how === "highlight") deck.insertAdjacentHTML("afterbegin", "<div class=cover></div>");
+  }, { once: true });
+}
 if (how === "fields") {
   l.innerHTML = ["Ada", "Bob", "Cy", "Dee"].map((name, i) => "<li><input value=" + name + "> <time>" + ["New", "Running", "Queued", "Waiting"][i] + "</time> <button>Go</button></li>").join("");
   [...l.children].forEach((li, i) => (li.lastChild.onclick = () => say("go " + i)));
@@ -243,6 +254,9 @@ for (const humanize of [false, true]) {
       ["stacked", /link (@e\d+) "Trip to Rome"/, "Rome"],
       ["menu", /link (@e\d+) "Trip to Rome"/, "Rome"],
       ["tooltip", /button (@e\d+) "Trip to Rome"/, "Rome"],
+      ["deck", /link (@e\d+) "Trip to Rome"/, "Rome"],
+      ["preview", /link (@e\d+) "Trip to Rome"/, "Rome"],
+      ["highlight", /link (@e\d+) "Trip to Rome"/, "Rome"],
       ["photos", /link (@e\d+) "Trip to Rome"/, "Rome"],
       ["panels", /link (@e\d+) "Trip to Rome"/, "Rome"],
       ["lines", /link (@e\d+) "Trip to Rome"/, "Rome"],
