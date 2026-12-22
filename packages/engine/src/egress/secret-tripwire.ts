@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { setImmediate as nextLoop } from "node:timers/promises";
 import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import { isLoopbackHost, SecretVaultError } from "@belljar/contracts";
@@ -8,7 +9,7 @@ import {
   validateSecretInjectionRule,
 } from "@belljar/contracts/secrets";
 import { type BlindInjectionEntry, matchesBlindRule } from "./blind-injection.ts";
-import { type Escapes, readEscapes, SecretMatcher, settledLength, stringCharsets } from "./secret-needles.ts";
+import { SecretMatcher, stringCharsets } from "./secret-needles.ts";
 import { decodeBase32, generateTotp, TOTP_PERIOD_MS } from "./totp.ts";
 
 const DEFAULT_MIN_LENGTH = 6;
@@ -20,6 +21,13 @@ export interface SecretRegistrationTx {
   rollback(): void;
 }
 export const SECRET_SCAN_BODY_LIMIT = 256 * 1024;
+/** What is scanned of a body before anything else gets a turn; a few milliseconds of work. */
+const SCAN_STEP = 64 * 1024;
+/**
+ * A request is refused once more than this, and more than all it has sent, was held back and read again. Only a body
+ * of escapes that never end gets there: until one does, nothing before it can be forwarded.
+ */
+const MAX_REREAD = 1024 * 1024;
 const TRUNCATED_PREFIX_MIN = 6;
 const EMPTY = Buffer.alloc(0);
 const TOTP_MIN_KEY_BYTES = 10;
@@ -32,7 +40,14 @@ export interface OutboundRequest {
   readonly body?: string | Uint8Array;
 }
 
-/** Streaming body scan for one request, bounded to one chunk plus the longest escaped secret. */
+let lastTurn: Promise<unknown> = Promise.resolve();
+/** Resolves once everything else has had a turn. Scans queue here together, so many at once hold up no more than one. */
+function turn(): Promise<unknown> {
+  lastTurn = lastTurn.then(() => nextLoop());
+  return lastTurn;
+}
+
+/** Streaming body scan for one request, holding back what could still become a copy. */
 export interface BodyScanner {
   /** Scans `chunk` with the held-back tail; returns the bytes now safe to forward, or the hit. */
   push(chunk: Uint8Array): { readonly forward: Buffer; readonly exfil: Contracts.ExfilAttemptEvent | null };
@@ -43,17 +58,20 @@ export interface BodyScanner {
 interface StoredSecret {
   readonly handle: Contracts.SecretHandle;
   readonly value: string;
-  readonly matcher: SecretMatcher;
   /** The value as a snapshot renders it (whitespace collapsed), for truncated-prefix redaction. */
   readonly rendered: string;
   /** TOTP key bytes; `value` is then the base32 seed, which is guarded like a literal secret. */
   readonly totpKey?: Buffer;
+  /** Every value that must not leave: a TOTP seed counts without its spaces too. */
+  readonly guarded: readonly string[];
   /** TOTP codes handed out, newest last, and the time each leaves the tripwire. */
-  readonly issued: Array<{
-    readonly code: string;
-    readonly matcher: SecretMatcher;
-    readonly tripwireUntilMs: number;
-  }>;
+  readonly issued: Array<{ readonly code: string; readonly tripwireUntilMs: number }>;
+}
+
+/** Whose copy a match is. TOTP codes leave the tripwire before their secret does. */
+interface Guarded {
+  readonly secret: StoredSecret;
+  readonly untilMs: number;
 }
 
 function canonicalOrigin(raw: string): string | null {
@@ -115,6 +133,8 @@ export class SecretVault implements Contracts.SecretResolver {
   readonly #secrets = new Map<string, StoredSecret>();
   readonly #registerListeners = new Set<() => void>();
   #sealed = false;
+  /** Finds every secret at once; built when first needed after a change. */
+  #matcher: SecretMatcher<Guarded> | undefined;
 
   register(name: string, value: string, options: Contracts.SecretScopeOptions): Contracts.SecretHandle {
     const tx = this.registerWithRestore(name, value, options);
@@ -173,19 +193,17 @@ export class SecretVault implements Contracts.SecretResolver {
       ...(inject && options.allowDomFill !== true ? { blindOnly: true } : {}),
     });
     const rendered = value.replace(/\s+/g, " ").trim();
-    const matcher = totpKey
-      ? new SecretMatcher(value, value.replace(/[\s=-]/g, "").toUpperCase())
-      : new SecretMatcher(value);
     const prior = this.#secrets.get(name);
     const next: StoredSecret = {
       handle,
       value,
-      matcher,
+      guarded: totpKey ? [value, value.replace(/[\s=-]/g, "").toUpperCase()] : [value],
       rendered,
       ...(totpKey ? { totpKey } : {}),
       issued: [],
     };
     this.#secrets.set(name, next);
+    this.#matcher = undefined;
     for (const listener of [...this.#registerListeners]) {
       try {
         listener();
@@ -208,6 +226,7 @@ export class SecretVault implements Contracts.SecretResolver {
         next.totpKey?.fill(0);
         if (prior) this.#secrets.set(name, prior);
         else this.#secrets.delete(name);
+        this.#matcher = undefined;
       },
     };
   }
@@ -251,8 +270,9 @@ export class SecretVault implements Contracts.SecretResolver {
     const tripwireUntilMs = (Math.floor(now / TOTP_PERIOD_MS) + TOTP_TRIPWIRE_WINDOWS) * TOTP_PERIOD_MS;
     const existing = secret.issued.findIndex((i) => i.code === code);
     if (existing !== -1) secret.issued.splice(existing, 1);
-    secret.issued.push({ code, matcher: new SecretMatcher(code), tripwireUntilMs });
+    secret.issued.push({ code, tripwireUntilMs });
     if (secret.issued.length > TOTP_REDACTION_KEEP) secret.issued.shift();
+    this.#matcher = undefined;
     return code;
   }
 
@@ -279,23 +299,42 @@ export class SecretVault implements Contracts.SecretResolver {
 
   /** First secret found (URL, headers, then the whole body) in a request bound outside its scope, or `null`. */
   inspectOutbound(request: OutboundRequest): Contracts.ExfilAttemptEvent | null {
-    const exposed = this.#exposedTo(httpOrigin(request.url) ?? "");
-    if (exposed.length === 0) return null;
-    const inUrl = this.#scanString(exposed, request.url, request.url, "url");
+    const steps = this.#inspect(request);
+    let step = steps.next();
+    while (!step.done) step = steps.next();
+    return step.value;
+  }
+
+  /** The same for a request whose body may be large: other work goes on while it is scanned. */
+  async inspectInTurns(request: OutboundRequest): Promise<Contracts.ExfilAttemptEvent | null> {
+    const steps = this.#inspect(request);
+    let step = steps.next();
+    for (; !step.done; step = steps.next()) await turn();
+    return step.value;
+  }
+
+  *#inspect({
+    url,
+    headers = {},
+    body = EMPTY,
+  }: OutboundRequest): Generator<void, Contracts.ExfilAttemptEvent | null> {
+    const exposed = this.#exposedTo(httpOrigin(url) ?? "");
+    if (exposed.size === 0) return null;
+    const inUrl = this.#scanString(exposed, url, url, "url");
     if (inUrl) return inUrl;
-    for (const [key, value] of Object.entries(request.headers ?? {})) {
+    for (const [key, value] of Object.entries(headers)) {
       if (value === undefined) continue;
       const line = `${key}: ${typeof value === "string" ? value : value.join(", ")}`;
-      const inHeader = this.#scanString(exposed, line, request.url, "header");
+      const inHeader = this.#scanString(exposed, line, url, "header");
       if (inHeader) return inHeader;
     }
-    const { body = EMPTY } = request;
     const readings =
       typeof body === "string" ? stringCharsets(body).map((c) => Buffer.from(body, c)) : [body];
     for (const bytes of readings) {
-      const scanner = this.bodyScanner(request.url);
-      for (let from = 0; scanner && from < bytes.length; from += SECRET_SCAN_BODY_LIMIT) {
-        const { exfil } = scanner.push(bytes.subarray(from, from + SECRET_SCAN_BODY_LIMIT));
+      const scanner = this.bodyScanner(url);
+      for (let from = 0; scanner && from < bytes.length; from += SCAN_STEP) {
+        if (from > 0) yield;
+        const { exfil } = scanner.push(bytes.subarray(from, from + SCAN_STEP));
         if (exfil) return exfil;
       }
     }
@@ -307,17 +346,8 @@ export class SecretVault implements Contracts.SecretResolver {
    * that origin (nothing to protect), otherwise an `unscannable` event naming the first exposed secret.
    */
   unscannableBody(url: string): Contracts.ExfilAttemptEvent | null {
-    const targetOrigin = httpOrigin(url) ?? "";
-    const [first] = this.#exposedTo(targetOrigin);
-    if (!first) return null;
-    return {
-      secretName: first.handle.name,
-      targetOrigin,
-      url: this.redact(url),
-      location: "body",
-      encoding: "unscannable",
-      timestampMs: Date.now(),
-    };
+    const [first] = this.#exposedTo(httpOrigin(url) ?? "");
+    return first ? this.#event(first, "unscannable", url, "body") : null;
   }
 
   /**
@@ -326,21 +356,31 @@ export class SecretVault implements Contracts.SecretResolver {
    */
   bodyScanner(url: string): BodyScanner | null {
     const exposed = this.#exposedTo(httpOrigin(url) ?? "");
-    if (exposed.length === 0) return null;
-    const longest = Math.max(...exposed.flatMap((s) => this.#tripwireMatchers(s).map((m) => m.longest)));
+    const [first] = exposed;
+    if (!first) return null;
     let tail: Buffer = EMPTY;
+    let sent = 0;
+    let reread = 0;
+    let exfil: Contracts.ExfilAttemptEvent | null = null;
     return {
       push: (chunk) => {
+        if (exfil) return { forward: EMPTY, exfil };
+        sent += chunk.length;
+        reread += tail.length;
         const window = tail.length > 0 ? Buffer.concat([tail, chunk]) : Buffer.from(chunk);
-        const escapes = readEscapes(window);
-        const exfil = this.#scan(exposed, window, escapes, url, "body");
+        const { copies, settled } = this.#matches(window, exposed, true);
+        const [copy] = copies;
+        exfil = copy
+          ? this.#event(copy.owner.secret, copy.encoding, url, "body")
+          : reread > MAX_REREAD && reread > sent
+            ? this.#event(first, "unscannable", url, "body")
+            : null;
         if (exfil) {
           tail = EMPTY;
           return { forward: EMPTY, exfil };
         }
-        const cut = settledLength(window, escapes, longest);
-        tail = Buffer.from(window.subarray(cut));
-        return { forward: window.subarray(0, cut), exfil: null };
+        tail = Buffer.from(window.subarray(settled));
+        return { forward: window.subarray(0, settled), exfil: null };
       },
       end: () => {
         const rest = tail;
@@ -353,7 +393,7 @@ export class SecretVault implements Contracts.SecretResolver {
   /** Whether a WebSocket to `url` is safe: no registered secret is out of scope for its origin. */
   allowsWebSocket(url: string): boolean {
     const origin = websocketHttpOrigin(url);
-    return origin !== null && this.#exposedTo(origin).length === 0;
+    return origin !== null && this.#exposedTo(origin).size === 0;
   }
 
   /** Origins every registered secret allows; the only WebSocket targets permitted while secrets exist. */
@@ -364,6 +404,7 @@ export class SecretVault implements Contracts.SecretResolver {
   }
 
   redact(text: string): string {
+    if (this.#secrets.size === 0) return text;
     let out = text;
     for (const charset of stringCharsets(text)) out = this.#redactCopies(out, charset);
     return out.includes("…") ? this.#redactTruncated(out) : out;
@@ -379,6 +420,7 @@ export class SecretVault implements Contracts.SecretResolver {
 
   delete(name: string): boolean {
     this.#secrets.get(name)?.totpKey?.fill(0);
+    this.#matcher = undefined;
     return this.#secrets.delete(name);
   }
 
@@ -392,44 +434,43 @@ export class SecretVault implements Contracts.SecretResolver {
     this.#sealed = true;
     for (const secret of this.#secrets.values()) secret.totpKey?.fill(0);
     this.#secrets.clear();
+    this.#matcher = undefined;
   }
 
-  /** The secret plus any TOTP code still inside its tripwire window. */
-  #tripwireMatchers(secret: StoredSecret): readonly SecretMatcher[] {
+  #exposedTo(targetOrigin: string): Set<StoredSecret> {
+    return new Set(
+      [...this.#secrets.values()].filter((s) => !s.handle.allowedOrigins.includes(targetOrigin)),
+    );
+  }
+
+  /** Copies in `bytes` of the `exposed` secrets, or of every secret and every TOTP code handed out. */
+  #matches(bytes: Uint8Array, exposed?: ReadonlySet<StoredSecret>, onlyFirst = false) {
+    this.#matcher ??= new SecretMatcher(
+      [...this.#secrets.values()].flatMap(
+        (secret): Array<readonly [Guarded, readonly string[]]> => [
+          [{ secret, untilMs: Number.POSITIVE_INFINITY }, secret.guarded],
+          ...secret.issued.map((i) => [{ secret, untilMs: i.tripwireUntilMs }, [i.code]] as const),
+        ],
+      ),
+    );
     const now = Date.now();
-    return [secret.matcher, ...secret.issued.filter((i) => i.tripwireUntilMs > now).map((i) => i.matcher)];
-  }
-
-  #exposedTo(targetOrigin: string): StoredSecret[] {
-    return [...this.#secrets.values()].filter((s) => !s.handle.allowedOrigins.includes(targetOrigin));
+    return this.#matcher.find(
+      bytes,
+      (o) => !exposed || (exposed.has(o.secret) && o.untilMs > now),
+      onlyFirst,
+    );
   }
 
   #scanString(
-    exposed: readonly StoredSecret[],
+    exposed: ReadonlySet<StoredSecret>,
     text: string,
     url: string,
     location: Contracts.ExfilAttemptEvent["location"],
   ): Contracts.ExfilAttemptEvent | null {
     for (const charset of stringCharsets(text)) {
-      const bytes = Buffer.from(text, charset);
-      const exfil = this.#scan(exposed, bytes, readEscapes(bytes), url, location);
-      if (exfil) return exfil;
+      const [copy] = this.#matches(Buffer.from(text, charset), exposed, true).copies;
+      if (copy) return this.#event(copy.owner.secret, copy.encoding, url, location);
     }
-    return null;
-  }
-
-  /** First copy of an exposed secret in `bytes`, or `null`. */
-  #scan(
-    exposed: readonly StoredSecret[],
-    bytes: Buffer,
-    escapes: Escapes,
-    url: string,
-    location: Contracts.ExfilAttemptEvent["location"],
-  ): Contracts.ExfilAttemptEvent | null {
-    for (const secret of exposed)
-      for (const matcher of this.#tripwireMatchers(secret))
-        for (const { encoding } of matcher.copies(bytes, escapes))
-          return this.#event(secret, encoding, url, location);
     return null;
   }
 
@@ -452,12 +493,11 @@ export class SecretVault implements Contracts.SecretResolver {
   /** Replaces every copy the tripwire would block, for every secret and every TOTP code handed out. */
   #redactCopies(text: string, charset: "utf8" | "latin1"): string {
     const bytes = Buffer.from(text, charset);
-    const escapes = readEscapes(bytes);
-    const hits: Array<{ start: number; end: number; name: string }> = [];
-    for (const { handle, matcher, issued } of this.#secrets.values())
-      for (const each of [matcher, ...issued.map((i) => i.matcher)])
-        for (const { start, end } of each.copies(bytes, escapes))
-          hits.push({ start, end, name: handle.name });
+    const hits = this.#matches(bytes).copies.map(({ start, end, owner }) => ({
+      start,
+      end,
+      name: owner.secret.handle.name,
+    }));
     if (hits.length === 0) return text;
     hits.sort((a, b) => a.start - b.start || b.end - a.end);
     let out = "";

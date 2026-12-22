@@ -219,6 +219,22 @@ describe("copies of a secret", () => {
     ["a line break as a form sends it", "first\nsecond9", { body: "d=first%0D%0Asecond9" }],
     ["a line break a URL dropped", "first\nsecond9", { body: "https://x.test/?d=firstsecond9" }],
     ["base64 of encodeURI", "a%b/c&d99", { body: btoa(encodeURI("a%b/c&d99")) }],
+    [
+      "a line break and a space a URL dropped together",
+      "alpha\nbravo7 ",
+      { body: "https://x.test/?d=alphabravo7" },
+    ],
+    [
+      "a tab, a line break and a space as a form sends them",
+      "one\ttwo\nthree9 ",
+      { body: "d=one%09two%0D%0Athree9" },
+    ],
+    ["spaces and a line break as a page shows them", "two  gaps\nhere8", { body: "<p>two gaps here8</p>" }],
+    [
+      "spaces a page collapsed and a line break a URL dropped",
+      "two  gaps\nhere8",
+      { body: "d=two%20gapshere8" },
+    ],
     ["a backslash a URL's path turned around", "dom\\user-pw1", { body: "https://x.test/dom/user-pw1" }],
   ];
   for (const [name, secret, sent] of missed)
@@ -265,7 +281,7 @@ describe("copies of a secret", () => {
       }
   });
 
-  test("random secrets are caught however each character is escaped, whatever comes before, in any chunks", () => {
+  test("random secrets are caught, escaped up to twice by character or by any encoder at any depth, in any chunks", () => {
     let seed = 20261222;
     const random = (n: number) => {
       seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
@@ -286,7 +302,11 @@ describe("copies of a secret", () => {
       if ('"\\/'.includes(ch)) ways.push(`\\${ch}`);
       return pick(ways);
     };
-    for (let round = 0; round < 1_500; round++) {
+    const ascii: Encode = (s) =>
+      json(s).replace(/[^\0-\x7f]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`);
+    const slashes: Encode = (s) => json(s).replaceAll("/", "\\/");
+    const encoders = [encodeURIComponent, form, json, ascii, slashes, everyByte];
+    for (let round = 0; round < 1_000; round++) {
       const secret = Array.from({ length: 6 + random(14) }, () => pick(alphabet)).join("");
       if (secret.trim().length < 6) continue;
       const written = pick([
@@ -297,8 +317,11 @@ describe("copies of a secret", () => {
         utf8(secret).toString("hex"),
       ]);
       let copy = written;
-      for (let depth = random(5); depth > 0; depth--)
-        copy = [...copy].map((ch) => (random(3) === 0 && copy.length < 4_000 ? escapeOne(ch) : ch)).join("");
+      if (round % 2 === 0)
+        for (let depth = random(3); depth > 0; depth--)
+          copy = [...copy].map((ch) => (random(3) === 0 ? escapeOne(ch) : ch)).join("");
+      else
+        for (let depth = random(7); depth > 0 && copy.length < 20_000; depth--) copy = pick(encoders)(copy);
       const front = pick(["", "\\", "%", "%2", "%25", "\\u", "\\u00", "\\\\\\", "%u00", "é", "x"]);
       const body = utf8(`${front}${copy}${pick(["", "%", "\\", "41", '"'])}`);
       const vault = vaultWith(secret);
@@ -311,17 +334,73 @@ describe("copies of a secret", () => {
         caught = step.exfil !== null;
         sent += step.forward.length;
       }
-      expect([secret, body.toString(), caught, sent]).toEqual([secret, body.toString(), true, 0]);
+      expect([secret, body.toString(), caught]).toEqual([secret, body.toString(), true]);
+      // What went out before was not part of the copy: it is still all there without it.
+      const kept = vault.inspectOutbound({ url: ELSEWHERE, body: body.subarray(sent) });
+      expect([secret, body.toString(), sent, kept?.secretName]).toEqual([
+        secret,
+        body.toString(),
+        sent,
+        "pw",
+      ]);
       expect(vault.inspectOutbound({ url: ELSEWHERE, body: vault.redact(body.toString()) })).toBeNull();
+    }
+  }, 30_000);
+
+  test("logs of Windows paths, as JSON in JSON four deep, pass beside a password that is a path", () => {
+    const vault = vaultWith("\\\\srv\\share1");
+    const line = {
+      at: "C:\\Users\\ada\\AppData\\Local\\app.log",
+      from: "\\\\files\\public\\share2",
+      text: 'opened "x"\n',
+    };
+    for (let depth = 1; depth <= 4; depth++) {
+      let log = JSON.stringify(Array.from({ length: 1_500 }, (_, n) => ({ ...line, n })));
+      for (let i = 1; i < depth; i++) log = JSON.stringify(log);
+      expect([depth, vault.inspectOutbound({ url: ELSEWHERE, body: log })]).toEqual([depth, null]);
+      expect(vault.redact(log)).toBe(log);
     }
   });
 
-  test("a body made to be slow to read is refused, not waited for", () => {
-    const vault = vaultWith("\\\\srv\\share1");
-    const began = performance.now();
-    expect(vault.inspectOutbound({ url: ELSEWHERE, body: "\\".repeat(4_000_000) })?.encoding).toBe(
-      "unscannable",
-    );
-    expect(performance.now() - began).toBeLessThan(5_000);
+  test("the time to scan or redact depends on the size alone, not on what is there or how many secrets", () => {
+    const vault = new SecretVault();
+    for (let i = 0; i < 10; i++) vault.register(`k${i}`, `\\\\srv\\share${i}`, { allowedOrigins: [HOME] });
+    vault.inspectOutbound({ url: ELSEWHERE });
+    const parts = [
+      "\\u005c",
+      "\\",
+      "%5c",
+      "%25",
+      "%4",
+      "%",
+      "\\u0",
+      "%u005",
+      "\\\\srv\\shar",
+      '\\\\\\"',
+      "srvshare",
+    ];
+    for (const part of parts) {
+      const text = part.repeat(Math.ceil(1_000_000 / part.length));
+      const began = performance.now();
+      vault.inspectOutbound({ url: ELSEWHERE, body: text });
+      vault.redact(text);
+      // It takes tens of milliseconds; the limit leaves room for a busy machine.
+      expect([part, performance.now() - began < 1_500]).toEqual([part, true]);
+    }
+  });
+
+  test("a body of escapes that never end is refused instead of kept", () => {
+    const vault = vaultWith("Tr0ub4dor&3>x");
+    for (const part of ["%", "%4", "\\", "\\u0"])
+      expect(vault.inspectOutbound({ url: ELSEWHERE, body: part.repeat(4_000_000) })?.encoding).toBe(
+        "unscannable",
+      );
+    // As long as they do end, a body may hold a great many.
+    expect(vault.inspectOutbound({ url: ELSEWHERE, body: `${"%".repeat(300_000)}.` })).toBeNull();
+  });
+
+  test("a secret that looks like an escape is not seen where other digits follow", () => {
+    expect(vaultWith("100%25").inspectOutbound({ url: ELSEWHERE, body: "100%41 100%20 100%2F" })).toBeNull();
+    expect(vaultWith("100%25").inspectOutbound({ url: ELSEWHERE, body: "100%2541" })?.secretName).toBe("pw");
   });
 });

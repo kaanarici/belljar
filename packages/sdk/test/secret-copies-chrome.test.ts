@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // The rule in SECURITY.md against a page's own requests. Over http the host reads the bytes; over https only
-// Chrome's report of the request is there to read, and the two differ.
+// Chrome's reports of the request are there to read.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { once } from "node:events";
@@ -86,6 +86,14 @@ const leaks: Array<[name: string, secret: keyof typeof secrets, script: string]>
   ["Cyrillic header", "cyrillic", header(bytes(secrets.cyrillic))],
   ["Chinese header", "chinese", header(bytes(secrets.chinese))],
   ["euro header", "euro", header(bytes(secrets.euro))],
+  // Chrome leaves bytes that are not valid UTF-8, and some after them, out of what it reports of a paused request.
+  ["raw Latin-1 header", "accents", header(js(secrets.accents))],
+  ["invalid byte in front", "slash", header(js("\u00e9new/pass1"))],
+  [
+    "invalid bytes in front, in a plain header",
+    "slash",
+    `fetch(to, { headers: { accept: ${js("\u00ff\u00e9new/pass1")} } })`,
+  ],
   [
     "cookie",
     "cyrillic",
@@ -116,40 +124,47 @@ const honest: string[] = [
   submit("two  spaces, 100 %", "utf-8"),
   `fetch(to + "?" + new URLSearchParams({ q: "two  spaces", code: "123456" }))`,
   header(js("a  b 654321")),
+  header(js("\u00e9t\u00e9 \u00ff")),
   post(`JSON.stringify({ text: 'say "hi"\\n', css: "width:100%", path: "C:\\\\other" })`),
   submit("naïve 50% off", "windows-1252"),
 ];
 
+/** Two of these are the site a secret belongs to and another one that is allowed. */
+function pages(scheme: string) {
+  const received: string[] = [];
+  const listener: http.RequestListener = (req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      if (req.method !== "OPTIONS" && req.url?.startsWith("/other"))
+        received.push(
+          `${req.url} ${req.headers["x-d"] ?? ""} ${req.headers.cookie ?? ""} ${Buffer.concat(chunks)}`,
+        );
+      res.writeHead(200, {
+        "content-type": "text/html",
+        "access-control-allow-origin": req.headers.origin ?? "*",
+        "access-control-allow-headers": "x-d",
+        "access-control-allow-credentials": "true",
+      });
+      res.end("<!doctype html><title>page</title>");
+    });
+  };
+  const start = async () => {
+    const cert = () => readFileSync(file("crt"), "utf8") + readFileSync(file("ca.pem"), "utf8");
+    const server =
+      scheme === "http"
+        ? http.createServer(listener)
+        : https.createServer({ key: readFileSync(file("key")), cert: cert() }, listener);
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    return { server, origin: `${scheme}://127.0.0.1:${(server.address() as net.AddressInfo).port}` };
+  };
+  return { received, start };
+}
+
 describe.each(["http", "https"])("a page's requests to another allowed site over %s", (scheme) => {
   test("no copy of a secret gets there, and everything else does", async () => {
-    const received: string[] = [];
-    const listener: http.RequestListener = (req, res) => {
-      const chunks: Buffer[] = [];
-      req.on("data", (chunk: Buffer) => chunks.push(chunk));
-      req.on("end", () => {
-        if (req.method !== "OPTIONS" && req.url?.startsWith("/other"))
-          received.push(
-            `${req.url} ${req.headers["x-d"] ?? ""} ${req.headers.cookie ?? ""} ${Buffer.concat(chunks)}`,
-          );
-        res.writeHead(200, {
-          "content-type": "text/html",
-          "access-control-allow-origin": req.headers.origin ?? "*",
-          "access-control-allow-headers": "x-d",
-          "access-control-allow-credentials": "true",
-        });
-        res.end("<!doctype html><title>page</title>");
-      });
-    };
-    const start = async () => {
-      const cert = () => readFileSync(file("crt"), "utf8") + readFileSync(file("ca.pem"), "utf8");
-      const server =
-        scheme === "http"
-          ? http.createServer(listener)
-          : https.createServer({ key: readFileSync(file("key")), cert: cert() }, listener);
-      server.listen(0, "127.0.0.1");
-      await once(server, "listening");
-      return { server, origin: `${scheme}://127.0.0.1:${(server.address() as net.AddressInfo).port}` };
-    };
+    const { received, start } = pages(scheme);
     const [home, other] = [await start(), await start()];
     const events: ExfilAttemptEvent[] = [];
     const browser = createBrowser({
@@ -166,10 +181,7 @@ describe.each(["http", "https"])("a page's requests to another allowed site over
         const fn = `async () => { const to = ${js(`${other.origin}/other`)}; try { await ${script}; } catch {} return document.title; }`;
         expect((await session.act({ op: "eval", fn })).value).toBe("page");
       };
-      // Chrome's report of an https request leaves these bytes out: the gap SECURITY.md names.
-      const raw: typeof leaks =
-        scheme === "http" ? [["raw Latin-1 header", "accents", header(js(secrets.accents))]] : [];
-      for (const [name, secret, script] of [...leaks, ...raw]) {
+      for (const [name, secret, script] of leaks) {
         events.length = 0;
         await run(script);
         expect([name, received, events[0]?.secretName]).toEqual([name, [], secret]);
@@ -179,6 +191,36 @@ describe.each(["http", "https"])("a page's requests to another allowed site over
         expect([script, received.length]).toEqual([script, index + 1]);
       }
     } finally {
+      await browser.close();
+      home.server.close();
+      other.server.close();
+    }
+  }, 90_000);
+
+  test("a page that sends bodies made to be slow to scan keeps nobody else waiting", async () => {
+    const { start } = pages(scheme);
+    const [home, other] = [await start(), await start()];
+    const browser = createBrowser({ warmPoolSize: 0, caBundlePem: readFileSync(file("ca.pem"), "utf8") });
+    let last = performance.now();
+    let longest = 0;
+    const pulse = setInterval(() => {
+      longest = Math.max(longest, performance.now() - last);
+      last = performance.now();
+    }, 2);
+    try {
+      for (let i = 0; i < 10; i++)
+        browser.registerSecret(`k${i}`, `\\\\srv\\share${i}`, { allowedOrigins: [home.origin] });
+      const session = await browser.open({ allow: [home.origin, other.origin] });
+      await session.goto(`${home.origin}/`);
+      for (const part of ["\\u005c", "\\u005cx", "\\\\srv\\shar%5c"]) {
+        const send = `fetch(${js(`${other.origin}/other`)}, { method: "POST", body: ${js(part)}.repeat(${Math.ceil(6_000_000 / part.length)}) })`;
+        longest = 0;
+        await session.act({ op: "eval", fn: `() => ${send}.then(() => 1, () => 1)` });
+        // Under a tenth of a second; the limit leaves room for a busy machine.
+        expect([part, longest < 1_000]).toEqual([part, true]);
+      }
+    } finally {
+      clearInterval(pulse);
       await browser.close();
       home.server.close();
       other.server.close();

@@ -85,7 +85,7 @@ export type ExfilEncoding =
   | "base64"
   | "base64url"
   | "hex"
-  /** Refused unscanned: the body could not be read, or was escaped so heavily that reading it takes too long. */
+  /** Refused unscanned: the body or the exact headers could not be read, or the body is an escape that never ends. */
   | "unscannable";
 
 export interface ExfilAttemptEvent {

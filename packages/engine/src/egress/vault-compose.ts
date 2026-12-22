@@ -14,6 +14,7 @@ export interface SecretVaultLike extends Contracts.SecretResolver {
   getHandle(name: string, principalId?: string): Contracts.SecretHandle | undefined;
   resolveBlindInjections(url: string, method: string, principalId?: string): BlindInjectionEntry[];
   inspectOutbound(request: OutboundRequest): Contracts.ExfilAttemptEvent | null;
+  inspectInTurns(request: OutboundRequest): Promise<Contracts.ExfilAttemptEvent | null>;
   unscannableBody(url: string): Contracts.ExfilAttemptEvent | null;
   bodyScanner(url: string): BodyScanner | null;
   allowsWebSocket(url: string): boolean;
@@ -86,6 +87,8 @@ export function composeSecretVaults(primary: SecretVaultLike, secondary: SecretV
       ...secondary.resolveBlindInjections(url, method, principalId),
     ],
     inspectOutbound: (request) => secondary.inspectOutbound(request) ?? primary.inspectOutbound(request),
+    inspectInTurns: async (request) =>
+      (await secondary.inspectInTurns(request)) ?? (await primary.inspectInTurns(request)),
     unscannableBody: (url) => secondary.unscannableBody(url) ?? primary.unscannableBody(url),
     bodyScanner(url) {
       const a = primary.bodyScanner(url);

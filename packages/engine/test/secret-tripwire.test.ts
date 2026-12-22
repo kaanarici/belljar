@@ -394,10 +394,13 @@ describe("QuietBrowserControl Fetch tripwire", () => {
         return "frame-main";
       },
     } as unknown as QuietCdpClient;
+    // Chrome reports each request twice: as it will be sent, and as it is paused.
     const paused = (requestId: string, request: Record<string, unknown>): void => {
-      for (const fn of handlers.get("Fetch.requestPaused") ?? []) {
-        fn({ requestId, resourceType: "Fetch", request }, "sess-secret");
-      }
+      const networkId = `net-${requestId}`;
+      for (const fn of handlers.get("Network.requestWillBeSent") ?? [])
+        fn({ requestId: networkId, request }, "sess-secret");
+      for (const fn of handlers.get("Fetch.requestPaused") ?? [])
+        fn({ requestId, networkId, resourceType: "Fetch", request }, "sess-secret");
     };
     const resolutionOf = async (requestId: string) => {
       for (let i = 0; i < 50; i++) {
