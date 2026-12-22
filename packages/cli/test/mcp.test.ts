@@ -766,11 +766,7 @@ function rawPost(
         res.on("end", () => resolvePost({ status: res.statusCode ?? 0, body: data }));
       },
     );
-    req.on("error", (err: NodeJS.ErrnoException) => {
-      // The server may close early on oversized bodies; surface whatever status it already sent.
-      if (err.code === "EPIPE" || err.code === "ECONNRESET") return;
-      reject(err);
-    });
+    req.on("error", reject);
     req.end(body);
   });
 }
@@ -846,7 +842,14 @@ describe("MCP --http transport", () => {
       );
       expect(notification.status).toBe(202);
       expect((await rawPost(port, auth, "{not json")).status).toBe(400);
-      expect((await rawPost(port, auth, "x".repeat(1024 * 1024 + 1))).status).toBe(413);
+      // The answer has to arrive, although the client is still sending when it is given.
+      for (const size of [2 ** 20 + 1, 5 * 2 ** 20]) {
+        const refused = await rawPost(port, auth, "x".repeat(size));
+        expect([refused.status, JSON.parse(refused.body).error.message]).toEqual([
+          413,
+          "Request body exceeds 1 MiB",
+        ]);
+      }
 
       child.kill("SIGTERM");
       const [code] = await exited;

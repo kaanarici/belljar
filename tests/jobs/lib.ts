@@ -3,7 +3,7 @@
 
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { createServer, type IncomingMessage, request, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -379,6 +379,22 @@ export async function http(
   }
   return { status: res.status, headers: res.headers, text, json };
 }
+
+/** Sends `bytes` of JSON-to-be. A client reads the answer only once it has sent everything, or is cut off. */
+export const sendMuch = (url: string, key: string, bytes: number) =>
+  new Promise<string>((resolve) => {
+    const headers = {
+      authorization: `Bearer ${key}`,
+      "content-type": "application/json",
+      "content-length": bytes,
+    };
+    const req = request(url, { method: "POST", headers }, (res) => {
+      res.resume();
+      res.on("end", () => resolve(String(res.statusCode)));
+    });
+    req.on("error", (error: NodeJS.ErrnoException) => resolve(error.code ?? error.message));
+    req.end("x".repeat(bytes));
+  });
 
 export interface Hit {
   method: string;

@@ -15,6 +15,7 @@ import {
   keyFile,
   ok,
   runJobs,
+  sendMuch,
   sleep,
   until,
 } from "./lib.ts";
@@ -395,6 +396,8 @@ job("mcp: HTTP needs its token and a loopback host", async ({ origin, tmp }) => 
       params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "1" } },
     };
     eq((await http(url, "POST", { headers: h, body })).status, 401, "no token");
+    for (const mib of [2, 5, 20])
+      eq(await sendMuch(url, tok, mib * 2 ** 20), "413", `${mib} MiB are refused with an answer`);
     const i = await http(url, "POST", { key: tok, headers: h, body });
     eq(i.status, 200, `init ${i.text.slice(0, 200)}`);
     const sid = i.headers.get("mcp-session-id");

@@ -3,7 +3,7 @@
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
-import { constantTimeEqualUtf8, isPlainObject, messageOf } from "@belljar/contracts";
+import { constantTimeEqualUtf8, isPlainObject, messageOf, readCapped } from "@belljar/contracts";
 import { isLoopbackName } from "./allow.ts";
 
 import type { McpServer, Reply } from "./mcp-server.ts";
@@ -103,7 +103,9 @@ export async function serveHttp(
       forget(given);
       return new Response(null, { status: 204 });
     }
-    const parsed = parse(await req.text());
+    const body = await readCapped(req, MAX_BODY_BYTES);
+    if (!body) return refuse(413, "Request body exceeds 1 MiB");
+    const parsed = parse(body.toString());
     if (!parsed) return refuse(400, "Parse error", {}, -32700);
     const { message } = parsed;
     // Only now: the client may have left while its request was still arriving.
@@ -143,7 +145,6 @@ export async function serveHttp(
   const listener = Bun.serve({
     hostname: host,
     port,
-    maxRequestBodySize: MAX_BODY_BYTES,
     // A tool may take as long as it wants.
     idleTimeout: 0,
     fetch: answer,

@@ -18,6 +18,7 @@ import {
   keyFile,
   ok,
   runJobs,
+  sendMuch,
   sleep,
   startSite,
   until,
@@ -107,6 +108,14 @@ job("http: health, readiness, metrics, capacity, drain", async ({ tmp }) => {
   });
   ok(r.status === 429 || r.status === 503, `create while draining ${r.status}`);
 });
+job("http: a request that is too large gets an answer, from daemon and router", async ({ tmp }) => {
+  await using d = await daemon(tmp);
+  await using f = await fleet(tmp, 1);
+  for (const url of [d.url, f.url])
+    for (const mib of [2, 5, 20])
+      eq(await sendMuch(`${url}/v1/fetch`, KEY, mib * 2 ** 20), "413", `${mib} MiB to ${url}`);
+});
+
 job("http: drain is off without an admin token", async ({ tmp }) => {
   await using d = await daemon(tmp);
   const r = await http(`${d.url}/v1/admin/drain`, "POST", { key: KEY });
