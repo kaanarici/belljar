@@ -30,7 +30,8 @@ if (process.argv[2] === "fetch") {
   });
   process.on("exit", flush);
 }
-if (process.argv[2] === "daemon" && process.argv[3] === "--host") {
+// Not `daemon status` or `daemon stop`.
+if (process.argv[2] === "daemon" && process.argv[3]?.startsWith("--")) {
   // Bun lacks a net.client.socket diagnostic event. Observe the broker's TCP dials,
   // preserving the original arguments, socket, listeners and egress decisions.
   net.connect = new Proxy(net.connect, {
