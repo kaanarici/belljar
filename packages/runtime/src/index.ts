@@ -148,16 +148,23 @@ export {
 export {
   FileProfileStorage,
   MemoryProfileStorage,
+  onDisk,
   ProfileAuthError,
+  ProfileRefusedError,
   type ProfileStorage,
+  ProfileStoreError,
+  type ProfileStoreErrorReason,
   ProfileVersionConflictError,
+  writeThrough,
 } from "./profile-storage.ts";
 export {
+  asyncFileStorage,
   EncryptedProfileStore,
   type EncryptedProfileStoreOptions,
   generateProfileMasterKey,
   type LoadedProfile,
   type LoadProfileParams,
+  normalizeAllowedOrigins,
   type SaveProfileParams,
 } from "./profiles.ts";
 export {

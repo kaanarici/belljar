@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { debuglog } from "node:util";
-import { EncryptedProfileStore, FileProfileStorage, generateProfileMasterKey } from "@belljar/sdk";
+import { LoginFolder, resolveProfileDir } from "@belljar/daemon/profile-dir";
 import {
   type CliCommandSpec,
   emitError,
@@ -16,8 +12,6 @@ import {
   parseCommandArgs,
   parsePositiveIntOption,
 } from "./args.ts";
-
-const log = debuglog("belljar");
 
 const PROFILE_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/;
 
@@ -61,9 +55,12 @@ const PROFILE_IMPORT_SPEC: CliCommandSpec = {
     ),
     "store-dir": option(
       "<dir>",
-      "Encrypted profile store directory (default: $BELLJAR_PROFILE_DIR or ~/.belljar/profiles)",
+      "Encrypted profile store directory; must exist (default: $BELLJAR_PROFILE_DIR, or ~/.belljar/profiles, created if missing)",
     ),
-    "key-file": option("<path>", "32-byte profile master key file (created 0600 if missing)"),
+    "key-file": option(
+      "<path>",
+      "32-byte profile master key file; must exist (default: <store-dir>/master.key, created for a folder that holds no logins yet)",
+    ),
     origin: {
       type: "string",
       multiple: true,
@@ -78,68 +75,6 @@ const PROFILE_IMPORT_SPEC: CliCommandSpec = {
     json: flag("Emit JSON output"),
   },
 };
-
-function resolveProfileStoreDir(explicit: string | undefined): string {
-  const configured = explicit ?? process.env.BELLJAR_PROFILE_DIR?.trim();
-  if (configured) return resolve(configured);
-  const belljarHome = process.env.BELLJAR_HOME?.trim();
-  if (belljarHome) return resolve(join(belljarHome, "profiles"));
-  return resolve(join(homedir(), ".belljar", "profiles"));
-}
-
-function resolveKeyFilePath(explicit: string | undefined, storeDir: string): string {
-  const configured = explicit ?? process.env.BELLJAR_PROFILE_KEY_FILE?.trim();
-  if (configured) return resolve(configured);
-  return join(storeDir, "master.key");
-}
-
-function parseMasterKeyBytes(raw: Buffer, keyFilePath: string): Uint8Array {
-  if (raw.byteLength === 32) return new Uint8Array(raw);
-  const text = raw.toString("utf8").trim();
-  if (/^[0-9a-fA-F]{64}$/.test(text)) {
-    return new Uint8Array(Buffer.from(text, "hex"));
-  }
-  const b64 = Buffer.from(text, "base64");
-  if (b64.byteLength === 32 && b64.toString("base64").replace(/=+$/, "") === text.replace(/=+$/, "")) {
-    return new Uint8Array(b64);
-  }
-  throw new Error(
-    `Invalid profile master key file ${keyFilePath}: expected 32 raw bytes, 64 hex chars, or 32-byte base64`,
-  );
-}
-
-function loadOrCreateMasterKey(keyFilePath: string): { key: Uint8Array; created: boolean } {
-  if (existsSync(keyFilePath)) {
-    return { key: parseMasterKeyBytes(readFileSync(keyFilePath), keyFilePath), created: false };
-  }
-  mkdirSync(dirname(keyFilePath), { recursive: true, mode: 0o700 });
-  const key = generateProfileMasterKey();
-  const encoded = `${Buffer.from(key).toString("hex")}\n`;
-  let fd: number | undefined;
-  try {
-    fd = openSync(keyFilePath, "wx", 0o600);
-    writeFileSync(fd, encoded, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code === "EEXIST") {
-      return { key: parseMasterKeyBytes(readFileSync(keyFilePath), keyFilePath), created: false };
-    }
-    throw error;
-  } finally {
-    if (fd !== undefined) {
-      try {
-        closeSync(fd);
-      } catch {
-        log("profile-command: Failed to close master key file descriptor");
-      }
-    }
-  }
-  try {
-    chmodSync(keyFilePath, 0o600);
-  } catch {
-    log("profile-command: Could not set 0600 permissions on master key file");
-  }
-  return { key, created: true };
-}
 
 function validateProfileId(raw: string): string | null {
   if (!PROFILE_ID_RE.test(raw) || raw === "." || raw === "..") return null;
@@ -226,18 +161,19 @@ async function runProfileImport(argv: readonly string[]): Promise<number> {
     return emitError(jsonOnly, "bad_request", ttlCheck.error, 1);
   }
 
-  const storeDir = resolveProfileStoreDir(getTrimmedString(parsed.values["store-dir"]));
-  const keyFile = resolveKeyFilePath(getTrimmedString(parsed.values["key-file"]), storeDir);
+  const profiles = resolveProfileDir({
+    dir: getTrimmedString(parsed.values["store-dir"]),
+    keyFile: getTrimmedString(parsed.values["key-file"]),
+  });
+  const { dir: storeDir, keyFile } = profiles;
   const chromeProfileName = getTrimmedString(parsed.values["chrome-profile"]) ?? "Default";
   const chromePath = getTrimmedString(parsed.values["chrome-path"]);
   const allowedOrigins = getStringList(parsed.values.origin);
   const useSystemKeychain = parsed.values["system-keychain"] === true;
 
   try {
-    const { key, created: keyCreated } = loadOrCreateMasterKey(keyFile);
-    const storage = new FileProfileStorage(storeDir);
-    const store = new EncryptedProfileStore({ masterKey: key, storage });
-    const result = await store.importFromChrome({
+    const folder = new LoginFolder(profiles);
+    const result = await folder.store().importFromChrome({
       principalId,
       profileId,
       fromChromeDir,
@@ -257,7 +193,7 @@ async function runProfileImport(argv: readonly string[]): Promise<number> {
       updated: result.updated,
       storeDir,
       keyFile,
-      keyCreated,
+      keyCreated: folder.createdKey,
       domains: [...result.normalizedDomains],
       allowedOrigins: [...result.metadata.allowedOrigins],
       imported: result.importedCount,

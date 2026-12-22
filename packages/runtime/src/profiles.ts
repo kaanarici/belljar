@@ -6,6 +6,7 @@ import type {
   EncryptedProfileMetadata,
   EncryptedProfileRecord,
   ProfileBundleData,
+  ProfileOriginStorage,
   SessionCookieState,
 } from "@belljar/contracts";
 import { validateStickyProfileFingerprint } from "@belljar/contracts/stealth";
@@ -34,9 +35,12 @@ import {
   saveProfileAsync,
 } from "./profile-artifact-storage.ts";
 import {
+  type FileProfileStorage,
   MemoryProfileStorage,
   ProfileAuthError,
+  ProfileRefusedError,
   type ProfileStorage,
+  ProfileStoreError,
   ProfileVersionConflictError,
 } from "./profile-storage.ts";
 
@@ -74,6 +78,7 @@ export {
   ProfileAuthError,
   type ProfileAuthErrorReason,
   type ProfileStorage,
+  ProfileStoreError,
   ProfileVersionConflictError,
 } from "./profile-storage.ts";
 
@@ -93,7 +98,8 @@ export function profileStorageKey(principalId: string, profileId: string): strin
 
 export interface EncryptedProfileStoreOptions {
   keyId?: string;
-  masterKey?: Uint8Array | Buffer;
+  /** A function is asked each time the key is needed. */
+  masterKey?: Uint8Array | Buffer | (() => Uint8Array);
   keys?: Record<string, Uint8Array | Buffer>;
   activeKeyId?: string;
   storage?: ProfileStorage;
@@ -140,8 +146,13 @@ function toKeyBuffer(raw: Uint8Array | Buffer, keyId: string): Buffer {
   return buf;
 }
 
+const holdsAnything = (origin: ProfileOriginStorage): boolean =>
+  [origin.localStorage, origin.sessionStorage, origin.indexedDb].some(
+    (kept) => kept && Object.keys(kept).length > 0,
+  );
+
 export class EncryptedProfileStore {
-  private readonly keys = new Map<string, Buffer>();
+  private readonly keys = new Map<string, Buffer | (() => Uint8Array)>();
   private activeKeyId: string;
   private readonly storage: ProfileStorage | undefined;
   private readonly asyncStorage: AsyncProfileStorage | undefined;
@@ -164,7 +175,8 @@ export class EncryptedProfileStore {
     }
     if (options.masterKey) {
       const id = options.keyId ?? options.activeKeyId ?? "default";
-      this.keys.set(id, toKeyBuffer(options.masterKey, id));
+      const { masterKey } = options;
+      this.keys.set(id, typeof masterKey === "function" ? masterKey : toKeyBuffer(masterKey, id));
       this.activeKeyId = options.activeKeyId ?? id;
     } else if (options.activeKeyId && this.keys.has(options.activeKeyId)) {
       this.activeKeyId = options.activeKeyId;
@@ -175,6 +187,11 @@ export class EncryptedProfileStore {
       }
       this.activeKeyId = firstKeyId;
     }
+  }
+
+  private keyFor(keyId: string): Buffer | undefined {
+    const key = this.keys.get(keyId);
+    return typeof key === "function" ? toKeyBuffer(key(), keyId) : key;
   }
 
   private requireSyncStorage(): ProfileStorage {
@@ -210,6 +227,7 @@ export class EncryptedProfileStore {
         throw new ProfileAuthError("profile_revoked", params.profileId, "cannot overwrite a revoked profile");
       }
     }
+    const replaced = existing && this.openExisting(existing);
     const currentVersion = existing ? existing.version : 0;
     if (params.expectedVersion !== undefined && params.expectedVersion !== currentVersion) {
       throw new ProfileVersionConflictError(
@@ -219,9 +237,22 @@ export class EncryptedProfileStore {
         currentVersion,
       );
     }
+    const { cookies, origins } = params.data;
+    // There is no way to ask for either: nobody needs a login that signs nobody in, and an option for it would
+    // have to be explained in every client. To give one up, remove it or use another name.
+    if (cookies.length === 0 && replaced && replaced.cookies.length > 0)
+      throw new ProfileRefusedError(
+        "empty",
+        `Nothing was saved: the session has no cookies for these origins. The login saved as "${params.profileId}" has some and was kept.`,
+      );
+    if (cookies.length === 0 && !origins.some(holdsAnything))
+      throw new ProfileRefusedError(
+        "empty",
+        "Nothing was saved: there are no cookies and no storage for these origins. Sign in first, and check the origins.",
+      );
     const nextVersion = currentVersion + 1;
     const allowedOrigins = normalizeAllowedOrigins(params.allowedOrigins);
-    const key = this.keys.get(this.activeKeyId);
+    const key = this.keyFor(this.activeKeyId);
     if (!key) {
       throw new ProfileAuthError("unknown_key_id", params.profileId, `unknown keyId "${this.activeKeyId}"`);
     }
@@ -254,6 +285,24 @@ export class EncryptedProfileStore {
     };
   }
 
+  /** Refuses to go on when `record` does not open with this store's keys: replacing it would lose it for good. */
+  private openExisting(record: EncryptedProfileRecord): ProfileBundleData {
+    try {
+      return this.decryptRecord(record, {
+        principalId: record.principalId,
+        profileId: record.profileId,
+        nowMs: 0,
+      });
+    } catch (error) {
+      if (!(error instanceof ProfileAuthError)) throw error;
+      throw new ProfileStoreError(
+        "login_damaged",
+        `the login saved as "${record.profileId}" does not open with this key, so it was not replaced`,
+        { cause: error },
+      );
+    }
+  }
+
   rotateKey(keyId: string, masterKey: Uint8Array | Buffer): void {
     this.keys.set(keyId, toKeyBuffer(masterKey, keyId));
     this.activeKeyId = keyId;
@@ -275,7 +324,7 @@ export class EncryptedProfileStore {
     if (record.expiresAtMs !== undefined && now > record.expiresAtMs) {
       throw new ProfileAuthError("profile_expired", context.profileId, "profile TTL expired");
     }
-    const key = this.keys.get(record.keyId);
+    const key = this.keyFor(record.keyId);
     if (!key) {
       throw new ProfileAuthError("unknown_key_id", context.profileId, `unknown keyId "${record.keyId}"`);
     }
@@ -289,7 +338,7 @@ export class EncryptedProfileStore {
       context.principalId,
       context.profileId,
       record.version,
-      context.allowedOrigins ?? record.allowedOrigins,
+      context.allowedOrigins ? normalizeAllowedOrigins(context.allowedOrigins) : record.allowedOrigins,
     );
     let plaintext: string;
     try {
@@ -497,4 +546,19 @@ export class EncryptedProfileStore {
       expiredCount: read.expiredCount,
     };
   }
+}
+
+/** `files` for a server: while another process holds a lock, this one goes on answering. */
+export function asyncFileStorage(files: FileProfileStorage): AsyncProfileStorage {
+  return {
+    async get(principalId, profileId) {
+      const record = files.get(profileStorageKey(principalId, profileId));
+      return record && { record };
+    },
+    async put(principalId, profileId, record, options) {
+      await files.putAsync(profileStorageKey(principalId, profileId), record, options?.expectedVersion);
+      return undefined;
+    },
+    delete: (principalId, profileId) => files.deleteAsync(profileStorageKey(principalId, profileId)),
+  };
 }

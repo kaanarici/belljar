@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"time"
 )
 
@@ -264,9 +265,24 @@ func (s *BrowserSession) Upload(ctx context.Context, filename string, content io
 	return receipt, nil
 }
 
+var fullAddress = regexp.MustCompile(`(?i)^https?://[^\s/?#*]+`)
+
+// checkLoginOrigins refuses partial addresses: cookies are looked up by these, so one would find none.
+func checkLoginOrigins(origins []string) error {
+	for _, origin := range origins {
+		if !fullAddress.MatchString(origin) {
+			return fmt.Errorf("allowed origin %q is not a full address such as https://example.com or http://127.0.0.1:8080", origin)
+		}
+	}
+	return nil
+}
+
 func (s *BrowserSession) SaveProfile(ctx context.Context, opts SaveProfileOptions) (ProfileMetadata, error) {
 	body := map[string]any{"profileId": opts.ProfileID}
 	if len(opts.AllowedOrigins) > 0 {
+		if err := checkLoginOrigins(opts.AllowedOrigins); err != nil {
+			return ProfileMetadata{}, err
+		}
 		body["allowedOrigins"] = opts.AllowedOrigins
 	}
 	if opts.ExpectedVersion != nil {

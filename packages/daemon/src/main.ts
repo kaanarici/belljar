@@ -12,6 +12,7 @@ import { startAgent } from "./agent-front.ts";
 import { daemonUsage, type ParsedDaemonCliConfig, parseDaemonCliArgs } from "./daemon-options.ts";
 import { type CreateDaemonOptions, startDaemon } from "./factory.ts";
 import { runOwner } from "./owner-process.ts";
+import { LoginFolder, type LoginPlace } from "./profile-dir.ts";
 
 const { toArgv: artifactStoreArgs, open: openArtifactStore } = ArtifactCli;
 
@@ -119,6 +120,9 @@ function ownerArgs(cfg: ParsedDaemonCliConfig, nodeId: string): string[] {
     ...(cfg.caBundlePath ? ["--ca-bundle", cfg.caBundlePath] : []),
     ...engineSlotArgs(cfg.engineSlot),
     ...(cfg.apiKeyFile ? ["--api-key-file", cfg.apiKeyFile] : []),
+    // The default is not passed on as if it were chosen; the owner finds it the same way.
+    ...(cfg.profiles.chosen.dir ? ["--profile-dir", cfg.profiles.dir] : []),
+    ...(cfg.profiles.chosen.keyFile ? ["--profile-key-file", cfg.profiles.keyFile] : []),
     ...artifactStoreArgs(cfg.artifactStore),
     // Owners append to the same audit DB and SIEM; the agent front alone runs scheduled exports.
     ...Object.entries(cfg.audit).flatMap(([flag, value]) =>
@@ -186,6 +190,7 @@ function startAgentForConfig(
   nodeId: string,
   daemon: CreateDaemonOptions,
   apiKey: string,
+  logins: LoginPlace,
   onExit: () => void,
 ): Promise<Announced> {
   if (!cfg.audit["audit-db"] || cfg.audit["audit-db"] === ":memory:") {
@@ -204,6 +209,7 @@ function startAgentForConfig(
     ...(maxPending > 0 ? { maxPendingConnections: maxPending } : {}),
     ownerCommand: [...selfDaemonCommand(), ...ownerArgs(cfg, nodeId)],
     ownerEnv: { ...env, BELLJAR_DAEMON_API_KEY: apiKey },
+    logins,
     daemon,
     onExit,
   });
@@ -339,6 +345,9 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
     doneResolve = resolve;
   });
 
+  const principalId = process.env.BELLJAR_DAEMON_PRINCIPAL?.trim() || "local-user";
+  const folder = new LoginFolder(cfg.profiles);
+  const logins = { dir: cfg.profiles.dir, keyFile: cfg.profiles.keyFile, principalId };
   const daemonOptions: CreateDaemonOptions = {
     nodeId,
     auditService: audit,
@@ -357,7 +366,7 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
       {
         keyId: "default",
         key: apiKey,
-        principalId: process.env.BELLJAR_DAEMON_PRINCIPAL?.trim() || "local-user",
+        principalId,
         capabilityCeiling: "full",
         allowPublicInternet: true,
         allowAnyLoopback: cfg.allowAnyLoopback,
@@ -380,6 +389,7 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
     ...(adminToken ? { adminTokens: [adminToken] } : {}),
     ...(cfg.journalDbPath ? { journalDbPath: cfg.journalDbPath } : {}),
     ...(artifactStore ? { artifactStore } : {}),
+    profileStore: folder.serverStore(),
     ...(controlStore ? { controlStore } : {}),
     ...(cfg.idleShutdownMs !== undefined
       ? {
@@ -398,10 +408,11 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
         slot: cfg.ownerSlot,
         origin: cfg.publicOrigin,
         daemon: daemonOptions,
+        onServer: (now) => folder.serverIs(logins, now),
       });
     }
     const server = cfg.ownerDir
-      ? await startAgentForConfig(cfg, nodeId, daemonOptions, apiKey, () => doneResolve())
+      ? await startAgentForConfig(cfg, nodeId, daemonOptions, apiKey, logins, () => doneResolve())
       : startDaemon(daemonOptions);
     announce(cfg, server);
     await donePromise;

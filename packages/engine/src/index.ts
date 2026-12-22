@@ -103,9 +103,11 @@ export {
 } from "./persona.ts";
 export { GEO_PROFILES, type GeoProfileSpec } from "./persona-catalog.ts";
 export { LocalLeaseProvider } from "./pool.ts";
+export { wasRunningAt } from "./process-group.ts";
 export {
   clearProxyGeoProbeCache,
   type ProbeUpstreamProxyGeoOptions,
   probeUpstreamProxyGeo,
   resolveUpstreamProxyWithGeo,
 } from "./proxy-geo.ts";
+export { HOST_ID } from "./session-dirs.ts";

@@ -6,6 +6,7 @@ import { ControlStoreCli, type ControlStoreSettings } from "@belljar/contracts/c
 import { type EngineSlotConfig, isValidEngineDigest, isValidEngineLabel } from "@belljar/contracts/stealth";
 import { assertSafeChromeExtraArgs } from "@belljar/engine";
 import type { FirecrackerEgressTransport } from "@belljar/sandbox";
+import { type ProfileDir, resolveProfileDir } from "./profile-dir.ts";
 
 const {
   OPTIONS: ARTIFACT_STORE_OPTIONS,
@@ -49,6 +50,8 @@ export interface ParsedDaemonCliConfig {
   publicOrigin?: string;
   /** Non-secret `--artifact-store-*` settings; credentials are read from files/env at startup. */
   artifactStore: ArtifactStoreSettings;
+  /** Where saved logins and their key live. */
+  profiles: ProfileDir;
   /** Non-secret `--audit-*` settings; the SIEM secret is read from its file or env at startup. */
   audit: AuditSettings;
   /** Non-secret `--control-*` settings; the encryption key is read from its file or env at startup. */
@@ -105,6 +108,12 @@ export function daemonUsage(): string {
     "  --chrome-arg=<flag>                Extra non-reserved Chrome switch; repeatable",
     "  --engine-native-cross-os           Engine natively spoofs cross-OS personas",
     "                                     (env: BELLJAR_ENGINE_NATIVE_CROSS_OS=1)",
+    "  --profile-dir <dir>                Encrypted saved logins; must exist, and be shared by nodes behind one",
+    "                                     router (default: ~/.belljar/profiles, created when needed,",
+    "                                     env: BELLJAR_PROFILE_DIR)",
+    "  --profile-key-file <path>          32-byte key for saved logins; must exist (default:",
+    "                                     <profile-dir>/master.key, created by the first save in a folder",
+    "                                     that holds none, env: BELLJAR_PROFILE_KEY_FILE)",
     ...ARTIFACT_STORE_USAGE,
     ...AuditCli.USAGE,
     ...ControlStoreCli.USAGE,
@@ -161,6 +170,8 @@ const DAEMON_OPTIONS = {
   "warm-pool": { type: "string" },
   "allow-loopback-egress": { type: "boolean" },
   "async-reap": { type: "boolean" },
+  "profile-dir": { type: "string" },
+  "profile-key-file": { type: "string" },
   "ca-bundle": { type: "string" },
   "chrome-path": { type: "string" },
   "chrome-digest": { type: "string" },
@@ -430,6 +441,7 @@ export function parseDaemonCliArgs(
       ...(caBundlePath ? { caBundlePath } : {}),
       ...(engine.slot ? { engineSlot: engine.slot } : {}),
       artifactStore: readArtifactStoreSettings(values, env),
+      profiles: resolveProfileDir({ dir: str("profile-dir"), keyFile: str("profile-key-file") }, env),
       audit: AuditCli.readSettings(values, env),
       controlStore: ControlStoreCli.readSettings(values, env),
       ...(backendRaw === "firecracker" ? { firecracker: fc.config } : {}),

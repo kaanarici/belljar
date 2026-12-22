@@ -435,5 +435,10 @@ export function parseRouterCredentials({ values, str }: RouterFlags, env: Router
     );
     return 1;
   }
+  // Each node gives its own key this name, so such a tenant would share the logins its operator saves there.
+  if (authTokens.some((token) => token.tenantId === "local-user")) {
+    console.error('A tenant cannot be named "local-user": nodes keep their operator\'s own logins under it.');
+    return 1;
+  }
   return { routeSecret, authTokens, nodeServiceToken, adminToken };
 }

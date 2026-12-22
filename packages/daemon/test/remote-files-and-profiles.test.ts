@@ -431,7 +431,7 @@ describe("remote lease files and encrypted profiles", () => {
       ).grant.token;
       await op(beta, betaSession, {
         op: "goto",
-        args: { url: `${fixtureOrigin}/`, options: { waitUntil: "load" } },
+        args: { url: `${fixtureOrigin}/set`, options: { waitUntil: "load" } },
       });
       const crossSave = await leaseFetch(beta, "/profile/save", betaSession, {
         method: "POST",
