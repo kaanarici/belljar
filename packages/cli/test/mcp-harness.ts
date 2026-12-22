@@ -106,19 +106,15 @@ function fakeBrowser(log: FakeLog, opts: FakeOptions = {}): () => BelljarBrowser
           },
           apiExchanges: () => (opts.api ? [{}] : []),
           exportApiSpec: async () => ({
-            endpoints: opts.api
-              ? [
-                  {
-                    method: "GET",
-                    origin: apiOrigin,
-                    urlTemplate: `${apiOrigin}/api/items`,
-                    sampleUrl: `${apiOrigin}/api/items`,
-                    requestHeaders: {},
-                    pathParams: [],
-                    queryParams: {},
-                  },
-                ]
-              : [],
+            endpoints: (opts.api ? ["GET", "POST"] : []).map((method) => ({
+              method,
+              origin: apiOrigin,
+              urlTemplate: `${apiOrigin}/api/${method === "GET" ? "items" : "orders"}`,
+              sampleUrl: `${apiOrigin}/api/items`,
+              requestHeaders: {},
+              pathParams: [],
+              queryParams: {},
+            })),
           }),
           ...handoffTools(log, opts, ctl, index),
           tabs: async () => {

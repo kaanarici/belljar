@@ -99,8 +99,8 @@ describe("belljar doctor", () => {
       checks: { name: string; reason?: string }[];
       warnings: string[];
     };
-    expect(ok).toBe(code === 0);
     const failed = checks.filter(({ reason }) => reason);
+    expect([ok, code]).toEqual(failed.length ? [false, 1] : [true, 0]);
     return { names: checks.map(({ name }) => name), failed, warnings };
   }
 
