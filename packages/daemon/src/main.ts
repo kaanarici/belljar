@@ -88,7 +88,8 @@ function writeAtomicPrivateFile(path: string, content: string): void {
 function selfDaemonCommand(): string[] {
   const main = Bun.main;
   if (main.startsWith("/$bunfs/") || main.includes("~BUN")) return [process.execPath, "daemon"];
-  return basename(main) === "cli.ts" ? [process.execPath, main, "daemon"] : [process.execPath, main];
+  // Only this file run directly is already the daemon; every other way in is the CLI, under whatever name.
+  return basename(main) === "main.ts" ? [process.execPath, main] : [process.execPath, main, "daemon"];
 }
 
 /** Owner processes launch the exact same engine slot as the daemon that spawned them. */
