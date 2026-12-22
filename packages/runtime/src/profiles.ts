@@ -93,7 +93,8 @@ export function profileStorageKey(principalId: string, profileId: string): strin
 
 export interface EncryptedProfileStoreOptions {
   keyId?: string;
-  masterKey?: Uint8Array | Buffer;
+  /** A function is called the first time the key is needed. */
+  masterKey?: Uint8Array | Buffer | (() => Uint8Array);
   keys?: Record<string, Uint8Array | Buffer>;
   activeKeyId?: string;
   storage?: ProfileStorage;
@@ -141,7 +142,7 @@ function toKeyBuffer(raw: Uint8Array | Buffer, keyId: string): Buffer {
 }
 
 export class EncryptedProfileStore {
-  private readonly keys = new Map<string, Buffer>();
+  private readonly keys = new Map<string, Buffer | (() => Uint8Array)>();
   private activeKeyId: string;
   private readonly storage: ProfileStorage | undefined;
   private readonly asyncStorage: AsyncProfileStorage | undefined;
@@ -164,7 +165,8 @@ export class EncryptedProfileStore {
     }
     if (options.masterKey) {
       const id = options.keyId ?? options.activeKeyId ?? "default";
-      this.keys.set(id, toKeyBuffer(options.masterKey, id));
+      const { masterKey } = options;
+      this.keys.set(id, typeof masterKey === "function" ? masterKey : toKeyBuffer(masterKey, id));
       this.activeKeyId = options.activeKeyId ?? id;
     } else if (options.activeKeyId && this.keys.has(options.activeKeyId)) {
       this.activeKeyId = options.activeKeyId;
@@ -175,6 +177,14 @@ export class EncryptedProfileStore {
       }
       this.activeKeyId = firstKeyId;
     }
+  }
+
+  private keyFor(keyId: string): Buffer | undefined {
+    const key = this.keys.get(keyId);
+    if (typeof key !== "function") return key;
+    const bytes = toKeyBuffer(key(), keyId);
+    this.keys.set(keyId, bytes);
+    return bytes;
   }
 
   private requireSyncStorage(): ProfileStorage {
@@ -221,7 +231,7 @@ export class EncryptedProfileStore {
     }
     const nextVersion = currentVersion + 1;
     const allowedOrigins = normalizeAllowedOrigins(params.allowedOrigins);
-    const key = this.keys.get(this.activeKeyId);
+    const key = this.keyFor(this.activeKeyId);
     if (!key) {
       throw new ProfileAuthError("unknown_key_id", params.profileId, `unknown keyId "${this.activeKeyId}"`);
     }
@@ -275,7 +285,7 @@ export class EncryptedProfileStore {
     if (record.expiresAtMs !== undefined && now > record.expiresAtMs) {
       throw new ProfileAuthError("profile_expired", context.profileId, "profile TTL expired");
     }
-    const key = this.keys.get(record.keyId);
+    const key = this.keyFor(record.keyId);
     if (!key) {
       throw new ProfileAuthError("unknown_key_id", context.profileId, `unknown keyId "${record.keyId}"`);
     }

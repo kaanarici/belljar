@@ -180,7 +180,6 @@ export class FileProfileStorage implements ProfileStorage {
     this.directory = directory;
     this.lockTimeoutMs = Math.max(20, options.lockTimeoutMs ?? 5_000);
     this.staleLockMs = Math.max(50, options.staleLockMs ?? 15_000);
-    mkdirSync(this.directory, { recursive: true, mode: 0o700 });
   }
 
   private filePathForKey(key: string): string {

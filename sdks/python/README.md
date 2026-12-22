@@ -35,22 +35,32 @@ with create_browser() as browser:
         print(initial["cursor"], len(initial["events"]))
 ```
 
-For an explicit daemon or routed fleet endpoint (with profiles, files, handoff, live view, and CDP grants):
+Start a server on your own machine, or point at a router:
+
+```bash
+BELLJAR_DAEMON_API_KEY=dev-secret belljar daemon --port 8790
+```
+
+Log in once and save it, then open later sessions already signed in. The server keeps saved logins encrypted in `~/.belljar/profiles` ([where, and behind a router](../../docs/DEPLOYMENT.md#saved-logins)):
 
 ```python
 from belljar import ProfileOptions, create_browser
 
-with create_browser(endpoint="http://127.0.0.1:8787", api_key="...") as browser:
-    with browser.open(
-        allow=["https://example.com"],
-        profile=ProfileOptions(profile_id="acct", allowed_origins=["https://example.com"]),
-    ) as session:
-        session.goto("https://example.com")
+SITE = "https://example.com"
+
+with create_browser(endpoint="http://127.0.0.1:8790", api_key="dev-secret") as browser:
+    with browser.open(allow=[SITE]) as session:
+        session.goto(SITE)
+        # Sign in here, then keep the login.
+        session.save_profile("acct", allowed_origins=[SITE])
+
+    saved = ProfileOptions(profile_id="acct", allowed_origins=[SITE])
+    with browser.open(allow=[SITE], profile=saved) as session:
+        session.goto(SITE)  # already signed in
         receipt = session.upload("hello.txt", b"hello")
         downloads = session.list_downloads()
         if downloads:
             raw = session.download(downloads[0].filename)
-        session.save_profile("acct", allowed_origins=["https://example.com"])
 
         live = session.create_live_view_grant(mode="watch", ttl_ms=30_000)
         frame = session.fetch_live_frame(live)

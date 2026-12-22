@@ -64,32 +64,46 @@ func main() {
 }
 ```
 
-For an explicit daemon or routed fleet endpoint (with profiles, files, handoff, live view, and CDP grants):
+Start a server on your own machine, or point at a router:
+
+```bash
+BELLJAR_DAEMON_API_KEY=dev-secret belljar daemon --port 8790
+```
+
+Log in once and save it, then open later sessions already signed in. The server keeps saved logins encrypted in `~/.belljar/profiles` ([where, and behind a router](../../docs/DEPLOYMENT.md#saved-logins)):
 
 ```go
 browser := belljar.CreateBrowser(belljar.Options{
-	Endpoint: "http://127.0.0.1:8787",
-	APIKey:   "...",
+	Endpoint: "http://127.0.0.1:8790",
+	APIKey:   "dev-secret",
 })
 defer browser.Close()
+site := []string{"https://example.com"}
+
+first, err := browser.Open(ctx, belljar.OpenOptions{Allow: site})
+if err != nil {
+	log.Fatal(err)
+}
+if _, err := first.Goto(ctx, site[0], nil); err != nil {
+	log.Fatal(err)
+}
+// Sign in here, then keep the login.
+if _, err := first.SaveProfile(ctx, belljar.SaveProfileOptions{ProfileID: "acct", AllowedOrigins: site}); err != nil {
+	log.Fatal(err)
+}
+_ = first.Close(ctx, "client_ended")
 
 session, err := browser.Open(ctx, belljar.OpenOptions{
-	Allow: []string{"https://example.com"},
-	Profile: &belljar.ProfileOptions{
-		ProfileID:      "acct",
-		AllowedOrigins: []string{"https://example.com"},
-	},
+	Allow:   site,
+	Profile: &belljar.ProfileOptions{ProfileID: "acct", AllowedOrigins: site},
 })
 if err != nil {
 	log.Fatal(err)
 }
 defer session.Close(ctx, "client_ended")
 
+_, _ = session.Goto(ctx, site[0], nil) // already signed in
 _, _ = session.Upload(ctx, "hello.txt", []byte("hello"))
-_, _ = session.SaveProfile(ctx, belljar.SaveProfileOptions{
-	ProfileID:      "acct",
-	AllowedOrigins: []string{"https://example.com"},
-})
 live, _ := session.CreateLiveViewGrant(ctx, belljar.LiveViewGrantOptions{Mode: "watch", TTLMs: 30_000})
 _, _ = session.FetchLiveFrame(ctx, live.Token)
 cdp, _ := session.CreateCdpGrant(ctx, belljar.CdpGrantOptions{Scope: "cdp_owner", TTLMs: 30_000})

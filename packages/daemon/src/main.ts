@@ -12,6 +12,7 @@ import { startAgent } from "./agent-front.ts";
 import { daemonUsage, type ParsedDaemonCliConfig, parseDaemonCliArgs } from "./daemon-options.ts";
 import { type CreateDaemonOptions, startDaemon } from "./factory.ts";
 import { runOwner } from "./owner-process.ts";
+import { openProfileStore } from "./profile-dir.ts";
 
 const { toArgv: artifactStoreArgs, open: openArtifactStore } = ArtifactCli;
 
@@ -118,6 +119,10 @@ function ownerArgs(cfg: ParsedDaemonCliConfig, nodeId: string): string[] {
     ...(cfg.caBundlePath ? ["--ca-bundle", cfg.caBundlePath] : []),
     ...engineSlotArgs(cfg.engineSlot),
     ...(cfg.apiKeyFile ? ["--api-key-file", cfg.apiKeyFile] : []),
+    "--profile-dir",
+    cfg.profiles.dir,
+    "--profile-key-file",
+    cfg.profiles.keyFile,
     ...artifactStoreArgs(cfg.artifactStore),
     // Owners append to the same audit DB and SIEM; the agent front alone runs scheduled exports.
     ...Object.entries(cfg.audit).flatMap(([flag, value]) =>
@@ -379,6 +384,8 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
     ...(adminToken ? { adminTokens: [adminToken] } : {}),
     ...(cfg.journalDbPath ? { journalDbPath: cfg.journalDbPath } : {}),
     ...(artifactStore ? { artifactStore } : {}),
+    // Behind a router the next session may land on another node, so a folder only this node sees must be a choice.
+    ...(cfg.profiles.chosen || !routerServiceToken ? { profileStore: openProfileStore(cfg.profiles) } : {}),
     ...(controlStore ? { controlStore } : {}),
     ...(cfg.idleShutdownMs !== undefined
       ? {

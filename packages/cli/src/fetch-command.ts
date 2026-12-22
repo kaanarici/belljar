@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import { parsePemCertificates, SUPPORTED_PROXY_PROTOCOLS } from "@belljar/contracts/proxy";
+import { readProfileKey, resolveProfileDir } from "@belljar/daemon/profile-dir";
 import {
   createDefaultNavigationPolicyRegistry,
   EncryptedProfileStore,
@@ -95,33 +95,6 @@ export interface FetchCommandDeps {
   readonly lookup?: FetchDnsLookup;
 }
 
-function resolveProfileDir(explicit: string | undefined): string {
-  const configured = explicit ?? process.env.BELLJAR_PROFILE_DIR?.trim();
-  if (configured) return resolve(configured);
-  const belljarHome = process.env.BELLJAR_HOME?.trim();
-  return belljarHome
-    ? resolve(join(belljarHome, "profiles"))
-    : resolve(join(homedir(), ".belljar", "profiles"));
-}
-
-function resolveKeyFile(explicit: string | undefined, storeDir: string): string {
-  const configured = explicit ?? process.env.BELLJAR_PROFILE_KEY_FILE?.trim();
-  return configured ? resolve(configured) : join(storeDir, "master.key");
-}
-
-function parseMasterKey(raw: Buffer, keyFilePath: string): Uint8Array {
-  if (raw.byteLength === 32) return new Uint8Array(raw);
-  const text = raw.toString("utf8").trim();
-  if (/^[0-9a-fA-F]{64}$/.test(text)) return new Uint8Array(Buffer.from(text, "hex"));
-  const b64 = Buffer.from(text, "base64");
-  if (b64.byteLength === 32 && b64.toString("base64").replace(/=+$/, "") === text.replace(/=+$/, "")) {
-    return new Uint8Array(b64);
-  }
-  throw new Error(
-    `Invalid profile master key file ${keyFilePath}: expected 32 raw bytes, 64 hex chars, or 32-byte base64`,
-  );
-}
-
 function loadPoliciesFromFile(registry: NavigationPolicyRegistry, filePath: string): void {
   const resolvedPath = resolve(filePath);
   const raw = JSON.parse(readFileSync(resolvedPath, "utf8")) as unknown;
@@ -143,8 +116,10 @@ function loadCliProfileStore(profileIdRaw: string, storeDir: string, keyFile: st
   if (!existsSync(keyFile)) {
     throw new FetchPolicyError("fetch_failed", `Profile master key file not found: ${keyFile}`);
   }
-  const masterKey = parseMasterKey(readFileSync(keyFile), keyFile);
-  return new EncryptedProfileStore({ masterKey, storage: new FileProfileStorage(storeDir) });
+  return new EncryptedProfileStore({
+    masterKey: readProfileKey(keyFile),
+    storage: new FileProfileStorage(storeDir),
+  });
 }
 
 function errorCodeFor(error: unknown): string {
@@ -253,8 +228,10 @@ export async function runFetchCommand(argv: readonly string[], deps: FetchComman
     ];
     let profile: FetchPageOptions["profile"];
     if (profileId) {
-      const storeDir = resolveProfileDir(getTrimmedString(parsed.values["profile-dir"]));
-      const keyFile = resolveKeyFile(getTrimmedString(parsed.values["profile-key-file"]), storeDir);
+      const { dir: storeDir, keyFile } = resolveProfileDir({
+        dir: getTrimmedString(parsed.values["profile-dir"]),
+        keyFile: getTrimmedString(parsed.values["profile-key-file"]),
+      });
       const principalId =
         getTrimmedString(parsed.values.principal) ??
         process.env.BELLJAR_DAEMON_PRINCIPAL?.trim() ??
