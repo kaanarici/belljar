@@ -39,6 +39,7 @@ export {
   evaluateTargetPolicy,
   hostMatchesPattern,
   isCredentialHeader,
+  leavesSite,
   type ParsedTarget,
   parseConnectAuthority,
   parseTargetUrl,

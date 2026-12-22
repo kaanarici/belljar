@@ -161,6 +161,9 @@ export function formatEgressRefusedMessage(url: string, reason: string): string 
   if (reason === "ssrf_private_ip_blocked" || reason === "ssrf_non_loopback_resolved") {
     return `${url} was refused (${reason}): private, loopback, link-local, and cloud metadata IPs are blocked even with allow: ["*"]`;
   }
+  if (reason === "redirect_origin_not_allowed") {
+    return `${url} was refused by egress policy (${reason}): it redirects to an address that is not in this session's allow list`;
+  }
   return `${url} was refused by egress policy (${reason})`;
 }
 
