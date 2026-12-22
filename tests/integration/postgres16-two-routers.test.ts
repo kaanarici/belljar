@@ -62,6 +62,7 @@ async function until<T>(what: string, ms: number, probe: () => Promise<T | undef
 
 describe.skipIf(!enabled)("two routers on one real PostgreSQL 16", () => {
   const apiKey = `belljar_sk_pg16_${randomBytes(12).toString("hex")}`;
+  const otherKey = `belljar_sk_pg16_other_${randomBytes(12).toString("hex")}`;
   const capKey = `belljar_cap_pg16_${randomBytes(12).toString("hex")}`;
   const svcToken = `belljar_svc_pg16_${randomBytes(16).toString("hex")}`;
   const procs = new Map<string, Subprocess>();
@@ -70,7 +71,7 @@ describe.skipIf(!enabled)("two routers on one real PostgreSQL 16", () => {
   let sql: SQL;
   let hookServer: ReturnType<typeof Bun.serve>;
   let routers: { name: string; origin: string; args: string[] }[] = [];
-  let daemons: { name: string; origin: string }[] = [];
+  let daemons: { name: string; origin: string; args: string[] }[] = [];
 
   const spawn = (name: string, args: string[]) => {
     const p = Bun.spawn([process.execPath, cli, ...args], {
@@ -170,7 +171,7 @@ describe.skipIf(!enabled)("two routers on one real PostgreSQL 16", () => {
     daemons = await Promise.all(
       ["node-1", "node-2"].map(async (name) => {
         const port = await freePort();
-        spawn(name, [
+        const args = [
           "daemon",
           "--port",
           String(port),
@@ -184,8 +185,9 @@ describe.skipIf(!enabled)("two routers on one real PostgreSQL 16", () => {
           capFile,
           "--router-service-token-file",
           svcFile,
-        ]);
-        return { name, origin: `http://127.0.0.1:${port}` };
+        ];
+        spawn(name, args);
+        return { name, origin: `http://127.0.0.1:${port}`, args };
       }),
     );
     await Promise.all(
@@ -204,7 +206,7 @@ describe.skipIf(!enabled)("two routers on one real PostgreSQL 16", () => {
       "--route-secret-file",
       secret("route", randomBytes(32).toString("hex")),
       "--api-keys-file",
-      secret("keys", `tenant-a:key-1:${apiKey}`),
+      secret("keys", `tenant-a:key-1:${apiKey}\ntenant-b:key-1:${otherKey}`),
       "--capacity-key-file",
       capFile,
       "--node-service-token-file",
@@ -399,4 +401,46 @@ describe.skipIf(!enabled)("two routers on one real PostgreSQL 16", () => {
     const { events } = (await history.json()) as { events: { event: string }[] };
     expect(events.map((e) => e.event)).toEqual(["lease.created", "lease.ended"]);
   }, 120_000);
+
+  test("a lease lost with its node is reported once, to its owner, by a router that never saw it", async () => {
+    const before = await auditCounts();
+    const lease = (await create(origin(A), "doomed-1")).body;
+    const nodeOf = async () => {
+      for (const d of daemons) {
+        const res = await fetch(`${d.origin}${HTTP_V1_ROUTES.capacity}`, {
+          headers: { authorization: `Bearer ${capKey}` },
+        });
+        if (((await res.json()) as { activeSlots: number }).activeSlots === 1) return d;
+      }
+      throw new Error("no node holds the lease");
+    };
+    const node = await nodeOf();
+    const dead = procs.get(node.name) as Subprocess;
+    dead.kill("SIGKILL");
+    await dead.exited;
+    spawn(node.name, node.args);
+    await ready(node.origin);
+
+    const status = (key: string) =>
+      fetch(`${origin(B)}${HTTP_V1_ROUTES.lease(lease.handle)}`, {
+        headers: { authorization: `Bearer ${key}` },
+      });
+    // The other tenant holds a valid handle and sees the same 410, which must not become its event.
+    await until("router B sees the loss", 20_000, async () => (await status(otherKey)).status === 410);
+    await Bun.sleep(500);
+    expect((await auditCounts())["lease.lost"]).toBeUndefined();
+
+    for (let i = 0; i < 3; i++) expect((await status(apiKey)).status).toBe(410);
+    await until("the loss is recorded", 5_000, async () => (await auditCounts())["lease.lost"] === 1);
+    await Bun.sleep(500);
+    expect(await auditCounts()).toEqual({
+      ...before,
+      "lease.created": (before["lease.created"] ?? 0) + 1,
+      "lease.lost": 1,
+    });
+    const [row] =
+      await sql`SELECT principal_id, lease_id FROM belljar_audit_events WHERE event = 'lease.lost'`;
+    expect([row.principal_id, row.lease_id]).toEqual(["tenant-a", lease.acquired.leaseId]);
+    expect(hookCounts()["lease.lost"]).toBe(1);
+  }, 60_000);
 });

@@ -407,6 +407,14 @@ export class PostgresCreateIntentStore implements Intent.CreateIntentStore {
     return this.getRow(this.client, { principalId, credentialId, idempotencyKey });
   }
 
+  async findLeaseOwner({ nodeId, bootId, leaseId }: Intent.PlacedLease) {
+    const res = await this.client.query(
+      "SELECT * FROM fleet_create_intents WHERE attempt_boot_id = $1 AND attempt_node_id = $2 AND accepted_meta_json::text LIKE $3",
+      [bootId, nodeId, `%${leaseId}%`],
+    );
+    return res.rows.map(mapRow).find((r) => r.acceptedMeta?.daemonLeaseId === leaseId) ?? null;
+  }
+
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;

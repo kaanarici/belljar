@@ -10,6 +10,7 @@ import {
 } from "@belljar/contracts";
 import { AuditService } from "@belljar/contracts/audit";
 import { MemoryControlStore } from "@belljar/contracts/control-store";
+import type { AcceptedIntentMeta } from "../src/intent-rules.ts";
 import { SqliteCreateIntentStore } from "../src/intents.ts";
 import { PostgresCreateIntentStore } from "../src/postgres-intents.ts";
 import { createFleetRouterServer } from "../src/router.ts";
@@ -420,4 +421,70 @@ test("a database that accepts queries but never answers reads as unhealthy and h
   // The abandoned check must not be reused, or a recovered database would stay unhealthy.
   void store.isHealthy();
   expect(queries).toBe(2);
+});
+
+test("an unseen lost lease is credited only to its recorded owner, with one lookup per caller", async () => {
+  const lookups: string[] = [];
+  const events: string[][] = [];
+  let fail = true;
+  const hooks = new FleetWebhooks({
+    onLeaseEvent: (event, info) => void events.push([event, info.principalId, info.leaseId]),
+    findLeaseOwner: async ({ leaseId }) => {
+      lookups.push(leaseId);
+      if (fail) throw new Error("database is down");
+      return leaseId === "known" ? { principalId: "owner", credentialId: "k" } : null;
+    },
+  });
+  const gone = async (leaseId: string, principalId: string | null, bootChanged = true) => {
+    const actor = principalId === null ? null : { principalId, credentialId: "k" };
+    const lease = { nodeId: "n", bootId: "b", leaseId };
+    hooks.observed(`h-${leaseId}`, new Response(null, { status: 410 }), false, actor, bootChanged, lease);
+    await Bun.sleep(0);
+  };
+  await gone("known", "owner");
+  expect(events).toEqual([]);
+  fail = false;
+  await gone("known", null, false);
+  await gone("known", "stranger");
+  await gone("known", "stranger");
+  await gone("unknown", "owner");
+  await gone("unknown", "owner");
+  expect(events).toEqual([]);
+  await gone("known", "owner");
+  await gone("known", "owner");
+  expect(events).toEqual([["lease.lost", "owner", "known"]]);
+  // Failed, stranger, unknown, owner: repeats of each cost nothing.
+  expect(lookups).toEqual(["known", "known", "unknown", "known"]);
+  await hooks.close();
+});
+
+test("the SQLite store names a lease's owner only for its exact node, boot and lease", async () => {
+  const store = new SqliteCreateIntentStore(":memory:");
+  const key = { principalId: "owner", credentialId: "k", idempotencyKey: "i-1" };
+  const reserved = await store.reserveOrGet({ ...key, bodyHash: "h" });
+  if (reserved.kind !== "reserved") throw new Error(reserved.kind);
+  const { incarnationId, attemptSeq: expectedAttemptSeq } = reserved.record;
+  const attempt = { nodeId: "n", bootId: "b", attemptId: "a-1" };
+  await store.bindAttempt({ ...key, incarnationId, expectedAttemptSeq, attempt });
+  const acquired = { leaseId: "lease-1", generation: 1, deadlineMs: Date.now() + 60_000 };
+  const meta = {
+    nodeId: "n",
+    bootId: "b",
+    daemonLeaseId: "lease-1",
+    routeKeyId: "k1",
+    acquired,
+    statusSummary: { ...acquired, state: "active" },
+  } as unknown as AcceptedIntentMeta;
+  expect(await store.markAccepted({ ...key, incarnationId, attemptId: "a-1", status: 201, meta })).toBe(true);
+  const find = (nodeId: string, bootId: string, leaseId: string) =>
+    store.findLeaseOwner({ nodeId, bootId, leaseId });
+  expect(await find("n", "b", "lease-1")).toMatchObject({ principalId: "owner", credentialId: "k" });
+  const misses = [
+    ["x", "b", "lease-1"],
+    ["n", "x", "lease-1"],
+    ["n", "b", "lease"],
+    ["n", "b", "lease_1"],
+  ] as const;
+  for (const [nodeId, bootId, leaseId] of misses) expect(await find(nodeId, bootId, leaseId)).toBeNull();
+  await store.close();
 });

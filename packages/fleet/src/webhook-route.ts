@@ -2,6 +2,7 @@
 import { createHash } from "node:crypto";
 import { debuglog } from "node:util";
 import { isLoopbackHost, type WebhookEvent, type WebhookOptions, WebhookRegistry } from "@belljar/contracts";
+import type { CreateIntentStore, PlacedLease } from "./intent-rules.ts";
 import type { AuthenticatedPrincipal, PlaceResult } from "./node-client.ts";
 import { extractBearer, makeRouterError } from "./proxy.ts";
 
@@ -38,6 +39,8 @@ export interface FleetWebhookOptions extends WebhookOptions {
     event: "lease.created" | "lease.ended" | "lease.lost",
     info: { eventId: string; principalId: string; credentialId?: string; leaseId: string },
   ) => void;
+  /** Names the owner of a lease this router never saw, so its loss is still reported. */
+  readonly findLeaseOwner?: CreateIntentStore["findLeaseOwner"];
 }
 
 /** Mirrors the daemon's webhook route check. */
@@ -62,6 +65,9 @@ export class FleetWebhooks extends WebhookRegistry {
   private readonly policy: FleetWebhookOptions["webhookPolicy"];
   private readonly maxIntents: number;
   private readonly onLeaseEvent: FleetWebhookOptions["onLeaseEvent"];
+  private readonly findLeaseOwner: FleetWebhookOptions["findLeaseOwner"];
+  /** Losses already looked up, so a client polling a lost lease costs one query. */
+  private readonly lossLookups = new Set<string>();
   private readonly hasControlStore: boolean;
   private hydration?: Promise<number>;
   /** Intents dropped at the cap; `evictedLive` counts those whose terminal event can no longer fire. */
@@ -82,6 +88,7 @@ export class FleetWebhooks extends WebhookRegistry {
     this.policy = options.webhookPolicy;
     this.maxIntents = options.maxTrackedIntents ?? 4096;
     this.onLeaseEvent = options.onLeaseEvent;
+    this.findLeaseOwner = options.findLeaseOwner;
     this.hasControlStore = options.controlStore !== undefined;
   }
 
@@ -215,20 +222,41 @@ export class FleetWebhooks extends WebhookRegistry {
     deleted: boolean,
     actor: AuthenticatedPrincipal | null,
     bootChanged: boolean,
-    { leaseId }: { readonly leaseId: string },
+    lease: PlacedLease,
   ) {
     // Another replica, or this one before a restart, may have placed the lease. A 200 DELETE is the
     // daemon confirming that this actor owned it.
     const owner =
       this.owners.get(handle) ??
       (deleted && response.ok && actor
-        ? this.track(JSON.stringify([handle]), actor, handle, leaseId)
+        ? this.track(JSON.stringify([handle]), actor, handle, lease.leaseId)
         : undefined);
-    if (!owner || owner.terminal || (actor && owner.principal !== actor.principalId)) return;
-    if (deleted && response.ok) this.finish(owner, "lease.ended");
     // Grant expiry also returns 410. Only API-key status/delete or confirmed boot loss
     // can establish that the lease itself was lost.
-    if (response.status === 410 && (actor || bootChanged)) this.finish(owner, "lease.lost");
+    const lost = response.status === 410 && (actor !== null || bootChanged);
+    if (!owner) {
+      if (lost) void this.reportUnseenLoss(handle, actor, lease);
+      return;
+    }
+    if (owner.terminal || (actor && owner.principal !== actor.principalId)) return;
+    if (deleted && response.ok) this.finish(owner, "lease.ended");
+    if (lost) this.finish(owner, "lease.lost");
+  }
+
+  /** A 410 does not say whose lease it was, and the caller may not own it: only the intent store decides. */
+  private async reportUnseenLoss(handle: string, actor: AuthenticatedPrincipal | null, lease: PlacedLease) {
+    const lookup = JSON.stringify([handle, actor?.principalId]);
+    if (!this.findLeaseOwner || this.lossLookups.has(lookup)) return;
+    if (this.lossLookups.size >= this.maxIntents) this.lossLookups.clear();
+    this.lossLookups.add(lookup);
+    try {
+      const owner = await this.findLeaseOwner(lease);
+      if (!owner || this.owners.has(handle) || (actor && actor.principalId !== owner.principalId)) return;
+      this.finish(this.track(JSON.stringify([handle]), owner, handle, lease.leaseId), "lease.lost");
+    } catch (error) {
+      this.lossLookups.delete(lookup);
+      debuglog("belljar")(`webhooks: could not look up the owner of a lost lease: ${String(error)}`);
+    }
   }
 
   override close() {
