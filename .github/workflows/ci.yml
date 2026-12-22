@@ -89,17 +89,26 @@ jobs:
       - name: Verify Chrome, ffmpeg, C compiler & Python wheel backend
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          # A package mirror that stops answering used to hold the job until its 15 minute limit.
+          apt() {
+            for try in 1 2 3; do
+              sudo timeout --kill-after=5 90 apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=15 "$@" && return
+              echo "::warning::apt-get $1 failed or stalled (try $try of 3)"
+              sudo dpkg --configure -a || true
+            done
+            return 1
+          }
           if ! command -v google-chrome-stable >/dev/null 2>&1; then
-            curl -fsSL https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o /tmp/chrome.deb
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq /tmp/chrome.deb
+            curl -fsSL --max-time 120 --retry 2 https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o /tmp/chrome.deb
+            apt update -qq
+            apt install -y -qq /tmp/chrome.deb
             rm -f /tmp/chrome.deb
           fi
           if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v cc >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq ffmpeg gcc
+            apt update -qq
+            apt install -y -qq ffmpeg gcc
           fi
-          python3 -m pip install --quiet setuptools wheel
+          python3 -m pip install --quiet --timeout 15 --retries 3 setuptools wheel
           google-chrome-stable --version
           # The first read of its 300 MB from a runner's cold disk can take longer than a test waits for a browser.
           cat "$(dirname "$(readlink -f "$(command -v google-chrome-stable)")")/chrome" > /dev/null

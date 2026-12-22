@@ -7,7 +7,6 @@ import type { Readable, Writable } from "node:stream";
 import {
   type ChromeDisplayMode,
   type ChromeGraphicsMode,
-  ignored,
   isProcessAlive,
   type RenderProfile,
   settlesWithin,
@@ -16,11 +15,20 @@ import {
 import { parseDisableFeaturesSwitch } from "./chrome-args-policy.ts";
 import { seedChromeNssDb, writeCaBundleFile } from "./chrome-ca.ts";
 import { buildPersonaUserAgent, buildScreenInfoArg } from "./persona.ts";
-import { signalProcessGroup } from "./process-group.ts";
+import { inspectProcessGroup, isProcessGroupAlive, signalProcessGroup } from "./process-group.ts";
 import { createSessionDir, sweepOrphanedSessionDirsOnce } from "./session-dirs.ts";
+
+/** Whether any of a group can still write. Those that ended and wait to be noticed (zombies) cannot. */
+const canWrite = (group: number) =>
+  isProcessGroupAlive(group) &&
+  // On macOS nobody waits to be noticed; in a container there may be nobody who would.
+  (process.platform !== "linux" || inspectProcessGroup(group).some(({ state }) => state !== "Z"));
 
 /** A killed Chrome is gone in milliseconds, but a busy host has taken over 1.5 s. */
 const EXIT_LIMIT_MS = 10_000;
+/** How long to try to remove a profile before saying that it is still there. */
+const PROFILE_REMOVAL_LIMIT_MS = 5_000;
+const PROFILE_RETRY_MS = 20;
 const STDERR_TAIL = 2_048;
 
 export interface ChromeOptions {
@@ -99,7 +107,11 @@ export function buildChromeArgs(
   const { major, profile, proxyPort, graphicsMode, hasExtensions, spkiPins = [], extraArgs = [] } = options;
   const { viewport = { width: 1280, height: 720 }, locale = "en-US", windowPosition: at } = profile;
   const pixel = (value: number) => Math.max(0, Math.round(value));
-  const disabled = new Set(["Translate", "OptimizationHints", "MediaRouter", "DialMediaRouteProvider"]);
+  const disabled = new Set([
+    ...["Translate", "OptimizationHints", "MediaRouter", "DialMediaRouteProvider"],
+    // With these Chrome tries https first for an http page, which may not be an allowed address.
+    ...["HttpsUpgrades", "HttpsFirstBalancedMode"],
+  ]);
   const others = extraArgs.filter((arg) => {
     const features = parseDisableFeaturesSwitch(arg);
     for (const feature of features ?? []) disabled.add(feature);
@@ -187,6 +199,25 @@ export function launchChrome(options: ChromeOptions): LaunchedChrome {
   sweepOrphanedSessionDirsOnce();
   const userDataDir = createSessionDir("profile");
   const removeProfile = () => rmSync(userDataDir, { recursive: true, force: true });
+  /** Helpers of Chrome die a moment after it, and write until then. */
+  const removeOnceQuiet = async () => {
+    const deadline = performance.now() + PROFILE_REMOVAL_LIMIT_MS;
+    let why: unknown = "a process of Chrome still writes to it";
+    for (;;) {
+      const isQuiet = !canWrite(pid ?? 0);
+      try {
+        removeProfile();
+        if (isQuiet) return;
+      } catch (error) {
+        why = error;
+      }
+      if (performance.now() > deadline) break;
+      await new Promise((resolve) => setTimeout(resolve, PROFILE_RETRY_MS));
+    }
+    process.emitWarning(
+      `Belljar could not remove a closed session's Chrome profile, which may hold its cookies. Delete ${userDataDir} yourself. ${why}`,
+    );
+  };
   let child: ReturnType<typeof spawnChrome>;
   try {
     child = spawnChrome(options, userDataDir);
@@ -216,11 +247,7 @@ export function launchChrome(options: ChromeOptions): LaunchedChrome {
       for (const stream of [writePipe, readPipe, stderr]) stream?.destroy();
       signalProcessGroup(pid);
       if (!(await settlesWithin(exited, EXIT_LIMIT_MS)) && isProcessAlive(pid)) return false;
-      try {
-        removeProfile();
-      } catch (error) {
-        ignored("chrome: profile folder")(error);
-      }
+      await removeOnceQuiet();
       return true;
     },
   };

@@ -11,6 +11,7 @@ export { Ring } from "./egress/ring.ts";
 export {
   evaluateTargetPolicy,
   hostMatchesPattern,
+  leavesSite,
   parseTargetUrl,
   resolveAndValidateTarget,
 } from "./egress/target-policy.ts";

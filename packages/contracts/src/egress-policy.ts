@@ -88,6 +88,10 @@ export interface EgressPolicy {
   spkiPins?: readonly string[];
   stripResourceTypes?: StrippableResourceType[];
   maxBytes?: number;
+  /**
+   * A redirect to another origin is followed when the policy lets the session's own requests go there (the default).
+   * `false` refuses every such redirect, except from a site's http address to its own https one.
+   */
   followOffsiteRedirects?: boolean;
   /**
    * Refuse every request whose method is not GET, HEAD or OPTIONS, and every WebSocket upgrade.
@@ -106,15 +110,14 @@ export const READ_ONLY_EGRESS_BLOCKED = "readonly_egress_blocked";
 /** Returns `requested` with the parent's restrictions kept; throws if it would allow anything the parent refuses. */
 export function narrowEgressPolicy(parent: EgressPolicy, requested?: EgressPolicy): EgressPolicy {
   if (!requested) return structuredClone(parent);
-  const isWider = (field: "allowPublicInternet" | "allowPrivateIps" | "followOffsiteRedirects") =>
-    requested[field] && !parent[field];
+  const isWider = (field: "allowPublicInternet" | "allowPrivateIps") => requested[field] && !parent[field];
   const hasMore = (field: "allowedOrigins" | "allowedHosts" | "allowLoopbackOrigins" | "spkiPins") =>
     requested[field]?.some((one) => !parent[field]?.includes(one));
   const isOpen = parent.allowPublicInternet;
   const widened = Object.entries({
     allowPublicInternet: isWider("allowPublicInternet"),
     allowPrivateIps: isWider("allowPrivateIps"),
-    followOffsiteRedirects: isWider("followOffsiteRedirects"),
+    followOffsiteRedirects: parent.followOffsiteRedirects === false && requested.followOffsiteRedirects,
     readOnly: parent.readOnly && requested.readOnly === false,
     allowedOrigins: !isOpen && hasMore("allowedOrigins"),
     allowedHosts: !isOpen && hasMore("allowedHosts"),
@@ -129,6 +132,8 @@ export function narrowEgressPolicy(parent: EgressPolicy, requested?: EgressPolic
   const stripped = [...new Set([...stripResourceTypes, ...(requested.stripResourceTypes ?? [])])];
   return structuredClone({
     ...requested,
+    followOffsiteRedirects:
+      parent.followOffsiteRedirects === false ? false : requested.followOffsiteRedirects,
     readOnly: parent.readOnly || requested.readOnly || undefined,
     maxBytes: Number.isFinite(most) ? most : undefined,
     stripResourceTypes: stripped.length ? stripped : undefined,
@@ -142,7 +147,11 @@ export function formatEgressRefusedMessage(url: string, reason: string): string 
     return `${origin} is not in this session's allow list (origin_not_allowed); pass open({ allow: ["${origin}"] }) or open({ allow: ["*"] }) for public internet`;
   if (reason === "ssrf_private_ip_blocked" || reason === "ssrf_non_loopback_resolved")
     return `${url} was refused (${reason}): private, loopback, link-local, and cloud metadata IPs are blocked even with allow: ["*"]`;
-  return `${url} was refused by egress policy (${reason})`;
+  const why =
+    reason === "redirect_origin_not_allowed"
+      ? ": it redirects to an address that is not in this session's allow list"
+      : "";
+  return `${url} was refused by egress policy (${reason})${why}`;
 }
 
 export class EgressRefusedError extends BelljarError {

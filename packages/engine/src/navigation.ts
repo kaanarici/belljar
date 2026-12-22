@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
 import { defined, formatEgressRefusedMessage, ignored, messageOf } from "@belljar/contracts";
 import type { QuietCdpClient } from "./cdp.ts";
-import { parseTargetUrl, redactUrl, resolveAndValidateTarget } from "./egress.ts";
+import { leavesSite, parseTargetUrl, redactUrl, resolveAndValidateTarget } from "./egress.ts";
 import type { RequestLog } from "./request-log.ts";
 import type { ControlOptions, Targets } from "./targets.ts";
 import type { Worlds } from "./worlds.ts";
@@ -27,6 +27,11 @@ interface Browser {
 type Ending = Pick<Contracts.ActionReceipt, "outcome" | "detail" | "httpStatus"> & { finalUrl?: string };
 
 const refused = (detail: string): Ending => ({ outcome: "egress_refused", detail });
+/** Says it of the redirect when the address that was refused is not the one asked for. */
+const refusedAt = (origin: string, asked: string, reason: string): Ending =>
+  refused(
+    origin !== asked && /^(?:origin_not_allowed|ssrf_|dns_)/.test(reason) ? `redirect_${reason}` : reason,
+  );
 const failed = (detail: string): Ending => ({ outcome: "action_failed", detail });
 /** It may have arrived anyway. */
 const unknown = (what: string, error: unknown): Ending => ({
@@ -101,15 +106,15 @@ async function go(
     if (errorText) {
       if (tab.refusedRedirect) return refused(tab.refusedRedirect);
       const { items } = log.receipts.since(cursor);
-      return whyNot(errorText, tab.loadingFrom ?? asked.origin, items, broker.hasUpstreamProxy);
+      const origins = { at: tab.loadingFrom ?? asked.origin, asked: asked.origin };
+      return whyNot(errorText, origins, items, broker.hasUpstreamProxy);
     }
     await isDone;
     if (tab.refusedRedirect) return refused(tab.refusedRedirect);
     const finalUrl = await worlds.evaluate<string>(tab, "location.href");
-    const { origin } = parseTargetUrl(finalUrl) ?? asked;
-    // Chrome itself goes to the HTTPS side of a site first.
-    const own = [asked.origin, asked.origin.replace(/^http:/, "https:")];
-    if (!egressPolicy.followOffsiteRedirects && !own.includes(origin))
+    const reached = parseTargetUrl(finalUrl) ?? asked;
+    const { origin } = reached;
+    if (egressPolicy.followOffsiteRedirects === false && leavesSite(asked, reached))
       return refused("offsite_redirect_blocked");
     if (finalUrl.startsWith("chrome-error:")) {
       const why = log.receipts.since(cursor).items.findLast(({ blockedReason }) => blockedReason);
@@ -123,6 +128,7 @@ async function go(
         .since(cursor)
         .items.findLast((one) => one.blockedReason && one.origin === origin && one.status === httpStatus) ??
       {};
+    if (blockedReason && httpStatus === 403) return refusedAt(origin, asked.origin, blockedReason);
     const isBlocked = blockedReason !== undefined || httpStatus === 403 || httpStatus === 429;
     const outcome = isBlocked ? "source_blocked" : "ok";
     return { finalUrl, httpStatus, outcome, detail: blockedReason };
@@ -143,7 +149,7 @@ async function go(
 /** What Chrome's error stands for. The proxy knows better than Chrome why a connection did not come about. */
 function whyNot(
   errorText: string,
-  origin: string,
+  { at: origin, asked }: { readonly at: string; readonly asked: string },
   receipts: readonly Contracts.NetworkReceipt[],
   hasUpstreamProxy: boolean,
 ): Ending {
@@ -157,7 +163,7 @@ function whyNot(
   if (reason?.startsWith("upstream_proxy_")) return failed(`upstream_proxy_failed: ${reason} (${errorText})`);
   // A site that hung up or could not be reached was not refused by anybody.
   if (status >= 500) return { outcome: "source_blocked", detail: `${errorText}: ${reason}` };
-  if (reason) return refused(reason);
+  if (reason) return refusedAt(origin, asked, reason);
   if (hasUpstreamProxy && isTunnel) return failed(`upstream_proxy_failed (${errorText})`);
   if (errorText.includes("ERR_BLOCKED_BY_CLIENT")) return refused(errorText);
   return { outcome: "source_blocked", detail: errorText };

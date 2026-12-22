@@ -4,7 +4,7 @@
 import type * as Contracts from "@belljar/contracts";
 import { ignored, READ_ONLY_EGRESS_BLOCKED, READ_ONLY_EGRESS_METHODS } from "@belljar/contracts";
 import type { QuietCdpClient } from "./cdp.ts";
-import { parseTargetUrl, resolveAndValidateTarget } from "./egress.ts";
+import { leavesSite, parseTargetUrl, resolveAndValidateTarget } from "./egress.ts";
 import { type RequestLog, resourceTypeOf, type SentRequest } from "./request-log.ts";
 import type { ControlOptions, Rules, Target, Targets } from "./targets.ts";
 
@@ -79,7 +79,7 @@ export class RequestGate {
           resourceType: type.charAt(0).toUpperCase() + type.slice(1),
           requestStage: "Request",
         })),
-        ...(followOffsiteRedirects ? [] : [{ urlPattern: "https://*", requestStage: "Response" }]),
+        ...(followOffsiteRedirects === false ? [{ urlPattern: "https://*", requestStage: "Response" }] : []),
         ...(areVital ? EVERY_REQUEST : []),
       ],
       sockets: this.#isGuarding
@@ -218,9 +218,11 @@ export class RequestGate {
     const headers = Object.fromEntries(entries.map(({ name, value }) => [name.toLowerCase(), value]));
     const { location } = headers;
     const isRedirect = status >= 300 && status < 400 && location !== undefined;
-    if (this.options.egressPolicy.followOffsiteRedirects || !isRedirect) return ["Fetch.continueResponse"];
+    if (this.options.egressPolicy.followOffsiteRedirects !== false || !isRedirect)
+      return ["Fetch.continueResponse"];
     const next = parseTargetUrl(URL.parse(location, request.url)?.href ?? "");
-    if (next && next.origin === parseTargetUrl(request.url)?.origin) return ["Fetch.continueResponse"];
+    const from = parseTargetUrl(request.url);
+    if (next && from && !leavesSite(from, next)) return ["Fetch.continueResponse"];
     const reason = next ? "offsite_redirect_blocked" : "offsite_redirect_invalid";
     if (resourceType === "Document" && frameId === target.mainFrameId) target.refusedRedirect = reason;
     this.log.refuse(paused, reason, { resourceType, status: 403, responseHeaders: headers });

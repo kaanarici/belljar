@@ -87,12 +87,13 @@ describe("a page that did not load", () => {
 
   test("after a redirect it is about where the page went", async () => {
     const elsewhere = "https://offsite.invalid/landing";
-    const receipts = [seen(SECURE), seen("https://offsite.invalid", "origin_blocked"), BACKGROUND];
-    const policy = { redirectsTo: elsewhere, followOffsiteRedirects: true };
-    expect(await fail(`${SECURE}/jump`, NO_TUNNEL, receipts, policy)).toEqual([
+    const receipts = [seen(SECURE), seen("https://offsite.invalid", "origin_not_allowed"), BACKGROUND];
+    expect(await fail(`${SECURE}/jump`, NO_TUNNEL, receipts, { redirectsTo: elsewhere })).toEqual([
       "egress_refused",
-      "origin_blocked",
+      "redirect_origin_not_allowed",
     ]);
+    // With no redirect there, that refusal was of Chrome's own traffic: the site itself failed.
+    expect(await fail(`${SECURE}/jump`, NO_TUNNEL, receipts)).toEqual(["source_blocked", NO_TUNNEL]);
   });
 
   test("a used up budget stops every page", async () => {
@@ -133,7 +134,7 @@ describe("a page that did not load", () => {
       fail(page, "", [seen(origin, reason, status)], { status });
     expect(await wrote("connect ECONNREFUSED")).toEqual(["source_blocked", "connect ECONNREFUSED"]);
     expect(await wrote("offsite_redirect_blocked", 403)).toEqual([
-      "source_blocked",
+      "egress_refused",
       "offsite_redirect_blocked",
     ]);
     // A site may well answer so itself, while something else fails.
@@ -141,7 +142,7 @@ describe("a page that did not load", () => {
     expect(await wrote("connect ECONNREFUSED", 502, "https://ads.test/x")).toEqual(["ok", undefined]);
   });
 
-  test("a page that sends itself elsewhere while it loads is refused, unless that is allowed", async () => {
+  test("a page that sends itself elsewhere while it loads is refused when the session says so", async () => {
     const goTo = async (from: string, to: string, policy: EgressPolicy = {}) => {
       const chrome = new FakeChrome({ "Page.navigate": { frameId: "f-1" } });
       chrome.page = () => to;
@@ -150,11 +151,12 @@ describe("a page that did not load", () => {
       const { receipt } = await control.navigate(from, { waitUntil: "commit" });
       return receipt.refusalReason ?? receipt.outcome;
     };
-    expect(await goTo(SITE, `${SECURE}/landing`)).toBe("offsite_redirect_blocked");
-    expect(await goTo(SITE, `${SECURE}/landing`, { followOffsiteRedirects: true })).toBe("ok");
-    // Chrome tries HTTPS first by itself. That is still the site that was asked for.
-    expect(await goTo("http://127.0.0.1", "https://127.0.0.1/")).toBe("ok");
-    expect(await goTo(SECURE, SECURE.replace("https", "http"))).toBe("offsite_redirect_blocked");
+    const strict = { followOffsiteRedirects: false };
+    expect(await goTo(SITE, `${SECURE}/landing`)).toBe("ok");
+    expect(await goTo(SITE, `${SECURE}/landing`, strict)).toBe("offsite_redirect_blocked");
+    // From http to its own https address it is still the site that was asked for.
+    expect(await goTo("http://127.0.0.1", "https://127.0.0.1/", strict)).toBe("ok");
+    expect(await goTo(SECURE, SECURE.replace("https", "http"), strict)).toBe("offsite_redirect_blocked");
     // It also shows pages of its own, for example instead of a site without HTTPS.
     expect(await goTo(SITE, "chrome-error://chromewebdata/")).toBe("source_blocked");
   });
