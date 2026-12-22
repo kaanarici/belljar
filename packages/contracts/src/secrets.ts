@@ -79,9 +79,12 @@ export interface SecretHandle {
 export type ExfilEncoding =
   | "raw"
   | "url_encoded"
+  /** Percent-escaped more than once, or percent-escaped on top of a JSON escape. */
   | "double_url_encoded"
+  | "json_escaped"
   | "base64"
   | "base64url"
+  | "hex"
   /** The body could not be read (file-backed upload or a failed body fetch), so it was refused unscanned. */
   | "unscannable";
 
