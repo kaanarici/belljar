@@ -13,7 +13,7 @@ export interface Route {
 
 export const MIN_ROUTE_SECRET_BYTES = 32;
 /** A session's files can be fetched under its handle for this long after it ended. */
-const KEEP_MS = 24 * 60 * 60_000;
+export const KEEP_MS = 24 * 60 * 60_000;
 
 export class Handles {
   readonly #key: Buffer;

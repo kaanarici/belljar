@@ -1,13 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // One row per create request, so a retry gets the same session, and a session's end can still be read after
 // it is gone. A row from an earlier boot without an end belongs to a session that was lost with it.
-import {
-  type Db,
-  HttpError,
-  type PendingLease,
-  type RetirementReceipt,
-  WIRE_LIMITS,
-} from "@belljar/contracts";
+import { type Db, type PendingLease, type RetirementReceipt, WIRE_LIMITS } from "@belljar/contracts";
 
 export const JOURNAL_TABLES = [
   `CREATE TABLE IF NOT EXISTS belljar_creates (principal_id TEXT NOT NULL, key_id TEXT NOT NULL,
@@ -15,8 +9,17 @@ export const JOURNAL_TABLES = [
     entry TEXT NOT NULL, created_at_ms DOUBLE PRECISION NOT NULL,
     PRIMARY KEY (principal_id, key_id, idempotency_key))`,
   "CREATE INDEX IF NOT EXISTS belljar_creates_lease ON belljar_creates (lease_id)",
+  // Apart from the creates: "no room" is said far more often than a session starts, and is soon out of date.
+  `CREATE TABLE IF NOT EXISTS belljar_refusals (principal_id TEXT NOT NULL, key_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL, body_hash TEXT NOT NULL, boot_id TEXT NOT NULL, entry TEXT NOT NULL,
+    created_at_ms DOUBLE PRECISION NOT NULL, PRIMARY KEY (principal_id, key_id, idempotency_key))`,
+  "CREATE INDEX IF NOT EXISTS belljar_refusals_age ON belljar_refusals (created_at_ms)",
 ];
 const MAX_CREATES_PER_TENANT = 4_096;
+/** How many ended sessions are forgotten at once when a tenant has reached the limit. */
+const MAKE_ROOM_FOR = 256;
+/** A refused key stays refused for as long as a retry of the same request may still be under way. */
+const KEEP_REFUSED_MS = 60_000;
 
 export interface CreateKey {
   readonly principalId: string;
@@ -56,42 +59,62 @@ export class Journal {
     return { ...entry, principalId: row.principal_id, bodyHash: row.body_hash, isLost };
   }
 
+  #row = ({ principalId, keyId, idempotencyKey }: CreateKey, bodyHash: string, entry: JournalEntry) => ({
+    principal_id: principalId,
+    key_id: keyId,
+    idempotency_key: idempotencyKey,
+    body_hash: bodyHash,
+    boot_id: this.bootId,
+    entry: JSON.stringify(entry),
+    created_at_ms: Date.now(),
+  });
+
   async find({ principalId, keyId, idempotencyKey }: CreateKey): Promise<JournalRecord | undefined> {
     const db = await this.db;
     const [row] = await db`SELECT * FROM belljar_creates WHERE principal_id = ${principalId}
       AND key_id = ${keyId} AND idempotency_key = ${idempotencyKey}`;
-    return this.#record(row);
+    if (row) return this.#record(row);
+    const [refusal] = await db`SELECT * FROM belljar_refusals WHERE principal_id = ${principalId}
+      AND key_id = ${keyId} AND idempotency_key = ${idempotencyKey}
+      AND created_at_ms > ${Date.now() - KEEP_REFUSED_MS}`;
+    return this.#record(refusal);
   }
 
-  async byLease(leaseId: string, principalId: string): Promise<JournalRecord | undefined> {
+  /** Whoever's it is, without a `principalId`. */
+  async byLease(leaseId: string, principalId?: string): Promise<JournalRecord | undefined> {
     const db = await this.db;
-    const [row] =
-      await db`SELECT * FROM belljar_creates WHERE lease_id = ${leaseId} AND principal_id = ${principalId}`;
+    const [row] = await db`SELECT * FROM belljar_creates WHERE lease_id = ${leaseId}
+      ${principalId === undefined ? db`` : db`AND principal_id = ${principalId}`}`;
     return this.#record(row);
   }
 
-  /** Written before a browser is asked for, so a crash cannot make a retry start a second one. */
-  async reserve({ principalId, keyId, idempotencyKey }: CreateKey, bodyHash: string): Promise<void> {
+  /**
+   * Written before a browser is asked for, so a crash cannot make a retry start a second one. False when the
+   * tenant has too many creates that are not over; those that are make room, oldest first.
+   */
+  async reserve(key: CreateKey, bodyHash: string): Promise<boolean> {
+    const { principalId } = key;
     const db = await this.db;
     const count = async () => {
       const [row] = await db`SELECT COUNT(*) AS n FROM belljar_creates WHERE principal_id = ${principalId}`;
       return Number(row.n);
     };
     if ((await count()) >= MAX_CREATES_PER_TENANT) {
-      await this.sweep();
-      if ((await count()) >= MAX_CREATES_PER_TENANT)
-        throw new HttpError(429, "operation_busy", "idempotency_journal_quota_exceeded", 5_000);
+      await db`DELETE FROM belljar_creates WHERE rowid IN (SELECT rowid FROM belljar_creates
+        WHERE principal_id = ${principalId} AND json_extract(entry, '$.retirement') IS NOT NULL
+        ORDER BY created_at_ms LIMIT ${MAKE_ROOM_FOR})`;
+      if ((await count()) >= MAX_CREATES_PER_TENANT) return false;
     }
-    const row = {
-      principal_id: principalId,
-      key_id: keyId,
-      idempotency_key: idempotencyKey,
-      body_hash: bodyHash,
-      boot_id: this.bootId,
-      entry: "{}",
-      created_at_ms: Date.now(),
-    };
-    await db`INSERT INTO belljar_creates ${db(row)}`;
+    await db`INSERT INTO belljar_creates ${db(this.#row(key, bodyHash, {}))}`;
+    return true;
+  }
+
+  /** No browser was to be had, and the same key gets the same answer for a while. */
+  async refuse(key: CreateKey, bodyHash: string, refused: JournalEntry["refused"]): Promise<void> {
+    const db = await this.db;
+    await db`DELETE FROM belljar_refusals WHERE created_at_ms <= ${Date.now() - KEEP_REFUSED_MS}`;
+    await db`INSERT INTO belljar_refusals ${db(this.#row(key, bodyHash, { refused }))}`;
+    await this.release(key);
   }
 
   async settle({ principalId, keyId, idempotencyKey }: CreateKey, entry: JournalEntry): Promise<void> {

@@ -17,6 +17,7 @@ import {
 } from "@belljar/contracts";
 import type { Intent, IntentKey, Intents } from "./intents.ts";
 import type { Node, Nodes } from "./nodes.ts";
+import type { Sessions } from "./sessions.ts";
 
 const log = ignored("placement");
 
@@ -44,6 +45,7 @@ export class Placement {
   constructor(
     private readonly nodes: Nodes,
     private readonly intents: Intents,
+    private readonly sessions: Sessions,
     private readonly fetch: typeof globalThis.fetch,
   ) {}
 
@@ -100,6 +102,9 @@ export class Placement {
     if (status === 201 || status === 202) {
       const reply = body as CreateReply;
       const { acquired, bootId = "" } = reply;
+      const { leaseId, deadlineMs } = acquired;
+      const { nodeId } = node;
+      await this.sessions.add({ leaseId, principalId: intent.tenantId, nodeId, bootId, deadlineMs });
       const change = { state: "accepted", bootId, acquired } as const;
       if (!(await this.intents.change(intent, change))) return undefined;
       this.creates.accepted += 1;

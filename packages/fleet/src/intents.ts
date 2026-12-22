@@ -34,7 +34,8 @@ export const INTENT_TABLES = [
 /** Postgres can stop answering without closing a connection, and nobody should wait for that. */
 const ANSWER_MS = 3_000;
 const KEEP_MS = 24 * 60 * 60_000;
-const KEEP_REFUSED_MS = 15 * 60_000;
+/** A refused key stays refused for as long as a retry of the same request may still be under way. */
+const KEEP_REFUSED_MS = 60_000;
 /** A create nobody has worked on for this long was abandoned by its router. */
 const ABANDONED_MS = 60_000;
 
@@ -97,10 +98,24 @@ async function find(
     AND credential_id = ${credentialId} AND idempotency_key = ${idempotencyKey} AND keep_until_ms > ${Date.now()}`;
   return row && toIntent(row);
 }
+/** Those that count against the limits. A refusal started nothing. */
 async function count(db: Db, tenantId?: string): Promise<number> {
-  const [row] = await db`SELECT COUNT(*) AS n FROM belljar_intents
-    ${tenantId === undefined ? db`` : db`WHERE tenant_id = ${tenantId}`}`;
+  const [row] = await db`SELECT COUNT(*) AS n FROM belljar_intents WHERE state <> 'refused'
+    ${tenantId === undefined ? db`` : db`AND tenant_id = ${tenantId}`}`;
   return Number(row.n);
+}
+
+/** Sessions that exist need no database: only creates and readiness suffer when it is down. */
+export async function askStore<T>(opening: Promise<Db>, question: (db: Db) => Promise<T>): Promise<T> {
+  const answer = opening.then(question);
+  const isTimely = await settlesWithin(answer, ANSWER_MS);
+  const down = new HttpError(503, "service_unavailable", "intent_store_unavailable", 1_000, {
+    retryable: true,
+  });
+  if (!isTimely) throw down;
+  return answer.catch((error: unknown) => {
+    throw error instanceof HttpError ? error : down;
+  });
 }
 
 export class Intents {
@@ -110,18 +125,7 @@ export class Intents {
     private readonly limits: { readonly total: number; readonly perTenant: number },
   ) {}
 
-  /** Sessions that exist need no database: only creates and readiness suffer when it is down. */
-  async #ask<T>(question: (db: Db) => Promise<T>): Promise<T> {
-    const answer = this.db.then(question);
-    const isTimely = await settlesWithin(answer, ANSWER_MS);
-    const down = new HttpError(503, "service_unavailable", "intent_store_unavailable", 1_000, {
-      retryable: true,
-    });
-    if (!isTimely) throw down;
-    return answer.catch((error: unknown) => {
-      throw error instanceof HttpError ? error : down;
-    });
-  }
+  #ask = <T>(question: (db: Db) => Promise<T>): Promise<T> => askStore(this.db, question);
 
   find = (key: IntentKey): Promise<Intent | undefined> => this.#ask((db) => find(db, key));
   count = (): Promise<number> => this.#ask((db) => count(db));
