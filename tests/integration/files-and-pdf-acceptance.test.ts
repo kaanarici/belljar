@@ -218,12 +218,16 @@ describe("downloads, uploads and PDF across SDK, CLI and MCP (real daemon + Chro
     }
   }, 120_000);
 
-  test.each(["Browser", "Page"])(
-    "a driver's plain `allow` via %s.setDownloadBehavior cannot make a second report.txt overwrite the first",
-    async (domain) => {
+  test.each([
+    ["Browser", false],
+    ["Page", false],
+    ["Page", true],
+  ] as const)(
+    "a driver's plain `allow` via %s.setDownloadBehavior (own context: %p) cannot make a second report.txt overwrite the first",
+    async (domain, reusePrincipalSlot) => {
       const browser = createBrowser({ warmPoolSize: 0, maxConcurrent: 1 });
       try {
-        const session = await browser.open({ allow: [origin], enableDownloads: true });
+        const session = await browser.open({ allow: [origin], enableDownloads: true, reusePrincipalSlot });
         const ep = await session.openCdpEndpoint({ compatibility: "playwright" });
         const ws = new WebSocket(ep.wsEndpoint, { headers: { ...ep.headers } } as unknown as string[]);
         await once(ws as unknown as EventTarget, "open");
