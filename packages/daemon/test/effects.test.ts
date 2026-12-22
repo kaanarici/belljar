@@ -302,7 +302,8 @@ describe("durable keyed act on the real executor", () => {
     const o = { principal: "p", run: "r-reuse", key: "k" };
     const id = await openOrder(o);
     const [a, b] = await Promise.all([act(o, id), act(o, id)]);
-    expect(a).toBe(b);
+    expect(b).toEqual({ ...a, idempotentReplay: true });
+    expect(a.idempotentReplay).toBe(false);
     expect(await outcome(act(o, id, { expect: { textContains: "something else" } }))).toBe(
       "idempotency_conflict:effect_key_reused_with_changed_inputs",
     );

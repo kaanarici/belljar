@@ -15,6 +15,7 @@ import {
   decodeCreateLease,
   decodeRemoteFetchRequest,
   decodeSegment,
+  EFFECT_RUN_HEADER,
   errorReply,
   exclusively,
   extractBearerToken,
@@ -27,6 +28,7 @@ import {
   ignored,
   isLoopbackHost,
   jsonReply,
+  type LeaseEnd,
   type LeaseSummaryV1,
   type ListLeasesReplyV1,
   metricsReply,
@@ -55,6 +57,7 @@ import { Handles, type Route } from "./handles.ts";
 import { INTENT_TABLES, Intents } from "./intents.ts";
 import { type Node, type NodeConfig, Nodes } from "./nodes.ts";
 import { leaseLost, Placement } from "./placement.ts";
+import { SESSION_TABLES, Sessions } from "./sessions.ts";
 
 const log = ignored("router");
 
@@ -114,7 +117,15 @@ const notFound = (reason: string, caller?: Caller) =>
   });
 const unavailable = (reason: string) =>
   new HttpError(503, "service_unavailable", reason, 1_000, { retryable: true });
+/** An action's log is kept by the daemon it ran on, where a router's callers could not read or settle it. */
+const noDurableActions = () =>
+  new HttpError(501, "unsupported_remote_operation", "durable_actions_unsupported_by_router", undefined, {
+    retryable: false,
+  });
 const LIST_MS = 3_000;
+/** A read that failed is not begun again after this long, or at more daemons than this. */
+const FAILOVER_MS = 10_000;
+const FAILOVER_NODES = 3;
 
 export function startRouter(options: RouterOptions): RouterServer {
   const {
@@ -128,7 +139,8 @@ export function startRouter(options: RouterOptions): RouterServer {
   const { routerId = `router-${randomUUID().slice(0, 8)}`, fetch = globalThis.fetch } = options;
   if (!apiKeys.length) throw new Error("a router needs API keys");
   const handles = new Handles(options.routeSecret);
-  const nodes = new Nodes(options.nodes, { capacityKey: options.capacityKey, fetch });
+  const { capacityKey } = options;
+  const nodes = new Nodes(options.nodes, { capacityKey, fetch, onAnswer: learnEnds });
   const databases: Promise<Db>[] = [];
   const open = (location: string, tables: readonly string[]) => {
     const db = openDb(location, tables);
@@ -139,15 +151,15 @@ export function startRouter(options: RouterOptions): RouterServer {
   const isPostgres = /^postgres(ql)?:/.test(intentsDb);
   const beside = isPostgres ? intentsDb : ":memory:";
   const isShared = isPostgres || intentsDb === ":memory:";
-  const intentsReady = isShared
-    ? open(intentsDb, INTENT_TABLES)
-    : claimFile(open(intentsDb, INTENT_TABLES), intentsDb);
+  const tables = [...INTENT_TABLES, ...SESSION_TABLES];
+  const intentsReady = isShared ? open(intentsDb, tables) : claimFile(open(intentsDb, tables), intentsDb);
   intentsReady.catch(log);
   const intents = new Intents(intentsReady, {
     total: options.maxIntents ?? 100_000,
     perTenant: options.maxIntentsPerTenant ?? 10_000,
   });
-  const placement = new Placement(nodes, intents, fetch);
+  const sessions = new Sessions(intentsReady);
+  const placement = new Placement(nodes, intents, sessions, fetch);
   const audit = new AuditLog(open(options.auditDb ?? beside, AUDIT_TABLES), routerId);
   const control = open(options.controlDb ?? beside, [...WEBHOOK_TABLES, ...READ_TABLES]);
   const reads = new GraduatedReads(new SqlReads(control));
@@ -162,17 +174,19 @@ export function startRouter(options: RouterOptions): RouterServer {
   if (reconciler) reconciler.unref();
   let isDraining = false;
   /** Events already reported from here; the database keeps replicas from reporting one twice. */
-  const reported = new Set<string>();
+  const reported = new Map<string, Promise<unknown>>();
 
+  /** Settles once it is written down. */
   function report(
     event: AuditEventType & WebhookEvent,
     { leaseId, principalId }: Route,
     reason?: string,
-  ): void {
+  ): Promise<unknown> {
     // A session starts once and ends once, whoever notices.
     const id = `${event === "lease.created" ? "created" : "ended"}:${leaseId}`;
-    if (reported.has(id)) return;
-    reported.add(id);
+    const known = reported.get(id);
+    if (known) return known;
+    if (reported.size > 100_000) reported.clear();
     audit.record({
       id,
       event,
@@ -181,8 +195,31 @@ export function startRouter(options: RouterOptions): RouterServer {
       outcome: event === "lease.lost" ? "error" : "ok",
       reason,
     });
-    webhooks.emit(principalId, event, leaseId, id);
-    if (reported.size > 100_000) reported.clear();
+    const written = Promise.all([audit.flush(), webhooks.emit(principalId, event, leaseId, id)]);
+    reported.set(id, written);
+    return written;
+  }
+
+  /** Tells of a session's end, and stops asking about it once that is written down. */
+  function end(route: Route, { event, reason }: Omit<LeaseEnd, "leaseId">): void {
+    void report(event, route, reason)
+      .then(() => sessions.over(route.leaseId))
+      .catch(log);
+  }
+
+  /** Asks a daemon which of its sessions are over. Nobody else can say, and it may not have been asked in time. */
+  async function learnEnds(node: Node, about?: readonly Route[]): Promise<void> {
+    try {
+      const routes = about ?? (await sessions.running(node.nodeId, WIRE_LIMITS.MAX_LEASE_ENDS));
+      if (!routes.length) return;
+      const byId = new Map(routes.map((route) => [route.leaseId, route]));
+      for (const over of await node.ends([...byId.keys()])) {
+        const route = byId.get(over.leaseId);
+        if (route) end(route, over);
+      }
+    } catch (error) {
+      log(error);
+    }
   }
 
   const holds = (req: Request, tokens: readonly string[]) =>
@@ -217,10 +254,9 @@ export function startRouter(options: RouterOptions): RouterServer {
     const { node, bootId, reply, status, isNew } = placed;
     const { leaseId, deadlineMs } = reply.acquired;
     const route = { nodeId: node.nodeId, bootId, leaseId, principalId, deadlineMs };
-    if (isNew) report("lease.created", route);
+    if (isNew) void report("lease.created", route);
     const handle = handles.seal(route);
-    const json = JSON.stringify(reply).replaceAll(leaseId, handle);
-    return jsonReply(status, json, requestId, { location: HTTP_V1_ROUTES.lease(handle) });
+    return jsonReply(status, { ...reply, handle }, requestId, { location: HTTP_V1_ROUTES.lease(handle) });
   }
 
   /** The caller's sessions on every daemon, or an error that names the daemons that did not answer. */
@@ -243,8 +279,7 @@ export function startRouter(options: RouterOptions): RouterServer {
         const { leases } = (await answer.json()) as ListLeasesReplyV1;
         return leases.map((lease) => {
           const { leaseId, expiresAtMs: deadlineMs } = lease;
-          const handle = handles.seal({ nodeId, bootId, leaseId, principalId, deadlineMs });
-          return { ...lease, leaseId: handle, handle };
+          return { ...lease, handle: handles.seal({ nodeId, bootId, leaseId, principalId, deadlineMs }) };
         });
       } catch (error) {
         if (error instanceof HttpError) throw error;
@@ -265,7 +300,8 @@ export function startRouter(options: RouterOptions): RouterServer {
     requestId: string,
   ): Promise<Response | undefined> {
     const [, segment = "", path = ""] = /^\/v1\/leases\/([^/]+)(.*)$/.exec(url.pathname) ?? [];
-    const route = handles.open(segment);
+    if (req.headers.has(EFFECT_RUN_HEADER)) throw noDurableActions();
+    const route = handles.open(segment) ?? (await sessions.find(segment));
     if (!route) throw notFound("invalid_handle");
     const { leaseId, principalId } = route;
     const token = extractBearerToken(req);
@@ -293,8 +329,8 @@ export function startRouter(options: RouterOptions): RouterServer {
     if (answer?.ok) {
       const event = answer.headers.get("x-belljar-event") as WebhookEvent | null;
       if (event) webhooks.emit(principalId, event, leaseId);
-      if (req.method === "DELETE" && path === "")
-        report("lease.ended", route, url.searchParams.get("reason") ?? undefined);
+      // One that is still being taken down is asked about again with the next poll.
+      if (req.method === "DELETE" && path === "" && node) await learnEnds(node, [route]);
       return answer;
     }
     // Not there any more? Its files may still be, and if its daemon restarted, the session died with it.
@@ -306,7 +342,8 @@ export function startRouter(options: RouterOptions): RouterServer {
       const { bootId } = node?.capacity ?? {};
       if (!node || (bootId && bootId !== route.bootId)) {
         await answer?.body?.cancel();
-        report("lease.lost", route, "owner_boot_lost");
+        if (node) await learnEnds(node, [route]);
+        else end(route, { event: "lease.lost", reason: "owner_boot_lost" });
         throw leaseLost();
       }
     }
@@ -315,7 +352,10 @@ export function startRouter(options: RouterOptions): RouterServer {
     return answer;
   }
 
-  /** Any daemon can do this. Another one is asked when one cannot be reached, if asking twice does no harm. */
+  /**
+   * Any daemon can do this. If asking twice does no harm, another one is asked when one cannot be reached or
+   * fails, and when all fail the first one's words are passed on.
+   */
   async function anywhere(
     caller: Caller,
     path: string,
@@ -325,22 +365,30 @@ export function startRouter(options: RouterOptions): RouterServer {
     reason: string,
   ): Promise<Response> {
     const headers = { ...asCaller(caller), "content-type": "application/json" };
+    const end = Date.now() + FAILOVER_MS;
+    const answers: Response[] = [];
     for (const node of nodes.inTurn()) {
+      if (answers.length === FAILOVER_NODES || Date.now() > end) break;
       try {
-        return await fetch(`${node.origin}${path}`, {
+        const answer = await fetch(`${node.origin}${path}`, {
           method: "POST",
           headers,
           body,
           signal,
           redirect: "error",
         });
+        answers.push(answer);
+        if (!isRepeatable || answer.status < 500) break;
       } catch (error) {
         if (signal.aborted) throw error;
         node.capacity = undefined;
         if (!isRepeatable) break;
       }
     }
-    throw unavailable(reason);
+    const best = answers.find(({ status }) => status < 500) ?? answers[0];
+    for (const answer of answers) if (answer !== best) await answer.body?.cancel();
+    if (!best) throw unavailable(reason);
+    return best;
   }
 
   async function fetchPage(req: Request, requestId: string): Promise<Response> {
@@ -381,14 +429,15 @@ export function startRouter(options: RouterOptions): RouterServer {
       ? options.allowLoopbackWebhooks === true
       : options.webhookHosts?.includes(host) === true;
 
-  /** Undefined when this router can place sessions. */
+  /** Undefined when this router can reach sessions and the place where creates are written down. */
   async function whyNotReady(): Promise<string | undefined> {
     if (isDraining) return "host_draining";
     const works = await intents.count().then(
       () => true,
       () => false,
     );
-    return works ? (nodes.hasAnswered ? undefined : "no_node_reached") : "intent_store_unavailable";
+    if (!works) return "intent_store_unavailable";
+    return nodes.all.some((node) => node.isReachable) ? undefined : "no_node_reached";
   }
 
   async function route(
@@ -411,9 +460,9 @@ export function startRouter(options: RouterOptions): RouterServer {
           : jsonReply(200, { ok: true, state }, requestId);
       }
       case "GET /v1/health": {
-        const reason = await whyNotReady();
-        const state = isDraining ? "draining" : reason ? "unhealthy" : "accepting";
-        return jsonReply(reason ? 503 : 200, { state }, requestId);
+        const isAccepting = !(await whyNotReady()) && nodes.all.some((node) => node.isOpen);
+        const state = isDraining ? "draining" : isAccepting ? "accepting" : "unhealthy";
+        return jsonReply(isAccepting ? 200 : 503, { state }, requestId);
       }
       case "GET /metrics":
         return metrics(requestId);
@@ -437,6 +486,7 @@ export function startRouter(options: RouterOptions): RouterServer {
       }
     }
     if (path.startsWith("/v1/leases/")) return lease(req, url, server, requestId);
+    if (under("/v1/effects")) throw noDurableActions();
     if (under("/v1/graduated-reads")) return storedReads(req, requestId);
     if (under("/v1/webhooks"))
       return webhooks.serve(req, requireCaller(req).principalId, requestId, permitsWebhook);
@@ -454,12 +504,18 @@ export function startRouter(options: RouterOptions): RouterServer {
     const by = (label: string, counts: Iterable<[string | number, number]>) =>
       [...counts].map(([key, count]) => [`${label}="${key}"`, count] as const);
     const { creates, refusals } = placement;
+    const accepting = nodes.all.filter((node) => node.isOpen);
+    const reachable = nodes.all.filter((node) => node.isReachable);
+    const byState = Object.entries({ reachable: reachable.length, accepting: accepting.length });
+    const freeSlots = accepting.reduce((sum, { room }) => sum + Math.max(0, room), 0);
     return metricsReply(
       "belljar_router",
       [
-        ["ready", "gauge", "Whether this router can place sessions (1 = ready).", Number(isReady)],
+        ["ready", "gauge", "Whether this router can reach a daemon and its database.", Number(isReady)],
+        ["nodes", "gauge", "Daemons that answer, and that take new sessions.", by("state", byState)],
+        ["free_slots", "gauge", "Sessions there is room for, as the daemons last said.", freeSlots],
         ["draining", "gauge", "Whether this router is draining (1 = draining).", Number(isDraining)],
-        ["intents_total", "gauge", "Create requests in the database.", intentsHeld],
+        ["intents_total", "gauge", "Create requests that count against --max-intents.", intentsHeld],
         [
           "lease_creates_total",
           "counter",

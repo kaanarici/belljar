@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // A router in front of real daemons whose browsers are made up. Set BELLJAR_TEST_DATABASE_URL to run the
 // placement tests on Postgres too.
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, setSystemTime, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import net from "node:net";
@@ -140,6 +140,22 @@ describe.each(databases)("placing sessions (%s)", (intentsDb) => {
     expect((await fleet.create()).status).toBe(201);
   });
 
+  test("refusals do not use up what a tenant may ask for", async () => {
+    await using fleet = await Fleet.start(1, { intentsDb });
+    const router = fleet.replica({
+      apiKeys: [{ key: A, principalId: `refused-${randomUUID()}`, keyId: "a" }],
+      maxIntentsPerTenant: 2,
+    });
+    await router.ready;
+    const [daemon] = fleet.daemons;
+    if (daemon) daemon.browsers.slots = 0;
+    for (let i = 0; i < 4; i++)
+      expect(refusal(await fleet.create(undefined, {}, {}, router))[1]).toBe("capacity_refused");
+    if (daemon) daemon.browsers.slots = 8;
+    expect((await fleet.create(undefined, {}, {}, router)).status).toBe(201);
+    await router.close();
+  });
+
   test("a daemon that may have started a session is asked again, not another one", async () => {
     let isCut = true;
     const cut = (async (input: string, init?: RequestInit) => {
@@ -245,7 +261,7 @@ describe("a session behind a router", () => {
     expect(refusal(await fleet.ask(`/v1/leases/${flipped}`))).toEqual([404, "not_found", "invalid_handle"]);
     const { body } = await fleet.ask("/v1/audit?event=auth.denied", "GET", { token: B });
     expect(body.events).toHaveLength(2);
-    expect((await fleet.ask(at, "GET")).body).toMatchObject({ leaseId: handle, state: "leased" });
+    expect((await fleet.ask(at, "GET")).body.state).toBe("leased");
   });
 
   test("is listed with the others of its tenant, or the list says who is missing", async () => {
@@ -312,6 +328,116 @@ describe("a session behind a router", () => {
     void second;
   });
 
+  test("ends in the audit log and at webhooks however it ends, with nobody asking about it", async () => {
+    const intentsDb = freshFile();
+    const controlDb = freshFile();
+    const auditDb = freshFile();
+    await using fleet = await Fleet.start(1, { allowLoopbackWebhooks: true, intentsDb, controlDb, auditDb });
+    const got: string[] = [];
+    await using receiver = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const { event, leaseId } = (await req.json()) as { event: string; leaseId: string };
+        got.push(`${event} ${leaseId}`);
+        return new Response();
+      },
+    });
+    const body = { url: receiver.url.href, events: ["lease.ended", "lease.lost"] };
+    expect((await fleet.ask("/v1/webhooks", "POST", { body })).status).toBe(201);
+    const ends = async (leaseId: string) =>
+      (await fleet.ask(`/v1/audit?leaseId=${leaseId}`)).body.events
+        .filter(({ event }: { event: string }) => event !== "lease.created")
+        .map(({ event, reason }: { event: string; reason: string }) => `${event} ${reason}`);
+    const reaches = (leaseId: string, end: string) =>
+      until(async () => (await ends(leaseId)).includes(end) && got.some((e) => e.endsWith(leaseId)), 10_000);
+
+    const expired = (await fleet.create(undefined, { ttlMs: 1_000 })).body.acquired.leaseId;
+    await reaches(expired, "lease.ended deadline_expired");
+
+    // Ends while the router is away.
+    const away = (await fleet.create(undefined, { ttlMs: 1_000 })).body.acquired.leaseId;
+    await fleet.router.close();
+    await until(() => fleet.daemons[0]?.browsers.active === 0);
+    fleet.router = fleet.replica();
+    await fleet.router.ready;
+    await reaches(away, "lease.ended deadline_expired");
+
+    // Its daemon is gone, and the one that has taken its place never heard of it.
+    const doomed = (await fleet.create()).body.acquired.leaseId;
+    await fleet.router.close();
+    const [first] = fleet.daemons;
+    const port = first?.server.port as number;
+    await first?.server.close();
+    await using second = new Daemon({ port, ...daemonOptions });
+    fleet.router = fleet.replica();
+    await reaches(doomed, "lease.lost owner_boot_lost");
+    void second;
+
+    await fleet.router.nodes.poll();
+    await Bun.sleep(50);
+    for (const leaseId of [expired, away, doomed]) {
+      expect(await ends(leaseId)).toHaveLength(1);
+      expect(got.filter((e) => e.endsWith(leaseId))).toHaveLength(1);
+    }
+  }, 40_000);
+
+  test("has one id, in every answer, event and receipt, and can be asked for by it", async () => {
+    await using fleet = await Fleet.start(2, { allowLoopbackWebhooks: true });
+    const hooked: string[] = [];
+    await using receiver = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        hooked.push(((await req.json()) as { leaseId: string }).leaseId);
+        return new Response();
+      },
+    });
+    const body = { url: receiver.url.href, events: ["lease.created"] };
+    expect((await fleet.ask("/v1/webhooks", "POST", { body })).status).toBe(201);
+    const session = await fleet.open();
+    const status = (await fleet.ask(session.at)).body;
+    const { leaseId } = status;
+    const act = await fleet.ask(`${session.at}/ops`, "POST", {
+      token: session.token,
+      headers: session.headers,
+      body: { op: "act", args: { step: { op: "press", key: "Tab" }, options: { settle: false } } },
+    });
+    const [listed] = (await fleet.ask("/v1/leases")).body.leases;
+    const { events } = (await fleet.ask("/v1/audit?event=lease.created")).body;
+    await until(() => hooked.length === 1);
+    expect([
+      status.ready.lease.leaseId,
+      act.body.value.leaseId,
+      listed.leaseId,
+      events[0].leaseId,
+      hooked[0],
+    ]).toEqual(Array(5).fill(leaseId));
+    expect(listed.handle).toBe(session.handle);
+    expect((await fleet.ask(`/v1/leases/${leaseId}`)).body.leaseId).toBe(leaseId);
+    expect(refusal(await fleet.ask(`/v1/leases/${leaseId}`, "GET", { token: B }))).toEqual([
+      404,
+      "not_found",
+      "lease_not_found",
+    ]);
+    await fleet.ask(session.at, "DELETE", { headers: session.headers });
+    expect((await fleet.ask(`/v1/leases/${leaseId}`)).body.retirement.leaseId).toBe(leaseId);
+  });
+
+  test("does not take durable actions, whose records stay on one daemon", async () => {
+    await using fleet = await Fleet.start(1);
+    const session = await fleet.open();
+    const unsupported = [501, "unsupported_remote_operation", "durable_actions_unsupported_by_router"];
+    const ask = {
+      token: session.token,
+      headers: { ...session.headers, "idempotency-key": "k", "x-belljar-effect-run": "run" },
+      body: { op: "act", args: { step: { op: "press", key: "Tab" } } },
+    };
+    expect(refusal(await fleet.ask(`${session.at}/ops`, "POST", ask))).toEqual(unsupported);
+    expect(refusal(await fleet.ask("/v1/effects/run"))).toEqual(unsupported);
+    expect(refusal(await fleet.ask("/v1/effects/run/k/settle", "POST", { body: {} }))).toEqual(unsupported);
+  });
+
   test("large uploads and downloads stream through, and closed sessions' files come from the store", async () => {
     const artifacts = localArtifacts(join(dir, "artifacts"));
     await using fleet = await Fleet.start(1, { artifacts }, { artifacts });
@@ -344,7 +470,7 @@ describe("a session behind a router", () => {
 });
 
 describe("the router itself", () => {
-  test("is ready once a daemon has answered, and stays so when it goes away", async () => {
+  test("is ready while a daemon answers", async () => {
     const daemon = new Daemon(daemonOptions);
     const { origin, port } = daemon.server;
     await daemon.server.close();
@@ -373,8 +499,36 @@ describe("the router itself", () => {
     expect((await create()).status).toBeLessThan(300);
     await back.server.close();
     await router.nodes.poll();
+    // One missed answer may be a busy machine. Several are not.
     expect((await at("/readyz")).status).toBe(200);
+    try {
+      setSystemTime(new Date(Date.now() + 10_000));
+      expect(refusal(await at("/readyz"))).toEqual([503, "service_unavailable", "no_node_reached"]);
+      expect((await at("/v1/health")).body).toEqual({ state: "unhealthy" });
+    } finally {
+      setSystemTime();
+    }
     await router.close();
+  });
+
+  test("says how much room there is, however many looks at a daemon overlap", async () => {
+    await using fleet = await Fleet.start(2);
+    for (const { browsers } of fleet.daemons) await browsers.before.ready();
+    const [node] = fleet.router.nodes.all;
+    if (!node) throw new Error("no node");
+    const room = node.room;
+    node.sent += 5;
+    expect(node.room).toBe(room - 5);
+    await Promise.all([node.poll(), node.poll()]);
+    expect(node.room).toBe(room);
+    await fleet.open();
+    await fleet.daemons[1]?.server.manager.drain(0);
+    await fleet.router.nodes.poll();
+    const { body } = await fleet.ask("/metrics");
+    const free = fleet.router.nodes.all.reduce((sum, { isOpen, room }) => sum + (isOpen ? room : 0), 0);
+    expect(body).toContain('belljar_router_nodes{state="reachable"} 2');
+    expect(body).toContain('belljar_router_nodes{state="accepting"} 1');
+    expect(body).toContain(`belljar_router_free_slots ${free}`);
   });
 
   test("drains for an admin only", async () => {
@@ -451,6 +605,30 @@ describe("the router itself", () => {
       "service_unavailable",
       "no_fetch_node_available",
     ]);
+  });
+
+  test("a read that one daemon fails at is asked of the next; the first failure is told when all fail", async () => {
+    const asked: string[] = [];
+    let failing = 1;
+    const flaky = (async (input: string, init?: RequestInit) => {
+      if (!String(input).endsWith("/v1/fetch")) return fetch(input, init);
+      asked.push(String(input));
+      if (asked.length > failing) return Response.json({ content: "hello" });
+      const error = { code: "service_unavailable", reason: `failure_${asked.length}`, retryable: true };
+      return Response.json({ error }, { status: 503 });
+    }) as typeof fetch;
+    await using fleet = await Fleet.start(2, { fetch: flaky });
+    const read = (method?: string) =>
+      fleet.ask("/v1/fetch", "POST", { body: { url: "https://site.example/", method } });
+    expect((await read()).body).toEqual({ content: "hello" });
+    expect(new Set(asked).size).toBe(2);
+    asked.length = 0;
+    failing = 2;
+    expect(refusal(await read())).toEqual([503, "service_unavailable", "failure_1"]);
+    asked.length = 0;
+    failing = 1;
+    expect(refusal(await read("POST"))[2]).toBe("failure_1");
+    expect(asked).toHaveLength(1);
   });
 
   test("webhooks go only where the operator allows", async () => {

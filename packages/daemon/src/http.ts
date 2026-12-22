@@ -7,6 +7,7 @@ import {
   type AuditLog,
   assertSameOrigin,
   badRequest,
+  decode,
   decodeCreateLease,
   decodeLabelFilters,
   decodeSegment,
@@ -15,11 +16,14 @@ import {
   HttpError,
   isLoopbackHost,
   jsonReply,
+  list,
   metricsReply,
+  object,
   PROTOCOL_VERSION,
   ROUTER_PRINCIPAL_HEADER,
   replyToError,
   serveArtifacts,
+  text,
   WIRE_LIMITS,
 } from "@belljar/contracts";
 import type { Server } from "bun";
@@ -104,6 +108,11 @@ function metrics(
     requestId,
   );
 }
+
+const leaseEnds = object<{ leaseIds: string[] }>(
+  { leaseIds: list(text(256), WIRE_LIMITS.MAX_LEASE_ENDS) },
+  { required: "all" },
+);
 
 export function serveDaemon(options: HttpOptions): DaemonServer {
   const { manager, credentials, owners, hostname = "127.0.0.1" } = options;
@@ -203,6 +212,12 @@ export function serveDaemon(options: HttpOptions): DaemonServer {
         if (!holdsToken(req, credentials.capacityReaderKeys))
           throw unauthorized("invalid_capacity_credential");
         return jsonReply(200, manager.capacity(), requestId);
+      case "POST /v1/lease-ends": {
+        if (!holdsToken(req, credentials.capacityReaderKeys))
+          throw unauthorized("invalid_capacity_credential");
+        const { leaseIds } = await readBody(req, (raw) => decode(leaseEnds, raw));
+        return jsonReply(200, { ends: await manager.ends(leaseIds) }, requestId);
+      }
       case "POST /v1/admin/drain":
         return drainOverHttp(req, url, requestId);
       case "POST /v1/leases":
