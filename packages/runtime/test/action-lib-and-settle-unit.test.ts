@@ -20,12 +20,8 @@ const Settle = await import("../src/executor/settle.ts");
 const { executeFill } = await import("../src/executor/ops.ts");
 const { executeScroll, executeSelect } = await import("../src/executor/page-ops.ts");
 
-/** Names the engine guarantees on the installed `dom` module (the W115A contract). */
-const DOM_CONTRACT = new Set(
-  "__belljarP __belljarSnapshotSlot __pTag __pId __pAttr __pHasAttr __pConnected __pText __pChildren __pChildNodes __pShadow __pOwnerDoc __pRootNode __pRect __pIframeDoc __pVal __pChecked __pDisabled __pClean __pStyle __pVisible __pStrictlyVisible __pInferRole __pIsInteractive __pLabelFor __pRowContext __belljarViewportRect __belljarResolvePinned __belljarProbeTarget __belljarResolveAll __belljarTextIncludes __belljarWalkVisible".split(
-    " ",
-  ),
-);
+/** Names the engine guarantees on the installed `dom` module. */
+const DOM_CONTRACT = new Set<string>(engineInternal.DOM_LIB_HELPERS);
 
 const READY = {
   ok: true,

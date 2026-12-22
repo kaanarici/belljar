@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { BrowserControl } from "@belljar/contracts";
+import { ActionRefusalError, type ActionRefusalReason, type BrowserControl } from "@belljar/contracts";
 import type { RawSnapshotResult } from "@belljar/engine/internal";
 import type { CdpSessionBridge } from "../cdp-bridge.ts";
 import { type SettleArgs, settledPageExpression } from "./action-dom.ts";
@@ -22,6 +22,8 @@ export interface PostActionReadback {
   urlChangedInInputTurn?: boolean;
   invalidEventFired?: boolean;
   submitEventFired?: boolean;
+  /** The press was kept from the page because its target had moved or changed. */
+  pressRefusal?: { reason: ActionRefusalReason; detail: string };
   domDigest: string;
   observerPresent: boolean;
   settledMs: number;
@@ -334,8 +336,17 @@ export async function readPostNavigationState(
   };
 }
 
-/** Immediate post-action state readback (zero fixed quiet timers; optionally walks a fused snapshot). */
+/** Immediate post-action state readback. Throws when the page guard withheld the press, so nothing was clicked. */
 export async function readPostActionState(
+  ...args: Parameters<typeof readPageState>
+): Promise<PostActionReadback> {
+  const post = await readPageState(...args);
+  if (post.pressRefusal) throw new ActionRefusalError(post.pressRefusal.reason, post.pressRefusal.detail);
+  return post;
+}
+
+/** Zero fixed quiet timers; optionally walks a fused snapshot. */
+async function readPageState(
   control: BrowserControl,
   options: {
     disconnect?: boolean;

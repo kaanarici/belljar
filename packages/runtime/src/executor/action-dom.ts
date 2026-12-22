@@ -184,6 +184,8 @@ export interface TargetOptions {
   requireHitTest: boolean;
   expectedSnapshotId?: number;
   stabilityMs?: number;
+  /** Guard the coming mouse press: "refuse" reports a press that lost its target, "skip" only withholds it. */
+  press?: "refuse" | "skip";
 }
 
 export function targetArgs(target: string, options: TargetOptions) {
@@ -193,6 +195,7 @@ export function targetArgs(target: string, options: TargetOptions) {
     requireEnabled: options.requireEnabled,
     requireHitTest: options.requireHitTest,
     stabilityMs: options.stabilityMs ?? 32,
+    ...(options.press ? { press: options.press } : {}),
   };
 }
 
@@ -282,7 +285,7 @@ export const TARGET_OP = `async (a) => {
 
     const ambientResourcePaths = collectAmbientResources(layout);
     const ambientNavSeen = layout.ambientNavCount > 0;
-    const { targetRoot, targetDoc } = observeAction(el, target, expectedSnapshotId);
+    const { targetRoot, targetDoc } = observeAction(el, target, expectedSnapshotId, a.press ? entry : null, a.press === "refuse");
     const targetRole = __pInferRole(el);
     const targetType = tag === "input" ? (__pAttr(el, "type") || "text").toLowerCase() : "";
     const targetIsCheckboxLike =
@@ -419,6 +422,7 @@ export const SETTLE_OP = `async (a) => {
       urlChangedInInputTurn,
       invalidEventFired,
       submitEventFired,
+      ...(obsState?.pressRefusal ? { pressRefusal: obsState.pressRefusal } : {}),
       domDigest: __belljarDomDigest(extraRoot && extraRoot !== document ? extraRoot : null),
       observerPresent: Boolean(obsState),
     };

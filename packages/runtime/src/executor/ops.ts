@@ -1,6 +1,7 @@
 import type { ActionRefusalReason, BrowserControl } from "@belljar/contracts";
 import { ISOLATED_PRISTINE_DOM_HELPERS } from "@belljar/engine/internal";
 import type { CdpSessionBridge } from "../cdp-bridge.ts";
+import type { TargetOptions } from "./action-dom.ts";
 import { callAction } from "./action-lib.ts";
 
 import * as Humanize from "./humanize.ts";
@@ -53,12 +54,13 @@ export async function guardInterference(
 export async function prepareGuardedTarget(
   input: InputContext,
   target: string,
-  { requireEnabled = true, requireHitTest = true } = {},
+  { requireEnabled = true, requireHitTest = true, press }: Partial<TargetOptions> = {},
 ) {
   const { control, timeoutMs, expectedSnapshotId } = input;
   const opts = {
     requireEnabled,
     requireHitTest,
+    ...(press ? { press } : {}),
     ...(expectedSnapshotId !== undefined ? { expectedSnapshotId } : {}),
   };
   const first = await prepareActionableTarget(control, target, { ...opts, timeoutMs });
@@ -143,7 +145,7 @@ export interface ClickDispatchResult {
 
 export async function executeClick(input: InputContext, target: string): Promise<ClickDispatchResult> {
   const { control, bridge, expectedSnapshotId, ctx, humanize } = input;
-  const { info, checkInterference } = await prepareGuardedTarget(input, target);
+  const { info, checkInterference } = await prepareGuardedTarget(input, target, { press: "refuse" });
 
   if (bridge && info.width > 0 && info.height > 0) {
     const x = Math.max(1, Math.round(info.cx));
@@ -230,7 +232,11 @@ export async function executeFill(
   value: string,
 ): Promise<{ pre: PreActionState; rerenderSurvived: boolean }> {
   const { control, bridge, expectedSnapshotId, ctx, humanize } = input;
-  const { info, checkInterference } = await prepareGuardedTarget(input, target);
+  const { info, checkInterference } = await prepareGuardedTarget(
+    input,
+    target,
+    humanize?.pointer ? { press: "skip" } : {},
+  );
 
   if (bridge) {
     if (humanize?.pointer && info.width > 0 && info.height > 0) {
@@ -298,7 +304,11 @@ export async function executeType(
   delayMs: number,
 ): Promise<{ pre: PreActionState; rerenderSurvived: boolean }> {
   const { control, bridge, expectedSnapshotId, ctx, humanize } = input;
-  const { info, checkInterference } = await prepareGuardedTarget(input, target);
+  const { info, checkInterference } = await prepareGuardedTarget(
+    input,
+    target,
+    humanize?.pointer ? { press: "skip" } : {},
+  );
 
   if (bridge && humanize?.pointer && info.width > 0 && info.height > 0) {
     await Humanize.humanizedClick(bridge, pointerFor(ctx), info, humanize, checkInterference);

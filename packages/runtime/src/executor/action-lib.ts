@@ -242,6 +242,10 @@ const DOM_IMPORTS = [
   "__pDisabled",
   "__pStrictlyVisible",
   "__pInferRole",
+  "__pLabelFor",
+  "__pNodeValue",
+  "__pRowTextNodes",
+  "__pRowContainer",
   "__belljarViewportRect",
   "__belljarResolvePinned",
 ];
