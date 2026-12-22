@@ -88,7 +88,7 @@ test("remote review pauses before sharing and closes before resuming", async () 
       return "resume";
     }),
   ).toBe("resume");
-  expect(calls).toEqual(["handoffPause", "issue", "revoke", "handoffResume"]);
+  expect(calls).toEqual(["handoffPause", "issue", "handoffPause", "revoke", "handoffResume"]);
   expect(handoff.state).toBe("active");
 });
 
@@ -105,7 +105,7 @@ test("cancel, timeout and review errors keep the agent locked out until a person
     });
     if (scenario === "error" || scenario === "revoke") await expect(result).rejects.toThrow();
     else expect(await result).toBe("cancel");
-    expect(calls).toEqual(["handoffPause", "issue", "revoke"]);
+    expect(calls).toEqual(["handoffPause", "issue", "handoffPause", "revoke"]);
     expect(session.handoff().state).toBe("paused_for_human");
     const again = session.withHumanControl(async () => "resume");
     if (scenario === "revoke") {

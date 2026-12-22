@@ -4,7 +4,7 @@
     "packages/bridge/src/server.ts": 1,
     "packages/cli/src/browse-state.ts": 8,
     "packages/cli/src/mcp-tools.ts": 1,
-    "packages/cli/src/mcp-yield.ts": 6,
+    "packages/cli/src/mcp-yield.ts": 5,
     "packages/contracts/src/http-security.ts": 5,
     "packages/daemon/src/factory.ts": 2,
     "packages/daemon/src/journal.ts": 3,

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { HandoffReason } from "@belljar/contracts";
+import { ActionRefusalError, type HandoffReason } from "@belljar/contracts";
 import {
   type BrowserSession,
   type HandoffEndpoint,
@@ -50,9 +50,8 @@ const liveViewExpired = (active: ActiveHandoff | undefined): boolean =>
   active?.kind === "live_view" && Date.now() >= active.view.expiresAtMs;
 
 /**
- * A remote interactive viewer past its expiry can no longer be used, so the session leaves `paused_for_human`.
- * Like the SDK's own yield, the handoff is cancelled only once the viewer is revoked: a failed close keeps it
- * tracked (and paused) so the next `status`/`start` retries.
+ * A remote interactive viewer past its expiry can no longer be used. Nobody approved, so the session stays
+ * paused; a failed close keeps the viewer tracked so the next `status`/`start` retries.
  */
 async function retireExpiredLiveView(entry: YieldHost, active: ActiveHandoff): Promise<void> {
   if (entry.handoff !== active || !liveViewExpired(active)) return;
@@ -61,11 +60,14 @@ async function retireExpiredLiveView(entry: YieldHost, active: ActiveHandoff): P
   } catch {
     return;
   }
-  if (entry.handoff !== active) return;
-  entry.handoff = undefined;
-  const handoff = entry.session.handoff();
-  if (handoff.state === "paused_for_human") await handoff.cancel().catch(() => {});
+  if (entry.handoff === active) entry.handoff = undefined;
 }
+
+const NOT_APPROVED =
+  "The person has not returned control. Ask them to press Return control (or Resume) on the review page, or start another review. Only they can do this.";
+
+const isRefused = (error: unknown): boolean =>
+  error instanceof ActionRefusalError && error.reason === "controller_busy";
 
 function describeActiveHandoff(sessionId: string, active: ActiveHandoff, expiresInMs: number) {
   const ep = active.kind === "endpoint" ? active.endpoint : null;
@@ -110,6 +112,7 @@ async function openHandoff(
   let view: LiveViewEndpoint;
   try {
     view = await session.openLiveView({ mode: "interactive", ...ttlOpt });
+    await handoff.pause(reason, { review: true });
   } catch (viewError) {
     await handoff.cancel().catch(() => {});
     throw viewError;
@@ -149,12 +152,35 @@ export async function runBrowserYield(
     if (snap.closed && !(active.kind === "live_view" && !active.view.isClosed)) entry.handoff = undefined;
     return textResult({ ...snap.payload, state: handoff.state, active: snap.paused });
   }
-  if (req.action === "resume" || req.action === "cancel") {
+  if (req.action === "resume") {
+    // The model asks; only the person's own press on the page, or a session nobody was shown, lets it through.
+    try {
+      if (handoff.state === "paused_for_human") await handoff.resume();
+    } catch (error) {
+      if (!isRefused(error)) throw error;
+      const waiting = entry.handoff && describeActiveHandoff(sessionId, entry.handoff, expiresInMs()).payload;
+      return textResult({
+        sessionId,
+        ...waiting,
+        status: "waiting_for_person",
+        state: handoff.state,
+        hint: NOT_APPROVED,
+      });
+    }
     await closeActiveHandoff(entry);
-    if (handoff.state === "paused_for_human")
-      await (req.action === "resume" ? handoff.resume() : handoff.cancel());
-    const status = req.action === "resume" ? "resumed" : "cancelled";
-    return textResult({ sessionId, status, state: handoff.state, expiresInMs: expiresInMs() });
+    return textResult({ sessionId, status: "resumed", state: handoff.state, expiresInMs: expiresInMs() });
+  }
+  if (req.action === "cancel") {
+    await closeActiveHandoff(entry);
+    const locked =
+      handoff.state === "paused_for_human" && (await handoff.cancel().then(() => false, isRefused));
+    return textResult({
+      sessionId,
+      status: "cancelled",
+      state: handoff.state,
+      expiresInMs: expiresInMs(),
+      ...(locked ? { hint: NOT_APPROVED } : {}),
+    });
   }
 
   if (!entry.yieldStarting && entry.handoff) {

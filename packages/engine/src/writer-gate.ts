@@ -54,6 +54,8 @@ export class WriterGate {
   #turn = 0;
   #paused = false;
   #stopped = false;
+  /** `open`: a person was shown the page and has not approved. Only their return, or `reviewed`, ends it. */
+  #review: "none" | "open" | "approved" = "none";
   #interval: WriteInterval | null = null;
   #op: { writer: Writer; depth: number } | null = null;
   readonly #fenced = new Set<string>();
@@ -98,8 +100,9 @@ export class WriterGate {
     if (this.#stopped) throw busy("Session writers are stopped; return control to continue");
     if (this.#fenced.has(writer.id)) throw busy(`Writer ${writer.kind} was revoked`);
     let iv = this.#interval;
-    if (iv && this.#reconnects(iv, writer)) {
-      // Same writer on a new socket (its route restarted): it continues the interval; the old grant's tickets die.
+    if (iv && (this.#reconnects(iv, writer) || this.#takesOver(iv, writer))) {
+      // The same driver on a new socket, or the next reviewer after one who left. The old grant's tickets die, and
+      // the writes stay counted.
       iv = this.#interval = { writer, writes: iv.writes, state: "held" };
     }
     const own = iv?.writer.id === writer.id && iv.state !== "returned";
@@ -166,6 +169,29 @@ export class WriterGate {
     return this.#turn;
   }
 
+  /** From here on the pause is a review: it ends with `returnControl`, or a `takeBack` that says `reviewed`. */
+  requireReview(): void {
+    if (!this.#paused) throw busy("Only a paused session can be reviewed");
+    this.#review = "open";
+    this.#emit();
+  }
+
+  /** The person hands control back, whether or not they touched the page. */
+  returnControl(writerId: string): IntervalSummary {
+    if (this.#review === "none") return this.finish(writerId);
+    if (this.#stopped || this.#fenced.has(writerId)) return this.finish(writerId);
+    const iv = this.#interval;
+    const person: Writer = { kind: "human", id: writerId };
+    if (iv && this.#takesOver(iv, person))
+      this.#interval = { writer: person, writes: iv.writes, state: "open" };
+    const summary: IntervalSummary = this.#interval
+      ? this.finish(writerId)
+      : { writer: "human", writes: 0, outcome: "returned" };
+    this.#review = "approved";
+    this.#emit();
+    return summary;
+  }
+
   /** A driver's or person's last channel went away: no writes closes cleanly, any write is held for review. */
   release(writerId: string): void {
     const iv = this.#interval;
@@ -211,6 +237,9 @@ export class WriterGate {
         `interval_held: a ${iv.writer.kind} made ${iv.writes} write(s) and left without closing; review the page and return with reviewed`,
       );
     }
+    if (this.#review === "open" && !options.reviewed) {
+      throw busy("not_approved: the person reviewing this page has not returned control");
+    }
     if (this.#stopped && !options.reviewed) {
       throw busy("stopped: every writer was stopped; review the page and return with reviewed");
     }
@@ -225,6 +254,7 @@ export class WriterGate {
     this.#interval = null;
     this.#paused = false;
     this.#stopped = false;
+    this.#review = "none";
     this.#turn += 1;
     this.#emit();
     return { turn: this.#turn, ...(interval ? { interval } : {}) };
@@ -232,6 +262,8 @@ export class WriterGate {
 
   /** Ends a pause nobody used; one with writes stays held (no automatic resume after a person acted). */
   cancelPause(): void {
+    if (this.#review === "open")
+      throw busy("not_approved: the person reviewing this page has not returned control");
     const iv = this.#interval;
     if (iv && iv.writes > 0 && iv.state !== "returned") {
       iv.state = "held";
@@ -239,6 +271,7 @@ export class WriterGate {
       if (iv) this.#fenceAndClose(iv.writer.id);
       this.#interval = null;
       this.#paused = false;
+      this.#review = "none";
       this.#turn += 1;
     }
     this.#emit();
@@ -296,6 +329,19 @@ export class WriterGate {
       iv.state === "held" &&
       this.#op === null &&
       !this.#fenced.has(iv.writer.id) &&
+      !this.#hasChannels(iv.writer.id)
+    );
+  }
+
+  /** During a review the next person continues where one who left stopped; two never drive at once. */
+  #takesOver(iv: WriteInterval, writer: Writer): boolean {
+    return (
+      this.#review !== "none" &&
+      writer.kind === "human" &&
+      iv.writer.kind === "human" &&
+      iv.writer.id !== writer.id &&
+      iv.state === "held" &&
+      this.#op === null &&
       !this.#hasChannels(iv.writer.id)
     );
   }
