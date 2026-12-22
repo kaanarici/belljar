@@ -272,6 +272,8 @@ export interface StepReceipt {
   outcome?: TerminalOutcome;
   effect?: ActionEffect;
   evidence?: ActionEvidence;
+  /** Observed main-frame URL after this step completed, when captured. */
+  url?: string;
   rerenderSurvived?: boolean;
   value?: unknown;
   error?: string;

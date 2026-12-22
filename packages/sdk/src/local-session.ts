@@ -5,14 +5,18 @@ import {
   CATALOG_VERSION,
   CatalogDispatcher,
   type CatalogInputMap,
+  CatalogOpError,
   type CatalogOpName,
   type CatalogOutputMap,
   type CatalogTransport,
   catalogRightsForControl,
+  saveAtomically,
   streamWatchCatalog,
   toWireSnapshotOptions,
 } from "@belljar/contracts";
+import { isValidTraceId, type ListLeaseTracesReply, MAX_TRACE_BYTES } from "@belljar/contracts/traces";
 import {
+  parseAndVerifyTrace,
   RuntimeSession,
   type RuntimeSessionOptions,
   runtimeCatalogHandlers,
@@ -20,6 +24,7 @@ import {
   type WatchOptions,
 } from "@belljar/runtime";
 import { CatalogClient } from "./generated/catalog-client.ts";
+import type { DownloadedLeaseTrace, DownloadTraceOptions } from "./remote-trace.ts";
 import type { SessionOpsFacade } from "./session-ops.ts";
 
 const localCatalogDispatcher = new CatalogDispatcher(runtimeCatalogHandlers);
@@ -97,5 +102,38 @@ export class LocalSession extends RuntimeSession implements SessionOpsFacade {
 
   override watch(options?: WatchOptions): AsyncGenerator<WatchEvent, void, void> {
     return streamWatchCatalog((args) => this.#catalog.watch(args), options);
+  }
+
+  async listTraces(): Promise<ListLeaseTracesReply> {
+    const active = this.activeTraceRecording();
+    return { ...(active ? { active } : {}), traces: this.tracer.finished.map((t) => t.summary) };
+  }
+
+  async downloadTrace(
+    traceId: string,
+    destPath?: string,
+    options?: DownloadTraceOptions,
+  ): Promise<DownloadedLeaseTrace> {
+    if (!isValidTraceId(traceId)) throw new CatalogOpError("invalid_argument", "invalid_trace_id");
+    const found = this.tracer.find(traceId);
+    if (!found) throw new CatalogOpError("not_found", "trace_not_found");
+    const ndjson = new TextDecoder().decode(found.file);
+    const verified = parseAndVerifyTrace(ndjson, options?.publicKeyPem);
+    if (destPath !== undefined) await saveAtomically(destPath, found.file, MAX_TRACE_BYTES);
+    return {
+      traceId: verified.header.traceId,
+      ndjson,
+      sha256: found.summary.sha256,
+      bodySha256: verified.sha256,
+      publicKeyPem: verified.publicKeyPem,
+      keyPinned: verified.keyPinned,
+      bytes: found.file.byteLength,
+      ...(destPath !== undefined ? { path: destPath } : {}),
+    };
+  }
+
+  override async close(): Promise<void> {
+    this.tracer.releaseFinished();
+    await super.close();
   }
 }

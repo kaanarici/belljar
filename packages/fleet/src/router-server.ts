@@ -227,6 +227,7 @@ function leaseRoute(
   fetchFn: typeof globalThis.fetch,
   audit: Audit.ResolvedRouterAudit,
 ) {
+  const arc = { artifactStore: options.artifactStore, auditService: audit.service };
   return async (req: Request, srv: Server<RouterWsData>, url: URL, requestId: string) => {
     const path = url.pathname;
     const pubOrigin = () =>
@@ -270,7 +271,7 @@ function leaseRoute(
         audit.denyAnon("invalid_api_key", "unauthorized");
         return makeRouterError(401, "unauthorized", requestId, { reason: "invalid_api_key" });
       }
-    } else if (req.method === "GET" && /^(\/downloads(\/[^/]+)?|\/uploads)?$/.test(subPath)) {
+    } else if (req.method === "GET" && /^(\/(downloads|traces)(\/[^/]+)?|\/uploads)?$/.test(subPath)) {
       rawClientBearer = extractBearer(req);
       if (!rawClientBearer) {
         audit.denyAnon("missing_credentials", "unauthorized");
@@ -319,8 +320,8 @@ function leaseRoute(
           : fetchFn,
       publicOrigin: pubOrigin,
     });
-    if (authenticatedActor && Artifacts.isLeaseDownloadRead(req.method, subPath))
-      return Artifacts.archivedFallback(response, options, authenticatedActor, routed, subPath, requestId);
+    if (authenticatedActor && Artifacts.isLeaseArchivedRead(req.method, subPath))
+      return Artifacts.archivedFallback(response, arc, authenticatedActor, routed, subPath, requestId);
     const deleted = req.method === "DELETE" && subPath === "";
     router.webhooks?.observed(handle, response, deleted, authenticatedActor, bootEpochChanged, routed);
     if (deleted && response.ok) router.pool.recordEndedLease?.(routed.nodeId);

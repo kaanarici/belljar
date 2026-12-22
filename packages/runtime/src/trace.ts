@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHash, createPublicKey, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
+import { MAX_TRACE_BYTES } from "@belljar/contracts/traces";
 import { redactUrl } from "@belljar/engine";
 import { mapStrings } from "./executor/batch.ts";
 import { canonicalJsonStringify } from "./receipts.ts";
@@ -22,6 +23,9 @@ import {
 
 export { scrubTraceUrl, type TraceTargetDescriptor, TraceVerificationError } from "./trace-format.ts";
 export { createHermeticReplayer, HermeticReplayMissError, parseAndVerifyTrace } from "./trace-reader.ts";
+
+/** Room kept for the closing `size_limit` gap and the signature line. */
+const CLOSING_BYTES = 2_048;
 
 function boundBody(body: unknown): { responseBody?: JsonValue; responseBodyTruncated?: true } {
   const json = toJsonValue(body);
@@ -47,6 +51,8 @@ export interface TraceRecorderOptions {
   readonly startUrl: string;
   readonly traceId?: string;
   readonly now?: () => number;
+  /** Size the finished file never exceeds. Default `MAX_TRACE_BYTES`. */
+  readonly maxBytes?: number;
   /**
    * Secret vault (or any string redactor) applied to every recorded string before signing. Pass the
    * session's vault so raw, URL-encoded, base64 and truncated variants are all redacted.
@@ -61,12 +67,16 @@ export class TraceRecorder {
   private readonly targets = new Map<string, TraceTargetDescriptor>();
   private readonly now: () => number;
   private readonly redact?: (text: string) => string;
+  private readonly maxBodyBytes: number;
+  private bytes = 0;
   private seq = 0;
   private droppedExchanges = 0;
+  private droppedEntries = 0;
   private finalized = false;
 
   constructor(options: TraceRecorderOptions) {
     this.now = options.now ?? Date.now;
+    this.maxBodyBytes = (options.maxBytes ?? MAX_TRACE_BYTES) - CLOSING_BYTES;
     const redact = options.redact;
     this.redact = typeof redact === "function" ? redact : redact ? (text) => redact.redact(text) : undefined;
     this.header = {
@@ -77,7 +87,7 @@ export class TraceRecorder {
       createdAtMs: this.now(),
       startUrl: this.scrub(options.startUrl),
     };
-    this.lines.push(canonicalJsonStringify(this.header));
+    this.append(canonicalJsonStringify(this.header));
   }
 
   recordNavigate(nav: { url: string; finalUrl: string; status?: number }): void {
@@ -147,18 +157,21 @@ export class TraceRecorder {
   /** Signs every preceding line; generates an ephemeral key when none is given. */
   finalize(privateKeyPem?: string): SignedTrace {
     if (this.finalized) throw new Error("Trace already finalized.");
+    if (this.droppedEntries > 0)
+      this.append(this.line({ kind: "gap", reason: "size_limit", dropped: this.droppedEntries }));
     this.finalized = true;
     const keyPem =
       privateKeyPem ?? generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" });
     const publicKeyPem = createPublicKey(keyPem).export({ type: "spki", format: "pem" }).toString();
     const body = `${this.lines.join("\n")}\n`;
-    const sha256 = createHash("sha256").update(body, "utf8").digest("hex");
+    const bodyBytes = Buffer.from(body, "utf8");
+    const sha256 = createHash("sha256").update(bodyBytes).digest("hex");
     const footer: TraceSignature = {
       kind: "signature",
       entryCount: this.lines.length,
       sha256,
       algorithm: "ed25519",
-      signatureBase64: sign(null, Buffer.from(body, "utf8"), keyPem).toString("base64"),
+      signatureBase64: sign(null, bodyBytes, keyPem).toString("base64"),
       publicKeyPem,
     };
     return markInProcessSignedTrace({
@@ -168,14 +181,34 @@ export class TraceRecorder {
       sha256,
       publicKeyPem,
       ...(this.droppedExchanges > 0 ? { droppedExchanges: this.droppedExchanges } : {}),
+      ...(this.droppedEntries > 0 ? { droppedEntries: this.droppedEntries } : {}),
     });
   }
 
   private push(entry: Record<string, unknown> & { kind: TraceEntry["kind"] }): void {
     if (this.finalized) throw new Error("Trace already finalized.");
-    this.seq++;
-    const payload = { ...entry, seq: this.seq, timestampMs: this.now() };
-    this.lines.push(canonicalJsonStringify(mapStrings(payload, (text) => this.scrub(text))));
+    // Once one entry is left out, so is every later one: a recording is always an unbroken prefix.
+    if (this.droppedEntries === 0) {
+      const line = this.line(entry);
+      if (this.append(line, this.maxBodyBytes)) {
+        this.seq++;
+        return;
+      }
+    }
+    this.droppedEntries++;
+  }
+
+  private line(entry: Record<string, unknown> & { kind: TraceEntry["kind"] }): string {
+    const payload = { ...entry, seq: this.seq + 1, timestampMs: this.now() };
+    return canonicalJsonStringify(mapStrings(payload, (text) => this.scrub(text)));
+  }
+
+  private append(line: string, limit = Number.POSITIVE_INFINITY): boolean {
+    const bytes = this.bytes + Buffer.byteLength(line) + 1;
+    if (bytes > limit) return false;
+    this.lines.push(line);
+    this.bytes = bytes;
+    return true;
   }
 
   /** Vault redaction, then credential URL params (`token`, `code`, `sig`, …) anywhere in the text. */

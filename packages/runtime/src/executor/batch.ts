@@ -8,13 +8,13 @@ import * as Idempotency from "./idempotency.ts";
 import { runReadOnlyProbe } from "./page-ops.ts";
 import { type BatchProgress, executeStep, isInput } from "./step.ts";
 import { ActionRefusalError, type ExecutorContext, getStepSnapshotId, getStepTarget } from "./target.ts";
-/** Maps every string in plain data (strings, arrays, plain objects), leaving the shape intact. */
+/** Maps every string in plain data, object keys included: a page can put a secret in either. */
 export function mapStrings<T>(value: T, fn: (text: string) => string): T {
   const walk = (v: unknown): unknown => {
     if (typeof v === "string") return fn(v);
     if (Array.isArray(v)) return v.map(walk);
     if (v !== null && typeof v === "object" && Object.getPrototypeOf(v) === Object.prototype) {
-      return Object.fromEntries(Object.entries(v).map(([k, item]) => [k, walk(item)]));
+      return Object.fromEntries(Object.entries(v).map(([k, item]) => [fn(k), walk(item)]));
     }
     return v;
   };
@@ -171,7 +171,20 @@ export async function executeBatchCore(
       break;
     }
     const receipt = await executeStep(env, progress, step, index, index === steps.length - 1);
+    if (!receipt.url && (steps.length > 1 || ctx.onBatchStep !== undefined)) {
+      const loc = await runReadOnlyProbe<{ url: string; title: string }>(control, bridge, {
+        kind: "page_location",
+      }).catch(() => ({ url: "", title: "" }));
+      if (loc.url) {
+        receipt.url = loc.url;
+        progress.settledMeta ??= loc;
+      }
+    }
     stepReceipts.push(receipt);
+    if (ctx.onBatchStep) {
+      await capture.flushPendingBodies(100);
+      await ctx.onBatchStep(step, redactSecrets(receipt, ctx.secretVault), index);
+    }
     if (receipt.ok) {
       if (receipt.op === "extract") {
         extracted ??= {};

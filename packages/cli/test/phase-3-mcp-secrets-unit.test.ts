@@ -38,7 +38,7 @@ function fakeSession(
       secretTripwire: true,
       features: {
         watch: { supported: true },
-        traceRecording: { supported: false, reason: "remote_transport" as const },
+        traceRecording: { supported: true },
         screencastRecording: { supported: true },
         downloads: { supported: true },
         uploads: { supported: true },

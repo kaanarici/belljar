@@ -11,7 +11,13 @@ import {
   sha256Hex,
   WIRE_LIMITS,
 } from "@belljar/contracts";
+import { isValidTraceId, type ListLeaseTracesReply, TRACE_V1_ROUTES } from "@belljar/contracts/traces";
 import { RemoteHttpError } from "./remote-control.ts";
+import {
+  type DownloadedLeaseTrace,
+  type DownloadTraceOptions,
+  verifyDownloadedTraceResponse,
+} from "./remote-trace.ts";
 
 const log = debuglog("belljar");
 
@@ -179,6 +185,32 @@ export class RemoteArtifactsClient {
   async listLeaseUploads(leaseIdOrHandle: string): Promise<StagedLeaseUpload[]> {
     const path = `${HTTP_V1_ROUTES.lease(this.handleFor(leaseIdOrHandle))}/uploads`;
     return (await this.json<{ uploads: StagedLeaseUpload[] }>(path)).uploads;
+  }
+
+  /** Finalized traces (plus any active recording) of a live lease, or archived ones after close. */
+  async listLeaseTraces(leaseIdOrHandle: string): Promise<ListLeaseTracesReply> {
+    return this.json<ListLeaseTracesReply>(TRACE_V1_ROUTES.leaseTraces(this.handleFor(leaseIdOrHandle)));
+  }
+
+  /** One `.belljartrace` (live or archived), checked against transport headers and optional out-of-band `publicKeyPem`. */
+  async downloadLeaseTrace(
+    leaseIdOrHandle: string,
+    traceId: string,
+    destPath?: string,
+    options?: DownloadTraceOptions,
+  ): Promise<DownloadedLeaseTrace> {
+    if (!isValidTraceId(traceId)) throw badArgument("invalid_trace_id");
+    const res = await this.send(TRACE_V1_ROUTES.leaseTrace(this.handleFor(leaseIdOrHandle), traceId));
+    return (
+      await verifyDownloadedTraceResponse(
+        res,
+        {
+          traceId,
+          ...(options?.publicKeyPem !== undefined ? { pinnedPublicKeyPem: options.publicKeyPem } : {}),
+        },
+        destPath,
+      )
+    ).downloaded;
   }
 
   workspace(id: string): WorkspaceHandle {
