@@ -29,18 +29,24 @@ export interface PostActionReadback {
 
 /** What the page guard did with our mouse press, if anything. */
 interface PressVerdict {
-  pressWithheld?: { reason: ActionRefusalReason; detail: string };
-  pressInterrupted?: { reason: ActionRefusalReason; detail: string };
+  pressWithheld?: { reason: ActionRefusalReason; detail: string; inTop: boolean };
+  pressInterrupted?: { detail: string };
 }
 
-/** The whole press was kept from the page because its target was gone: nothing was sent. */
-export class PressWithheldError extends ActionRefusalError {}
+/** The whole press was kept from its target, which was gone. Only a listener on the window itself may have seen it. */
+export class PressWithheldError extends ActionRefusalError {
+  readonly inTop: boolean;
+  constructor({ reason, detail, inTop }: NonNullable<PressVerdict["pressWithheld"]>) {
+    super(reason, detail);
+    this.inTop = inTop;
+  }
+}
 
 /** The page received the press but not the click, because the row became another one in between. */
 export class PressInterruptedError extends Error {}
 
 function assertPressed({ pressWithheld, pressInterrupted }: PressVerdict): void {
-  if (pressWithheld) throw new PressWithheldError(pressWithheld.reason, pressWithheld.detail);
+  if (pressWithheld) throw new PressWithheldError(pressWithheld);
   if (pressInterrupted) throw new PressInterruptedError(pressInterrupted.detail);
 }
 

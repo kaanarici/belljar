@@ -445,3 +445,30 @@ export async function probeTargetActivationListeners(
       .catch(() => debuglog("belljar")("listener-probe: releaseObjectGroup failed"));
   }
 }
+
+/**
+ * Whether the page's top window may have capture listeners that hear a press before our guard does. Anything
+ * short of a clean "no" counts as yes. Call it after the guard is removed.
+ */
+export async function windowMayHearPressFirst(bridge: CdpSessionBridge | null): Promise<boolean> {
+  if (!bridge || bridge.isClosed) return true;
+  try {
+    const { result } = await bridge.send<EvaluateReply>("Runtime.evaluate", { expression: "window" });
+    if (!result?.objectId) return true;
+    const { listeners } = await bridge.send<{ listeners?: Array<{ type?: string; useCapture?: boolean }> }>(
+      "DOMDebugger.getEventListeners",
+      { objectId: result.objectId, depth: 1 },
+    );
+    void bridge.send("Runtime.releaseObject", { objectId: result.objectId }).catch((err) => {
+      debuglog("belljar")(`listener-probe: releaseObject failed (${err})`);
+    });
+    if (!listeners) return true;
+    return hasMatchingListener(
+      listeners.filter((l) => l.useCapture),
+      CLICK_EVENT_TYPES,
+    );
+  } catch (err) {
+    debuglog("belljar")(`listener-probe: window inspection failed (${err})`);
+    return true;
+  }
+}

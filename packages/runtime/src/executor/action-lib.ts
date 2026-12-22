@@ -248,6 +248,7 @@ const DOM_IMPORTS = [
   "__pNodeValue",
   "__pRowTextNodes",
   "__pRowContainer",
+  "__pFrameInset",
   "__belljarViewportRect",
   "__belljarResolvePinned",
 ];

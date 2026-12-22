@@ -13,6 +13,7 @@ import {
   type StepResult,
 } from "./effects.ts";
 import type { ResolvedHumanizeConfig } from "./humanize.ts";
+import { windowMayHearPressFirst } from "./listener-probe.ts";
 import { executeExtract, executeHistory, executeWaitFor, refScopeFor, runReadOnlyProbe } from "./page-ops.ts";
 import {
   createCrossDocNavTracker,
@@ -279,12 +280,16 @@ export async function executeStep(
   } catch (error) {
     if (error instanceof ControlAuthError) throw error;
     await disconnectActionObserver(ctl);
-    if (error instanceof Target.ActionRefusalError) return refuse(error);
+    const withheld = error instanceof PressWithheldError ? error : undefined;
+    // "Refused" promises that nothing was sent, so it needs proof that no page listener ran before the guard.
+    const heard = withheld ? !withheld.inTop || (await windowMayHearPressFirst(bridge)) : false;
+    if (error instanceof Target.ActionRefusalError && !heard) return refuse(error);
     const msg = error instanceof Error ? error.message : String(error);
     // Navigation may report uncertainty in a receipt even when the channel is still open.
     const transportLost = attempt.dispatched && isTransportBreakError(error, bridge);
     const unknown =
       transportLost ||
+      heard ||
       error instanceof PressInterruptedError ||
       progress.outcome === "action_unknown_after_dispatch";
     return {

@@ -45,6 +45,7 @@ export const DOM_LIB_HELPERS = [
   "__pRowTextNodes",
   "__pRowContainer",
   "__pRowContext",
+  "__pFrameInset",
   "__belljarViewportRect",
   "__belljarResolvePinned",
   "__belljarProbeTarget",

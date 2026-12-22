@@ -128,120 +128,102 @@ export const RESET_PAGE_AMBIENT_EXPRESSION = `(() => {
  * target check and the press, and the press would land on whatever sits there now.
  *
  * - Only our press is judged, by where it lands. Anyone else's passes.
- * - Before the page has seen any of it, a press that lost its target is withheld whole: nothing was sent.
- * - After that only the final click can be withheld, when the row became another one, and the result is unknown.
- * - A row is the same row while most of the text that sets it apart from its neighbours is still there, so hover
- *   effects and clocks pass. A renamed button passes in such a row, or when the pointer arriving renamed it.
+ * - It is withheld when something else is under the pointer, or when there is proof that a list redrawn in place
+ *   put another row there. A row that merely looks different (hover actions, prices, clocks) is still that row.
+ * - Once the page has received the press, only the final click can still be withheld.
  */
 const PRESS_GUARD = `
-  const guardPress = (entry, rect, target, expectedSnapshotId) => {
-    const HOVER_MS = 50;
-    const stale = (detail) => ({ reason: "stale_snapshot", detail: "Target " + target + " " + detail });
-    const textsOf = (root) =>
-      __pRowTextNodes(root, []).map((node) => __pNodeValue(node).trim()).filter(Boolean);
+  const guardPress = (entry, rect, target, report) => {
+    const NEAR = 10;
     const describe = (el) => __pInferRole(el) + " " + __pLabelFor(el, 120);
-    let label;
-    let row;
-    let marks;
-    const remember = () => {
-      label = describe(entry.el);
-      row = __pRowContainer(entry.el);
-      if (!row) return;
-      const shared = new Set(textsOf(entry.el));
-      for (const near of [row.previousElementSibling, row.nextElementSibling]) {
-        if (near) for (const text of textsOf(near)) shared.add(text);
-      }
-      const own = textsOf(row);
-      const apart = own.filter((text) => !shared.has(text));
-      marks = apart.length > 0 ? apart : own;
+    const textsOf = (root) => new Set(__pRowTextNodes(root, []).map((n) => __pNodeValue(n).trim()).filter(Boolean));
+    const label = describe(entry.el);
+    /** The rows around el, each as its set of texts, and which of them holds el. */
+    const rowsAround = (el) => {
+      const row = __pRowContainer(el);
+      if (!row) return null;
+      const rows = [row];
+      for (let n = row.previousElementSibling, i = 0; n && i < NEAR; i++, n = n.previousElementSibling) rows.unshift(n);
+      const at = rows.length - 1;
+      for (let n = row.nextElementSibling, i = 0; n && i < NEAR; i++, n = n.nextElementSibling) rows.push(n);
+      return { at, texts: rows.map(textsOf) };
     };
-    const sameRow = () => {
-      if (!row || marks.length === 0) return null;
-      const now = new Set(textsOf(row));
-      const size = (texts) => texts.reduce((sum, text) => sum + text.length, 0);
-      return size(marks.filter((text) => now.has(text))) * 2 >= size(marks);
+    /** What only this row says. Texts without digits name it; numbers and times just as often change in place. */
+    const namesOf = (texts, at) => {
+      const own = texts[at] ? [...texts[at]].filter((t) => texts.every((other, i) => i === at || !other.has(t))) : [];
+      const names = own.filter((t) => !/[0-9]/.test(t));
+      return names.length > 0 ? names : own;
     };
-    remember();
+    const before = rowsAround(entry.el);
+    const names = before ? namesOf(before.texts, before.at) : [];
+    const neighbours = before ? [before.at - 1, before.at + 1].map((at) => namesOf(before.texts, at)) : [];
+    /** Every name left this row, and either shows up in another one or left together with a neighbour's. */
+    const anotherRow = (el) => {
+      if (names.length === 0) return false;
+      const now = rowsAround(el);
+      if (!now || names.some((t) => now.texts[now.at].has(t))) return false;
+      const shown = (list) => list.some((t) => now.texts.some((texts) => texts.has(t)));
+      return shown(names) || neighbours.some((list) => list.length > 0 && !shown(list));
+    };
 
     let point = { x: rect.cx, y: rect.cy };
     const inset = { x: rect.cx - rect.localCx, y: rect.cy - rect.localCy };
     const isOurs = (ev) => {
-      const inTop = ev.currentTarget === document;
+      const inTop = ev.currentTarget === window;
       const x = inTop ? point.x : point.x - inset.x;
       const y = inTop ? point.y : point.y - inset.y;
       return Math.abs(ev.clientX - x) < 2 && Math.abs(ev.clientY - y) < 2;
     };
-
-    let enteredAt = -Infinity;
     const lost = (ev) => {
-      if (!__pConnected(entry.el)) {
-        const again = __belljarResolvePinned(target, expectedSnapshotId);
-        if (!again.ok) return { reason: again.reason, detail: again.detail };
-        entry = again.entry;
-        remember();
+      const stale = (detail) => ({ reason: "stale_snapshot", detail: "Target " + target + " " + detail });
+      let el = entry.el;
+      if (!__pConnected(el)) {
+        // Redrawn: the same button counts when it is what the press lands on.
+        el = ev.composedPath().find((n) => n.nodeType === 1 && describe(n) === label);
+        if (!el) return stale("left the page before the press");
+      } else {
+        if (ev.currentTarget.document !== (__pOwnerDoc(el) || document)) return stale("moved before the press");
+        const hit = checkHit(entry, { localCx: ev.clientX, localCy: ev.clientY });
+        if (hit) return { reason: hit.reason, detail: hit.detail };
       }
-      if (ev.currentTarget !== (__pOwnerDoc(entry.el) || document)) return stale("moved before the press");
-      const hit = checkHit(entry, { localCx: ev.clientX, localCy: ev.clientY });
-      if (hit) return { reason: hit.reason, detail: hit.detail };
-      const same = sameRow();
-      if (same === false) return stale("now belongs to another row");
-      return same === null && describe(entry.el) !== label ? stale("changed before the press") : null;
+      return anotherRow(el) ? stale("now belongs to another row") : null;
     };
 
-    const guard = {
-      withheld: null,
-      interrupted: null,
-      state: "armed",
+    let state = "armed";
+    let withheld = null;
+    let interrupted = null;
+    return {
+      events: ["pointerdown", "mousedown", "pointerup", "mouseup", "click"],
       aim: (x, y) => { point = { x, y }; },
-      /** Handles one trusted event; true when it was kept from the page. */
       handle: (ev) => {
-        if (ev.type === "pointerover") {
-          if (guard.state === "armed" && ev.composedPath().includes(entry.el)) enteredAt = performance.now();
-          return false;
-        }
-        if (!["pointerdown", "mousedown", "pointerup", "mouseup", "click"].includes(ev.type) || !isOurs(ev)) return false;
+        if (!ev.isTrusted || !isOurs(ev)) return;
         if (ev.type === "pointerdown") {
-          if (guard.state !== "armed") return false;
-          guard.state = "down";
-          guard.withheld = lost(ev);
-        } else if (guard.state !== "down") {
-          return false;
+          if (state !== "armed") return;
+          state = "down";
+          withheld = lost(ev);
+          if (withheld) withheld.inTop = ev.currentTarget === window;
+        } else if (state !== "down") {
+          return;
         } else if (ev.type === "click") {
-          guard.state = "done";
-          if (!guard.withheld && __pConnected(entry.el) && sameRow() === false) {
-            guard.interrupted = stale("became another row during the press");
+          state = "done";
+          if (!withheld && __pConnected(entry.el) && anotherRow(entry.el)) {
+            interrupted = { detail: "Target " + target + " became another row while it was pressed" };
           }
         }
-        if (!guard.withheld && !guard.interrupted) return false;
+        if (!withheld && !interrupted) return;
         ev.preventDefault();
         ev.stopImmediatePropagation();
-        return true;
       },
-      /** The page changed: a name that changed as the pointer arrived is the hover state of the same button. */
-      changed: () => {
-        if (guard.state !== "armed" || !__pConnected(entry.el)) return;
-        const now = describe(entry.el);
-        if (now !== label && performance.now() - enteredAt <= HOVER_MS) label = now;
-      },
-      /** The page has reacted to a press it received; what it shows now is the row being pressed. */
-      reacted: () => {
-        if (guard.state === "down" && !guard.withheld && __pConnected(entry.el)) remember();
-      },
+      verdict: () => ({
+        ...(report && withheld ? { pressWithheld: withheld } : {}),
+        ...(report && interrupted ? { pressInterrupted: interrupted } : {}),
+      }),
     };
-    return guard;
   };
 `;
 
 // Capture causal non-ambient mutations from before dispatch until post-state readback.
 export const INSTALL_OBSERVER = `${PRESS_GUARD}
-  const pressVerdict = (obsState) => {
-    const press = obsState?.press;
-    return {
-      ...(press?.withheld ? { pressWithheld: press.withheld } : {}),
-      ...(press?.interrupted ? { pressInterrupted: press.interrupted } : {}),
-    };
-  };
-
   const cleanupActionObs = (obsState) => {
     if (!obsState) return;
     try { if (obsState.observer) obsState.observer.disconnect(); } catch {}
@@ -272,7 +254,7 @@ export const INSTALL_OBSERVER = `${PRESS_GUARD}
       urlChangedInInputTurn: false,
       invalidEventFired: false,
       submitEventFired: false,
-      press: pressed ? guardPress(pressed.entry, pressed.rect, target, expectedSnapshotId) : null,
+      press: pressed ? guardPress(pressed.entry, pressed.rect, target, pressed.report) : null,
     };
 
     const processRecords = (records, forceInputTurn) => {
@@ -337,7 +319,6 @@ export const INSTALL_OBSERVER = `${PRESS_GUARD}
     };
 
     const TURN_EVENTS = [
-      ...(obsState.press ? ["pointerover"] : []),
       "pointerdown",
       "mousedown",
       "pointerup",
@@ -354,7 +335,6 @@ export const INSTALL_OBSERVER = `${PRESS_GUARD}
       if (!ev) return;
       if (ev.type === "submit") obsState.submitEventFired = true;
       if (!ev.isTrusted) return;
-      if (obsState.press?.handle(ev) || ev.type === "pointerover") return;
       if (ev.type === "invalid") obsState.invalidEventFired = true;
       if (!obsState.inInputTurn) {
         obsState.urlBeforeInput = typeof location !== "undefined" ? location.href : obsState.urlBeforeInput;
@@ -378,7 +358,6 @@ export const INSTALL_OBSERVER = `${PRESS_GUARD}
           obsState.urlChangedInInputTurn = true;
         }
         obsState.inInputTurn = false;
-        obsState.press?.reacted();
       };
       if (typeof setTimeout === "function") {
         obsState.turnTimer = setTimeout(closeTurn, 0);
@@ -399,7 +378,12 @@ export const INSTALL_OBSERVER = `${PRESS_GUARD}
         try { et.addEventListener(TURN_EVENTS[j], onInputEvent, true); } catch {}
       }
     }
+    // On the window, ahead of every listener the page has further in.
+    const { press } = obsState;
+    const pressViews = press ? eventTargets.map((doc) => doc.defaultView).filter(Boolean) : [];
+    for (const view of pressViews) for (const type of press.events) view.addEventListener(type, press.handle, true);
     obsState.cleanupTurn = () => {
+      for (const view of pressViews) for (const type of press.events) view.removeEventListener(type, press.handle, true);
       if (obsState.turnTimer !== null) {
         try { clearTimeout(obsState.turnTimer); } catch {}
         obsState.turnTimer = null;
@@ -414,11 +398,7 @@ export const INSTALL_OBSERVER = `${PRESS_GUARD}
 
     layout.actionActive = true;
     if (typeof MutationObserver !== "undefined") {
-      const obs = new MutationObserver((records) => {
-        if (obsState.inInputTurn) obsState.press?.reacted();
-        else obsState.press?.changed();
-        processRecords(records, false);
-      });
+      const obs = new MutationObserver((records) => processRecords(records, false));
       const cfg = {
         childList: true,
         subtree: true,

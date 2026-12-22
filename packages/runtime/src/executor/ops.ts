@@ -152,7 +152,7 @@ export interface ClickDispatchResult {
 
 export async function executeClick(input: InputContext, target: string): Promise<ClickDispatchResult> {
   const { control, bridge, expectedSnapshotId, ctx, humanize } = input;
-  const { info, checkInterference } = await prepareGuardedTarget(input, target, { press: true });
+  const { info, checkInterference } = await prepareGuardedTarget(input, target, { press: "report" });
 
   if (bridge && info.width > 0 && info.height > 0) {
     const x = Math.max(1, Math.round(info.cx));
@@ -249,7 +249,7 @@ export async function executeFill(
   const { info, checkInterference } = await prepareGuardedTarget(
     input,
     target,
-    humanize?.pointer ? { press: true } : {},
+    humanize?.pointer ? { press: "quiet" } : {},
   );
 
   if (bridge) {
@@ -328,7 +328,7 @@ export async function executeType(
   const { info, checkInterference } = await prepareGuardedTarget(
     input,
     target,
-    humanize?.pointer ? { press: true } : {},
+    humanize?.pointer ? { press: "quiet" } : {},
   );
 
   if (bridge && humanize?.pointer && info.width > 0 && info.height > 0) {
