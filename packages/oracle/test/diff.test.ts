@@ -294,4 +294,21 @@ describe("diffOracleCaptures", () => {
     expect(signals).toContain("display.viewportOuterCoherence");
     expect(comparison.summary.bySeverity.high).toBe(5);
   });
+
+  test("a candidate that reloads is still a difference: only the reference is taken again", () => {
+    const visit = makeCapture();
+    const request = visit.documentRequest;
+    if (!request) throw new Error("fixture has no document request");
+    const reload = makeCapture({
+      profile: "belljar",
+      documentRequest: {
+        ...request,
+        headerOrder: [":method", "cache-control", "user-agent", "sec-ch-ua"],
+        headers: { ...request.headers, "cache-control": "max-age=0" },
+      },
+    });
+    expect(diffOracleCaptures(visit, reload).diffs.map((d) => d.signal)).toContain(
+      "http.document.headerOrder",
+    );
+  });
 });

@@ -7,10 +7,35 @@ import type { OracleCapture, OracleServer } from "./server.ts";
 
 export type GoldenMode = "headless-new" | "headed";
 
+interface GoldenOptions {
+  mode?: GoldenMode;
+  executablePath?: string;
+  timeoutMs?: number;
+}
+
+const MAX_REFERENCE_ATTEMPTS = 3;
+
+/** A reload sends `cache-control`, and orders its headers differently from a first visit. */
+export const isReload = (capture: Pick<OracleCapture, "documentRequest">): boolean =>
+  capture.documentRequest?.headers["cache-control"] !== undefined;
+
+/**
+ * Real Chrome's first visit, with no automation. Chrome sometimes reloads its start page by itself while the
+ * network settles; that is not a first visit, so it is taken again. The candidate gets no such allowance.
+ */
 export async function captureGoldenRealChrome(
   server: OracleServer,
-  options: { mode?: GoldenMode; executablePath?: string; timeoutMs?: number } = {},
+  options: GoldenOptions = {},
+  captureOnce: typeof captureReference = captureReference,
 ): Promise<OracleCapture> {
+  for (let attempt = 1; attempt <= MAX_REFERENCE_ATTEMPTS; attempt++) {
+    const capture = await captureOnce(server, options);
+    if (!isReload(capture)) return capture;
+  }
+  throw new Error(`Reference Chrome reloaded its start page ${MAX_REFERENCE_ATTEMPTS} times in a row`);
+}
+
+async function captureReference(server: OracleServer, options: GoldenOptions): Promise<OracleCapture> {
   server.reset();
   const started = performance.now();
   const mode = options.mode ?? "headless-new";
