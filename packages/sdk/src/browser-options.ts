@@ -37,6 +37,11 @@ export interface OpenSessionOptions extends Contracts.SessionStealthOptions {
   upstreamProxy?: Contracts.UpstreamProxyConfig;
   /** Session lease lifetime in milliseconds. Defaults to 300,000 ms (5 minutes). */
   ttlMs?: number;
+  /**
+   * How long to wait for a free browser when every one is busy. The session's `ttlMs` starts once it has one.
+   * Default 0: a full server throws `LeaseRefusedError` at once.
+   */
+  waitMs?: number;
   deadlineMs?: number;
   reusePrincipalSlot?: boolean;
   requestId?: string;

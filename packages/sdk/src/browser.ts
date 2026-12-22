@@ -311,6 +311,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
         {
           ...(options.enableDownloads ? { enableDownloads: true } : {}),
           ...(loadedProfile ? { loadedProfile } : {}),
+          wait: { waitMs: options.waitMs ?? 0, fixedDeadline: options.deadlineMs !== undefined },
         },
       );
     return staged ? staged.during(launch) : launch();
@@ -336,10 +337,11 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
     spec: Contracts.SessionSpec,
     requestId: string,
     origin: SessionOrigin,
-    extras: { enableDownloads?: boolean; loadedProfile?: LoadedProfile } = {},
+    extras: SessionOpen.LaunchExtras = {},
   ): Promise<BrowserSession> {
     if (this.closed) throw browserClosed();
-    const acquired = await this.provider.acquire(spec, requestId, spec.deadlineMs);
+    const closed = () => this.closed;
+    const acquired = await SessionOpen.acquireWhenFree(this.provider, spec, requestId, extras.wait, closed);
     if (!acquired.ok) throw new LeaseRefusedError(acquired);
     let ready: Contracts.ReadyResult;
     try {

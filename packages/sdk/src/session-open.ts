@@ -225,3 +225,40 @@ export async function resolveLocalOpenStealth(input: {
     persona: merged?.persona,
   };
 }
+
+const DEFAULT_RETRY_MS = 250;
+
+export interface WaitForBrowser {
+  readonly waitMs: number;
+  /** The caller named an absolute deadline, so waiting uses up the session's own time. */
+  readonly fixedDeadline: boolean;
+}
+
+export interface LaunchExtras {
+  readonly enableDownloads?: boolean;
+  readonly loadedProfile?: LoadedProfile;
+  readonly wait?: WaitForBrowser;
+}
+
+/** Acquires a lease, asking again while every browser is busy, for up to `waitMs`. */
+export async function acquireWhenFree(
+  provider: Pick<Contracts.LeaseProvider, "acquire">,
+  spec: Contracts.SessionSpec,
+  requestId: string,
+  { waitMs, fixedDeadline }: WaitForBrowser = { waitMs: 0, fixedDeadline: true },
+  isClosed: () => boolean = () => false,
+): Promise<Contracts.AcquireResult> {
+  const lifetimeMs = spec.deadlineMs - Date.now();
+  const giveUpAtMs = Date.now() + waitMs;
+  for (let attempt = 0; ; attempt++) {
+    const deadlineMs = attempt === 0 || fixedDeadline ? spec.deadlineMs : Date.now() + lifetimeMs;
+    // A refusal is remembered under its request id, so each retry needs its own.
+    const id = attempt === 0 ? requestId : `${requestId}-${attempt}`;
+    const acquired = await provider.acquire({ ...spec, deadlineMs }, id, deadlineMs);
+    const leftMs = giveUpAtMs - Date.now();
+    if (acquired.ok || acquired.outcome !== "capacity_refused" || leftMs <= 0 || isClosed()) return acquired;
+    // Spread the waiters out, or they all come back at the same moment for one free browser.
+    const pauseMs = (acquired.retryAfterMs ?? DEFAULT_RETRY_MS) * (0.5 + Math.random());
+    await new Promise((resolve) => setTimeout(resolve, Math.min(leftMs, pauseMs)));
+  }
+}
