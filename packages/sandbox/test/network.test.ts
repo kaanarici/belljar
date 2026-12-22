@@ -211,6 +211,20 @@ describe("names", () => {
     expect(await proxy.answer(Buffer.alloc(11))).toBeUndefined();
   });
 
+  test("are answered after someone has asked and gone", async () => {
+    const { proxy } = names(open);
+    const port = await proxy.start();
+    const ask = async (waits: boolean) => {
+      const socket = dgram.createSocket("udp4");
+      const answered = once(socket, "message");
+      socket.send(query("example.com"), port, "127.0.0.1", () => waits || socket.close());
+      return waits ? answered.then(([answer]) => read(answer, query("example.com"))) : Bun.sleep(30);
+    };
+    await ask(false);
+    expect(await ask(true)).toEqual(["93.184.216.34 90s"]);
+    proxy.close();
+  });
+
   test("asked for while the lease ends are not answered any more", async () => {
     const gates = [Promise.withResolvers<void>(), Promise.withResolvers<void>()] as const;
     const looking = names(open);

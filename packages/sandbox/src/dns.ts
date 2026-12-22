@@ -103,6 +103,8 @@ export class DnsPolicyProxy {
             (answer) => answer && !socket.closed && socket.send(answer, askerPort, asker),
             ignored("dns: answer"),
           ),
+        // Linux says so when the asker of an earlier answer had gone already.
+        error: (_socket, error) => ignored("dns: socket")(error),
       },
     });
     return this.#socket.port;
