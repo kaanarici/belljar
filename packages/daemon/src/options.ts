@@ -87,6 +87,16 @@ const OPTIONS = {
     value: "path",
     help: "PEM roots that sessions and /v1/fetch trust",
   },
+  "profile-dir": {
+    env: "BELLJAR_PROFILE_DIR",
+    value: "dir",
+    help: "Encrypted saved logins; must exist, and be shared by nodes behind one router (default: ~/.belljar/profiles, created when needed)",
+  },
+  "profile-key-file": {
+    env: "BELLJAR_PROFILE_KEY_FILE",
+    value: "path",
+    help: "32-byte key for saved logins; must exist (default: <profile-dir>/master.key, created by the first save in a folder that holds none)",
+  },
   "chrome-path": { value: "path", help: "Chrome or Chromium executable (env: BELLJAR_CHROME_PATH)" },
   "chrome-arg": {
     value: "flag",

@@ -5,6 +5,7 @@ import base64
 import binascii
 import io
 import os
+import re
 import time
 import urllib.parse
 import uuid
@@ -69,6 +70,19 @@ def _split_egress(allow: Sequence[str] | None, egress: dict[str, Any] | None) ->
     return out if out else None
 
 
+def _login_origins(origins: Sequence[str]) -> list[str]:
+    """The addresses a login is for. Cookies are looked up by these, so a partial one would find none."""
+    if isinstance(origins, str):
+        raise ValueError("allowed_origins must be a list of addresses, not one string")
+    for origin in origins:
+        if not re.match(r"https?://[^\s/?#*]+", origin, re.IGNORECASE):
+            raise ValueError(
+                f"allowed origin {origin!r} is not a full address such as https://example.com"
+                " or http://127.0.0.1:8080"
+            )
+    return list(origins)
+
+
 def _resolve_profile_fields(
     profile: str | ProfileOptions | dict[str, Any] | None,
     profile_allowed_origins: Sequence[str] | None,
@@ -101,7 +115,7 @@ def _resolve_profile_fields(
         raise ValueError("profile must specify a non-empty profile_id")
     out: dict[str, Any] = {"profileId": profile_id}
     if origins is not None:
-        out["profileAllowedOrigins"] = list(origins)
+        out["profileAllowedOrigins"] = _login_origins(origins)
     return out
 
 
@@ -326,7 +340,7 @@ class BrowserSession:
     ) -> ProfileMetadata:
         body: dict[str, Any] = {"profileId": profile_id}
         if allowed_origins is not None:
-            body["allowedOrigins"] = list(allowed_origins)
+            body["allowedOrigins"] = _login_origins(allowed_origins)
         if expected_version is not None:
             body["expectedVersion"] = int(expected_version)
         _, data, _ = self.transport.request_lease_json(

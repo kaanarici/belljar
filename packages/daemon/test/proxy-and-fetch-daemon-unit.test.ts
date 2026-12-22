@@ -18,7 +18,6 @@ import {
   formatGenerationEtag,
   HTTP_V1_ROUTES,
   type LeaseStatus,
-  localArtifacts,
   type RemoteFetchReply,
   type RotateProxyReply,
   type UpstreamProxyConfig,
@@ -26,7 +25,6 @@ import {
 import { HostEgressBroker } from "@belljar/engine";
 import { EncryptedProfileStore, generateProfileMasterKey } from "@belljar/runtime";
 import { parseDaemonOptions, runDaemonMain, startDaemon } from "../src/index.ts";
-import { artifactProfiles } from "../src/profiles.ts";
 import { checkedProxyHosts } from "../src/proxies.ts";
 import { FakeBrowsers } from "./harness.ts";
 
@@ -165,12 +163,7 @@ async function openLease(daemon: ReturnType<typeof startDaemon>, key: string) {
 describe("daemon proxy rotation, /v1/fetch, and --ca-bundle (no Chrome)", () => {
   const dir = mkdtempSync(join(tmpdir(), "belljar-daemon-pf-"));
   const certs = generateTestCaAndLeaf(dir);
-  const artifacts = localArtifacts(join(dir, "artifacts"));
-  const encryptionKey = generateProfileMasterKey();
-  const profiles = new EncryptedProfileStore({
-    masterKey: encryptionKey,
-    storage: artifactProfiles(artifacts),
-  });
+  const profiles = new EncryptedProfileStore({ masterKey: generateProfileMasterKey() });
   const rotations: (UpstreamProxyConfig | null)[] = [];
   const proxy = startConnectProxy();
   const servers: { close(): Promise<void> }[] = [];
@@ -206,8 +199,7 @@ describe("daemon proxy rotation, /v1/fetch, and --ca-bundle (no Chrome)", () => 
     fetcher = startDaemon({
       ...base,
       backend: backend(),
-      artifacts,
-      encryptionKey,
+      profiles,
       allowLoopbackFetch: true,
       caBundlePem: certs.caPem,
       local: { upstreamProxy: { url: proxyUrl, tier: "isp", label: "corp-isp" } },

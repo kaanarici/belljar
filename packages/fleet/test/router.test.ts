@@ -483,6 +483,7 @@ describe("options", () => {
       { principalId: "t3", keyId: "k3", key: "y" },
     ]);
     expect(() => parseApiKeys("nonsense")).toThrow("expected tenantId:keyId:key");
+    expect(() => parseApiKeys("t1:k1:x,local-user:k2:y")).toThrow("cannot be named");
     expect(() => parseRouterOptions(["--route-secret", "x"], {})).toThrow("visible via ps");
     expect(parseRouterOptions([], { BELLJAR_FLEET_MAX_INTENTS: "0" })["max-intents"]).toBe(0);
   });

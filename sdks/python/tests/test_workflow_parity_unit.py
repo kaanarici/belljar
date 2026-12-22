@@ -503,6 +503,15 @@ class WorkflowParityUnitTest(unittest.TestCase):
                     self.assertEqual(save_req["headers"]["authorization"], "Bearer sess_tok")
                     self.assertEqual(save_req["body"]["expectedVersion"], 1)
 
+                    sent = len(srv.requests)
+                    partial = ["127.0.0.1:9000", "example.com", "ftp://example.com", "https://*.example.com", ""]
+                    for origins in [*([origin] for origin in partial), "https://example.com"]:
+                        with self.assertRaises(ValueError):
+                            sess.save_profile("acct-1", allowed_origins=origins)
+                        with self.assertRaises(ValueError):
+                            browser.open(profile="acct-1", profile_allowed_origins=origins)
+                    self.assertEqual(len(srv.requests), sent)
+
                     with self.assertRaises(BelljarHttpError) as conflict:
                         sess.save_profile("acct-1", expected_version=0)
                     self.assertEqual(conflict.exception.status, 409)

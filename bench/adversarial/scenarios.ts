@@ -21,7 +21,6 @@ import {
   generateProfileMasterKey,
   type PageSnapshot,
 } from "@belljar/sdk";
-import { artifactProfiles } from "../../packages/daemon/src/profiles.ts";
 import { type Fixtures, fixtures } from "./fixtures.ts";
 import { agent, video } from "./media-agent.ts";
 
@@ -38,11 +37,11 @@ function environment(f: Fixtures) {
   }));
   const masterKey = generateProfileMasterKey();
   const artifacts = localArtifacts(join(tmpdir(), "artifacts"));
-  // The daemon finds in its artifact store what the same key sealed elsewhere.
-  const store = new EncryptedProfileStore({ masterKey, storage: artifactProfiles(artifacts) });
+  const store = new EncryptedProfileStore({ masterKey });
   const daemon = startDaemon({
     apiKeys,
     artifacts,
+    profiles: store,
     encryptionKey: masterKey,
     allowLoopbackWebhooks: true,
     local: { warmPoolSize: 0, maxConcurrent: 3 },
