@@ -1,4 +1,5 @@
 import { BelljarError } from "./errors.ts";
+import { WIRE_LIMITS } from "./http-types.ts";
 import type { LeaseState, RetirementReason, RetirementReceipt, TerminalOutcome } from "./types.ts";
 
 export class StaleGenerationError extends BelljarError {
@@ -46,6 +47,19 @@ export class LeaseExpiredError extends BelljarError {
   }
 }
 
+/** A review was asked to last longer than its session may. */
+export class ReviewTooLongError extends BelljarError {
+  readonly code = "REVIEW_TOO_LONG";
+  readonly reason = "review_exceeds_session_limit";
+
+  constructor(maxSessionMs: number, leftMs: number) {
+    super(
+      `This review does not fit: a review can keep a session for at most ${maxSessionMs / 60_000} minutes and this one can go on for ${Math.max(0, Math.floor(leftMs / 1000))} s more. Ask for less time or open a new session.`,
+    );
+    this.name = "ReviewTooLongError";
+  }
+}
+
 const ALLOWED_TRANSITIONS: Record<LeaseState, readonly LeaseState[]> = {
   pending: ["allocated", "revoked"],
   allocated: ["rebinding", "revoked"],
@@ -70,9 +84,9 @@ export interface LeaseSnapshot {
 export class LeaseStateMachine {
   readonly leaseId: string;
   readonly principalId: string;
-  readonly deadlineMs: number;
   readonly createdAtMs: number;
 
+  private _deadlineMs: number;
   private _generation: number;
   private _state: LeaseState = "pending";
   private _updatedAtMs: number;
@@ -89,10 +103,29 @@ export class LeaseStateMachine {
     const now = options.nowMs ?? Date.now();
     this.leaseId = options.leaseId;
     this.principalId = options.principalId;
-    this.deadlineMs = options.deadlineMs;
+    this._deadlineMs = options.deadlineMs;
     this.createdAtMs = now;
     this._updatedAtMs = now;
     this._generation = options.initialGeneration ?? 1;
+  }
+
+  get deadlineMs(): number {
+    return this._deadlineMs;
+  }
+
+  /**
+   * Keeps the lease until `untilMs` for a person's review; never shortens it. Refuses when that would make
+   * the lease outlive `maxTtlMs` from its start (`MAX_REVIEWED_SESSION_MS` when no lower limit is set).
+   */
+  extendForReview(untilMs: number, maxTtlMs: number): number {
+    this.assertNotExpired();
+    const most = maxTtlMs < WIRE_LIMITS.MAX_TTL_MS ? maxTtlMs : WIRE_LIMITS.MAX_REVIEWED_SESSION_MS;
+    const latest = this.createdAtMs + most;
+    if (untilMs > this._deadlineMs) {
+      if (untilMs > latest) throw new ReviewTooLongError(most, latest - Date.now());
+      this._deadlineMs = untilMs;
+    }
+    return this._deadlineMs;
   }
 
   get generation(): number {

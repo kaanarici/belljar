@@ -198,14 +198,19 @@ export class SessionWatchJournal {
     });
     const watchTree = snap.tree.replace(/@(f\d+)?e(\d+)/g, "@$1w$2");
     if (args.budgetTokens === undefined) {
-      return { url: snap.url, snapshotId: snap.snapshotId, tree: watchTree, truncated: false };
+      return {
+        url: snap.url,
+        snapshotId: snap.snapshotId,
+        tree: watchTree,
+        truncated: snap.truncated === true,
+      };
     }
     const { snapshot, budget } = applySnapshotTokenBudget({ ...snap, tree: watchTree }, args.budgetTokens);
     return {
       url: snapshot.url,
       snapshotId: snapshot.snapshotId,
       tree: snapshot.tree,
-      truncated: budget.truncated,
+      truncated: budget.truncated || snap.truncated === true,
     };
   }
 

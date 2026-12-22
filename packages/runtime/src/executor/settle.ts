@@ -22,6 +22,8 @@ export interface PostActionReadback {
   urlChangedInInputTurn?: boolean;
   invalidEventFired?: boolean;
   submitEventFired?: boolean;
+  /** Wall-clock `[start, end]` of the page's own handling of each input event. */
+  inputWindows?: readonly (readonly [number, number])[];
   domDigest: string;
   observerPresent: boolean;
   settledMs: number;

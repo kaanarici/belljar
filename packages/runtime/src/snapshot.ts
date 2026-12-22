@@ -2,7 +2,12 @@
 import {
   attachSnapshotHelpers,
   type BrowserControl,
+  DEFAULT_SNAPSHOT_NODES,
+  isPageCutNotice,
+  MAX_SEARCH_ANSWER_TOKENS,
+  MAX_SNAPSHOT_NODES,
   type PageSnapshot,
+  pageCutNotice,
   type SnapshotCatalogResult,
   type SnapshotNode,
   type SnapshotOptions,
@@ -27,6 +32,10 @@ export function parseFrameRef(ref: string): { frameIndex: number; ref: string } 
   const m = /^@f(\d+)(e\d+)$/.exec(ref);
   return m ? { frameIndex: Number(m[1]), ref: `@${m[2]}` } : null;
 }
+
+/** A `query` promises the whole page, so it reads to the maximum unless the caller set a limit. */
+export const snapshotNodeLimit = ({ maxNodes, query }: SnapshotOptions): number =>
+  maxNodes ?? (query?.trim() ? MAX_SNAPSHOT_NODES : DEFAULT_SNAPSHOT_NODES);
 
 const MAX_FRAME_NESTING = 3;
 /** A frame must sit within this many CSS px of its `<iframe>` box to be matched by geometry. */
@@ -84,7 +93,7 @@ async function mergeCrossOriginFrames(
       matched.set(leftP[0], leftF[0].frameIndex);
     if (matched.size === 0) return doc;
 
-    const budget = Math.max(50, (options.maxNodes ?? 500) - doc.nodeCount);
+    const budget = Math.max(50, snapshotNodeLimit(options) - doc.nodeCount);
     const expression = buildSnapshotExpression({ ...options, maxNodes: budget }, scope);
     const inner = new Map<CrossOriginFramePlaceholder, RawSnapshotResult>();
     await Promise.all(
@@ -101,6 +110,7 @@ async function mergeCrossOriginFrames(
     const nodes = { ...doc.nodes };
     let nodeCount = doc.nodeCount;
     let interactiveCount = doc.interactiveCount;
+    let truncated = doc.truncated === true;
     const webMcpTools = [...(doc.webMcpTools ?? [])];
     for (const [i, line] of doc.lines.entries()) {
       const hit = byLine.get(i);
@@ -129,9 +139,18 @@ async function mergeCrossOriginFrames(
       }
       nodeCount += hit.r.nodeCount;
       interactiveCount += hit.r.interactiveCount;
+      truncated ||= hit.r.truncated === true;
     }
     const { crossOriginFrames: _placeholders, ...rest } = doc;
-    return { ...rest, lines, nodes, nodeCount, interactiveCount, webMcpTools };
+    return {
+      ...rest,
+      lines,
+      nodes,
+      nodeCount,
+      interactiveCount,
+      webMcpTools,
+      ...(truncated ? { truncated } : {}),
+    };
   };
   return expand(raw, undefined, 1);
 }
@@ -173,7 +192,7 @@ export class SnapshotTracker {
 
   buildOptionsKey(options: SnapshotBudget.BudgetedSnapshotOptions): string {
     return JSON.stringify({
-      maxNodes: options.maxNodes ?? 500,
+      maxNodes: snapshotNodeLimit(options),
       maxTextLength: options.maxTextLength ?? 120,
       includeText: options.includeText ?? !options.interactive,
       interactive: options.interactive === true,
@@ -196,11 +215,16 @@ export class SnapshotTracker {
     const query = options.query?.trim();
     const queried = query ? projectSnapshotQuery(raw.lines, raw.nodes, query) : raw;
     const view = options.interactive === true ? interactiveTree(queried) : queried;
+    const notice = raw.truncated ? pageCutNotice(snapshotNodeLimit(options)) : "";
     // A budget trims the full tree before diffing, so the stored baseline is exactly what the caller saw.
     const budgeted =
       options.budgetTokens === undefined
         ? null
-        : SnapshotBudget.budgetSnapshotTree(view.lines.join("\n"), view.nodes, options.budgetTokens);
+        : SnapshotBudget.budgetSnapshotTree(
+            view.lines.join("\n"),
+            view.nodes,
+            Math.max(32, options.budgetTokens - SnapshotBudget.estimateTokens(notice)),
+          );
     const projected = budgeted ? { lines: budgeted.tree.split("\n"), nodes: budgeted.nodes } : view;
 
     const workingFullTree = projected.lines.join("\n");
@@ -231,6 +255,11 @@ export class SnapshotTracker {
       }
     }
 
+    if (notice) {
+      tree += `\n${notice}`;
+      estimatedTokens = SnapshotBudget.estimateTokens(tree);
+    }
+
     return attachSnapshotHelpers({
       snapshotId,
       url: raw.url,
@@ -245,13 +274,14 @@ export class SnapshotTracker {
       webMcpTools: raw.webMcpTools ?? [],
       snapshotMs,
       capturedAtMs,
+      ...(notice || (budgeted && budgeted.kept < view.lines.length) ? { truncated: true } : {}),
     });
   }
 }
 
 export async function captureSnapshot(
   control: BrowserControl,
-  options: SnapshotBudget.BudgetedSnapshotOptions = {},
+  requested: SnapshotBudget.BudgetedSnapshotOptions = {},
   bridge?: CdpSessionBridge | null,
   tracker?: SnapshotTracker,
   /** Write the read-only ref table (a watcher), never the owner table pinned acts resolve against. */
@@ -259,6 +289,15 @@ export async function captureSnapshot(
   /** An owner walk already run in another eval (stamped with this tracker's next id). */
   prefetched?: { raw: RawSnapshotResult; ms: number },
 ): Promise<PageSnapshot> {
+  const { query, maxNodes, budgetTokens } = requested;
+  // A common word can match most of a long page, so its answer has a ceiling.
+  const ceiling = query?.trim() && maxNodes === undefined ? MAX_SEARCH_ANSWER_TOKENS : undefined;
+  const budget = budgetTokens ?? ceiling;
+  const options = {
+    ...requested,
+    maxNodes: snapshotNodeLimit(requested),
+    ...(budget !== undefined ? { budgetTokens: budget } : {}),
+  };
   if (options.budgetTokens !== undefined) SnapshotBudget.assertSnapshotBudget(options.budgetTokens);
   const startedPerf = performance.now();
   const capturedAtMs = Date.now();
@@ -296,12 +335,15 @@ export function formatSnapshotTree(snapshot: PageSnapshot, budgetTokens?: number
 
 export interface SnapshotSearchOptions {
   contextLines?: number;
+  /** Longest answer in tokens (default and most: 25,000). The whole text is searched either way. */
+  budgetTokens?: number;
 }
 
 export interface SnapshotSearchResult {
   matchText: string;
   totalLines: number;
   matchedLines: number;
+  truncated: boolean;
 }
 
 const MAX_SEARCH_PATTERN_LENGTH = 500;
@@ -317,26 +359,66 @@ function snapshotLineMatcher(pattern: string | RegExp): (line: string) => boolea
   return (line) => line.toLowerCase().includes(needle);
 }
 
-/** Keeps matching lines, ±contextLines around them, and every indentation ancestor; `...` marks gaps. */
+/**
+ * Keeps matching lines, ±contextLines around them, and every indentation ancestor; `...` marks gaps. An
+ * answer that does not fit its budget keeps matches before their surroundings and says how many it shows.
+ */
 export function scanSnapshot(
   snapshotText: string,
   pattern: string | RegExp,
   options: SnapshotSearchOptions = {},
 ): SnapshotSearchResult {
+  const budget = Math.min(options.budgetTokens ?? MAX_SEARCH_ANSWER_TOKENS, MAX_SEARCH_ANSWER_TOKENS);
+  SnapshotBudget.assertSnapshotBudget(budget);
   const matches = snapshotLineMatcher(pattern);
   const context = Math.min(20, Math.max(0, Math.floor(options.contextLines ?? 3)));
   const lines = snapshotText.split("\n");
+  // The cut notice is not page text: it is never a match, and it ends every result of a cut page.
+  const notice = isPageCutNotice(lines.at(-1)) ? lines.pop() : undefined;
   const { parentOf } = treeLayout(lines);
   const keep = new Set<number>();
-  let matchedLines = 0;
+  const matched = new Set<number>();
   for (const [i, line] of lines.entries()) {
     if (!matches(line)) continue;
-    matchedLines++;
+    matched.add(i);
     for (let j = Math.max(0, i - context); j <= Math.min(lines.length - 1, i + context); j++) {
       keepBranch(keep, parentOf, j);
     }
   }
-  if (matchedLines === 0) return { matchText: "", totalLines: lines.length, matchedLines };
+  const matchedLines = matched.size;
+  const totalLines = lines.length;
+  if (matchedLines === 0)
+    return { matchText: notice ?? "", totalLines, matchedLines, truncated: notice !== undefined };
+
+  // Room for a gap marker and the line breaks.
+  const cost = (i: number) => (lines[i]?.length ?? 0) + 5;
+  const cutNotice = (shown: number) =>
+    `... (answer cut at ${budget} tokens: ${shown} of ${matchedLines} matches; ${
+      budget < MAX_SEARCH_ANSWER_TOKENS
+        ? `raise budgetTokens, up to ${MAX_SEARCH_ANSWER_TOKENS}`
+        : "search for something rarer"
+    })`;
+  let shown = matchedLines;
+  const whole = [...keep].reduce((sum, i) => sum + cost(i), notice?.length ?? 0);
+  const fits = whole <= budget * 4;
+  if (!fits) {
+    let left = budget * 4 - cutNotice(matchedLines).length - (notice ? notice.length + 1 : 0);
+    const take = (from: Iterable<number>) => {
+      const taken: number[] = [];
+      for (const i of from) {
+        if (cost(i) > left) continue;
+        left -= cost(i);
+        taken.push(i);
+      }
+      return taken;
+    };
+    // Matches first; what surrounds them only fills the room that is left.
+    const found = take(matched);
+    shown = found.length;
+    const around = shown > 0 ? take([...keep].filter((i) => !matched.has(i))) : [];
+    keep.clear();
+    for (const i of [...found, ...around]) keep.add(i);
+  }
 
   const out: string[] = [];
   let prev = -1;
@@ -345,8 +427,15 @@ export function scanSnapshot(
     out.push(lines[i] ?? "");
     prev = i;
   }
-  if (prev < lines.length - 1) out.push("...");
-  return { matchText: out.join("\n"), totalLines: lines.length, matchedLines };
+  if (!fits) out.push(cutNotice(shown));
+  else if (prev < lines.length - 1) out.push("...");
+  if (notice) out.push(notice);
+  return {
+    matchText: out.join("\n"),
+    totalLines,
+    matchedLines,
+    truncated: !fits || notice !== undefined,
+  };
 }
 
 export function searchSnapshot(
@@ -374,5 +463,6 @@ export function toSnapshotWire(snap: PageSnapshot, cursor: number): SnapshotCata
     snapshotMs: snap.snapshotMs,
     capturedAtMs: snap.capturedAtMs,
     cursor,
+    ...(snap.truncated ? { truncated: true } : {}),
   };
 }

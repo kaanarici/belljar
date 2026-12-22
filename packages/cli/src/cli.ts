@@ -117,7 +117,7 @@ const LOCAL_COMMANDS: Readonly<Record<string, RunnableCliCommand>> = {
         valueName: "<origin>",
         help: "Allowed egress origin (repeatable; use '*' for public internet)",
       },
-      "timeout-ms": option("<ms>", "Navigation timeout in milliseconds (default: 15000)"),
+      "timeout-ms": option("<ms>", "Navigation timeout in milliseconds (default: 30000)"),
       ...STEALTH_SESSION_CLI_OPTIONS,
       json: flag("Emit JSON output"),
     },

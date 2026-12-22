@@ -61,9 +61,14 @@ export {
   type CatalogOpSpec,
   type CatalogRight,
   compareCatalogVersion,
+  DEFAULT_SNAPSHOT_NODES,
+  isPageCutNotice,
+  MAX_SEARCH_ANSWER_TOKENS,
+  MAX_SNAPSHOT_NODES,
   negotiateCatalogVersion,
   OPERATION_CATALOG,
   type OperationCatalog,
+  pageCutNotice,
   parseCatalogVersion,
   type SnapshotCatalogResult,
   type SnapshotProvenanceSummary,
@@ -122,10 +127,12 @@ export {
 } from "./egress-policy.ts";
 export { BelljarError, type BelljarErrorOptions } from "./errors.ts";
 export {
+  downloadSaveName,
   FileTooLargeError,
   isSafeBasename,
   listDownloadFiles,
   MAX_JSON_UPLOAD_BODY_BYTES,
+  placeWithoutReplacing,
   type ResolvedDownload,
   resolveDownloadFile,
   saveAtomically,
@@ -461,7 +468,12 @@ export type {
   WebMcpToolDescriptor,
   WriterKind,
 } from "./session-state.ts";
-export { LeaseExpiredError, LeaseStateMachine, StaleGenerationError } from "./state-machine.ts";
+export {
+  LeaseExpiredError,
+  LeaseStateMachine,
+  ReviewTooLongError,
+  StaleGenerationError,
+} from "./state-machine.ts";
 export {
   type AcquireResult,
   type ActionReceipt,
@@ -470,6 +482,7 @@ export {
   type ControlAttachOptions,
   type ControlCapability,
   type ControlRole,
+  DEFAULT_NAVIGATION_TIMEOUT_MS,
   type FlightTrace,
   type FrameTargetInfo,
   IncompleteCloseError,

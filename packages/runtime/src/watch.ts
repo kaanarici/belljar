@@ -128,14 +128,19 @@ export async function* watchSession(
         ...(options.query ? { query: options.query } : {}),
       });
       if (options.budgetTokens === undefined) {
-        return { url: snap.url, snapshotId: snap.snapshotId, tree: snap.tree, truncated: false };
+        return {
+          url: snap.url,
+          snapshotId: snap.snapshotId,
+          tree: snap.tree,
+          truncated: snap.truncated === true,
+        };
       }
       const { snapshot, budget } = applySnapshotTokenBudget(snap, options.budgetTokens);
       return {
         url: snapshot.url,
         snapshotId: snapshot.snapshotId,
         tree: snapshot.tree,
-        truncated: budget.truncated,
+        truncated: budget.truncated || snap.truncated === true,
       };
     } catch (error) {
       if (done()) return null;

@@ -85,7 +85,7 @@ if err != nil {
 }
 defer session.Close(ctx, "client_ended")
 
-_, _ = session.Upload(ctx, "hello.txt", []byte("hello"))
+_, _ = session.Upload(ctx, "hello.txt", strings.NewReader("hello")) // or an open *os.File, up to 100 MiB
 _, _ = session.SaveProfile(ctx, belljar.SaveProfileOptions{
 	ProfileID:      "acct",
 	AllowedOrigins: []string{"https://example.com"},
@@ -97,3 +97,5 @@ fmt.Println(cdp.DiscoveryURL, cdp.WSURL)
 _, _ = session.PauseHandoff(ctx, "manual")
 _, _ = session.ResumeHandoff(ctx, belljar.HandoffResumeOptions{Reviewed: true})
 ```
+
+`Goto` returns an `*EgressRefusedError` when the session may not reach the site, and waits up to 30 s for a page. `DownloadTo` streams a download into any `io.Writer`. A session lasts 5 minutes unless you set `TTLMs` (at most 30 minutes). An interactive live view link keeps the session alive for its own `TTLMs`.

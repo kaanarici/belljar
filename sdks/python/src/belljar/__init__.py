@@ -14,7 +14,7 @@ from ._generated import (
 )
 from ._generated.v1_0 import CatalogClientV10
 from .client import Belljar, BrowserSession, create_browser
-from .errors import BelljarHttpError, CatalogOpError
+from .errors import BelljarHttpError, CatalogOpError, EgressRefusedError
 from .transport import stop_local_daemon
 from .types import (
     CdpCompatibility,
@@ -57,6 +57,7 @@ __all__ = [
     "CdpGrant",
     "CdpScope",
     "DownloadEntry",
+    "EgressRefusedError",
     "HandoffCancelResult",
     "HandoffDetection",
     "HandoffIntervalSummary",

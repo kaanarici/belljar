@@ -246,6 +246,7 @@ export const INSTALL_OBSERVER = `${PRESS_GUARD}
       invalidEventFired: false,
       submitEventFired: false,
       press: pressed ? guardPress(pressed.entry, pressed.rect, target, pressed.report) : null,
+      inputWindows: [],
     };
 
     const processRecords = (records, forceInputTurn) => {
@@ -322,11 +323,26 @@ export const INSTALL_OBSERVER = `${PRESS_GUARD}
       "submit",
       "invalid",
     ];
+    // The wall-clock span in which the page's handlers for one input event ran. A page runs one task at a time
+    // and a dialog blocks it, so a dialog inside the span was raised by those handlers. Each node on the event's
+    // way marks the end after the page's own listeners there, so a handler that stops the event still counts;
+    // after stopImmediatePropagation() the span ends early and confirms nothing.
+    const endMarks = [];
+    const noteInputWindow = (ev) => {
+      const span = [Date.now(), Date.now()];
+      obsState.inputWindows.push(span);
+      const mark = (seen) => { if (seen === ev) span[1] = Date.now(); };
+      for (const node of ev.composedPath()) {
+        node.addEventListener(ev.type, mark);
+        endMarks.push([node, ev.type, mark]);
+      }
+    };
     const onInputEvent = (ev) => {
       if (!ev) return;
       if (ev.type === "submit") obsState.submitEventFired = true;
       if (!ev.isTrusted) return;
       if (ev.type === "invalid") obsState.invalidEventFired = true;
+      noteInputWindow(ev);
       if (!obsState.inInputTurn) {
         obsState.urlBeforeInput = typeof location !== "undefined" ? location.href : obsState.urlBeforeInput;
       }
@@ -375,6 +391,7 @@ export const INSTALL_OBSERVER = `${PRESS_GUARD}
     for (const view of pressViews) for (const type of press.events) view.addEventListener(type, press.handle, true);
     obsState.cleanupTurn = () => {
       for (const view of pressViews) for (const type of press.events) view.removeEventListener(type, press.handle, true);
+      for (const [node, type, mark] of endMarks.splice(0)) node.removeEventListener(type, mark);
       if (obsState.turnTimer !== null) {
         try { clearTimeout(obsState.turnTimer); } catch {}
         obsState.turnTimer = null;

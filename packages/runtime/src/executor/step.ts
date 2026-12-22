@@ -234,6 +234,7 @@ export async function executeStep(
     stepApiStart: capture.getExchangeCount(),
     stepDlStart: capture.downloads.receipts().length,
     stepNetMark: capture.markActionStart(),
+    ...(bridge ? { tab: bridge.sessionId } : {}),
     navTracker:
       step.op === "click" || step.op === "press" || step.op === "hover" || step.op === "upload"
         ? createCrossDocNavTracker(bridge, () => capture.mainFrameId)

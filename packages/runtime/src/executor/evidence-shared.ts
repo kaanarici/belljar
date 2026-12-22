@@ -16,6 +16,8 @@ export interface PositiveSettleWindow {
   stepDlStart: number;
   stepNetMark: { readonly seq: number; readonly startedAtMs: number };
   navTracker: Settle.CrossDocNavTracker | null;
+  /** CDP session of the tab the input went to; the active tab may have changed since. */
+  tab?: string;
 }
 
 export interface CausalNetworkScope {

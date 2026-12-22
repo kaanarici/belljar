@@ -250,8 +250,8 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
     ]);
   }
 
-  dialogEvents(): Contracts.JavaScriptDialogEvent[] {
-    return dialogEvents(this.#state);
+  dialogEvents(tab?: string): Contracts.JavaScriptDialogEvent[] {
+    return dialogEvents(this.#state, tab);
   }
 
   setDialogPolicy(policy: Contracts.JavaScriptDialogPolicy): void {
@@ -327,6 +327,11 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
     );
   }
 
+  /** The lease now ends later (see `LeaseCustody.extendForReview`). */
+  setDeadline(deadlineMs: number): void {
+    this.#state.deadlineMs = deadlineMs;
+  }
+
   private createGuardedBridge(): GuardedControlBridge {
     const state = this.#state;
     const self = this;
@@ -334,7 +339,9 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
       get sessionId(): string {
         return self.sessionId;
       },
-      deadlineMs: state.deadlineMs,
+      get deadlineMs(): number {
+        return state.deadlineMs;
+      },
       browserVersion: state.readiness.engineVersion,
       userAgent: state.userAgent,
       get isClosed(): boolean {

@@ -18,6 +18,7 @@ export interface ActionWindow {
   stepDlStart: number;
   stepNetMark: ActionNetworkMark;
   navTracker: Settle.CrossDocNavTracker | null;
+  tab?: string;
 }
 
 /** Exchanges whose request started after the action mark (not merely finished reading after it). */
