@@ -1281,8 +1281,9 @@ static void launch_chrome_instance(
         }
         argv[argc++] = (char *)"--webrtc-ip-handling-policy=disable_non_proxied_udp";
         if (netns_tap_mode) {
-            argv[argc++] = (char *)"--disable-features=DnsOverHttps";
+            argv[argc++] = (char *)"--disable-features=DnsOverHttps,HttpsUpgrades,HttpsFirstBalancedMode";
         } else {
+            argv[argc++] = (char *)"--disable-features=HttpsUpgrades,HttpsFirstBalancedMode";
             argv[argc++] = (char *)"--proxy-server=http://127.0.0.1:18080";
             argv[argc++] = (char *)"--proxy-bypass-list=<-loopback>";
         }
