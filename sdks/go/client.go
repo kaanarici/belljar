@@ -169,7 +169,12 @@ func (s *BrowserSession) Close(ctx context.Context, reason string) error {
 	if reason == "" {
 		reason = "client_ended"
 	}
-	return s.held.close(ctx, reason)
+	err := s.held.close(ctx, reason)
+	var lost *HTTPError
+	if errors.As(err, &lost) && lost.Status == 0 {
+		return fmt.Errorf("%w, so session %s may still be open on it", err, s.held.leaseID)
+	}
+	return err
 }
 
 type Options struct {

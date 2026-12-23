@@ -485,6 +485,7 @@ export class RuntimeSession {
       humanize: this.humanize,
       snapshot,
       latestSnapshotId,
+      takeSnapshot: () => this.#look({ diff: false, resetDiff: true }),
       ...durable,
       filesDir: this.downloadDirectory,
       humanInputs: () => this.#humanInputs,

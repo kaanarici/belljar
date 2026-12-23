@@ -245,11 +245,16 @@ func (c *HTTPClient) RequestBytes(ctx context.Context, method, path string, opts
 		if errors.As(err, &httpErr) {
 			return 0, nil, nil, httpErr
 		}
+		message := ""
+		if !isSent.Load() && reqCtx.Err() == nil {
+			message = "The Belljar server at " + c.Origin + " does not answer"
+		}
 		return 0, nil, nil, &HTTPError{
 			Status:    0,
 			Code:      "network_error",
 			Retryable: true,
 			Reason:    err.Error(),
+			Message:   message,
 			Cause:     err,
 			isUnsent:  !isSent.Load(),
 		}

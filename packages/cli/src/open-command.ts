@@ -3,6 +3,7 @@
 import { NAVIGATION_TIMEOUT_MS } from "@belljar/contracts";
 import { createBrowser, EgressRefusedError } from "@belljar/sdk";
 import { pageUrl, parseAllow } from "./allow.ts";
+import { stillLoading } from "./browse-session.ts";
 import { CliError, type Command, EXIT_ERROR, endOf, flag, option, repeated } from "./command.ts";
 import { looksFrom, STEALTH_OPTIONS } from "./looks.ts";
 import { profileFrom } from "./profile-option.ts";
@@ -37,10 +38,11 @@ export const OPEN: Command = {
           "profile_not_found",
           `Nothing is saved as "${profile}" yet. To sign in and save it: belljar browse open ${target} --profile ${profile}`,
         );
-      const { url, status, navMs, receipt } = await session.goto(target, { timeoutMs });
+      const { url, status, navMs, receipt, isLoading } = await session.goto(target, { timeoutMs });
       const snapshot = await session.snapshot({ diff: false });
-      const about = { url, status, navMs, persona: session.persona, snapshot };
-      if (receipt.outcome === "ok") return { payload: { ok: true, ...about }, text: snapshot.tree };
+      const about = { url, status, navMs, isLoading, persona: session.persona, snapshot };
+      if (receipt.outcome === "ok")
+        return { payload: { ok: true, ...about }, text: snapshot.tree + stillLoading({ isLoading }) };
       const why = receipt.detail ?? `Navigation failed (${receipt.outcome}, status=${status ?? "n/a"})`;
       throw new CliError("navigation_failed", why, EXIT_ERROR, about);
     } catch (error) {

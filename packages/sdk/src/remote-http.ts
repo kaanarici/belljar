@@ -13,6 +13,7 @@ import {
   isLoopbackHost,
   isTraceRefusal,
   LeaseExpiredError,
+  REFUSAL_WORDS,
   SecretVaultError,
   type SecretVaultErrorCode,
   StaleGenerationError,
@@ -102,8 +103,8 @@ function sessionError(refusal: RemoteHttpError, { leaseId, generation }: LeaseRe
   const { code, reason = "" } = refusal;
   const [, refused] = /^action_refused:(.+)$/.exec(reason) ?? [];
   if (refused) {
-    const detail =
-      refused === "controller_busy" ? "Someone else holds control of this session" : `refused: ${refused}`;
+    const words = refused === "controller_busy" ? "Someone else holds control of this session" : undefined;
+    const detail = words ?? REFUSAL_WORDS[refused] ?? `refused: ${refused}`;
     return new ActionRefusalError(refused as ActionRefusalReason, detail);
   }
   if (reason === "tab_not_found" || reason === "last_tab") return new TabError(reason);

@@ -11,14 +11,17 @@ import {
   messageOf,
   NAVIGATION_TIMEOUT_MS,
   noSiteAt,
+  PageNotRespondingError,
 } from "@belljar/contracts";
-import type { QuietCdpClient } from "./cdp.ts";
+import { CdpTimeoutError, type QuietCdpClient, withPatience } from "./cdp.ts";
 import { leavesSite, parseTargetUrl, redactUrl, resolveAndValidateTarget } from "./egress.ts";
 import type { RequestLog } from "./request-log.ts";
 import type { ControlOptions, Targets } from "./targets.ts";
 import type { Worlds } from "./worlds.ts";
 
 const STOP_TIMEOUT_MS = 500;
+/** A page that is left has this long to show that no script holds it. */
+const LEAVE_MS = 1_500;
 /** More for the site than for the page, so that the proxy never answers before a late site does. */
 const SITE_GRACE_MS = 5_000;
 const DONE = { load: "Page.loadEventFired", domcontentloaded: "Page.domContentEventFired" } as const;
@@ -37,6 +40,7 @@ type Ending = Pick<Contracts.ActionReceipt, "outcome" | "detail" | "httpStatus">
   finalUrl?: string;
   /** Of a page that was not refused and yet has one. */
   reason?: string;
+  isLoading?: true;
 };
 
 const refused = (detail: string): Ending => ({ outcome: "egress_refused", detail });
@@ -59,7 +63,7 @@ export async function navigate(
   const startedAtMs = Date.now();
   const start = performance.now();
   const ended = await go(browser, url, options, isReload);
-  const { finalUrl = url, outcome, detail, httpStatus, reason } = ended;
+  const { finalUrl = url, outcome, detail, httpStatus, reason, isLoading } = ended;
   const isRefused = outcome === "egress_refused" && detail !== undefined;
   const navMs = Math.round(performance.now() - start);
   const shown = redactUrl(finalUrl);
@@ -76,8 +80,21 @@ export async function navigate(
     detail: isRefused ? formatEgressRefusedMessage(shown, detail) : detail,
     refusalReason: isRefused ? detail : reason,
   });
-  return defined({ receipt, url: finalUrl, finalUrl, status: httpStatus, navMs });
+  return defined({ receipt, url: finalUrl, finalUrl, status: httpStatus, navMs, isLoading });
 }
+
+/** What was given is no address: often one without its `https://`. */
+function notAnAddress(url: string): Ending {
+  const guess = url.trim().replace(/^\/*/, "");
+  const isLocal = /^(?:localhost|127\.0\.0\.1)(?:[:/]|$)/.test(guess);
+  const full = `${isLocal ? "http" : "https"}://${guess}`;
+  const isLikely = isLocal || /^[^\s/:]+\.[^\s/:]+(?:[:/]|$)/.test(guess);
+  const help = isLikely && URL.canParse(full) ? `. Did you mean ${full}?` : ", such as https://example.org";
+  return { ...failed(`${JSON.stringify(url)} is not a full address${help}`), reason: "invalid_url" };
+}
+
+/** Whether there is anything on a page that has not loaded yet. */
+const HAS_CONTENT = `document.readyState !== "loading" || Boolean(document.title || document.body?.childNodes.length)`;
 
 async function go(
   browser: Browser,
@@ -93,11 +110,20 @@ async function go(
   assertWanted();
   const tab = targets.active;
   const asked = parseTargetUrl(url);
-  if (!asked) return refused("invalid_url");
-  const checked = await resolveAndValidateTarget(asked, egressPolicy, asked.protocol === "https:");
+  if (!asked) return notAnAddress(url);
+  const [checked, isAnswering] = await Promise.all([
+    resolveAndValidateTarget(asked, egressPolicy, asked.protocol === "https:"),
+    cdp.isAnswering(tab.sessionId, LEAVE_MS),
+  ]);
   assertWanted();
   if (!checked.allowed) return unsent(url, checked.reason);
   if (browser.isClosed) return failed("control_closed_before_dispatch");
+
+  // The next page can live in the same process, and would never come while a script of this one runs.
+  if (!isAnswering)
+    await cdp
+      .send("Runtime.terminateExecution", undefined, { sessionId: tab.sessionId, timeoutMs: STOP_TIMEOUT_MS })
+      .catch(ignored("navigation: stuck page"));
 
   tab.status = tab.loadingFrom = tab.address = undefined;
   const cursor = log.receipts.total;
@@ -112,6 +138,16 @@ async function go(
   const offArrival = cdp.on("Page.frameNavigated", ({ frame }, sessionId) => {
     if (sessionId === tab.sessionId && !(frame as { parentId?: string }).parentId) worlds.prepare(tab);
   });
+  const stop = () =>
+    cdp
+      .send("Page.stopLoading", undefined, { sessionId: tab.sessionId, timeoutMs: STOP_TIMEOUT_MS })
+      .catch(ignored("navigation: stop"));
+  /** Nothing came. What was there before stays, and is not replaced later. */
+  const unanswered = async (why: string) => {
+    await stop();
+    const seconds = Math.round(left / 100) / 10;
+    return { ...failed(`navigation timed out after ${seconds} s: ${why}`), reason: "timed_out" };
+  };
   let hasStarted = false;
   try {
     const address = { sessionId: tab.sessionId, timeoutMs: left, signal };
@@ -129,7 +165,14 @@ async function go(
       return whyNot(errorText, origins, items, broker.hasUpstreamProxy);
     }
     // Without a loader it went to another place of the same page, and nothing loads.
-    if (isReload || loaderId) await isDone;
+    let isLoading: true | undefined;
+    if (isReload || loaderId)
+      await isDone?.catch((error) => {
+        if (!(error instanceof CdpTimeoutError)) throw error;
+        isLoading = true;
+      });
+    if (isLoading && !(await withPatience(LEAVE_MS, () => worlds.evaluate<boolean>(tab, HAS_CONTENT))))
+      return await unanswered("the server sent no page");
     const finalUrl = tab.address ?? (await worlds.evaluate<string>(tab, "location.href"));
     const reached = parseTargetUrl(finalUrl) ?? asked;
     const { origin } = reached;
@@ -151,18 +194,16 @@ async function go(
     if (blockedReason && httpStatus === 403) return unsent(origin, blockedReason, asked.origin);
     const isBlocked = blockedReason !== undefined || httpStatus === 403 || httpStatus === 429;
     const outcome = isBlocked ? "source_blocked" : "ok";
-    return { finalUrl, httpStatus, outcome, detail: blockedReason };
+    return { finalUrl, httpStatus, outcome, detail: blockedReason, isLoading };
   } catch (error) {
     if (signal?.aborted) {
-      const address = { sessionId: tab.sessionId, timeoutMs: STOP_TIMEOUT_MS };
-      await cdp.send("Page.stopLoading", undefined, address).catch(ignored("navigation: stop"));
+      await stop();
       return unknown(`navigation_aborted: ${messageOf(error)}`);
     }
-    if (!browser.isClosed && /timed out/.test(messageOf(error))) {
-      const how = hasStarted ? " (the page opened but did not finish loading)" : "";
-      return unknown(`navigation timed out after ${Math.round(left / 100) / 10} s${how}`);
-    }
-    if (!hasStarted || browser.isClosed) return unknown(`control_broken_after_dispatch: ${messageOf(error)}`);
+    if (browser.isClosed) return unknown(`control_broken_after_dispatch: ${messageOf(error)}`);
+    if (error instanceof CdpTimeoutError) return await unanswered("the server did not answer");
+    if (error instanceof PageNotRespondingError) return { ...failed(error.detail), reason: error.reason };
+    if (!hasStarted) return unknown(`control_broken_after_dispatch: ${messageOf(error)}`);
     throw error;
   } finally {
     offArrival();

@@ -549,7 +549,18 @@ class BrowserSession:
         """Ends the session. Raises if it may still be open; call it again to try again."""
         self._closed = True
         self.transport.closed = True
-        self._held.close(reason)
+        try:
+            self._held.close(reason)
+        except BelljarHttpError as error:
+            if error.status:
+                raise
+            raise BelljarHttpError(
+                status=0,
+                code=error.code,
+                retryable=True,
+                reason=error.reason,
+                message=f"{error}, so session {self._held.lease_id} may still be open on it",
+            ) from error
 
 
 class Belljar:

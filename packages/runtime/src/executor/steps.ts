@@ -10,8 +10,9 @@ import {
   ignored,
   LeaseExpiredError,
   messageOf,
+  PageNotRespondingError,
 } from "@belljar/contracts";
-import { CdpConnectionClosedError, type QuietBrowserControl } from "@belljar/engine";
+import { CdpConnectionClosedError, type QuietBrowserControl, withPatience } from "@belljar/engine";
 import { PAGE_READS, type RefProbeResult, type RefScope } from "@belljar/engine/internal";
 import { detectHandoff } from "../handoff-detection.ts";
 import { redactSecrets } from "../redaction.ts";
@@ -23,6 +24,10 @@ import { type Aim, aimAt, type Before, describeTarget, Place } from "./place.ts"
 import { Departure, type Sent, Settlement, type SnapshotSlot, type StepResult } from "./settlement.ts";
 
 const POLL_MS = 15;
+/** A page that says nothing for this long ends the step, unless the step has a time of its own. */
+const SILENCE_MS = 10_000;
+/** One that is only busy for a moment is waited for, however little time the step has. */
+const LEAST_SILENCE_MS = 3_000;
 const HISTORY_POLL_MS = 25;
 const HISTORY_TIMEOUT_MS = 10_000;
 const WAIT_TIMEOUT_MS = 8_000;
@@ -69,6 +74,8 @@ export interface RunContext {
   readonly filesDir: string | null;
   readonly humanize?: boolean | Contracts.HumanizeOptions;
   readonly latestSnapshotId: number;
+  /** Takes a snapshot, for refs to name what a step could have meant. */
+  readonly takeSnapshot?: () => Promise<unknown>;
   /** What people did in a live view so far. */
   readonly humanInputs: () => number;
   /** False once the turn was taken away. */
@@ -96,7 +103,7 @@ async function read<T>({ control }: RunContext, op: string, wanted: object): Pro
 
 async function poll(isTrue: () => Promise<boolean>, deadline: number, what: string): Promise<void> {
   while (!(await isTrue())) {
-    if (Date.now() > deadline) throw new Error(what);
+    if (Date.now() > deadline) throw new ActionRefusalError("timed_out", what);
     await pause(POLL_MS);
   }
 }
@@ -117,7 +124,7 @@ async function waitFor(
       `${late("text")}: ${text}`,
     );
   if (networkIdle && !(await run.traffic.settleAll(idleMs, Math.max(50, deadline - Date.now()))))
-    throw new Error(late("networkIdle"));
+    throw new ActionRefusalError("timed_out", late("networkIdle"));
   return { value: true, effect: "confirmed", evidence: {} };
 }
 
@@ -140,7 +147,10 @@ async function goThroughHistory(
     if (page?.url === to.url)
       return { value: { url: to.url }, effect: "confirmed", evidence: { urlChanged: to.url !== from }, page };
     if (Date.now() > deadline)
-      throw new Error(`${op} navigation to ${to.url} timed out after ${timeoutMs}ms`);
+      throw new ActionRefusalError(
+        "timed_out",
+        `${op} navigation to ${to.url} timed out after ${timeoutMs}ms`,
+      );
   }
 }
 
@@ -152,17 +162,18 @@ async function goTo(
   const url = step.op === "goto" ? step.url : (before?.url ?? "The page");
   const options = { waitUntil, timeoutMs };
   const went = step.op === "goto" ? control.navigate(url, options) : control.reload(options);
-  const { finalUrl, status, navMs, receipt } = await went;
+  const { finalUrl, status, navMs, receipt, isLoading } = await went;
   const { outcome, detail = "" } = receipt;
   if (outcome === "ok")
     return {
       value: { url: finalUrl, status, navMs },
       effect: "confirmed",
-      evidence: { urlChanged: finalUrl !== before?.url },
+      evidence: defined({ urlChanged: finalUrl !== before?.url, reason: isLoading && "still_loading" }),
     };
   const isUnknown = outcome === "action_unknown_after_dispatch";
   const reason = receipt.refusalReason ?? "navigation_failed";
-  const failure = receipt.refusalReason ? detail : `${url} did not load: ${detail || `HTTP ${status}`}`;
+  const isWhole = receipt.refusalReason !== undefined && reason !== "timed_out";
+  const failure = isWhole ? detail : `${url} did not load: ${detail || `HTTP ${status}`}`;
   return { outcome, effect: isUnknown ? "unverifiable" : "refused", evidence: { reason }, failure };
 }
 
@@ -231,13 +242,18 @@ async function perform(
   };
   try {
     const { timeoutMs } = step as { timeoutMs?: number };
+    const number = async () => void (await run.takeSnapshot?.());
     // Where to comes first: the page keeps that, while names found later would take the place of these.
     const drop =
       step.op === "drag"
-        ? await findDrop(control, await aimAt(control, { target: step.to, timeoutMs }, snapshotId), timeoutMs)
+        ? await findDrop(
+            control,
+            await aimAt(control, { target: step.to, timeoutMs }, snapshotId, number),
+            timeoutMs,
+          )
         : undefined;
     if (drop?.node) run.onFound?.(drop.node, "to");
-    aim = await aimAt(control, "target" in step ? step : {}, snapshotId);
+    aim = await aimAt(control, "target" in step ? step : {}, snapshotId, number);
     const { place, node } = aim;
     if (node) run.onFound?.(node, "target");
     const expect = "expect" in step ? step.expect : undefined;
@@ -362,15 +378,27 @@ async function runStep(
       throw new ControlAuthError("capability_exceeded", control.leaseId, detail);
     }
     if (kind === "input" || kind === "navigation") check();
-    return receiptOf(await perform(step, attempt, isLast, options, run, check));
+    const silenceMs = Math.max(LEAST_SILENCE_MS, (step as { timeoutMs?: number }).timeoutMs ?? SILENCE_MS);
+    const done = await withPatience(silenceMs, () => perform(step, attempt, isLast, options, run, check));
+    // What it did can no longer be read, whatever the network says.
+    if (control.cdp.isLost(control.sessionId)) throw new PageNotRespondingError();
+    return receiptOf(done);
   } catch (error) {
     if (error instanceof ControlAuthError) throw error;
+    if (error instanceof PageNotRespondingError || control.cdp.isLost(control.sessionId)) {
+      const { reason, detail } =
+        error instanceof PageNotRespondingError ? error : new PageNotRespondingError();
+      const { isSent } = attempt;
+      const what = isSent ? `The ${op} was sent, so it may have worked` : `The ${op} was not sent`;
+      const effect = isSent ? "unverifiable" : "refused";
+      return receiptOf({ effect, evidence: { reason }, failure: `${detail}. ${what}` });
+    }
     const failure = messageOf(error);
     if (error instanceof ActionRefusalError) {
       return receiptOf({ effect: "refused", evidence: { reason: error.reason }, failure });
     }
     if (!attempt.isSent || !isCutOff(error, control))
-      return receiptOf({ effect: "refused", evidence: { reason: failure }, failure });
+      return receiptOf({ effect: "refused", evidence: { reason: "step_failed" }, failure });
     const evidence = { reason: "transport_closed_after_dispatch" };
     return receiptOf({ outcome: "action_unknown_after_dispatch", effect: "unverifiable", evidence, failure });
   }

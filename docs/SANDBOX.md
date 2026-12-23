@@ -1,51 +1,16 @@
 # Firecracker `/dev/kvm` sandbox
 
-> **Experimental.** The Linux checks in [CONTRIBUTING.md](../CONTRIBUTING.md) compile `guest/init.c` and the host C helpers, syntax-check `rootfs/build-rootfs.sh`, and run `FirecrackerLeaseProvider` tests against an in-process fake VMM (`packages/sandbox/test/fake-vmm.ts`). The network of `netns_tap` runs on the real Linux kernel, with a stand-in for the guest. No automated run uses real `/dev/kvm`. Measured numbers and how to rerun them are in [BENCHMARKS.md](BENCHMARKS.md#linux-kvm-speed-and-memory).
+> **Experimental.** The Linux checks in [CONTRIBUTING.md](../CONTRIBUTING.md) compile `guest/init.c` and the host C helpers, syntax-check `rootfs/build-rootfs.sh`, and run `FirecrackerLeaseProvider` tests against an in-process fake VMM (`packages/sandbox/test/fake-vmm.ts`). The network of `netns_tap` runs on the real Linux kernel, with a stand-in for the guest. [A workflow of its own](../.github/workflows/sandbox-kvm.yml) builds an image and opens browsers in real microVMs whenever `packages/sandbox` changes.
 
 `@belljar/sandbox` runs single-use Firecracker microVMs on Linux x86_64 hosts with `/dev/kvm`. By default (`vsock_connect`) the VM has no NIC: guest browser traffic exits over vsock port `5002` into `HostEgressBroker` on the host, and control runs on vsock port `5001`. The opt-in `netns_tap` transport is described below.
 
 ## Guest requirements and RAM floor
 
-Measured on Linux `6.8.0-117-generic` (x86_64, 8 vCPU, 15 GiB RAM) with:
+A guest gets at least 768 MiB (`MIN_FIRECRACKER_MEM_SIZE_MIB`; the daemon's `--fc-mem-mib` defaults to 2048). With 512 MiB the kernel killed Chrome 159 for lack of memory. Every VM is an independent single-use guest; Belljar shares no guest memory pages across tenants.
 
-- Google Chrome: `159.0.8154.58` (`sha256:092687bd554ab5982cee5f63fb2c3b447463591401fa182a7e31b4a130013c99`)
-- Firecracker: `v1.18.0`
-- Guest kernel: `vmlinux-6.1.188` (`sha256:ac04d058115f86026dc74018f3c9593eb05a0344f5c25c88e445b2e72b937832`)
-- Guest rootfs: Ubuntu 24.04 (`noble`), `326` font files / `227` families, `2,560 MiB` virtual / `1.1 GiB` sparse ext4
+A pool of started VMs (`bootStrategy: "warm_vm_pool"`, `warmChrome: true`) is what makes a session quick: the check on KVM requires one from the pool within a second. No speed or memory per VM is quoted here, because no command in this repository measures them.
 
-| Guest `memSizeMib` | vCPU | Outcome      | Idle RSS (`smaps_rollup`) | Idle PSS (`smaps_rollup`) | Notes                                                                       |
-| -----------------: | ---: | ------------ | ------------------------: | ------------------------: | --------------------------------------------------------------------------- |
-|          `512 MiB` |    2 | Fail (OOM)   |                       n/a |                       n/a | Chrome 159 OOM-killed under tmpfs `/dev/shm` + `/tmp` + fontconfig          |
-|      **`768 MiB`** |    2 | Pass (floor) |               `627.4 MiB` |           **`627.4 MiB`** | `MIN_FIRECRACKER_MEM_SIZE_MIB = 768` enforced by `FirecrackerLeaseProvider` |
-|         `1024 MiB` |    2 | Pass         |               `630.5 MiB` |               `630.5 MiB` | Idle working set stays ~625–630 MiB                                         |
-
-## Multi-VM packing
-
-Measured on the same 8-vCPU host (`bootStrategy: "warm_vm_pool"`, `warmChrome: true`, `memSizeMib: 768`, `vcpuCount: 2`, simultaneous `Promise.all` across all `N` microVMs, verified HTTP 200 over split vsock port `5002`, `0` orphan Firecracker PIDs):
-
-| Concurrency (`N`) |  Pass | Per-VM PSS (med) |     Total PSS |     `ready` p50 / p95 | `nav` (HTTP 200) p50 / p95 | Orphan PIDs |
-| ----------------: | ----: | ---------------: | ------------: | --------------------: | -------------------------: | ----------: |
-|           `N = 1` | `1/1` |      `626.4 MiB` |   `626.4 MiB` |      `40.0 / 40.0 ms` |           `69.8 / 69.8 ms` |         `0` |
-|           `N = 2` | `2/2` |      `625.5 MiB` | `1,251.7 MiB` |      `42.5 / 55.9 ms` |           `66.8 / 71.4 ms` |         `0` |
-|           `N = 4` | `4/4` |      `625.3 MiB` | `2,502.1 MiB` |      `62.3 / 73.0 ms` |          `90.1 / 154.7 ms` |         `0` |
-|           `N = 8` | `8/8` |      `625.3 MiB` | `5,003.9 MiB` | **`88.2 / 145.7 ms`** |         `215.5 / 246.0 ms` |         `0` |
-
-Every VM is an independent single-use guest; Belljar shares no guest memory pages across tenants.
-
-**`ready` here vs the 26.6 ms in BENCHMARKS.md.** In this run, `ready` included opening a fresh tab (`Target.createTarget`), giving 40.0 ms p50 at `N = 1`. A later build attaches a blank tab while the VM warms and reuses it at `ready`. That measured 26.6 ms p50 (N=6) on the same hardware. See [BENCHMARKS.md](BENCHMARKS.md#warm-lease-lifecycle-160-ms-p50).
-
-## Cold host page cache (`768 MiB` guest, `drop_caches=3`)
-
-| Metric                                        | Cold Host Page-Cache | Warm Host Page-Cache |       Cold-Cache Delta |
-| --------------------------------------------- | -------------------: | -------------------: | ---------------------: |
-| `cold_vm` `vsockReadyMs` (kernel + init)      |             `748 ms` |             `735 ms` |               `+13 ms` |
-| `cold_vm` `rebindMs` (Chrome 159 cold launch) |           `2,356 ms` |           `1,382 ms` |              `+974 ms` |
-| `cold_vm` total `readyWallMs`                 |           `3,320 ms` |           `2,274 ms` | **`+1,046 ms` (+46%)** |
-| `warm_vm_pool` (`warmChrome: true`) replenish |           `3,278 ms` |           `2,097 ms` | **`+1,182 ms` (+56%)** |
-
-Pre-warming `vmlinux` and `rootfs.ext4` into host page cache on host boot eliminates ~1.1 s of cold-host tail latency.
-
-### Prewarm the page cache at host boot (`MADV_POPULATE_READ`)
+## Prewarm the page cache at host boot (`MADV_POPULATE_READ`)
 
 `packages/sandbox/host/prewarm-cache.c` synchronously populates cohort artifacts (`vmlinux`, `rootfs.ext4`, optional snapshot files) into the host page cache using Linux 5.14+ `madvise(addr, len, MADV_POPULATE_READ)` (`22`), falling back to `MADV_WILLNEED` + a volatile page-stride read when older kernels return `EINVAL`/`ENOSYS`.
 

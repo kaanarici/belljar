@@ -44,6 +44,21 @@ export class ActionRefusalError extends BelljarError {
   }
 }
 
+/** What a server may say of these: the words are ours and hold nothing of a page. */
+export const REFUSAL_WORDS: Readonly<Record<string, string>> = {
+  not_paused: "The session is not paused",
+  page_not_responding: "The page is not responding: a script on it keeps it busy",
+  page_not_ready: "The page takes no input yet: it still waits for something to load",
+};
+
+/** The page was asked and does not answer, or does not take the mouse and the keys. */
+export class PageNotRespondingError extends ActionRefusalError {
+  constructor(reason: "page_not_responding" | "page_not_ready" = "page_not_responding") {
+    super(reason, REFUSAL_WORDS[reason] ?? reason);
+    this.name = "PageNotRespondingError";
+  }
+}
+
 /** The session may not reach this site. `reason` is what the network policy said, such as `origin_not_allowed`. */
 export class EgressRefusedError extends ActionRefusalError {
   override readonly code = "EGRESS_REFUSED";
@@ -96,6 +111,9 @@ export function adviceFor(
     case "stale_snapshot":
     case "node_detached":
       return `A ref is good until the page changes. ${say.look}`;
+    case "page_not_responding":
+    case "page_not_ready":
+      return "Go to a page again to get away from it";
     case "expect_unmet":
       return `The step was sent, so look before you repeat it. ${say.look}`;
     case "upload_path_refused":

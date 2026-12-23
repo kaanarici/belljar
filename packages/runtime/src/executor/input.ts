@@ -165,6 +165,9 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
           ? ((step.op === "fill" ? step.value : step.text) ?? "")
           : await reveal(on, secret);
       const isFocus = step.op === "type" && target === undefined;
+      const notAField =
+        step.op === "fill" && target !== undefined ? await call<string | undefined>("notAField") : undefined;
+      if (notAField) throw new ActionRefusalError("not_a_text_field", notAField);
       // Chrome gives keys to whatever has the focus, and the page around a frame can take that away from it. So
       // there a secret is written by our own code in the frame and never travels as keys.
       const isTyped = secret === undefined || place.frameIndex === undefined;
@@ -212,7 +215,7 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
       await on.begin();
       type Selected = { ok: boolean; selected?: string | string[]; text?: string; error?: string };
       const { ok, error, selected, text } = await call<Selected>("select", { value: step.value });
-      if (!ok) throw new Error(error ?? `select failed for ${target}`);
+      if (!ok) throw new ActionRefusalError("not_selected", error ?? `select failed for ${target}`);
       return { ...found, value: selected, text };
     }
     case "scroll":

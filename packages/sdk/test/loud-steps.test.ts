@@ -72,6 +72,8 @@ const refusal = async (work: Promise<unknown>): Promise<ActionRefusalError> => {
 
 test("a name is looked up on the page as it is, and leaves the caller's own refs and snapshots alone", async () => {
   await go("/");
+  const drop = "Object.assign(document.createElement('button'), { textContent: 'Drop draft' })";
+  await session.act({ op: "eval", fn: `() => document.body.append(${drop})` });
   const before = await session.snapshot();
   const draft = before.find({ name: "Save draft" });
   await session.act({
@@ -85,11 +87,11 @@ test("a name is looked up on the page as it is, and leaves the caller's own refs
   await session.act({ op: "click", target: draft?.ref ?? "", snapshotId: before.snapshotId });
   expect(await read()).toBe("draft");
   // Both that fit are listed by the refs that the caller knows.
-  const twins = await refusal(click("ave"));
+  const twins = await refusal(click("draft"));
   expect(twins.reason).toBe("ambiguous_ref");
-  const saves = before.findAll({ name: "Save" }).map(({ name, ref }) => `button "${name}" ${ref}`);
-  expect(twins.message).toContain(`2 controls fit "ave": ${saves.join(", ")}`);
-  expect(() => before.find({ name: "ave" })).toThrow(saves.join(", "));
+  const saves = before.findAll({ name: "draft" }).map(({ name, ref }) => `button "${name}" ${ref}`);
+  expect(twins.message).toContain(`2 controls fit "draft": ${saves.join(", ")}`);
+  expect(() => before.find({ name: "draft" })).toThrow(saves.join(", "));
 }, 30_000);
 
 test("a control that comes late, far down or in another site's frame is found by its name", async () => {

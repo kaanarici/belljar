@@ -17,7 +17,7 @@ class BelljarHttpError(Exception):
         message: str | None = None,
     ) -> None:
         detail = message or (f"{code}: {reason}" if reason else code)
-        super().__init__(f"{detail} (HTTP {status})")
+        super().__init__(f"{detail} (HTTP {status})" if status else detail)
         self.status = status
         self.code = code
         self.retryable = retryable
