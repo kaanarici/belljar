@@ -63,8 +63,13 @@ const OPTIONS = {
     env: "BELLJAR_DAEMON_MAX_CONCURRENT",
     value: "n",
     range: [1, MANY],
-    default: 8,
-    help: "Most sessions at once",
+    help: "Most sessions at once (default: as many as the machine has room for)",
+  },
+  "max-memory-mib": {
+    env: "BELLJAR_DAEMON_MAX_MEMORY_MIB",
+    value: "n",
+    range: [0, MANY],
+    help: "Most memory all sessions together may use (default: what the machine or container has); 0 looks at neither memory nor processors, and leaves it to --max-concurrent (then 8)",
   },
   "warm-pool": {
     env: "BELLJAR_DAEMON_WARM_POOL",
@@ -167,14 +172,4 @@ export function parseDaemonOptions(
     throw new OptionError(`Invalid --chrome-arg: ${(error as Error).message}`);
   }
   return config;
-}
-
-/** What the operator says the machine has, where admission should not look for itself. */
-export function hostSize(env: Readonly<Record<string, string | undefined>> = process.env) {
-  const said = (name: string, option: string) =>
-    Number.isFinite(Number(env[name])) && Number(env[name]) > 0 ? { [option]: Number(env[name]) } : {};
-  return {
-    ...said("BELLJAR_DAEMON_HOST_MEMORY_MIB", "hostMemoryMiB"),
-    ...said("BELLJAR_DAEMON_HOST_CORES", "hostPhysicalCores"),
-  };
 }

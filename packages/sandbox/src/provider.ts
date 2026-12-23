@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Lends out Chrome in Firecracker machines, which stay apart even where a page breaks out of its browser.
 import { rmSync } from "node:fs";
-import { ExtensionValidationError, type HostAdmissionOptions, LeaseRefusedError } from "@belljar/contracts";
+import { ExtensionValidationError, type HostAdmissionOptions } from "@belljar/contracts";
 import type { LeaseSpec } from "@belljar/engine";
 import { createSessionDir, LeaseProvider } from "@belljar/engine/internal";
 import type { Frozen } from "./firecracker.ts";
@@ -15,8 +15,6 @@ import { assertEnforceable } from "./tap-network.ts";
 
 /** With 512 MiB the guest's kernel kills Chrome. */
 export const MIN_FIRECRACKER_MEM_SIZE_MIB = 768;
-/** What a machine that waits, with its Chrome started, was measured to use. */
-const WARM_MEMORY_MIB = 625;
 
 export interface FirecrackerLeaseProviderOptions extends MicroVmOptions {
   readonly manifest: SignedCohortManifest;
@@ -28,7 +26,8 @@ export interface FirecrackerLeaseProviderOptions extends MicroVmOptions {
   /** Reads the image into memory before the first machine needs it. */
   readonly prewarmPageCache?: boolean;
   readonly maxConcurrent?: number;
-  readonly admission?: HostAdmissionOptions;
+  /** Default: as many as the machine has memory for. With `false` only `maxConcurrent` counts. */
+  readonly admission?: HostAdmissionOptions | false;
 }
 
 /** Any machine that waits can serve any lease, as the rest is said to the guest. */
@@ -56,10 +55,9 @@ export class FirecrackerLeaseProvider extends LeaseProvider<VmKind, MicroVm> {
     super({
       maxConcurrent,
       warmPoolSize: bootStrategy === "cold_vm" ? 0 : warmVmPoolSize,
-      admission: {
-        // In use, a machine may come to need all the memory it was given.
-        perLeaseActiveMemoryMiB: memSizeMib,
-        perLeaseWarmMemoryMiB: Math.min(memSizeMib, WARM_MEMORY_MIB),
+      admission: admission !== false && {
+        // A machine may come to need all the memory it was given, and never gives any back.
+        sessionMemoryMiB: memSizeMib,
         ...admission,
       },
     });
@@ -100,7 +98,7 @@ export class FirecrackerLeaseProvider extends LeaseProvider<VmKind, MicroVm> {
     if (egressTransport === "netns_tap") assertEnforceable(egressPolicy, netnsTap);
     return FOR_LEASE;
   }
-  protected start(kind: VmKind, isWarm: boolean, onGone: () => void): MicroVm {
+  protected start(...how: [VmKind, boolean, () => void, Promise<void>]): MicroVm {
     const blueprint = {
       options: this.options,
       image: this.options.manifest.payload,
@@ -109,7 +107,7 @@ export class FirecrackerLeaseProvider extends LeaseProvider<VmKind, MicroVm> {
       verify: () => this.#verify(),
       base: () => this.#frozen(),
     };
-    return new MicroVm(blueprint, kind, isWarm, onGone);
+    return new MicroVm(blueprint, ...how);
   }
 
   /** Made once, by the first who needs it. */
@@ -121,8 +119,7 @@ export class FirecrackerLeaseProvider extends LeaseProvider<VmKind, MicroVm> {
     return this.#base;
   }
   async #freeze(): Promise<Frozen> {
-    const template = this.launch(TEMPLATE, "starting");
-    if (typeof template === "string") throw new LeaseRefusedError(template);
+    const template = this.launch(TEMPLATE, "starting", true);
     try {
       return await template.machine.freeze();
     } finally {

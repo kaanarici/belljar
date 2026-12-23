@@ -5,11 +5,13 @@ import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import {
   ActionUnknownAfterDispatchError,
+  ATTEMPT_HEADER,
   attachSnapshotHelpers,
   BelljarError,
   createEmptyResourceByteMap,
   EgressRefusedError,
   HTTP_V1_ROUTES,
+  ignored,
   isPlainObject,
   messageOf,
   streamWatch,
@@ -45,11 +47,16 @@ const ONCE: ReadonlySet<Contracts.OpName> = new Set([
   "handoffImport",
 ]);
 
+/** How long a caller who gave up waits to hear whether it had begun. */
+const CALL_OFF_MS = 2_000;
+
 /** What a local session says of one that was cancelled before it began. */
 const CANCELLED: Partial<Record<Contracts.OpName, string>> = {
   goto: "navigation_aborted",
   snapshot: "snapshot_aborted",
 };
+
+const log = ignored("remote session");
 
 const refused = (operation: string) => async (): Promise<never> => {
   throw new UnsupportedRemoteOperationError(operation);
@@ -66,6 +73,7 @@ type LiveScope = { scope: "live_view" };
 export interface RemoteSessionState {
   readonly handle: string;
   readonly ready: NonNullable<Contracts.LeaseStatus["ready"]>;
+  readonly status: Contracts.LeaseStatus;
   readonly attached: Contracts.ControlAttachReply;
   readonly held: HeldSession;
   /** The caller's own, when the daemon did not choose one. */
@@ -81,6 +89,8 @@ export class RemoteSession implements Backend.SessionBackend {
   readonly persona?: Contracts.ResolvedPersona;
   readonly humanize?: boolean | Contracts.HumanizeOptions;
   readonly renderProfile?: Contracts.RenderProfile;
+  readonly egressPolicy?: Contracts.EgressPolicy;
+  readonly profileVersion?: number;
   readonly capability: Contracts.ControlCapability;
   readonly secrets?: Backend.SessionSecrets;
   readonly #files: RemoteFiles;
@@ -101,7 +111,7 @@ export class RemoteSession implements Backend.SessionBackend {
 
   constructor(
     private readonly server: RemoteServer,
-    { handle, ready, attached, held, renderProfile }: RemoteSessionState,
+    { handle, ready, status, attached, held, renderProfile }: RemoteSessionState,
   ) {
     const { grant, meta, secretsSupported } = attached;
     this.handle = handle;
@@ -111,6 +121,8 @@ export class RemoteSession implements Backend.SessionBackend {
     this.persona = ready.persona;
     this.humanize = ready.humanize;
     this.renderProfile = ready.persona?.renderProfile ?? renderProfile;
+    this.egressPolicy = status.egress;
+    this.profileVersion = status.profileVersion;
     this.capability = grant.capability;
     this.#meta = meta;
     this.#access = {
@@ -126,6 +138,14 @@ export class RemoteSession implements Backend.SessionBackend {
   }
   async #json<T>(rest: string, request?: RemoteRequest): Promise<T> {
     return (await (await this.#send(rest, request)).json()) as T;
+  }
+
+  /** Has the server leave a request undone that nobody got an answer to. False when it had begun, or may have. */
+  async #callOff(attempt: string): Promise<boolean> {
+    const path = `/ops/${attempt}`;
+    const signal = AbortSignal.timeout(CALL_OFF_MS);
+    const said = await this.#json<Contracts.CallOffReply>(path, { method: "DELETE", signal }).catch(log);
+    return said?.begun === false;
   }
 
   async #call<K extends Contracts.OpName>(
@@ -148,16 +168,17 @@ export class RemoteSession implements Backend.SessionBackend {
     };
     assertWanted();
     if (op === "act" || op === "run") this.#hasOneShotDialog = false;
+    const attempt = randomUUID();
     const request = this.#json<Contracts.OpReply<K>>("/ops", {
       method: "POST",
-      headers: idempotencyKey ? { "idempotency-key": idempotencyKey } : {},
+      headers: { [ATTEMPT_HEADER]: attempt, ...(idempotencyKey && { "idempotency-key": idempotencyKey }) },
       json: { op, args, since: this.#evidence.next },
       signal,
     });
-    const { value, meta, evidence } = await request.catch((error: unknown) => {
+    const { value, meta, evidence } = await request.catch(async (error: unknown) => {
       if (error instanceof BelljarError || isUnsent(error)) throw error;
       // It was sent, so it may have happened, also when the caller no longer wants it.
-      if (idempotencyKey && op !== "snapshot")
+      if (idempotencyKey && op !== "snapshot" && !(await this.#callOff(attempt)))
         throw new ActionUnknownAfterDispatchError(op, idempotencyKey, messageOf(error));
       assertWanted();
       throw error;

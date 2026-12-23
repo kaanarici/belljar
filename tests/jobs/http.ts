@@ -89,7 +89,9 @@ job("http: health, readiness, metrics, capacity, drain", async ({ tmp }) => {
   has(m.text, "belljar_");
   eq((await http(`${d.url}/v1/capacity`)).status, 401, "capacity needs its key");
   const cap = await http(`${d.url}/v1/capacity`, "GET", { key: "cap-key-0123456789" });
-  ok(cap.json.maxActiveSlots === 8 && cap.json.lifecycleState === "healthy", "capacity");
+  const { maxActiveSlots, refusing, lifecycleState } = cap.json;
+  // How many there are depends on the machine, but there is room for one.
+  ok(maxActiveSlots >= 1 && refusing === undefined && lifecycleState === "healthy", "capacity");
   ok(
     (await http(`${d.url}/v1/admin/drain`, "POST", { key: "cap-key-0123456789" })).status >= 401,
     "capacity key cannot drain",

@@ -26,7 +26,6 @@ import type { DaemonCredentials } from "./auth.ts";
 import { type DaemonServer, type HttpOptions, serveDaemon } from "./http.ts";
 import { JOURNAL_TABLES, Journal } from "./journal.ts";
 import { type DaemonBackend, LeaseManager } from "./leases.ts";
-import { hostSize } from "./options.ts";
 
 const log = ignored("daemon");
 
@@ -52,7 +51,8 @@ export interface DaemonOptions
   readonly backend?: DaemonBackend;
   readonly local?: LocalLeaseProviderOptions;
   readonly firecracker?: FirecrackerLeaseProviderOptions;
-  readonly admission?: HostAdmissionOptions;
+  /** Limits besides what the machine has room for. With `false` that is not looked at. */
+  readonly admission?: HostAdmissionOptions | false;
   /** SQLite files; in memory when left out. */
   readonly journalDb?: string;
   readonly auditDb?: string;
@@ -67,11 +67,11 @@ export interface DaemonOptions
   readonly asyncReap?: boolean;
 }
 
-const hostAdmission = (...options: (HostAdmissionOptions | undefined)[]) =>
-  Object.assign(hostSize(), ...options) as HostAdmissionOptions;
-
 /** Never falls back to plain processes: whoever asked for virtual machines counts on them. */
-function firecrackerProvider(options: FirecrackerLeaseProviderOptions, admission?: HostAdmissionOptions) {
+function firecrackerProvider(
+  options: FirecrackerLeaseProviderOptions,
+  admission: DaemonOptions["admission"],
+) {
   if (!options.spawnVmm) {
     if (process.platform !== "linux" || process.arch !== "x64")
       throw new Error(
@@ -79,33 +79,29 @@ function firecrackerProvider(options: FirecrackerLeaseProviderOptions, admission
       );
     accessSync("/dev/kvm", constants.R_OK | constants.W_OK);
   }
-  const provider = new FirecrackerLeaseProvider({
-    ...options,
-    admission: hostAdmission(admission, options.admission),
-  });
+  const provider = new FirecrackerLeaseProvider({ admission, ...options });
   provider.warmup().catch(log);
   return provider;
-}
-
-function localProvider({ local = {}, admission, caBundlePem }: DaemonOptions) {
-  const { warmPoolSize = 0 } = local;
-  const refills = warmPoolSize > 2 ? { maxConcurrentRefills: warmPoolSize } : {};
-  return new LocalLeaseProvider({
-    caBundlePem,
-    ...local,
-    admission: hostAdmission(refills, admission, local.admission),
-  });
 }
 
 /** `ready` settles once the databases are open; until then only what needs none of them is answered. */
 export function startDaemon(options: DaemonOptions): DaemonServer & { readonly ready: Promise<void> } {
   sweepOrphanedSessionDirsOnce();
-  const { nodeId = `node-${randomUUID().slice(0, 8)}`, firecracker, local, artifacts, profiles } = options;
+  const {
+    nodeId = `node-${randomUUID().slice(0, 8)}`,
+    firecracker,
+    local,
+    artifacts,
+    profiles,
+    admission = {},
+  } = options;
   const bootId = `boot-${randomUUID().slice(0, 12)}`;
   if (options.caBundlePem) parsePemCertificates(options.caBundlePem);
   const backend =
     options.backend ??
-    (firecracker ? firecrackerProvider(firecracker, options.admission) : localProvider(options));
+    (firecracker
+      ? firecrackerProvider(firecracker, admission)
+      : new LocalLeaseProvider({ caBundlePem: options.caBundlePem, admission, warmPoolSize: 0, ...local }));
 
   const databases: Promise<Db>[] = [];
   const open = (location = ":memory:", tables: readonly string[] = []) => {

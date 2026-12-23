@@ -19,6 +19,8 @@ export type Loss = "request" | "reply" | "crash" | undefined;
 export class LossyNetwork {
   readonly asked: Asked[] = [];
   lose: (asked: Asked) => Loss = () => undefined;
+  /** The server did it, and the client has not heard yet. */
+  onAnswer: (asked: Asked) => void = () => {};
   #server?: http.Server;
   #port = 0;
 
@@ -46,6 +48,7 @@ export class LossyNetwork {
       // The server went away before it answered.
       if (!answer) return void req.socket.destroy();
       const reply = Buffer.from(await answer.arrayBuffer());
+      this.onAnswer(asked);
       if (loss === "crash") return void this.down();
       if (loss === "reply") return void req.socket.destroy();
       res.writeHead(answer.status, Object.fromEntries(answer.headers)).end(reply);

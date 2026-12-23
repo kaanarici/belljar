@@ -19,14 +19,21 @@ import (
 func main() {
 	browser := belljar.CreateBrowser(belljar.Options{Endpoint: os.Args[1], APIKey: os.Args[2]})
 	var session *belljar.BrowserSession
+	profileVersion := 0
 	press := map[string]any{"op": "press", "key": "Enter"}
+	click := map[string]any{"op": "click", "target": "#go"}
 	lines := bufio.NewScanner(os.Stdin)
 	for lines.Scan() {
 		ctx, cancel := context.WithCancel(context.Background())
 		var err error
 		switch lines.Text() {
 		case "open":
-			session, err = browser.Open(ctx, belljar.OpenOptions{})
+			session, err = browser.Open(ctx, belljar.OpenOptions{Allow: os.Args[3:]})
+		case "open-with-profile":
+			session, err = browser.Open(ctx, belljar.OpenOptions{Profile: &belljar.ProfileOptions{ProfileID: "work"}})
+			if err == nil {
+				profileVersion = session.ProfileVersion
+			}
 		case "open-briefly":
 			brief, done := context.WithTimeout(ctx, 300*time.Millisecond)
 			session, err = browser.Open(brief, belljar.OpenOptions{})
@@ -36,6 +43,12 @@ func main() {
 		case "act-cancelled":
 			cancel()
 			_, err = session.Act(ctx, press, nil)
+		case "click-briefly":
+			brief, done := context.WithTimeout(ctx, 500*time.Millisecond)
+			_, err = session.Act(brief, click, nil)
+			done()
+		case "click":
+			_, err = session.Act(ctx, click, nil)
 		case "end":
 			err = session.Close(ctx, "")
 		case "end-cancelled":
@@ -45,10 +58,10 @@ func main() {
 			err = browser.Close()
 		}
 		cancel()
-		said := map[string]any{"ok": err == nil}
+		said := map[string]any{"ok": err == nil, "profileVersion": profileVersion}
 		if err != nil {
 			said["error"] = err.Error()
-			said["isCancelled"] = errors.Is(err, context.Canceled)
+			said["isCancelled"] = errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 			var left *belljar.SessionsLeftOpenError
 			if errors.As(err, &left) {
 				said["code"], said["retryable"] = "sessions_left_open", true

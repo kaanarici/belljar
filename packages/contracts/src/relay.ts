@@ -4,7 +4,13 @@ import type { Server, ServerWebSocket, WebSocketHandler } from "bun";
 import { BoundedSocket } from "./bounded-socket.ts";
 import { UPLOAD_FILENAME_HEADER } from "./file-transfer.ts";
 import { badRequest, HttpError } from "./http-server.ts";
-import { EFFECT_RUN_HEADER, HTTP_V1_ROUTES, WIRE_LIMITS, WS_CLOSE_CODES } from "./http-types.ts";
+import {
+  ATTEMPT_HEADER,
+  EFFECT_RUN_HEADER,
+  HTTP_V1_ROUTES,
+  WIRE_LIMITS,
+  WS_CLOSE_CODES,
+} from "./http-types.ts";
 import { liveStreamBody } from "./http-v1.ts";
 import { isLoopbackHost } from "./ip.ts";
 
@@ -15,6 +21,7 @@ const PASSED_ON = [
   "if-match",
   "idempotency-key",
   EFFECT_RUN_HEADER,
+  ATTEMPT_HEADER,
   UPLOAD_FILENAME_HEADER,
 ];
 /** Say something about one connection, or between servers. */

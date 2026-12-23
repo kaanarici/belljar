@@ -149,12 +149,15 @@ class BrowserSession:
         handle: str,
         generation: int,
         transport: HttpSessionTransport,
+        profile_version: int | None = None,
     ) -> None:
         self._http = http
         self._held = held
         self.lease_id = lease_id
         self.handle = handle
         self.generation = generation
+        # Of the saved profile it was opened with.
+        self.profile_version = profile_version
         self.transport = transport
         self.catalog = CatalogClient(transport)
         self._closed = False
@@ -170,6 +173,7 @@ class BrowserSession:
         url: str,
         *,
         options: dict[str, Any] | None = None,
+        timeout: float | None = None,
         raise_on_refusal: bool = True,
     ) -> dict[str, Any]:
         """Open ``url`` and wait up to 30 s for it (``options={"timeoutMs": ...}`` changes that).
@@ -180,22 +184,24 @@ class BrowserSession:
         args: dict[str, Any] = {"url": url}
         if options:
             args["options"] = options
-        result = self.transport.call_op(
-            "goto", args, idempotency_key=str(uuid.uuid4()), timeout=_reply_timeout(options)
-        )
+        timeout = _reply_timeout(options) if timeout is None else timeout
+        result = self.transport.call_op("goto", args, idempotency_key=str(uuid.uuid4()), timeout=timeout)
         receipt = result["receipt"]
         if raise_on_refusal and receipt["outcome"] == "egress_refused":
             reason = receipt.get("refusalReason", "origin_not_allowed")
             raise EgressRefusedError(url, reason, receipt.get("detail"), result)
         return result
 
-    def act(self, step: dict[str, Any], *, options: dict[str, Any] | None = None) -> dict[str, Any]:
+    def act(
+        self, step: dict[str, Any], *, options: dict[str, Any] | None = None, timeout: float | None = None
+    ) -> dict[str, Any]:
+        """Gives up after ``timeout`` seconds: ``network_error`` when it did not happen and never will, or
+        ``action_unknown_after_dispatch`` when it may have."""
         args: dict[str, Any] = {"step": step}
         if options:
             args["options"] = options
-        return self.transport.call_op(
-            "act", args, idempotency_key=str(uuid.uuid4()), timeout=_reply_timeout(step)
-        )
+        timeout = _reply_timeout(step) if timeout is None else timeout
+        return self.transport.call_op("act", args, idempotency_key=str(uuid.uuid4()), timeout=timeout)
 
     def snapshot(self, **kwargs: Any) -> dict[str, Any]:
         return self.catalog.snapshot(**kwargs)
@@ -625,6 +631,7 @@ class Belljar:
             handle=handle,
             generation=grant_gen,
             transport=transport,
+            profile_version=status_obj.get("profileVersion"),
         )
 
     def close(self) -> None:

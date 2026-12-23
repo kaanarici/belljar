@@ -543,6 +543,8 @@ export function startRouter(options: RouterOptions): RouterServer {
             meta,
           });
         }
+        // Its caller hung up. That is not a fault of anyone's, and nobody reads this.
+        if (req.signal.aborted) return new Response(null, { status: 499 });
         return replyToError(error, req, requestId);
       }
     },

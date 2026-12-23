@@ -528,6 +528,10 @@ def stop_local_daemon(
     return result
 
 
+# How long a caller who gave up waits to hear whether it had begun.
+_CALL_OFF_S = 2.0
+
+
 class HttpSessionTransport:
     def __init__(
         self,
@@ -562,7 +566,9 @@ class HttpSessionTransport:
         timeout: float = 35.0,
     ) -> tuple[Any, dict[str, Any]]:
         self._ensure_open()
+        attempt = str(uuid.uuid4())
         headers: dict[str, str] = {
+            "x-belljar-attempt": attempt,
             "if-match": format_generation_etag(self.generation),
             STATE_HEADER: STATE_HEADER_NONE,
         }
@@ -579,7 +585,7 @@ class HttpSessionTransport:
             )
         except BelljarHttpError as exc:
             # A look at the page can be repeated. Everything else that has a key may have happened.
-            if idempotency_key is None or op == "snapshot" or not is_unanswered(exc):
+            if idempotency_key is None or op == "snapshot" or not is_unanswered(exc) or self._call_off(attempt):
                 raise
             raise BelljarHttpError(
                 status=0, code="action_unknown_after_dispatch", retryable=False, reason=exc.reason
@@ -587,6 +593,15 @@ class HttpSessionTransport:
         meta = data.get("meta") if isinstance(data, dict) and isinstance(data.get("meta"), dict) else {}
         value = data["value"] if isinstance(data, dict) else None
         return value, meta
+
+    def _call_off(self, attempt: str) -> bool:
+        """Has the server leave a request undone that nobody got an answer to. False when it had begun, or may have."""
+        try:
+            path = self._lease_path(f"/ops/{attempt}")
+            _, said, _ = self._http.request_json("DELETE", path, bearer=self._grant_token, timeout=_CALL_OFF_S)
+        except BelljarHttpError:
+            return False
+        return isinstance(said, dict) and said.get("begun") is False
 
     def call_op(
         self,

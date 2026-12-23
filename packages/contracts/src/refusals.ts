@@ -64,8 +64,10 @@ export class LeaseExpiredError extends BelljarError {
   constructor(
     readonly leaseId: string,
     readonly deadlineMs: number,
+    readonly reason?: string,
   ) {
-    super(`Lease ${leaseId} ${Date.now() < deadlineMs ? "has ended" : `expired at ${deadlineMs}`}`);
+    const how = Date.now() < deadlineMs ? "has ended" : `expired at ${deadlineMs}`;
+    super(`Lease ${leaseId} ${reason ? `was lost: ${reason}` : how}`);
     this.name = "LeaseExpiredError";
   }
 }

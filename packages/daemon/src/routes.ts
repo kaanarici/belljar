@@ -1,6 +1,8 @@
 import type { SocketData } from "@belljar/bridge";
 import {
+  ATTEMPT_HEADER,
   badRequest,
+  type CallOffReply,
   type DecodeResult,
   decode,
   decodeControlRequest,
@@ -161,6 +163,7 @@ const ops: Route = async ({ manager, req, leaseId, token, requestId }) => {
     if (generation !== managed.browser.generation) throw staleGeneration();
   };
   const idempotencyKey = idempotencyKeyOf(req);
+  const attempt = req.headers.get(ATTEMPT_HEADER)?.trim().slice(0, 128) || undefined;
   const run = req.headers.get(EFFECT_RUN_HEADER)?.trim();
   if (run && !idempotencyKey)
     throw new HttpError(400, "invalid_argument", "effect_run_requires_idempotency_key");
@@ -176,7 +179,7 @@ const ops: Route = async ({ manager, req, leaseId, token, requestId }) => {
           )
       : undefined;
   const { reply, json } = await managed.ops
-    .dispatch({ runtime, grant, request, idempotencyKey, durable, recheck })
+    .dispatch({ runtime, grant, request, idempotencyKey, durable, recheck, signal: req.signal, attempt })
     .finally(() => auditEgress(audit, managed));
   auditSecrets(audit, managed, request, reply);
   // The session keeps one object per event, so a pause that is repeated or replayed is not a second one.
@@ -188,6 +191,12 @@ const ops: Route = async ({ manager, req, leaseId, token, requestId }) => {
     webhooks.emit(principalId, event as "handoff.paused", leaseId);
   }
   return jsonReply(200, json, requestId, isNew && event ? { "x-belljar-event": event } : {});
+};
+
+/** For a caller who got no answer: what it asked for had begun, or never will. */
+const callOff: Route = ({ manager, leaseId, token, name, requestId }) => {
+  const { managed } = manager.open(token, leaseId, ["session"]);
+  return jsonReply(200, { begun: managed.ops.callOff(name) } satisfies CallOffReply, requestId);
 };
 
 /**
@@ -482,6 +491,7 @@ const ROUTES: Readonly<Record<string, Route>> = {
   "DELETE ": end,
   "POST /control": control,
   "POST /ops": ops,
+  "DELETE /ops/*": callOff,
   "GET /downloads": (call) => downloads(call),
   "GET /downloads/*": (call) => downloads(call, call.name),
   "GET /uploads": (call) => {
