@@ -201,14 +201,6 @@ export class TabError extends BelljarError {
   }
 }
 
-export interface TabInfo {
-  targetId: string;
-  url: string;
-  title: string;
-  active: boolean;
-  openerId?: string;
-}
-
 export interface GrantWire {
   grantId: string;
   token: string;
@@ -418,9 +410,9 @@ export interface OpMap {
   controlScreenshot: Rpc<Record<string, never>, { base64: string }>;
   controlPdf: Rpc<PdfOptions, PdfResult>;
   controlTrace: Rpc<Record<string, never>, SessionEvidence>;
-  tabList: Rpc<Record<string, never>, TabInfo[]>;
-  tabOpen: Rpc<{ url?: string }, TabInfo>;
-  tabSwitch: Rpc<{ targetId: string }, TabInfo>;
+  tabList: Rpc<Record<string, never>, Runtime.TabInfo[]>;
+  tabOpen: Rpc<{ url?: string }, Runtime.TabInfo>;
+  tabSwitch: Rpc<{ targetId: string }, Runtime.TabInfo>;
   tabClose: Rpc<{ targetId: string }, null>;
   dialogs: Rpc<Record<string, never>, JavaScriptDialogEvent[]>;
   setDialogPolicy: Rpc<{ policy: JavaScriptDialogWirePolicy }, null>;

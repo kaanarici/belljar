@@ -14,8 +14,9 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any, BinaryIO, Literal
 
 from ._generated import CatalogClient
-from .errors import BelljarHttpError, EgressRefusedError, SessionsLeftOpenError
+from .errors import BelljarHttpError, SessionsLeftOpenError
 from .held import HeldSession
+from .refusals import ActionRefusalError, assert_arrived, assert_done
 from .transport import (
     MAX_UPLOAD_BYTES,
     HttpClient,
@@ -139,6 +140,10 @@ def _reply_timeout(options: dict[str, Any] | None) -> float:
     return max(35.0, float((options or {}).get("timeoutMs", 0)) / 1000 + 15.0)
 
 
+def _throws(options: dict[str, Any] | None) -> bool:
+    return (options or {}).get("throwOnRefusal", True) is not False
+
+
 class BrowserSession:
     def __init__(
         self,
@@ -174,34 +179,42 @@ class BrowserSession:
         *,
         options: dict[str, Any] | None = None,
         timeout: float | None = None,
-        raise_on_refusal: bool = True,
     ) -> dict[str, Any]:
-        """Open ``url`` and wait up to 30 s for it (``options={"timeoutMs": ...}`` changes that).
+        """Goes to a page and waits up to 30 s for it (``options={"timeoutMs": ...}`` changes that).
 
-        Raises ``EgressRefusedError`` when the session may not reach the site; pass
-        ``raise_on_refusal=False`` to read ``result["receipt"]["outcome"]`` instead.
+        Raises ``ActionRefusalError`` when it did not load, and its subclass ``EgressRefusedError`` when the session
+        may not reach it.
         """
         args: dict[str, Any] = {"url": url}
         if options:
             args["options"] = options
         timeout = _reply_timeout(options) if timeout is None else timeout
-        result = self.transport.call_op("goto", args, idempotency_key=str(uuid.uuid4()), timeout=timeout)
-        receipt = result["receipt"]
-        if raise_on_refusal and receipt["outcome"] == "egress_refused":
-            reason = receipt.get("refusalReason", "origin_not_allowed")
-            raise EgressRefusedError(url, reason, receipt.get("detail"), result)
-        return result
+        try:
+            result = self.transport.call_op("goto", args, idempotency_key=str(uuid.uuid4()), timeout=timeout)
+        except BelljarHttpError as exc:
+            kind, _, reason = (exc.reason or "").partition(":")
+            if kind != "action_refused":
+                raise
+            raise ActionRefusalError(reason, f"{url} was not opened ({reason})", {}) from exc
+        return assert_arrived(result, url) if _throws(options) else result
 
     def act(
         self, step: dict[str, Any], *, options: dict[str, Any] | None = None, timeout: float | None = None
     ) -> dict[str, Any]:
-        """Gives up after ``timeout`` seconds: ``network_error`` when it did not happen and never will, or
-        ``action_unknown_after_dispatch`` when it may have."""
+        """Takes one step, such as ``{"op": "click", "target": {"role": "button", "name": "Send"}}``.
+
+        Raises ``ActionRefusalError`` when it was refused or failed. A step that may have worked returns a receipt
+        that says so. A loop that hands every receipt to a model passes ``options={"throwOnRefusal": False}``.
+
+        Gives up after ``timeout`` seconds: ``network_error`` when it did not happen and never will, or
+        ``action_unknown_after_dispatch`` when it may have.
+        """
         args: dict[str, Any] = {"step": step}
         if options:
             args["options"] = options
         timeout = _reply_timeout(step) if timeout is None else timeout
-        return self.transport.call_op("act", args, idempotency_key=str(uuid.uuid4()), timeout=timeout)
+        receipt = self.transport.call_op("act", args, idempotency_key=str(uuid.uuid4()), timeout=timeout)
+        return assert_done(receipt, step) if _throws(options) else receipt
 
     def snapshot(self, **kwargs: Any) -> dict[str, Any]:
         return self.catalog.snapshot(**kwargs)

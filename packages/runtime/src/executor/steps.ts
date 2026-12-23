@@ -19,7 +19,7 @@ import type { Traffic } from "../traffic.ts";
 import { pause } from "../waiting.ts";
 import { type Pointer, paceOf } from "./hand.ts";
 import { sendInput } from "./input.ts";
-import { aimAt, type Before, describeTarget, Place } from "./place.ts";
+import { type Aim, aimAt, type Before, describeTarget, Place } from "./place.ts";
 import { Departure, type Sent, Settlement, type SnapshotSlot, type StepResult } from "./settlement.ts";
 
 const POLL_MS = 15;
@@ -58,14 +58,14 @@ export interface EffectGuard {
 export interface RunContext {
   readonly control: QuietBrowserControl;
   readonly traffic: Traffic;
+  /** Chrome reports requests once this has settled. */
+  readonly isWatching?: Promise<void>;
   readonly pointer: Pointer;
   readonly vault?: Contracts.SecretResolver;
   readonly principalId?: string;
   readonly uploadRoots?: readonly string[];
   readonly humanize?: boolean | Contracts.HumanizeOptions;
   readonly latestSnapshotId: number;
-  /** The last snapshot, while its refs hold. */
-  readonly page?: Contracts.PageSnapshot;
   /** What people did in a live view so far. */
   readonly humanInputs: () => number;
   /** False once the turn was taken away. */
@@ -75,6 +75,8 @@ export interface RunContext {
   readonly beforeEffect?: (guard: EffectGuard) => Promise<void>;
   /** To be taken with the last look at the page. */
   readonly snapshot?: SnapshotSlot;
+  /** Hears which control a role and a name have found. */
+  readonly onFound?: (node: Contracts.SnapshotNode) => void;
   readonly onStep?: (step: Contracts.ActionStep, receipt: Contracts.StepReceipt) => void;
 }
 
@@ -152,9 +154,10 @@ async function goTo(
       effect: "confirmed",
       evidence: { urlChanged: finalUrl !== before?.url },
     };
-  const reason = `goto ${url} failed: ${outcome} (${detail})`;
   const isUnknown = outcome === "action_unknown_after_dispatch";
-  return { outcome, effect: isUnknown ? "unverifiable" : "refused", evidence: { reason }, failure: reason };
+  const reason = receipt.refusalReason ?? "navigation_failed";
+  const failure = receipt.refusalReason ? detail : `${url} did not load: ${detail || `HTTP ${status}`}`;
+  return { outcome, effect: isUnknown ? "unverifiable" : "refused", evidence: { reason }, failure };
 }
 
 /** Runs the caller's script next to the page: an expression, or a function to call. */
@@ -188,6 +191,7 @@ async function perform(
       "stale_snapshot",
       `Snapshot ${snapshotId} is stale (current is ${run.latestSnapshotId})`,
     );
+  if (KINDS[step.op] !== "input") await run.isWatching;
   switch (step.op) {
     case "goto":
       attempt.isSent = true;
@@ -207,17 +211,21 @@ async function perform(
 
   const departure = new Departure(control);
   const { sessionId: tab } = control;
-  let place = new Place(control);
-  let downloadsBefore = 0;
-  const begin = () => {
+  let aim: Aim = { place: new Place(control) };
+  let [downloadsBefore, receiptsBefore] = [0, 0];
+  const begin = async () => {
+    // Asked for before anything else of the step, so this is known by now.
+    await run.isWatching;
     attempt.isSent = step.op !== "hover" && step.op !== "scroll" && step.op !== "eval";
     traffic.beginStep();
     departure.reset();
     downloadsBefore = traffic.downloads.count;
+    receiptsBefore = control.log.receipts.total;
   };
   try {
-    const aim = await aimAt(control, step, run.page, snapshotId);
-    place = aim.place;
+    aim = await aimAt(control, step, snapshotId);
+    const { place, node } = aim;
+    if (node) run.onFound?.(node);
     const expect = "expect" in step ? step.expect : undefined;
     // What the page shows already proves nothing when it shows it afterwards.
     const shown =
@@ -228,7 +236,7 @@ async function perform(
     let sent: Sent;
     if (step.op === "eval") {
       const before = await place.call<Before>("observe").catch(ignored("steps: eval"));
-      begin();
+      await begin();
       const value = await runScript(step.fn, run);
       if (!before) return { value, effect: "unverifiable", evidence: {} };
       sent = { before, value, isUnheard: true };
@@ -258,17 +266,24 @@ async function perform(
       run: options,
       wasMet,
       downloadsBefore,
+      receiptsBefore,
       snapshot: isLast && isInPage && step.op !== "eval" ? run.snapshot : undefined,
     });
-    const result = await settlement.settle();
+    const settled = await settlement.settle();
+    const openedTab = await departure.describeOpened();
+    const result = openedTab ? { ...settled, openedTab } : settled;
     if (result.evidence.urlChanged) run.onNavigation();
     const secret = "secret" in step && step.secret;
     if (!secret || result.evidence.valueReadback === undefined) return result;
     // Not even what the page made of it.
     return { ...result, evidence: { ...result.evidence, valueReadback: `[REDACTED:${secret}]` } };
   } catch (error) {
-    await place.call("disconnect").catch(ignored("steps: watch"));
-    throw error;
+    await aim.place.call("disconnect").catch(ignored("steps: watch"));
+    const { name, target = "" } = aim;
+    if (name === undefined || !(error instanceof ActionRefusalError)) throw error;
+    // The caller has never seen the ref it was found by.
+    const detail = error.detail.replace(new RegExp(`@[en]${target.slice(2)}\\b`, "g"), name);
+    throw new ActionRefusalError(error.reason, detail);
   } finally {
     traffic.endStep();
     departure.close();
@@ -291,8 +306,7 @@ async function runStep(
 ): Promise<{ receipt: Contracts.StepReceipt; page?: StepResult["page"] }> {
   const { control } = run;
   const start = performance.now();
-  const op =
-    (step as Partial<Contracts.ActionStep> | undefined)?.op ?? ("unknown" as Contracts.ActionStep["op"]);
+  const { op } = step;
   const receiptOf = ({
     failure: error,
     page,
@@ -303,7 +317,7 @@ async function runStep(
     receipt: defined({
       index,
       op,
-      target: step && describeTarget(step),
+      target: describeTarget(step),
       ...result,
       outcome,
       error,
@@ -327,8 +341,6 @@ async function runStep(
   };
   const attempt: Attempt = { isSent: false };
   try {
-    if (!Object.hasOwn(KINDS, op))
-      throw new ActionRefusalError("unsupported_op", `Unsupported action op: ${op}`);
     const kind = KINDS[op];
     if (control.capability === "read" && kind !== "read") {
       const detail = `read-only capability cannot execute "${op}" step`;
@@ -340,7 +352,6 @@ async function runStep(
     if (error instanceof ControlAuthError) throw error;
     const failure = messageOf(error);
     if (error instanceof ActionRefusalError) {
-      if (options.throwOnRefusal) throw error;
       return receiptOf({ effect: "refused", evidence: { reason: error.reason }, failure });
     }
     if (!attempt.isSent || !isCutOff(error, control))
@@ -358,7 +369,7 @@ export async function runSteps(
   const { control, traffic } = run;
   const startedAtMs = Date.now();
   const start = performance.now();
-  await traffic.watch();
+  const watched = { ...run, isWatching: traffic.watch() };
   const [receiptsFrom, exchangesFrom] = [control.log.receipts.total, traffic.cursor];
   const done: Contracts.StepReceipt[] = [];
   const extracted: Record<string, unknown> = {};
@@ -372,7 +383,7 @@ export async function runSteps(
       detail = "action_aborted";
       break;
     }
-    const { receipt, page: seen } = await runStep(step, index, index === steps.length - 1, options, run);
+    const { receipt, page: seen } = await runStep(step, index, index === steps.length - 1, options, watched);
     page = seen;
     if (!receipt.url && (steps.length > 1 || run.onStep)) {
       page ??= await control.location().catch(ignored("steps: location"));
@@ -394,7 +405,7 @@ export async function runSteps(
     if (isUnknown || options.stopOnError !== false) break;
   }
   await traffic.settleReads(300);
-  if (options.settle !== false && steps.some(({ op }) => KINDS[op] === "input")) await traffic.rest();
+  if (options.settle !== false && steps.some(({ op }) => KINDS[op] === "input")) traffic.rest();
 
   page ??= await control.location().catch(ignored("steps: location"));
   const { url = "", title = "" } = page ?? {};
@@ -444,7 +455,7 @@ export async function runAct(
   const { actionId, leaseId, generation, url, title, handoff } = batch;
   const notRun = { index: 0, op: step.op, durationMs: batch.totalMs, ok: false, error: batch.detail };
   const done: Contracts.StepReceipt = batch.steps[0] ?? notRun;
-  const { durationMs, settledMs, ok, rerenderSurvived, value, error } = done;
+  const { durationMs, settledMs, ok, rerenderSurvived, value, error, openedTab } = done;
   return defined({
     actionId,
     leaseId,
@@ -460,6 +471,7 @@ export async function runAct(
     rerenderSurvived,
     value,
     error,
+    openedTab,
     snapshotId: ("snapshotId" in step ? step.snapshotId : undefined) ?? options.snapshotId,
     outcome: done.outcome ?? batch.outcome,
     effect: done.effect ?? "refused",

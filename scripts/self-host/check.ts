@@ -87,9 +87,9 @@ async function runJob(phase: string, waitMs = 0, onOpen?: () => Promise<void>): 
       const name = page.find({ role: "textbox", name: "Full name" });
       const send = page.find({ role: "button", name: "Send application" });
       if (!name || !send) throw new Error("form not found");
-      await session.act({ op: "fill", target: name, value: job }, { throwOnRefusal: true });
+      await session.act({ op: "fill", target: name, value: job });
       mark("fill");
-      await session.act({ op: "click", target: send }, { throwOnRefusal: true });
+      await session.act({ op: "click", target: send });
       mark("click");
       const deadline = Date.now() + 10_000;
       while (!(await session.snapshot({ diff: false })).tree.includes("Application received")) {

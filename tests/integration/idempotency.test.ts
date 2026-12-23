@@ -106,7 +106,7 @@ describe.each(["local", "daemon", "router"])("Idempotent act() and run() executi
         // 3. Re-sending same idempotencyKey with a DIFFERENT payload refuses deterministically!
         const conflictAct = await session.act(
           { op: "fill", target: "#amount", value: "999" },
-          { idempotencyKey: "pay-click-1", settle: false },
+          { idempotencyKey: "pay-click-1", settle: false, throwOnRefusal: false },
         );
         expect(conflictAct.ok).toBe(false);
         expect(conflictAct.outcome).toBe("action_failed");
@@ -162,7 +162,7 @@ describe.each(["local", "daemon", "router"])("Idempotent act() and run() executi
             { op: "fill", target: "#amount", value: "500" },
             { op: "click", target: "#pay-btn" },
           ],
-          { idempotencyKey: "batch-submit-1", settle: false },
+          { idempotencyKey: "batch-submit-1", settle: false, throwOnRefusal: false },
         );
         expect(conflictBatch.outcome).toBe("action_failed");
         expect(conflictBatch.effect).toBe("refused");

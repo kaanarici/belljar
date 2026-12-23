@@ -2,8 +2,8 @@
 // Finds out what an input really did, from what the server answered, where the tab went and what the page shows.
 // What the page does by itself counts for nothing, and when nobody can tell, the answer is that nobody can tell.
 import type * as Contracts from "@belljar/contracts";
-import { defined, ignored, READ_ONLY_EGRESS_BLOCKED } from "@belljar/contracts";
-import type { QuietBrowserControl } from "@belljar/engine";
+import { defined, formatEgressRefusedMessage, ignored, READ_ONLY_EGRESS_BLOCKED } from "@belljar/contracts";
+import { type QuietBrowserControl, redactUrl } from "@belljar/engine";
 import type { RawSnapshotResult, RefScope } from "@belljar/engine/internal";
 import type { Call, Traffic } from "../traffic.ts";
 import { pause, until } from "../waiting.ts";
@@ -15,6 +15,8 @@ import { type Before, describeTarget, type Place } from "./place.ts";
 const DEFAULT_MAX_MS = 2_000;
 /** A page that will react to a click has begun to by then. */
 const NOTICE_MS = 180;
+/** A page with nothing left to do has been still for this long after the input. */
+const CALM_MS = 40;
 /** A request that starts this long after the input was not sent by its handler. */
 const SAME_TURN_MS = 25;
 const ARRIVAL_MS = 2_500;
@@ -59,6 +61,8 @@ export interface Sent {
   readonly frameId?: string;
   readonly point?: Point;
   readonly endedAtMs?: number;
+  /** The page right after the input. It holds while the page asks nobody for anything. */
+  readonly after?: After;
 }
 
 /** A snapshot to be taken along with the last look at the page. */
@@ -79,6 +83,7 @@ export interface StepResult {
   readonly rerenderSurvived?: boolean;
   /** Where the page is by now, if that is known. */
   readonly page?: { readonly url: string; readonly title: string };
+  readonly openedTab?: Contracts.TabInfo;
   readonly failure?: string;
 }
 
@@ -91,24 +96,38 @@ export class Departure {
   isReady = false;
   isLoaded = false;
   hasNewAddress = false;
+  /** The tab the page opened, and where Chrome said it would go. */
+  opened?: { readonly targetId: string };
+  #openedUrl?: string;
   url = "";
   readonly #offs: (() => void)[];
   readonly #listeners = new Set<() => void>();
 
-  constructor(control: QuietBrowserControl) {
+  constructor(private readonly control: QuietBrowserControl) {
+    const changed = () => {
+      for (const listener of this.#listeners) listener();
+    };
     const on = (event: string, handler: (params: { url?: string; frame?: Frame }) => void) =>
       control.on(`Page.${event}`, (params) => {
         const { mainFrameId } = control.targets.active;
         const { frameId = mainFrameId, frame } = params as { frameId?: string; frame?: Frame };
         if (frame?.parentId || frameId !== mainFrameId) return;
         handler(params);
-        for (const listener of this.#listeners) listener();
+        changed();
       });
     const leave = ({ url = this.url }: { url?: string }) => {
       this.isLeaving = true;
       this.url = url;
     };
     this.#offs = [
+      control.on("Page.windowOpen", ({ url }) => {
+        this.#openedUrl = String(url);
+      }),
+      control.targets.onOpen((tab) => {
+        if (tab.openerId && tab.openerId !== control.targets.active.id) return;
+        this.opened = tab;
+        changed();
+      }),
       on("frameRequestedNavigation", leave),
       on("frameStartedLoading", leave),
       // The answer was a download, or nothing.
@@ -118,6 +137,7 @@ export class Departure {
       on("frameNavigated", ({ frame }) => {
         leave(frame ?? {});
         this.isGone = true;
+        control.worlds.prepare(control.targets.active);
       }),
       on("navigatedWithinDocument", ({ url = "" }) => {
         this.hasNewAddress = true;
@@ -142,6 +162,24 @@ export class Departure {
   reset(): void {
     this.isLeaving = this.isGone = this.isReady = this.isLoaded = this.hasNewAddress = false;
     this.url = "";
+    this.opened = this.#openedUrl = undefined;
+  }
+
+  /** The page asked for a tab that is not there yet. */
+  get isOpening(): boolean {
+    return this.#openedUrl !== undefined && !this.opened;
+  }
+
+  /** The tab the page opened, with the address it was sent to while it has none of its own. */
+  async describeOpened(): Promise<Contracts.TabInfo | undefined> {
+    if (!this.opened) return undefined;
+    // It may have closed itself again.
+    const tab = await this.control.targets
+      .info(this.opened.targetId)
+      .catch(ignored("settlement: opened tab"));
+    if (!tab) return undefined;
+    const isBlank = !URL.canParse(tab.url) || tab.url === "about:blank";
+    return isBlank && this.#openedUrl ? { ...tab, url: redactUrl(this.#openedUrl) } : tab;
   }
 
   /** Waits for the new document to be usable. */
@@ -217,6 +255,8 @@ export interface SettlementOptions {
   /** What the step expects of the page was already so. */
   readonly wasMet: boolean;
   readonly downloadsBefore: number;
+  /** How many network receipts there were. */
+  readonly receiptsBefore: number;
 }
 
 export class Settlement {
@@ -226,6 +266,8 @@ export class Settlement {
   readonly #isPatient: boolean;
   readonly #signals: readonly ((listener: () => void) => () => void)[];
   #heldBack?: string;
+  /** Until then the page may still react to the input, whether somebody waits for it or not. */
+  #noticedBy = 0;
 
   constructor(private readonly on: SettlementOptions) {
     this.#maxMs = on.run.settleMaxMs ?? DEFAULT_MAX_MS;
@@ -307,7 +349,8 @@ export class Settlement {
     const slot = keep ? undefined : snapshot;
     if (slot) slot.isAsked = true;
     const kept = { keep, before: sent.before, focusCounts: this.#focusCounts };
-    const read = place.call<After>("settle", keep ? kept : { snapshot: slot?.wanted });
+    const lateMs = Math.max(0, this.#noticedBy - Date.now());
+    const read = place.call<After>("settle", keep ? kept : { snapshot: slot?.wanted, lateMs });
     read.catch(ignored("settlement: page"));
     const leaving = new AbortController();
     const gone = until(
@@ -451,20 +494,46 @@ export class Settlement {
     });
   }
 
+  /** The step's request for another page in this tab. */
+  get #pageRequest(): Call | undefined {
+    const { mainFrameId } = this.on.control.targets.active;
+    return this.on.traffic.caused.findLast(
+      ({ request }) => request.type === "document" && (request.frameId ?? mainFrameId) === mainFrameId,
+    );
+  }
+
+  /** The session may not reach the page that the step went for. The request never left. */
+  #refusedPage(): ((after: After) => StepResult) | undefined {
+    const page = this.#pageRequest;
+    const { control, receiptsBefore } = this.on;
+    const { items } = control.log.receipts.since(receiptsBefore);
+    const { blockedReason: reason } =
+      items.findLast(
+        ({ origin, status = 0, blockedReason }) =>
+          origin === page?.origin && blockedReason && !blockedReason.startsWith("net::") && status < 500,
+      ) ?? {};
+    if (!page || !reason) return undefined;
+    const { url } = page;
+    const failure = formatEgressRefusedMessage(url, reason);
+    const more = { outcome: "egress_refused", failure } as const;
+    return (after) => ({ ...this.#result("refused", after, { reason }, more), page: { url, title: "" } });
+  }
+
   // Clicks and keys, which may do anything
 
   async #settleActivation(): Promise<StepResult> {
     const { sent, step, departure } = this.on;
     const { targetIsCheckboxLike, targetEditable } = sent.before;
     if (sent.isUnheard || !this.#isPatient) return this.#conclude();
-    const noticedBy = Date.now() + Math.min(this.#maxMs, NOTICE_MS);
+    this.#noticedBy = Date.now() + Math.min(this.#maxMs, NOTICE_MS);
+    let isAsked = this.#maxMs <= CALM_MS;
     const showsItself = targetIsCheckboxLike || targetEditable || step.op === "press";
     let seen = 0;
     for (;;) {
       const { open, lost, isKept, rejected, answered } = this.#look();
       const isBusy = open.length > 0 || departure.isLeaving;
-      if (lost || isKept || rejected || departure.isGone || this.#hasDownload() || (answered && !isBusy))
-        break;
+      if (lost || isKept || rejected || departure.isGone || departure.opened) break;
+      if (this.#hasDownload() || (answered && !isBusy)) break;
       // Some things show at once, and then nobody has to wait: the target itself, or a new address.
       const toSee = Number(showsItself) + Number(departure.hasNewAddress);
       if (!isBusy && toSee > seen) {
@@ -475,32 +544,57 @@ export class Settlement {
         if (isQuiet && this.#isTargetChanged(after)) return this.#result("confirmed", after, {});
         if (isQuiet && this.#isTaken(after)) break;
       }
-      const deadline = isBusy ? this.#deadline : noticedBy;
+      if (!isBusy && !isAsked) {
+        isAsked = true;
+        if (await this.#isOver()) break;
+        continue;
+      }
+      const deadline = isBusy ? this.#deadline : this.#noticedBy;
       if (Date.now() >= deadline) break;
       await this.#next(deadline);
     }
     return this.#conclude();
   }
 
+  /** Whether the page has shown what it had to show. What nobody can see it wait for counts as a no. */
+  async #isOver(): Promise<boolean> {
+    const { control, traffic, departure, place } = this.on;
+    const isAlone = () =>
+      traffic.isSilent &&
+      !departure.isLeaving &&
+      !departure.isOpening &&
+      !control.targets.hasCompany &&
+      place.frameIndex === undefined;
+    if (!isAlone()) return false;
+    const isOver = await place
+      .call<boolean>("isOver", { calmMs: CALM_MS })
+      .catch(ignored("settlement: still going"));
+    return isOver === true && isAlone();
+  }
+
   async #conclude(): Promise<StepResult> {
-    const { sent, step, control, traffic, departure } = this.on;
+    const { sent, step, departure } = this.on;
     const after = await this.#read();
     if (sent.isUnheard) return this.#nothing(after);
     const { open, lost, isKept, rejected, answered } = this.#look();
-    if (lost && !departure.isGone) return this.#lost(lost, after);
-    if (isKept) return this.#refused(after, READ_ONLY_EGRESS_BLOCKED);
+    const refusal = this.#refusedPage();
+    if (refusal) return refusal(after);
+    // In the place of a page that did not come Chrome shows one of its own.
+    const isErrorPage = after.url.startsWith("chrome-error:");
+    if (lost && (!departure.isGone || isErrorPage)) return this.#lost(lost, after);
+    if (isKept) {
+      const failure = "The session may only read, so what this step wanted to send never left the browser";
+      const kept = this.#refused(after, READ_ONLY_EGRESS_BLOCKED);
+      return { ...kept, outcome: "egress_refused", failure };
+    }
     if (rejected) return this.#refused(after, "server_rejected", rejected);
     if (departure.isGone) {
-      const { mainFrameId } = control.targets.active;
-      const page = traffic.caused.findLast(
-        ({ request }) => request.type === "document" && (request.frameId ?? mainFrameId) === mainFrameId,
-      );
-      const isError = (page?.request.answer?.status ?? 0) >= 400;
+      const isError = (this.#pageRequest?.request.answer?.status ?? 0) >= 400;
       return isError
         ? this.#result("suspected_noop", after, { domMutated: true, reason: "nav_server_rejected" })
         : this.#result("confirmed", after, { domMutated: true });
     }
-    if (this.#hasDownload()) return this.#result("confirmed", after, {});
+    if (this.#hasDownload() || departure.opened) return this.#result("confirmed", after, {});
     if (open.length && Date.now() >= this.#deadline) return this.#unanswered(open, after);
     if (answered)
       return this.#result("confirmed", after, { domMutated: true, requestMatched: observed(answered) });
@@ -509,7 +603,7 @@ export class Settlement {
     if (alertRaised || urlChanged || after.persistentDomChanged || this.#isTargetChanged(after))
       return this.#result("confirmed", after, { urlChanged, alertRaised });
     if (await this.#isUnheard(after)) return this.#nothing(after);
-    const detail = `${step.op} invoked handler(s) or native activation without observable causal confirmation`;
+    const detail = `the ${step.op} was sent, but nothing on the page or the network shows what it did`;
     return this.#unknown("unconfirmed_handler_activity", detail, after);
   }
 
@@ -532,7 +626,7 @@ export class Settlement {
       (sight) => sight.lost || !sight.open.some(isData),
       this.#isPatient && step.op !== "eval",
     );
-    const after = await this.#read();
+    const after = this.#seen() ?? (await this.#read());
     if (lost && !departure.isGone) return this.#lost(lost, after);
     const unanswered = open.filter(isData);
     if (unanswered.length && Date.now() >= this.#deadline) return this.#unanswered(unanswered, after);
@@ -549,7 +643,9 @@ export class Settlement {
       after.domDigest !== "" && sent.before.domDigest !== "" && after.domDigest !== sent.before.domDigest;
     const domMutated =
       after.totalMutations > 0 || isRedrawn || (!after.observerPresent && (isMoved || isTraffic));
-    const { effect, reason } = this.#judgeChange(after, isMoved || domMutated, isTraffic);
+    const { effect, reason, failure } = this.#judgeChange(after, isMoved || domMutated, isTraffic);
+    if (failure)
+      return this.#result(effect, after, { domMutated, reason }, { outcome: "action_failed", failure });
     if (!rejected) return this.#result(effect, after, { domMutated, reason });
     const serverRejected = observed(rejected);
     return effect === "confirmed"
@@ -557,11 +653,20 @@ export class Settlement {
       : this.#result(effect, after, { domMutated, serverRejected, reason });
   }
 
+  /** What the input itself brought back, if the page has done nothing since that would need another look. */
+  #seen(): After | undefined {
+    const { departure, place, sent, snapshot, traffic } = this.on;
+    if (!sent.after || snapshot || !traffic.isSilent || departure.isLeaving) return undefined;
+    // Chrome runs this before anything the next step sends.
+    place.call("disconnect").catch(ignored("settlement: watch"));
+    return sent.after;
+  }
+
   #judgeChange(
     after: After,
     isChanged: boolean,
     isTraffic: boolean,
-  ): Pick<StepResult, "effect"> & { reason?: string } {
+  ): Pick<StepResult, "effect" | "failure"> & { reason?: string } {
     const { step, sent } = this.on;
     const { op } = step;
     const { targetValue: value } = after;
@@ -577,6 +682,13 @@ export class Settlement {
           text !== undefined &&
           (op === "type" ? !text || (this.#isValueChanged(after) && value?.endsWith(text)) : value === text);
         if (isThere) return isConfirmed;
+        // Such as words in a field for numbers.
+        if (op === "fill" && text && value === "")
+          return {
+            effect: "refused",
+            reason: "value_unchanged",
+            failure: "The field took nothing and is empty",
+          };
         const isSelect = op === "select";
         if (this.#isValueChanged(after))
           return { effect: "partial", reason: isSelect ? "selection_partial" : "value_transformed" };

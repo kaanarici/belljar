@@ -6,6 +6,7 @@ import {
   decodePersonaInput,
   decodeStealthInput,
   type HandoffReason,
+  hasFailed,
   ignored,
   MAX_EXTENSIONS_PER_LEASE,
   PAGE_OPS,
@@ -40,6 +41,7 @@ import { compactRun, parseStep, stepsSchema } from "./mcp-steps.ts";
 import {
   adding,
   answer,
+  answerOf,
   bool,
   changing,
   type Fields,
@@ -137,7 +139,7 @@ const actTool = (sessions: McpSessions, allowEval: boolean): Tool =>
   sessions.tool({
     name: "browser_act",
     description:
-      "Optionally navigate (gotoUrl), then run action steps (click, hover, fill, type, press, select, scroll, back, forward, upload, waitFor, extract, goto). Returns per-step receipts as JSON, then the snapshot diff as a raw text block.",
+      "Optionally navigate (gotoUrl), then run action steps (click, hover, fill, type, press, select, scroll, back, forward, upload, waitFor, extract, goto). Returns per-step receipts as JSON, then the snapshot diff as a raw text block. The result is an error when a step was refused or failed. A click that opens a tab names it in openedTab.",
     fields: {
       gotoUrl: text("Navigate here before running steps"),
       steps: stepsSchema(allowEval),
@@ -159,7 +161,7 @@ const actTool = (sessions: McpSessions, allowEval: boolean): Tool =>
         on.url = run?.url ?? on.url;
         const about = run ? compactRun(run) : { ok: navigation?.outcome === "ok" };
         const snapshot = page && { snapshotId: page.snapshotId, diffMode: page.diffMode };
-        return await on.show({ ...about, navigation, snapshot }, page);
+        return answerOf(!!run && hasFailed(run), await on.show({ ...about, navigation, snapshot }, page));
       } catch (error) {
         // To accept the next dialog was meant for this call, also when it did not get far.
         if (on.hasOneShotDialog) await session.setDialogPolicy("dismiss").catch(ignored("mcp: dialog"));

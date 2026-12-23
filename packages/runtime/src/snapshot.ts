@@ -128,6 +128,13 @@ async function withFrames(
   return fill(page);
 }
 
+/** Every control on the page and in its frames as they are now, for a step that names its target. */
+export async function lookUpControls(control: QuietBrowserControl): Promise<RawSnapshotResult["nodes"]> {
+  const options = { interactive: true, maxNodes: Number.MAX_SAFE_INTEGER };
+  const scope = { refs: "named" } as const;
+  return (await withFrames(control, await control.walk(options, scope), options, scope)).nodes;
+}
+
 /** The numbers of the snapshots of a page, and what each kind of look saw last. */
 export class SnapshotTracker {
   #latest = 0;

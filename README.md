@@ -71,15 +71,14 @@ await using browser = createBrowser();
 await using session = await browser.open({ allow: ["https://news.ycombinator.com"] });
 
 await session.goto("https://news.ycombinator.com");
-const more = (await session.snapshot()).find({ role: "link", name: "More" });
-if (!more) throw new Error("More link not found");
-
-const receipt = await session.act({ op: "click", target: more }, { returnSnapshot: "diff" });
-console.log(receipt.effect);
+await session.act({ op: "click", target: { role: "link", name: "More" } });
+console.log((await session.snapshot()).tree);
 ```
 
+A step names its target as the page does: `{ role: "button", name: "Send" }`, or just `{ name: "Email" }`. A part of the name is enough, in any case. The page is looked at when the step runs, for up to 3 seconds if the control is not there yet, so no snapshot is needed first. When several fit, the step is refused and lists them; `exact: true` asks for the whole name. `snapshot().find({ role, name })` follows the same rule.
+
 - `allow` is the egress allow-list. Leave it out and `goto()` fails closed. `allow: ["*"]` opens the public web but still blocks private, loopback, link-local and cloud-metadata addresses.
-- `snapshot()` returns the page's accessibility tree. Each interactive node gets a ref such as `@e7`, which you can pass as an action `target`.
+- `snapshot()` returns the page's accessibility tree. Each interactive node gets a ref such as `@e7`, which is what a model passes as `target`. CSS selectors work too.
 - One snapshot reads 500 nodes. When the page goes on, the snapshot has `truncated: true` and its last line says so. `browse snapshot --search "text"`, `session.searchSnapshot("text")` and MCP `search` look through up to 10,000 nodes.
 - To find controls on a long page, use `session.snapshot({ interactive: true, diff: false })`, `browse snapshot --interactive` or `interactive: true` on MCP `browser_open` and `browser_snapshot`. The view keeps the page header and each control's ancestors. Use a full snapshot to read status messages. Each view tracks its own diffs.
 - `goto()` waits up to 30 s for a page on every client; `timeoutMs` changes that. A page that takes longer returns the outcome `action_unknown_after_dispatch` with "navigation timed out after 30 s", so check `receipt.outcome`. A site the session may not reach throws.
@@ -87,6 +86,23 @@ console.log(receipt.effect);
 - To use a daemon or router instead of local Chrome, pass `createBrowser({ endpoint, apiKey })`. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). When every browser is busy, `open()` throws `LeaseRefusedError`; `open({ waitMs: 60_000 })` waits for one instead.
 - A session on a server is yours until the server says it is gone. If a connection breaks while one is made or ended, the client asks again under the same key. If nobody answers, `browser.close()` throws `SessionsLeftOpenError` with the ids that may still be open, and calling it again tries again. If an action was sent and not answered, or cancelled with its `signal`, the client asks the server whether it had begun. If not, it never will: a cancelled one throws an error with `code: "aborted"`. If it had begun, or nobody can say, it throws `ActionUnknownAfterDispatchError`: look at the page before you repeat it.
 - On Node 24+, install the SDK tarball, or run `bun run build` and import `packages/sdk/dist/index.js` (self-contained ESM with `.d.ts`).
+
+### When a step does not work
+
+`goto()`, `act()` and `run()` throw when a step was refused or failed: no such control, a site the session may not reach, a paused session, an `expect` that was not met. The message says what happened and what to do next:
+
+```text
+ActionRefusalError: There is no button "Sent" on the page; there is button "Send". session.snapshot() shows what is on the page
+EgressRefusedError: https://example.org is not in this session's allow list (origin_not_allowed). To allow it, open the session with allow: ["https://example.org", ...]
+```
+
+- `error.reason` is a code such as `target_not_found`, `ambiguous_ref`, `invalid_step` or `controller_busy`. `error.receipt` is the receipt. An `EgressRefusedError` is an `ActionRefusalError` too, so one `catch` gets both.
+- **What may have worked does not throw.** If a click was sent and nothing shows what it did, the receipt says so: `effect` is `unverifiable` or `suspected_noop`, not `confirmed`. Look at the page before you repeat it. To be told when an outcome is missing, name it: `act(step, { expect: { textContains: "Thank you" } })`.
+- **A loop that hands results to a model** passes `{ throwOnRefusal: false }` and gets every receipt back.
+- `goto()` returns for a page that answers 404 or 403. It is a page; `status` tells.
+- A click that opens a tab is `confirmed`, and `receipt.openedTab` names the tab. The session stays where it is until `session.switchTab(receipt.openedTab.targetId)`.
+
+Python raises the same errors by the same names, and Go returns an `*ActionRefusalError`. `belljar browse` exits with 1, and MCP tools answer `isError`.
 
 ### Give it a task
 
@@ -264,7 +280,7 @@ browser.registerSecret("db_pw", process.env.DB_PW ?? "", { allowedOrigins: ["htt
 
 await using session = await browser.open({ allow: ["https://app.example.com"] });
 await session.goto("https://app.example.com/login");
-await session.act({ op: "fill", target: "@e7", secret: "db_pw" }); // @e7: the password field from snapshot()
+await session.act({ op: "fill", target: { name: "Password" }, secret: "db_pw" });
 ```
 
 On a daemon or router, register it on the session: `await session.registerSecret("db_pw", value, { allowedOrigins })`. The value is held in the daemon's memory until the lease ends.
@@ -330,10 +346,7 @@ const { leaseId } = session.lease;
 const resume = await session.uploadFile("resume.pdf", "./resume.pdf");
 const recording = session.startTraceRecording({ traceId: "application" });
 await session.goto("https://jobs.example.com/apply");
-await session.act(
-  { op: "upload", target: "input[type=file]", files: [resume.path] },
-  { throwOnRefusal: true },
-);
+await session.act({ op: "upload", target: "input[type=file]", files: [resume.path] });
 const { publicKeyPem } = await recording.stop();
 await session.close();
 

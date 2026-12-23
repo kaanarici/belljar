@@ -64,6 +64,7 @@ const ensureLayoutState = () => {
       ambientResourcePaths: new Set(),
       ambientNavCount: 0,
       idleSinceTime: 0,
+      lateUntil: 0,
       actionActive: false,
       obs: null,
       navObs: false,
@@ -75,7 +76,7 @@ const ensureLayoutState = () => {
   if (typeof s.idleSinceTime !== "number") s.idleSinceTime = 0;
   if (!s.navObs && typeof window !== "undefined" && typeof window.addEventListener === "function") {
     const onAmbientNav = () => {
-      if (!s.actionActive) s.ambientNavCount += 1;
+      if (!s.actionActive && performance.now() >= s.lateUntil) s.ambientNavCount += 1;
     };
     try {
       window.addEventListener("hashchange", onAmbientNav, true);
@@ -99,7 +100,7 @@ const ensureLayoutState = () => {
               if (rec.addedNodes[j].nodeType === 1) s.layoutMut.set(rec.addedNodes[j], now);
             }
           }
-          if (!s.actionActive && t) {
+          if (!s.actionActive && now >= s.lateUntil && t) {
             const elNode = t.nodeType === 3 ? t.parentNode : t;
             if (elNode) s.ambientMut.set(elNode, (s.ambientMut.get(elNode) || 0) + 1);
           }
@@ -237,6 +238,41 @@ const PRESS_GUARD = `
   };
 `;
 
+// What a page has set in motion shows in the ids Chrome hands out for timers, frames and idle calls: they are
+// numbered through for the whole window, whichever world asks.
+const PENDING = `
+  const nextIds = () => {
+    const timer = setTimeout(() => {}, 0);
+    clearTimeout(timer);
+    const frame = requestAnimationFrame(() => {});
+    cancelAnimationFrame(frame);
+    const idle = requestIdleCallback(() => {});
+    cancelIdleCallback(idle);
+    return [timer, frame, idle];
+  };
+  const ownTimeout = (obsState, run, ms) => {
+    obsState.ownTimers += 1;
+    return setTimeout(run, ms);
+  };
+  // A spinner, or something other than the target and what is around it that begins to move.
+  const isMoving = ({ targetEl: el, timelineAt }) =>
+    document.getAnimations().some((one) => {
+      if (one.playState !== "running" || (one.startTime !== null && one.startTime < timelineAt)) return false;
+      const at = one.effect?.target;
+      const isNear = el && at && (at === el || at.contains(el) || el.contains(at));
+      return !isNear || one.effect.getComputedTiming().endTime === Infinity;
+    });
+  const hasPending = (obsState) => {
+    const ids = nextIds();
+    const before = obsState.ids;
+    const isMore = ids[0] - before[0] !== obsState.ownTimers + 1 || ids[1] - before[1] !== 1 || ids[2] - before[2] !== 1;
+    obsState.ids = ids;
+    obsState.ownTimers = 0;
+    // A frame of this process has timers of its own.
+    return isMore || window.length > 0 || isMoving(obsState);
+  };
+`;
+
 // Mutations from before the input until the state is read, apart from those the page makes by itself.
 const OBSERVER = `
   const cleanupActionObs = (obsState) => {
@@ -271,6 +307,10 @@ const OBSERVER = `
       submitEventFired: false,
       inputSpans: [],
       press,
+      changedAt: 0,
+      ownTimers: 0,
+      ids: nextIds(),
+      timelineAt: document.timeline?.currentTime ?? 0,
     };
 
     const processRecords = (records, forceInputTurn) => {
@@ -284,6 +324,7 @@ const OBSERVER = `
         const node = rawTarget && rawTarget.nodeType === 3 ? rawTarget.parentNode : rawTarget;
         if (!node || layout.ambientMut.has(node)) continue;
         obsState.causalMutations += 1;
+        obsState.changedAt = now;
         let tr = obsState.mutTrack.get(node);
         if (!tr) {
           tr = {
@@ -390,7 +431,7 @@ const OBSERVER = `
         obsState.inInputTurn = false;
       };
       if (typeof setTimeout === "function") {
-        obsState.turnTimer = setTimeout(closeTurn, 0);
+        obsState.turnTimer = ownTimeout(obsState, closeTurn, 0);
       } else {
         Promise.resolve().then(closeTurn);
       }
@@ -665,20 +706,28 @@ export const ACTIONS: PageModule = {
   const {
     __belljarP, __pTag, __pId, __pAttr, __pConnected, __pText, __pShadow, __pOwnerDoc, __pRootNode, __pRect,
     __pIframeDoc, __pVal, __pChecked, __pDisabled, __pStrictlyVisible, __pInferRole, __pIsInteractive, __pNodeValue,
-    __pRowTextNodes, __pRowContainer, __pFrameOrigin, __belljarViewportRect, __belljarResolvePinned, snapshot,
+    __pRowTextNodes, __pRowContainer, __pFrameOrigin, __belljarViewportRect, __belljarResolvePinned,
+    __belljarSnapshotSlot, snapshot,
   } = globalThis[Symbol.for("belljar.isolated.dom")];
-  ${ACTIVE_ELEMENT}${LAYOUT_STATE}${PRESS_GUARD}${OBSERVER}${HIT_TEST}
+  ${ACTIVE_ELEMENT}${LAYOUT_STATE}${PRESS_GUARD}${PENDING}${OBSERVER}${HIT_TEST}
   return Object.freeze({
+  // The ref the caller's own snapshot gave to an element that was looked up by name.
+  ownRef: ({ ref }) => {
+    const { key, refSymbol } = __belljarSnapshotSlot("owner");
+    const known = globalThis[__belljarSnapshotSlot("named").key]?.refs.get(ref)?.el[refSymbol];
+    return known && known.snapshotId === globalThis[key]?.snapshotId ? known.ref : null;
+  },
   // Finds the target, waits until it holds still and can be hit, and starts watching what the input does.
   target: async (a) => {
-    const { target, expectedSnapshotId, requireEnabled, requireHitTest, stabilityMs, isPressed } = a;
+    const { target, expectedSnapshotId, requireEnabled, requireHitTest, stabilityMs, isPressed, also } = a;
     const layout = ensureLayoutState();
     const resolved = __belljarResolvePinned(target, expectedSnapshotId);
     if (!resolved.ok) {
       const immediateRefusal =
         resolved.reason === "stale_snapshot" ||
         resolved.reason === "ambiguous_ref" ||
-        resolved.reason === "node_detached";
+        resolved.reason === "node_detached" ||
+        Boolean(resolved.isFinal);
       return { ok: false, reason: resolved.reason, detail: resolved.detail, immediateRefusal };
     }
 
@@ -687,7 +736,7 @@ export const ACTIONS: PageModule = {
     const tag = __pTag(el).toLowerCase();
 
     if (!__pConnected(el)) {
-      return { ok: false, reason: "node_detached", detail: "Target node is detached: " + target, immediateRefusal: target.startsWith("@e") };
+      return { ok: false, reason: "node_detached", detail: "Target node is detached: " + target, immediateRefusal: /^@[en]/.test(target) };
     }
     if (requireEnabled && __pDisabled(el)) {
       return { ok: false, reason: "target_disabled", detail: "Target is disabled: " + target };
@@ -799,8 +848,12 @@ export const ACTIONS: PageModule = {
       ambientNavSeen,
       domDigest: __belljarDomDigest(targetRoot !== document ? targetRoot : targetDoc),
     };
+    const self = globalThis[Symbol.for("belljar.isolated.action")];
+    const wanted = { target, snapshotId: expectedSnapshotId, phase: "prepare" };
+    const done = also && (also === "focus" ? self.focus(wanted) : self.fill(wanted));
     return {
       ok: true,
+      done,
       rerenderSurvived: Boolean(resolved.rerenderSurvived),
       cx: r2.cx,
       cy: r2.cy,
@@ -835,7 +888,7 @@ export const ACTIONS: PageModule = {
     };
   },
   // What the page looks like now. Ends the watch, unless asked to keep it while the target has not changed.
-  settle: async ({ keep, before, focusCounts, snapshot: wanted }) => {
+  settle: async ({ keep, before, focusCounts, lateMs = 0, snapshot: wanted }) => {
     const obsState = globalThis.__belljarActionObs || null;
     let disconnect = !keep;
     let totalMutations = 0;
@@ -883,7 +936,7 @@ export const ACTIONS: PageModule = {
         globalThis.__belljarActionObs = null;
         const layout = ensureLayoutState();
         layout.actionActive = false;
-        layout.idleSinceTime = typeof performance !== "undefined" ? performance.now() : 0;
+        layout.idleSinceTime = layout.lateUntil = performance.now() + lateMs;
       }
     } else if (disconnect) {
       const layout = ensureLayoutState();
@@ -911,6 +964,24 @@ export const ACTIONS: PageModule = {
       domDigest: __belljarDomDigest(extraRoot && extraRoot !== document ? extraRoot : null),
       observerPresent: Boolean(obsState),
     };
+  },
+  // Whether the page has shown what the input did, and has nothing going that could still add to it.
+  isOver: async ({ calmMs }) => {
+    const obsState = globalThis.__belljarActionObs;
+    if (!obsState || hasPending(obsState)) return false;
+    // Nothing shows that a page waits for its database, so one that has any may. The first answer can come while one
+    // is still being made, but then it is slow, and the next answer waits for that.
+    const pause = () => new Promise((resolve) => ownTimeout(obsState, () => resolve(true), calmMs / 2));
+    const hasDatabase = async () => {
+      try { return (await indexedDB.databases()).length > 0; } catch { return false; }
+    };
+    const half = pause();
+    if (await Promise.race([hasDatabase(), half])) return false;
+    await half;
+    await pause();
+    if (await Promise.race([hasDatabase(), pause()])) return false;
+    if (globalThis.__belljarActionObs !== obsState || hasPending(obsState)) return false;
+    return performance.now() - obsState.changedAt >= calmMs / 2 && hasPersistentCausalDomChange(obsState);
   },
   disconnect: () => {
     try {
@@ -1018,7 +1089,16 @@ export const ACTIONS: PageModule = {
       if (globalThis.__belljarActionObs) globalThis.__belljarActionObs.targetEl = el;
       if (__pVal(el) === a.value) {
         el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
-        return { ok: true, rerenderSurvived: Boolean(res.rerenderSurvived) };
+        const done = { ok: true, rerenderSurvived: Boolean(res.rerenderSurvived) };
+        if (!a.isLooking) return done;
+        // The page's own code comes first, as it would before the next command.
+        return new Promise((resolve) => {
+          const { port1, port2 } = new MessageChannel();
+          port1.onmessage = resolve;
+          port2.postMessage(0);
+        })
+          .then(() => globalThis[Symbol.for("belljar.isolated.action")].settle({ keep: true }))
+          .then((after) => ({ ...done, after }));
       }
       return { ok: false, rerenderSurvived: Boolean(res.rerenderSurvived) };
     }

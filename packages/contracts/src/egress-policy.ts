@@ -1,4 +1,4 @@
-import { BelljarError } from "./errors.ts";
+import { isLoopbackHost } from "./ip.ts";
 
 export type StrippableResourceType = "image" | "media" | "font";
 
@@ -141,31 +141,20 @@ export function narrowEgressPolicy(parent: EgressPolicy, requested?: EgressPolic
   });
 }
 
+/** What happened, in no client's language. What to do about it is `adviceFor`. */
 export function formatEgressRefusedMessage(url: string, reason: string): string {
   const origin = URL.parse(url)?.origin ?? url;
   if (reason === "origin_not_allowed")
-    return `${origin} is not in this session's allow list (origin_not_allowed); pass open({ allow: ["${origin}"] }) or open({ allow: ["*"] }) for public internet`;
+    return `${origin} is not in this session's allow list (origin_not_allowed)`;
+  if (reason === "ssrf_private_ip_blocked" && isLoopbackHost(URL.parse(url)?.hostname ?? ""))
+    return `${origin} is on this machine and not in this session's allow list (${reason})`;
   if (reason === "ssrf_private_ip_blocked" || reason === "ssrf_non_loopback_resolved")
-    return `${url} was refused (${reason}): private, loopback, link-local, and cloud metadata IPs are blocked even with allow: ["*"]`;
+    return `${url} was refused (${reason}): private, loopback, link-local, and cloud metadata addresses stay blocked, also when every site is allowed`;
   const why =
     reason === "redirect_origin_not_allowed"
       ? ": it redirects to an address that is not in this session's allow list"
       : "";
   return `${url} was refused by egress policy (${reason})${why}`;
-}
-
-export class EgressRefusedError extends BelljarError {
-  readonly code = "EGRESS_REFUSED";
-  readonly outcome = "egress_refused" as const;
-  readonly url: string;
-  readonly reason: string;
-
-  constructor(url: string, reason: string, detail?: string) {
-    super(detail ?? formatEgressRefusedMessage(url, reason));
-    this.name = "EgressRefusedError";
-    this.url = url;
-    this.reason = reason;
-  }
 }
 
 export const createEmptyResourceByteMap = (): Record<ResourceType, number> =>

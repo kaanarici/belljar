@@ -124,6 +124,9 @@ export function buildChromeArgs(
     ...["Translate", "OptimizationHints", "MediaRouter", "DialMediaRouteProvider"],
     // With these Chrome tries https first for an http page, which may not be an allowed address.
     ...["HttpsUpgrades", "HttpsFirstBalancedMode"],
+    // Processes no page can tell are missing: one that draws the suggestions under the address bar, and one kept
+    // ready for the next site. That makes going to another site a few milliseconds slower.
+    ...["WebUIOmniboxPopup", "SpareRendererForSitePerProcess"],
   ]);
   const others = extraArgs.filter((arg) => {
     const features = parseDisableFeaturesSwitch(arg);

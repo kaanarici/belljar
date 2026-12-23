@@ -198,7 +198,9 @@ describe("RemoteLeaseProvider SDK parity & 1-RTT budget", () => {
         const paused = await session.handoff().pause("manual");
         expect(paused).toEqual({ state: "paused_for_human" });
         expect(session.handoff().state).toBe("paused_for_human");
-        expect((await session.act({ op: "click", target: "@e1" })).evidence.reason).toBe("controller_busy");
+        await expect(session.act({ op: "click", target: "@e1" })).rejects.toMatchObject({
+          reason: "controller_busy",
+        });
         const resumed = await session.handoff().resume();
         expect(resumed.state).toBe("resumed");
 

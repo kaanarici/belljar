@@ -10,7 +10,10 @@ import { Downloads } from "./downloads.ts";
 import { redactSecrets, shownHeaders, shownUrl, withoutCredentials } from "./redaction.ts";
 import { until } from "./waiting.ts";
 
-const LIMITS = { exchanges: 500, bytes: 16 * 1024 * 1024 };
+/** Chrome goes on reporting for `lingerMs` after a step, so that what the page does late is seen too. */
+const LIMITS = { exchanges: 500, bytes: 16 * 1024 * 1024, lingerMs: 1_000 };
+/** What the page says without a request. */
+const TALK = ["webSocketCreated", "webSocketFrameSent", "webTransportCreated"];
 const MAX_STEP_REQUESTS = 256;
 const MAX_HABITS = 256;
 const MAX_TEXT_RESPONSE = 4_096;
@@ -99,6 +102,11 @@ export class Traffic {
   readonly #timesInStep = new Map<string, number>();
   #caused: Call[] = [];
   #isInStep = false;
+  #hasTalked = false;
+  /** Until then what the page does may still be the late end of a step. */
+  #lateUntilMs = 0;
+  #lingering?: ReturnType<typeof setTimeout>;
+  #resting?: Promise<void>;
   #lastChangeMs = Date.now();
   #isClosed = false;
 
@@ -119,6 +127,11 @@ export class Traffic {
       control.on("Page.navigatedWithinDocument", ({ frameId }) => {
         if (frameId === this.#mainFrame) this.#noteHabit(this.#mainFrame, "address");
       }),
+      ...TALK.map((event) =>
+        control.on(`Network.${event}`, () => {
+          this.#hasTalked = true;
+        }),
+      ),
     ];
     for (const off of offs) control.onClose(off);
     this.downloads.follow(control);
@@ -140,11 +153,12 @@ export class Traffic {
 
   // What the page does by itself
 
-  /** Something done while nobody acts is a habit of the page, and so is what it does twice during one step. */
+  /** Something done while nobody acts is a habit of the page, and so is what it does twice because of one step. */
   #noteHabit(frameId: string, what: string): void {
     const times = (this.#timesInStep.get(`${frameId} ${what}`) ?? 0) + 1;
-    if (this.#isInStep) this.#timesInStep.set(`${frameId} ${what}`, times);
-    if (this.#isInStep ? times < 2 : this.control.writers.paused) return;
+    const isOfStep = this.#isInStep || Date.now() < this.#lateUntilMs;
+    if (isOfStep) this.#timesInStep.set(`${frameId} ${what}`, times);
+    if (isOfStep ? times < 2 : this.control.writers.paused) return;
     const habits = this.#habits.get(frameId) ?? new Set();
     if (this.#habits.size > MAX_HABITS) this.#habits.clear();
     if (habits.size < MAX_HABITS) this.#habits.set(frameId, habits.add(what));
@@ -160,11 +174,17 @@ export class Traffic {
   /** From now on requests may be the doing of a step, until `endStep`. */
   beginStep(): void {
     this.#isInStep = true;
+    this.#hasTalked = false;
     this.#timesInStep.clear();
     this.#caused = [];
   }
   endStep(): void {
+    if (this.#isInStep) this.#lateUntilMs = Date.now() + this.limits.lingerMs;
     this.#isInStep = false;
+  }
+  /** Since the step began the page has asked nobody for anything, not even for a picture. */
+  get isSilent(): boolean {
+    return !this.#caused.length && !this.#hasTalked;
   }
   /** Requests that started since the step began. */
   get caused(): readonly Call[] {
@@ -315,33 +335,49 @@ export class Traffic {
     return isIdle && !this.#isClosed;
   }
 
-  // Chrome's reports cost the page time, so they are only on while somebody acts
+  // Chrome's reports cost the page time, so they are only on while somebody acts, and for a moment after that
 
   async watch(): Promise<void> {
     const { capability, targets } = this.control;
+    clearTimeout(this.#lingering);
+    await this.#resting;
     // Whoever acts next finds out by themselves that the browser is gone.
     if (capability !== "read" && !this.#isClosed)
       await targets.watch(targets.active).catch(ignored("traffic: watch"));
   }
 
-  async rest(): Promise<void> {
+  /** Nobody acts any more. */
+  rest(): void {
+    clearTimeout(this.#lingering);
+    // Another tab may be in front by then.
+    const tab = this.control.targets.active;
+    const stop = () => {
+      this.#resting = this.#stopReports(tab);
+    };
+    if (!this.#isClosed) this.#lingering = setTimeout(stop, this.limits.lingerMs).unref();
+  }
+  async #stopReports(tab: PageRequest["tab"]): Promise<void> {
     const isBusy = [...this.#open.values()].some(({ isQuiet }) => !isQuiet);
     if (
       this.control.capability === "read" ||
       this.#isClosed ||
       isBusy ||
+      this.#isInStep ||
       this.#reads.size ||
       this.downloads.isBusy
     )
       return;
-    await this.control.send("Network.disable").catch(ignored("traffic: rest"));
+    const { sessionId } = tab;
+    await this.control.send("Network.disable", undefined, { sessionId }).catch(ignored("traffic: rest"));
     // Nobody will hear the end of the quiet ones.
-    if (!this.control.targets.active.network) this.#open.clear();
+    if (!tab.network)
+      for (const request of this.#open.keys()) if (request.tab === tab) this.#open.delete(request);
   }
 
   close(): void {
     if (this.#isClosed) return;
     this.#isClosed = true;
+    clearTimeout(this.#lingering);
     this.downloads.close();
     this.#changed();
   }

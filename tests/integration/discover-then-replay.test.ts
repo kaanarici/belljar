@@ -63,7 +63,7 @@ test("a source found in the browser returns every row over plain HTTP", async ()
     };
     const more = (await loaded(1)).find({ role: "button", name: "Load more" });
     if (!more) throw new Error("no Load more button");
-    await session.act({ op: "click", target: more }, { throwOnRefusal: true });
+    await session.act({ op: "click", target: more });
     const { tree } = await loaded(2);
     const shown = answer.filter((p) => tree.includes(p.name)).map((p) => p.name);
     expect(shown.length).toBeGreaterThanOrEqual(2 * PAGE_SIZE);

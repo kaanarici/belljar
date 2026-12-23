@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Belljar's own code inside pages. It runs in a JavaScript world the page cannot see and is sent once per
 // document: after that, a call is one small message.
+import { ignored } from "@belljar/contracts";
 import { CdpProtocolError, type QuietCdpClient } from "./cdp.ts";
 import { ISOLATED_PRISTINE_DOM_HELPERS, SNAPSHOT_SOURCE } from "./dom-snapshot.ts";
 import type { Target } from "./targets.ts";
@@ -89,6 +90,11 @@ export class Worlds {
         if (!isGone || isRetry) throw error;
       }
     }
+  }
+
+  /** Makes the world of a tab's document ahead of its first use. */
+  prepare(tab: Target): void {
+    this.#in(tab, undefined, async () => {}).catch(ignored("worlds: ahead"));
   }
 
   async #evaluate(target: Target, contextId: number, expression: string, objectGroup?: string) {

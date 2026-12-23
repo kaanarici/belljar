@@ -80,7 +80,7 @@ const PROBES: Record<SessionFeature, (s: BrowserSession, fx: Fixture) => Promise
     if (s.capabilities().transport === "local" && !(await s.enableDownloads()))
       throw new Error("no download dir");
     await s.goto(`${fx.origin}/dl`);
-    await s.act({ op: "click", target: "#dl" }, { throwOnRefusal: true });
+    await s.act({ op: "click", target: "#dl" });
     await until(async () => (await s.listDownloads()).length > 0, "download listing");
     const [entry] = await s.listDownloads();
     const file = await s.downloadFile(entry?.filename ?? "");
@@ -89,7 +89,7 @@ const PROBES: Record<SessionFeature, (s: BrowserSession, fx: Fixture) => Promise
   uploads: async (s, fx) => {
     const staged = await s.uploadFile("note.txt", Buffer.from("hello"));
     await s.goto(`${fx.origin}/`);
-    return s.act({ op: "upload", target: "#file", files: [staged.path] }, { throwOnRefusal: true });
+    return s.act({ op: "upload", target: "#file", files: [staged.path] });
   },
   pdf: async (s, fx) => {
     await s.goto(`${fx.origin}/`).catch(() => {});
@@ -146,7 +146,7 @@ const PROBES: Record<SessionFeature, (s: BrowserSession, fx: Fixture) => Promise
   },
   humanize: async (s, fx) => {
     await s.goto(`${fx.origin}/`);
-    return s.act({ op: "click", target: "#go" }, { humanize: { speed: 4 }, throwOnRefusal: true });
+    return s.act({ op: "click", target: "#go" }, { humanize: { speed: 4 } });
   },
   requestHook: async (s, fx) => {
     const off = s.use({ onRequest: () => undefined });
@@ -160,7 +160,7 @@ const PROBES: Record<SessionFeature, (s: BrowserSession, fx: Fixture) => Promise
     const name = `pw_${s.lease.leaseId.slice(0, 8)}`;
     await s.registerSecret(name, "s3cret-value", { allowedOrigins: [fx.origin] });
     await s.goto(`${fx.origin}/`);
-    return s.fillSecret("#name", name, { throwOnRefusal: true });
+    return s.fillSecret("#name", name);
   },
 };
 

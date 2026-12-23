@@ -34,20 +34,6 @@ func (e *HTTPError) Error() string {
 	return fmt.Sprintf("%s (HTTP %d)", detail, e.Status)
 }
 
-// EgressRefusedError means the session's allow-list refused a navigation.
-type EgressRefusedError struct {
-	URL    string
-	Reason string
-	Detail string
-}
-
-func (e *EgressRefusedError) Error() string {
-	if e.Detail != "" {
-		return e.Detail
-	}
-	return fmt.Sprintf("navigation to %s refused: %s", e.URL, e.Reason)
-}
-
 type CatalogOpError struct {
 	HTTPError
 }

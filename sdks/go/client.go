@@ -87,32 +87,39 @@ func replyTimeout(options map[string]any) time.Duration {
 	return max(35*time.Second, time.Duration(ms)*time.Millisecond+15*time.Second)
 }
 
-// Goto opens rawURL and waits up to 30 s for it; options["timeoutMs"] changes that. When the session may not
-// reach the site it returns an *EgressRefusedError along with the navigation result.
+// Goto goes to a page and waits up to 30 s for it; options["timeoutMs"] changes that. The error is an
+// *ActionRefusalError when it did not load, and an *EgressRefusedError when the session may not reach it.
 func (s *BrowserSession) Goto(ctx context.Context, rawURL string, options map[string]any) (map[string]any, error) {
 	args := map[string]any{"url": rawURL}
 	if len(options) > 0 {
 		args["options"] = options
 	}
-	nav, err := s.Transport.CallOp(ctx, "goto", args, &CallOpOptions{IdempotencyKey: newUUID(), Timeout: replyTimeout(options)})
-	if err != nil {
-		return nil, err
+	result, err := s.Transport.CallOp(ctx, "goto", args, &CallOpOptions{IdempotencyKey: newUUID(), Timeout: replyTimeout(options)})
+	var refused *HTTPError
+	if errors.As(err, &refused) && strings.HasPrefix(refused.Reason, "action_refused:") {
+		reason := strings.TrimPrefix(refused.Reason, "action_refused:")
+		detail := rawURL + " was not opened (" + reason + ")"
+		return nil, &ActionRefusalError{Reason: reason, Detail: detail, advice: adviceFor(reason, detail, nil, rawURL)}
 	}
-	receipt, _ := nav["receipt"].(map[string]any)
-	if receipt["outcome"] == "egress_refused" {
-		reason, _ := receipt["refusalReason"].(string)
-		detail, _ := receipt["detail"].(string)
-		return nav, &EgressRefusedError{URL: rawURL, Reason: reason, Detail: detail}
+	if err != nil || !throws(options) {
+		return result, err
 	}
-	return nav, nil
+	return result, checkArrived(result, rawURL)
 }
 
+// Act takes one step, such as {"op": "click", "target": {"role": "button", "name": "Send"}}. The error is an
+// *ActionRefusalError when the step was refused or failed. A step that may have worked returns a receipt that says
+// so. A loop that hands every receipt to a model passes options {"throwOnRefusal": false}.
 func (s *BrowserSession) Act(ctx context.Context, step, options map[string]any) (map[string]any, error) {
 	args := map[string]any{"step": step}
 	if len(options) > 0 {
 		args["options"] = options
 	}
-	return s.Transport.CallOp(ctx, "act", args, &CallOpOptions{IdempotencyKey: newUUID(), Timeout: replyTimeout(step)})
+	receipt, err := s.Transport.CallOp(ctx, "act", args, &CallOpOptions{IdempotencyKey: newUUID(), Timeout: replyTimeout(step)})
+	if err != nil || !throws(options) {
+		return receipt, err
+	}
+	return receipt, checkDone(receipt, step)
 }
 
 func (s *BrowserSession) Snapshot(ctx context.Context, in SnapshotCatalogInput) (map[string]any, error) {

@@ -269,10 +269,10 @@ describe("Phase 3 real-Chrome E2E: per-lease secrets, TOTP, FleetRouter & MCP", 
       await sessionA.goto(`${siteA.origin}/`);
 
       // Fill literal password + RFC 6238 TOTP and submit.
-      const r1 = await sessionA.fillSecret("#pwd", "app_pass", { throwOnRefusal: true });
-      const r2 = await sessionA.fillSecret("#otp", "app_totp", { throwOnRefusal: true });
+      const r1 = await sessionA.fillSecret("#pwd", "app_pass");
+      const r2 = await sessionA.fillSecret("#otp", "app_totp");
       expect(r1.ok && r2.ok).toBe(true);
-      await sessionA.act({ op: "click", target: "#submitBtn" }, { throwOnRefusal: true });
+      await sessionA.act({ op: "click", target: "#submitBtn" });
       expect(siteA.submissions).toHaveLength(1);
       expect(siteA.submissions[0]?.password).toBe(passwordVal);
       expect(validTotpNow().has(siteA.submissions[0]?.otp ?? "")).toBe(true);
@@ -332,7 +332,7 @@ describe("Phase 3 real-Chrome E2E: per-lease secrets, TOTP, FleetRouter & MCP", 
       });
       await session.registerSecret("https_pass", secretVal, { allowedOrigins: [home.origin] });
       await session.goto(`${home.origin}/`);
-      await session.fillSecret("#pwd", "https_pass", { throwOnRefusal: true });
+      await session.fillSecret("#pwd", "https_pass");
       const get = async (url: string) =>
         (
           await session.act({
@@ -391,9 +391,9 @@ describe("Phase 3 real-Chrome E2E: per-lease secrets, TOTP, FleetRouter & MCP", 
       siteB.requests.length = 0;
 
       await session.goto(`${siteA.origin}/`);
-      await session.fillSecret("#pwd", "fleet_pass", { throwOnRefusal: true });
-      await session.fillSecret("#otp", "fleet_totp", { throwOnRefusal: true });
-      await session.act({ op: "click", target: "#submitBtn" }, { throwOnRefusal: true });
+      await session.fillSecret("#pwd", "fleet_pass");
+      await session.fillSecret("#otp", "fleet_totp");
+      await session.act({ op: "click", target: "#submitBtn" });
       expect(siteA.submissions).toHaveLength(1);
       expect(siteA.submissions[0]?.password).toBe(passwordVal);
       expect(validTotpNow().has(siteA.submissions[0]?.otp ?? "")).toBe(true);

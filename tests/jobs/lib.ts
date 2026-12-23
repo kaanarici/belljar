@@ -58,15 +58,9 @@ export async function until<T>(fn: () => T | Promise<T>, msg: string, ms = 10_00
     await new Promise((r) => setTimeout(r, 50));
   }
 }
-/** Looks, then acts, and fails loudly on a refusal: how a careful agent uses role and name targets. */
-export async function doIt(s: Json, step: Json, options: Json = {}) {
-  if (typeof step.target === "object") await s.snapshot();
-  return s.act(step, { throwOnRefusal: true, ...options });
-}
 export const click = (s: Json, name: string, role = "button") =>
-  doIt(s, { op: "click", target: { role, name } });
-export const fill = (s: Json, name: string, value: string) =>
-  doIt(s, { op: "fill", target: { name }, value });
+  s.act({ op: "click", target: { role, name } });
+export const fill = (s: Json, name: string, value: string) => s.act({ op: "fill", target: { name }, value });
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Jobs run CONC at a time (default 4), each on its own two sites and temp directory. */
