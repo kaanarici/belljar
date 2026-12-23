@@ -694,12 +694,19 @@ export class RuntimeSession {
   }
   /** Every file in the download folder, with its SHA-256. */
   async listDownloads(): Promise<Contracts.LeaseDownloadEntry[]> {
-    const downloads = await SessionFiles.listDownloads(this.#traffic.downloads);
-    return downloads.map((download) => this.#shown(download));
+    return (await this.finishedDownloads()).map(({ entry }) => entry);
+  }
+  async finishedDownloads(): Promise<SessionFiles.FinishedDownload[]> {
+    const finished = await SessionFiles.finishedDownloads(this.#traffic.downloads);
+    return finished.map((one) => ({ ...one, entry: this.#shown(one.entry) }));
   }
   /** A download's bytes or, with `destPath`, where they were written to. */
-  downloadFile(filename: string, destPath?: string): Promise<Contracts.DownloadedFile> {
-    return SessionFiles.readDownload(this.#traffic.downloads, filename, destPath);
+  downloadFile(
+    filename: string,
+    destPath?: string,
+    options?: Contracts.SaveOptions,
+  ): Promise<Contracts.DownloadedFile> {
+    return SessionFiles.readDownload(this.#traffic.downloads, filename, destPath, options);
   }
   /** Where a downloaded file is on this machine. */
   resolveDownload(filename: string): SessionFiles.ResolvedDownload {

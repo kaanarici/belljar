@@ -442,8 +442,11 @@ export class RemoteSession implements Backend.SessionBackend {
   waitForDownload = (timeoutMs?: number): Promise<Contracts.LeaseDownloadEntry> =>
     this.#call("waitForDownload", { timeoutMs });
   listDownloads = (): Promise<Contracts.LeaseDownloadEntry[]> => this.#files.downloads();
-  downloadFile = (filename: string, destPath?: string): Promise<Contracts.DownloadedFile> =>
-    this.#files.download(filename, destPath);
+  downloadFile = (
+    filename: string,
+    destPath?: string,
+    options?: Contracts.SaveOptions,
+  ): Promise<Contracts.DownloadedFile> => this.#files.download(filename, destPath, options);
   uploadFile = (filename: string, source: Uint8Array | string): Promise<Contracts.LeaseUploadReceipt> =>
     this.#files.upload(filename, source);
 

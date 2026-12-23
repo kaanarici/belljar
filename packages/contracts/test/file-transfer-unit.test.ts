@@ -93,7 +93,7 @@ test.if(process.platform === "darwin")(
       await saveAtomically(large, new Uint8Array(4.5 * 1024 * 1024), 8 * 1024 * 1024, { isNew: true });
       expect(statSync(large).size).toBe(4.5 * 1024 * 1024);
       const again = saveAtomically(dest, chunks("other"), 1024, { isNew: true });
-      await expect(again).rejects.toMatchObject({ code: "EEXIST" });
+      await expect(again).rejects.toMatchObject({ reason: "file_exists" });
       expect(readFileSync(dest, "utf8")).toBe("mine");
       expect(readdirSync(mount).filter((name) => name.endsWith(".partial"))).toEqual([]);
     } finally {

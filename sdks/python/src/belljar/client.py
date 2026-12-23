@@ -355,8 +355,13 @@ class BrowserSession:
         )
         return DownloadEntry.from_wire(raw)
 
-    def download_file(self, filename: str, dest_path: str | os.PathLike[str] | None = None) -> DownloadedFile:
-        """Fetches a download by its own name or the site's: into ``data``, or to ``dest_path``, however large."""
+    def download_file(
+        self, filename: str, dest_path: str | os.PathLike[str] | None = None, *, replace: bool = False
+    ) -> DownloadedFile:
+        """Fetches a download by its name: into ``data``, or to ``dest_path``, however large.
+
+        Where a file is already it raises ``FileExistsError``, unless ``replace`` is true.
+        """
         path = f"/downloads/{urllib.parse.quote(filename, safe='')}"
         if dest_path is None:
             held = io.BytesIO()
@@ -364,7 +369,11 @@ class BrowserSession:
             data = held.getvalue()
             return DownloadedFile(filename, len(data), hashlib.sha256(data).hexdigest(), data=data)
         dest = Path(dest_path)
-        draft = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}")
+        taken = f"{dest} already exists and was left as it is. To replace it, pass replace=True"
+        if not replace and os.path.lexists(dest):
+            raise FileExistsError(taken)
+        # Not named after the file, whose name may be as long as names can be.
+        draft = dest.with_name(f".{uuid.uuid4().hex}.partial")
         digest = hashlib.sha256()
         try:
             with open(draft, "w+b") as file:
@@ -373,7 +382,16 @@ class BrowserSession:
                 file.seek(0)
                 while chunk := file.read(1 << 20):
                     digest.update(chunk)
-            os.replace(draft, dest)
+            if not replace:
+                try:
+                    os.link(draft, dest)
+                except OSError:
+                    # Taken meanwhile, or a drive without links.
+                    if os.path.lexists(dest):
+                        raise FileExistsError(taken) from None
+                    os.replace(draft, dest)
+            else:
+                os.replace(draft, dest)
         finally:
             draft.unlink(missing_ok=True)
         return DownloadedFile(filename, size, digest.hexdigest(), path=str(dest))

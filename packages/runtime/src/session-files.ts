@@ -12,6 +12,7 @@ import {
 import { join } from "node:path";
 import type * as Contracts from "@belljar/contracts";
 import {
+  assertFree,
   CatalogOpError,
   FileTooLargeError,
   isSafeBasename,
@@ -29,11 +30,14 @@ const GUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 function filesOf({ dir, receipts }: Downloads) {
   if (!dir) return [];
   const known = receipts();
+  const places = new Map(
+    known.flatMap(({ filePath, guid }, at) => [[filePath, at] as const, [join(dir, guid), at] as const]),
+  );
   const files = readdirSync(dir)
     .sort()
     .flatMap((onDisk) => {
       const path = join(dir, onDisk);
-      const at = known.findLastIndex(({ filePath, guid }) => filePath === path || guid === onDisk);
+      const at = places.get(path) ?? -1;
       const receipt = known[at];
       // The file is there, and empty, before anything of the download is.
       const isWhole = GUID.test(onDisk) ? receipt?.state === "completed" : !onDisk.endsWith(".crdownload");
@@ -44,11 +48,18 @@ function filesOf({ dir, receipts }: Downloads) {
   return files.sort((one, other) => one.at - other.at);
 }
 
-export function listDownloads(downloads: Downloads): Promise<Contracts.LeaseDownloadEntry[]> {
+/** One of them, with where it is and an id that is no name of the site's. */
+export interface FinishedDownload {
+  readonly id: string;
+  readonly path: string;
+  readonly entry: Contracts.LeaseDownloadEntry;
+}
+export function finishedDownloads(downloads: Downloads): Promise<FinishedDownload[]> {
   const files = filesOf(downloads).map(async ({ filename, path, bytes, receipt }) => {
     const isSame = receipt?.sha256 && receipt.receivedBytes === bytes;
     const sha256 = isSame ? receipt.sha256 : await sha256OfFile(path);
-    return { filename, bytes, sha256, url: receipt?.url ?? "" };
+    const entry = { filename, bytes, sha256, url: receipt?.url ?? "" };
+    return { id: receipt?.guid ?? randomUUID(), path, entry };
   });
   return Promise.all(files);
 }
@@ -70,6 +81,7 @@ export async function readDownload(
   downloads: Downloads,
   name: string,
   destPath?: string,
+  { replace = false }: Contracts.SaveOptions = {},
 ): Promise<Contracts.DownloadedFile> {
   const found = resolveDownload(downloads, name);
   if (!found.ok) {
@@ -79,7 +91,9 @@ export async function readDownload(
     );
   }
   if (destPath) {
-    const written = await saveAtomically(destPath, createReadStream(found.path), Number.POSITIVE_INFINITY);
+    if (!replace) assertFree(destPath);
+    const source = createReadStream(found.path);
+    const written = await saveAtomically(destPath, source, Number.POSITIVE_INFINITY, { isNew: !replace });
     return { filename: found.filename, ...written, path: destPath };
   }
   if (found.bytes > WIRE_LIMITS.MAX_UPLOAD_BYTES)

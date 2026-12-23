@@ -240,7 +240,9 @@ describe("files from a server that misbehaves", () => {
     sent = 0;
     const path = join(dir, "a.bin");
     writeFileSync(path, "old", { mode: 0o644 });
-    const saved = await files(endless(limit + 1)).downloadLeaseArtifact("l", "a.bin", path);
+    const saved = await files(endless(limit + 1)).downloadLeaseArtifact("l", "a.bin", path, {
+      replace: true,
+    });
     expect(saved).toMatchObject({ path, bytes: (limit + 1) * chunk.byteLength });
     expect(statSync(path)).toMatchObject({ size: saved.bytes });
     expect(statSync(path).mode & 0o777).toBe(0o600);
@@ -265,7 +267,8 @@ describe("files from a server that misbehaves", () => {
     const folder = mkdtempSync(join(dir, "broken-"));
     const path = join(folder, "a.bin");
     writeFileSync(path, "old");
-    await expect(files(broken).downloadLeaseArtifact("l", "a.bin", path)).rejects.toThrow("connection lost");
+    const saving = files(broken).downloadLeaseArtifact("l", "a.bin", path, { replace: true });
+    await expect(saving).rejects.toThrow("connection lost");
     const { browser } = client(({ route }, send) => (route.endsWith("/export") ? broken() : send()));
     await using session = await browser.open({ allow: [] });
     await expect(session.exportRecordingVideo(path)).rejects.toThrow("connection lost");
