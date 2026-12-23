@@ -60,6 +60,10 @@ describe("pictures of a page with a registered secret", () => {
       hostname: "::",
       fetch({ url }) {
         const nested = `<iframe src="${origin}/inner" height=100 style="margin: 11px"></iframe>`;
+        if (url.endsWith("/stuck"))
+          return new Response(`<body bgcolor=red><script>setTimeout(() => { for (;;); }, 200)</script>`, {
+            headers: { "content-type": "text/html" },
+          });
         const body = url.endsWith("/framed")
           ? `<p class=s>${CODE}</p>${nested}`
           : url.endsWith("/inner")
@@ -164,6 +168,14 @@ describe("pictures of a page with a registered secret", () => {
       if (name.includes("another site")) await Bun.sleep(300);
       await expectCovered();
     });
+
+  test("a frame that does not answer is covered whole", async () => {
+    await open(`<iframe src="http://localhost:${server.port}/stuck" width=300 height=200></iframe>`);
+    await Bun.sleep(400);
+    const { red, green, stripes } = await ink(await session.screenshot());
+    expect([red, green]).toEqual([0, 40 * 40]);
+    expect(stripes).toBeGreaterThan(300 * 200 * 0.9);
+  }, 30_000);
 
   test("scrolled, cut out, full-page, scaled and zoomed pictures", async () => {
     await open(`<div style="height: 1500px"></div><p style="margin-left: 200px"><span class=s id=low>${CODE}</span></p>
