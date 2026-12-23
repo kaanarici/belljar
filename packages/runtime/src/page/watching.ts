@@ -31,6 +31,12 @@ export interface Watched extends ChangeLog, Pending {
   readonly inputSpans: [from: number, to: number][];
   /** Its text is to be replaced as a whole, so that is what gets looked at. */
   isEditor?: boolean;
+  /** When something in the page asked for another document, as a time of day. */
+  leftAt?: number;
+  /** Called then, or when nobody watches any more. */
+  readonly onLeaving: Set<() => void>;
+  /** Called once all clicks of the step have come, and the page has dealt with them. */
+  readonly onDone: Set<() => void>;
   /** When all was over that came of our last input without a trace, as a time of day. */
   turnOverAt?: number;
   /** What canvases showed before. */
@@ -43,6 +49,7 @@ export type Wanted = Partial<Pick<Watched, "target" | "expectedSnapshotId" | "pr
 let watched: Watched | null = null;
 export const current = (): Watched | null => watched;
 export function stopWatching(): void {
+  for (const tell of watched?.onLeaving ?? []) tell();
   watched?.stop();
   watched = null;
 }
@@ -75,12 +82,18 @@ function followInput(state: Watched, observer: MutationObserver, docs: ReadonlyS
   /** Whose turn it is. Undefined while the page is on its own. */
   const turn: { isOwn?: boolean } = {};
   const endMarks: (() => void)[] = [];
+  const noteDone = () => {
+    if (state.owner?.isDone) for (const tell of state.onDone) tell();
+  };
   // Every node on the way of the event notes the end once the page's own listeners there are done, so that it counts
   // even if one of them stops the event.
   const spanOf = (event: Event) => {
     const span: [number, number] = [timeOfDay(), timeOfDay()];
     const mark = (seen: Event) => {
-      if (seen === event) span[1] = timeOfDay();
+      if (seen !== event) return;
+      span[1] = timeOfDay();
+      // Not by a timer: Chrome draws a frame before it runs one, and somebody waits for this.
+      if (seen.currentTarget === window) noteDone();
     };
     for (const node of event.composedPath()) {
       node.addEventListener(event.type, mark);
@@ -95,6 +108,7 @@ function followInput(state: Watched, observer: MutationObserver, docs: ReadonlyS
     if (records.length) takeDown(state, records, turn.isOwn);
     if (turn.isOwn && location.href !== urlBefore) state.urlChangedInInputTurn = true;
     if (turn.isOwn) waitForEcho();
+    if (turn.isOwn) noteDone();
     turn.isOwn = undefined;
   };
   let echoes = 0;
@@ -145,9 +159,17 @@ function followInput(state: Watched, observer: MutationObserver, docs: ReadonlyS
     for (const view of views)
       for (const type of PRESS_EVENTS) if (press) view[change](type, press.handle, true);
   };
+  /** Told in the page the moment that it happens. The request may go out a good while later. */
+  const onLeave = ({ destination }: NavigateEvent) => {
+    if (destination.sameDocument) return;
+    state.leftAt ??= timeOfDay();
+    for (const tell of state.onLeaving) tell();
+  };
+  window.navigation?.addEventListener("navigate", onLeave);
   listen("addEventListener");
   const stop = () => {
     echoes += 1;
+    window.navigation?.removeEventListener("navigate", onLeave);
     for (const forget of endMarks.splice(0)) forget();
     listen("removeEventListener");
     clearTimeout(turnTimer);
@@ -158,7 +180,7 @@ function followInput(state: Watched, observer: MutationObserver, docs: ReadonlyS
 /** Starts watching. What was watched before is over. */
 export function startWatching(el: Element | null, wanted: Wanted = {}): Watched {
   const layout = habits();
-  watched?.stop();
+  stopWatching();
   const targetDoc = (el && ownerDocOf(el)) || document;
   const state: Watched = {
     targetEl: el,
@@ -169,6 +191,8 @@ export function startWatching(el: Element | null, wanted: Wanted = {}): Watched 
     press: wanted.press,
     owner: wanted.owner,
     others: [],
+    onLeaving: new Set(),
+    onDone: new Set(),
     mutTrack: new Map(),
     totalMutations: 0,
     causalMutations: 0,

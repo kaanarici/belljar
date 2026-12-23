@@ -2,6 +2,7 @@
 // Runs in the page. Elements that can be edited and are no form fields, such as rich text and code editors. What they
 // hold is in scripts of the page, which follow the selection and the input that Chrome tells them about.
 import { attempt, attr, ownerDocOf, parentOf, shownTextOf } from "@belljar/engine/page";
+import { ownTimeout } from "./pending.ts";
 
 const NOTICE_MS = 20;
 
@@ -16,15 +17,9 @@ export function focusEditor(el: Element): void {
 }
 
 const inLine = (text: string) => text.replace(/\s+/g, " ").trim();
-/** An editor may show line breaks its own way, and of a long text only what is in view. */
-export function holds(el: Element, wanted: string): boolean {
-  const shown = shownTextOf(el as HTMLElement);
-  if (inLine(shown) === inLine(wanted)) return true;
-  const [lines, known] = [shown, wanted].map((text) => text.split("\n").map(inLine).filter(Boolean));
-  if (!lines?.length || !known || lines.length >= known.length) return false;
-  const all = new Set(known);
-  return lines.every((line) => all.has(line));
-}
+/** All of it, and nothing else. An editor may show line breaks and spaces its own way. */
+export const holds = (el: Element, wanted: string): boolean =>
+  inLine(shownTextOf(el as HTMLElement)) === inLine(wanted);
 
 const textIn = (root: Node, from: "firstChild" | "lastChild"): Node => {
   let at = root;
@@ -44,7 +39,7 @@ function isAllSelected(el: Element, selection: Selection): boolean {
 export async function selectAllIn(el: Element): Promise<void> {
   const selection = (ownerDocOf(el) ?? document).getSelection();
   if (selection && !isAllSelected(el, selection)) attempt(() => selection.selectAllChildren(el));
-  await new Promise((resolve) => setTimeout(resolve, NOTICE_MS));
+  await new Promise((resolve) => ownTimeout(() => resolve(undefined), NOTICE_MS));
 }
 /** Without keys, which go to whatever has the focus. */
 export function writeInto(el: Element, text: string, isAppended: boolean): boolean {

@@ -44,16 +44,24 @@ function pointOf({ clientX: x, clientY: y, view }: MouseEvent): readonly [number
 export class Ownership {
   /** Our press has come to the page. */
   isPressed = false;
-  /** And Chrome made a click of it. */
-  hasClicked = false;
   #left: number;
+  #clicks = 0;
   #isLastOwn = true;
+  #hasMenu = false;
 
   constructor(
     private readonly expected: Expected,
     private aimedAt: readonly [number, number] | undefined,
   ) {
     this.#left = expected.presses ?? 0;
+  }
+  /** Chrome made a click of our press. */
+  get hasClicked(): boolean {
+    return this.#clicks > 0 || this.#hasMenu;
+  }
+  /** All clicks of the step have come. */
+  get isDone(): boolean {
+    return this.#clicks >= (this.expected.presses ?? 0);
   }
   aim(x: number, y: number): void {
     this.aimedAt = [x, y];
@@ -83,7 +91,9 @@ export class Ownership {
     // The click that a key makes is at no point.
     if (CLICKS.has(type) && event.detail === 0 && isInTurn) return this.#isLastOwn;
     this.#isLastOwn = this.isPressed && (this.expected.isDrag === true || this.#isAimed(event));
-    if (this.#isLastOwn && CLICKS.has(type)) this.hasClicked = true;
+    // Of a press with the right button the menu comes first, and the click when it is up again.
+    if (this.#isLastOwn && (type === "click" || type === "auxclick")) this.#clicks += 1;
+    if (this.#isLastOwn && type === "contextmenu") this.#hasMenu = true;
     return this.#isLastOwn;
   }
 }

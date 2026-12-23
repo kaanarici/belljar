@@ -26,6 +26,17 @@ const PAGES: Record<string, string> = {
   "/plain": `<div id=ed role=textbox aria-label=Notes contenteditable><h2>Old</h2><p>words <b>here</b></p></div><p id=other>Other</p>`,
   "/part": `<div contenteditable><p id=ed>first</p><p id=second>second</p></div>`,
 };
+/** Takes what is written, and then makes something else of it. */
+const KEEPS: Record<string, string> = {
+  first: `<div>Pay 10 to Bob</div>`,
+  gap: `<div>Pay 10 to Bob</div><div>Only after Friday</div>`,
+  amount: `<div>Pay 1000 to Bob</div><div>Not to Eve</div><div>Only after Friday</div>`,
+  order: `<div>Not to Eve</div><div>Pay 10 to Bob</div><div>Only after Friday</div>`,
+  wrapped: `<p>Pay 10</p><p>to Bob Not</p><p>to Eve &nbsp;Only after Friday</p>`,
+};
+for (const [name, html] of Object.entries(KEEPS))
+  PAGES[`/keeps-${name}`] = `<div id=ed contenteditable role=textbox>old</div><script>
+    ed.addEventListener("input", () => setTimeout(() => { ed.innerHTML = ${JSON.stringify(html)}; }, 0));</script>`;
 const TEXTS = ["One line.", "Two lines\nof text\n\nand (more", "  if (x) {\n    y();\n  }", "again", ""];
 
 let other = "";
@@ -110,5 +121,29 @@ describe("fill on an editor", () => {
     expect(await page(`() => document.getElementById("ed").dataset.doc.startsWith("old 0")`)).toBe(
       true as never,
     );
+  }, 30_000);
+
+  test("that drops, changes or moves a line is partial, and the receipt says what is missing", async () => {
+    const value = "Pay 10 to Bob\nNot to Eve\nOnly after Friday";
+    for (const [name, reason] of [
+      ["first", 'text_missing: the editor does not show "Not to Eve" and 1 more of 3 lines'],
+      ["gap", 'text_missing: the editor does not show "Not to Eve"'],
+      ["amount", 'text_missing: the editor does not show "Pay 10 to Bob"'],
+      ["order", "text_missing: the editor shows the lines in another order, or more"],
+    ] as const) {
+      await session.goto(`${origin}/keeps-${name}`);
+      const receipt = await session.act({ op: "fill", target: "#ed", value });
+      expect(receipt).toMatchObject({ effect: "partial", evidence: { reason } });
+    }
+    await session.goto(`${origin}/keeps-wrapped`);
+    expect((await session.act({ op: "fill", target: "#ed", value })).effect).toBe("confirmed");
+  }, 30_000);
+
+  test("that shows only what is in view confirms nothing about the rest", async () => {
+    await session.goto(`${origin}/scripted`);
+    const value = Array.from({ length: 90 }, (_, i) => `line ${i}`).join("\n");
+    const { effect, evidence } = await session.act({ op: "fill", target: "#ed", value });
+    expect(effect).toBe("unverifiable");
+    expect(evidence.reason).toStartWith("text_out_of_view: ");
   }, 30_000);
 });

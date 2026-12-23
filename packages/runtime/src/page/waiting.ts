@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Runs in the page. Waits for an address or a text without asking again and again.
 import { attempt, bodyOf, rootElementOf, shownTextOf } from "@belljar/engine/page";
+import { ownTimeout } from "./pending.ts";
+import { type Doing, doingOf } from "./settle.ts";
+import { current } from "./watching.ts";
 
 export interface Awaited {
   readonly urlContains?: string;
@@ -26,21 +29,26 @@ function says(view: Window, words: string): boolean {
 export function waitPredicate({ urlContains = "", textContains = "", timeoutMs = DEFAULT_MS }: Awaited) {
   const isThere = () =>
     (!urlContains || location.href.includes(urlContains)) && (!textContains || says(window, textContains));
-  type Answer = { readonly matched: boolean; readonly url: string };
+  /** `doing`: the page was asked to leave before that, and nobody can ask it for this any more. */
+  type Answer = { readonly matched: boolean; readonly url: string; readonly doing?: Doing };
   if (isThere()) return Promise.resolve<Answer>({ matched: true, url: location.href });
   return new Promise<Answer>((resolve) => {
     const look = () => {
       if (isThere()) finish(true);
     };
     const observer = new MutationObserver(look);
-    const timer = setTimeout(() => finish(isThere()), Math.max(1, timeoutMs));
-    const finish = (matched: boolean) => {
+    const timer = ownTimeout(() => finish(isThere()), Math.max(1, timeoutMs));
+    const finish = (matched: boolean, doing?: Doing) => {
       clearTimeout(timer);
       observer.disconnect();
       window.removeEventListener("hashchange", look);
       window.removeEventListener("popstate", look);
-      resolve({ matched, url: location.href });
+      watched?.onLeaving.delete(leave);
+      resolve({ matched, url: location.href, doing });
     };
+    const watched = current();
+    const leave = () => watched && finish(false, doingOf(watched));
+    watched?.onLeaving.add(leave);
     window.addEventListener("hashchange", look);
     window.addEventListener("popstate", look);
     const root = rootElementOf(document);

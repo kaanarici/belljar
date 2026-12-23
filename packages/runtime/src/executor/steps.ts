@@ -289,6 +289,8 @@ async function perform(
         pace: paceOf(run.humanize, options.humanize),
         check,
         begin,
+        isPatient: options.settle !== false,
+        notePress: () => departure.noteInput(),
         async guard(recheckTarget) {
           check();
           await run.beforeEffect?.({ checkInterference: check, recheckTarget });
@@ -296,6 +298,7 @@ async function perform(
         },
       });
     }
+    departure.noteInputDone();
     const isInPage = place.frameIndex === undefined;
     const settlement = new Settlement({
       control,

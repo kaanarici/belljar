@@ -216,9 +216,12 @@ test("a tab that came from elsewhere is not ours", async () => {
   const meanwhile = () =>
     control.cdp.send("Target.createTarget", { url: `${origin}/elsewhere`, browserContextId });
   const receipt = await during(click("#idle"), { after: RELEASED, pauseMs: 20, meanwhile });
-  expect((await session.tabs()).length).toBe(2);
+  const stray = (await session.tabs()).filter(({ active }) => !active);
+  expect(stray).toHaveLength(1);
   expect(receipt.openedTab).toBeUndefined();
   expect(receipt.effect).not.toBe("confirmed");
+  // Chrome slows down the timers of a tab that is behind another.
+  await session.closeTab(stray[0]?.targetId ?? "");
 }, 30_000);
 
 test("a link to a site that is not allowed is refused, every single time", async () => {
@@ -235,3 +238,50 @@ test("a link to a site that is not allowed is refused, every single time", async
     await elsewhere.stop(true);
   }
 }, 60_000);
+
+describe("a page that goes elsewhere", () => {
+  const leave = `location.href = "/next"`;
+  const once = (then: string) => `onmousemove = () => { onmousemove = null; ${then}; }`;
+  const cases = {
+    "as the pointer arrives": [once(leave), "", false],
+    "30 ms after the pointer arrived": [once(`setTimeout(() => { ${leave}; }, 30)`), "", false],
+    "100 ms after the pointer arrived": [once(`setTimeout(() => { ${leave}; }, 100)`), "", false],
+    "at our click": ["", leave, true],
+    "after our click, by a promise": ["", `Promise.resolve().then(() => { ${leave}; })`, true],
+    "after our click, by a message": [
+      "",
+      `const { port1, port2 } = new MessageChannel(); port1.onmessage = () => { ${leave}; }; port2.postMessage(0)`,
+      true,
+    ],
+    "60 ms after our click": ["", `setTimeout(() => { ${leave}; }, 60)`, true],
+    "after an answer to our click": ["", `fetch("/log").then(() => { ${leave}; })`, true],
+    "after our click asked its database": [
+      `indexedDB.open("notes")`,
+      `indexedDB.open("notes").onsuccess = () => { ${leave}; }`,
+      true,
+    ],
+  } as const;
+  test.each(Object.entries(cases))(
+    "%s",
+    async (_when, [script, onclick, isOurs]) => {
+      // At a person's pace a timer of the page can fire just as our button comes up, and then nobody can tell.
+      const paces = script.includes("setTimeout") ? [false] : [false, { speed: 4 }];
+      for (const expect_ of [undefined, { urlContains: "/next" }])
+        for (const humanize of paces) {
+          await session.goto(origin);
+          const button = `<button id=b style="position:fixed;left:40px;top:40px">Pay</button>`;
+          const code = `document.getElementById("b").onclick = () => { ${onclick} }; ${script}`;
+          await control.evaluateIsolated(`(() => {
+          document.body.innerHTML = ${JSON.stringify(button)};
+          const added = document.createElement("script");
+          added.textContent = ${JSON.stringify(code)};
+          document.head.append(added);
+        })()`);
+          const receipt = await session.act({ op: "click", target: "#b", expect: expect_ }, { humanize });
+          const said = receipt.effect === "confirmed";
+          expect([Boolean(expect_), humanize, said]).toEqual([Boolean(expect_), humanize, isOurs]);
+        }
+    },
+    30_000,
+  );
+});

@@ -18,7 +18,7 @@ import { type Box, Hand, type Pace, type Pointer, type Send } from "./hand.ts";
 import { isHeard } from "./listeners.ts";
 import { ACTIONS } from "./page-actions.ts";
 import { type Aim, DEFAULT_TIMEOUT_MS, makeReady, type Needs, observe, Place, type Ready } from "./place.ts";
-import type { Sent } from "./settlement.ts";
+import { CALM_MS, type Sent } from "./settlement.ts";
 
 const MAX_UPLOAD_FILES = 20;
 const SCROLL_CHECK_MS = 35;
@@ -53,6 +53,10 @@ export interface InputContext {
   readonly beforeEffect?: unknown;
   /** From here on the page may notice. */
   readonly begin: () => Promise<void>;
+  /** Somebody waits for what comes of it. */
+  readonly isPatient: boolean;
+  /** A key goes down right after this, or the button of a click comes up. */
+  readonly notePress: () => void;
 }
 
 /** Sends one step's input, and returns what is needed to find out what it did. */
@@ -101,10 +105,10 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
     return found;
   };
   /** Without `humanize` the press lands in the middle, where the page expects it. */
-  const click = async (...how: Parameters<Hand["click"]>) => {
+  const click = async (button?: Parameters<Hand["click"]>[0], count?: number) => {
     const { x, y } = on.pointer.at ?? { x: 0, y: 0 };
     if (hand.isHumanPointing) await place.call("aimPress", { x: x - place.offset.x, y: y - place.offset.y });
-    await hand.click(...how);
+    await hand.click(button, count, on.notePress);
   };
   const gone = () => new ActionRefusalError("node_detached", `${step.op} target disappeared: ${target}`);
 
@@ -122,6 +126,12 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
         presses: count,
         expected: { presses: count, keys: keysOf(heldKeys(modifiers)) },
       });
+      // Asked before the mouse moves: a page that is leaving can still answer, but not be asked.
+      const isAlone = place.frameIndex === undefined && !control.targets.hasCompany;
+      const calm =
+        on.isPatient && isAlone
+          ? place.call("isOver", { calmMs: CALM_MS, isAhead: true }).catch(ignored("input: calm"))
+          : undefined;
       await hand.point(box);
       // Until Chrome has drawn a frame of another site for the first time, what is meant for it lands on the page around it.
       const isLate = async () => place.frameIndex !== undefined && !(await place.call("isPointedAt", pinned));
@@ -142,7 +152,15 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
       const isApart =
         button === "middle" || heldKeys(modifiers).some(({ name }) => name === apart || name === "Shift");
       const opensTab = before.targetIsAnchorLink && isApart;
-      const sent = { before, rerenderSurvived, isUnheard: heard === false, opensTab, frameId, point: box };
+      const sent = {
+        before,
+        rerenderSurvived,
+        isUnheard: heard === false,
+        opensTab,
+        frameId,
+        point: box,
+        calm,
+      };
       return { ...sent, endedAtMs: Date.now() };
     }
     case "drag":
@@ -157,6 +175,7 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
           : await ready({ isUncovered: false, also: "focus", expected });
       if (target !== undefined && !done) await place.call("focus", pinned);
       if (!done) await on.begin();
+      on.notePress();
       await hand.holding(held, () => hand.press(key, undefined, command));
       return { before, rerenderSurvived, endedAtMs: Date.now() };
     }
@@ -413,6 +432,7 @@ async function drag(on: InputContext, hand: Hand, { before, rerenderSurvived }: 
   };
   const isCanvas = await reach();
   await on.begin();
+  on.notePress();
   await hand.drag({
     onCarried: (listener) =>
       control.on("Input.dragIntercepted", (params) => listener(params as { data: object })),
