@@ -12,8 +12,7 @@ const REF_SLOT = /^\s*[\w-]+ @(?:f\d+)?e\d+(?: |$)/;
 const REF_LIKE = /(?<![\w.%+-])@(?=(?:f\d+)?[ew]\d)/gi;
 /** Nobody sees these, and they could keep a word from being found or a ref from being recognized. */
 const INVISIBLE = /[\u00ad\u200b\u2060\ufeff\u202a-\u202e\u2066-\u2069\u{e0000}-\u{e007f}]/gu;
-// biome-ignore lint/suspicious/noControlCharactersInRegex: some end a line, and none can be read
-const BREAKS = /[\s\u0000-\u001f\u007f-\u009f]+/g;
+const BREAKS = /[\s\p{Cc}]+/gu;
 
 const shown = (text: string): string =>
   /[^ -?A-~]| {2}/.test(text)

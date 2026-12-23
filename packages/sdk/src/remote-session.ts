@@ -8,6 +8,7 @@ import {
   createEmptyResourceByteMap,
   EgressRefusedError,
   HTTP_V1_ROUTES,
+  ignored,
   isPlainObject,
   streamWatch,
 } from "@belljar/contracts";
@@ -176,12 +177,16 @@ export class RemoteSession implements Backend.SessionBackend {
     if (isGiven) this.#given.add(snapshotId);
     return isGiven;
   }
-  async #withPage<R extends Contracts.ActReceipt | Contracts.BatchActionReceipt>(receipt: R): Promise<R> {
+  /** The action is done, so its receipt comes back whatever becomes of the page. */
+  async #withPage<R extends Contracts.ActReceipt | Contracts.BatchActionReceipt>(
+    receipt: R,
+    options?: Contracts.SnapshotOptions,
+  ): Promise<R> {
     const { snapshot } = receipt;
     if (snapshot)
       receipt.snapshot = this.#hasBase(snapshot)
         ? attachSnapshotHelpers(snapshot)
-        : await this.snapshot({ diff: false });
+        : await this.snapshot({ ...options, diff: false }).catch(ignored("remote: page after an action"));
     return receipt;
   }
   watchPoll = (options: Contracts.WatchCatalogInput = {}): Promise<Contracts.WatchCatalogResult> =>
@@ -192,6 +197,7 @@ export class RemoteSession implements Backend.SessionBackend {
     this.#hasOneShotDialog = false;
     return this.#withPage(
       await this.#call("act", { step, options: wireOptions(options) }, options?.idempotencyKey),
+      options?.returnSnapshotOptions,
     );
   }
   async run(
@@ -201,6 +207,7 @@ export class RemoteSession implements Backend.SessionBackend {
     this.#hasOneShotDialog = false;
     return this.#withPage(
       await this.#call("run", { steps, options: wireOptions(options) }, options?.idempotencyKey),
+      options?.returnSnapshotOptions,
     );
   }
   async screenshot(): Promise<Uint8Array> {

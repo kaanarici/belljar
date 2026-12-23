@@ -204,8 +204,8 @@ ${SnapshotLines.OPEN_POPUPS}
     const { display, visibility, opacity } = style ?? {};
     if (display === "none" || visibility === "hidden" || visibility === "collapse") return;
     const isInLine = IN_LINE.test(display);
-    const isClear = Number.parseFloat(opacity) <= 0;
-    const hidden = hiddenAbove || isClear || __pHasAttr(el, "hidden") || __pAttr(el, "aria-hidden") === "true";
+    const isClear = hiddenAbove === "clear" || Number.parseFloat(opacity) <= 0;
+    const hidden = isClear ? "clear" : hiddenAbove || __pHasAttr(el, "hidden") || __pAttr(el, "aria-hidden") === "true";
     if (isScreenFirst && !solid && !isInLine && display !== "table-cell" && isOffScreen(el, place)) {
       endLine();
       return void lines.push({ later: [el, depth, place, hiddenAbove] });
