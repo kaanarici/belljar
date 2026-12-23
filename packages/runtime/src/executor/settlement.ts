@@ -10,13 +10,15 @@ import {
   READ_ONLY_EGRESS_BLOCKED,
 } from "@belljar/contracts";
 import { type QuietBrowserControl, redactUrl } from "@belljar/engine";
-import type { RawSnapshotResult, RefScope } from "@belljar/engine/internal";
+import type { SnapshotRequest } from "@belljar/engine/internal";
+import type { Before } from "../page/before.ts";
+import type { Settled } from "../page/settle.ts";
 import type { Call, Traffic } from "../traffic.ts";
 import { pause, until } from "../waiting.ts";
 import { describeExpectation, findExpected, observed } from "./expectations.ts";
 import type { Point } from "./hand.ts";
 import { isHeard } from "./listeners.ts";
-import { type Before, describeTarget, type Place } from "./place.ts";
+import { describeTarget, type Place } from "./place.ts";
 
 const DEFAULT_MAX_MS = 2_000;
 /** A page that will react to a click has begun to by then. */
@@ -35,28 +37,8 @@ const RETRY_MS = 15;
 const GLIDE_MS = 1_500;
 
 /** The same afterwards, or the page that took its place. */
-interface After {
-  readonly url: string;
-  readonly title?: string;
-  readonly activeElementDesc: string;
-  readonly targetValue?: string;
-  readonly targetChecked?: boolean;
-  readonly totalMutations: number;
-  readonly causalMutations?: number;
-  readonly persistentDomChanged?: boolean;
-  readonly urlChangedInInputTurn?: boolean;
-  readonly invalidEventFired?: boolean;
-  readonly submitEventFired?: boolean;
-  /** Why the page never got the press. */
-  readonly heldBack?: string;
-  /** From when to when the page's own handlers of the input ran. */
-  readonly inputSpans?: readonly (readonly [start: number, end: number])[];
-  readonly domDigest: string;
-  readonly observerPresent: boolean;
-  /** After a drag: something is somewhere else now, or says or shows something else. */
-  readonly isArranged?: boolean;
-  readonly snapshot?: { readonly raw: RawSnapshotResult; readonly ms: number };
-}
+type After = Partial<Settled> &
+  Pick<Settled, "url" | "activeElementDesc" | "totalMutations" | "domDigest" | "observerPresent">;
 
 /** What was sent to the page. */
 export interface Sent {
@@ -81,7 +63,7 @@ export interface Sent {
 /** A snapshot to be taken along with the last look at the page. */
 export interface SnapshotSlot {
   readonly snapshotId: number;
-  readonly wanted: { readonly options: Contracts.SnapshotOptions; readonly scope: RefScope };
+  readonly wanted: SnapshotRequest;
   /** The page may have been told the id, whether an answer came or not. */
   isAsked?: boolean;
   taken?: After["snapshot"];
@@ -240,7 +222,7 @@ const isReplaced = (error: unknown) =>
 const READ_NEW = `(() => {
   const doc = document;
   const text = (doc.body && doc.body.textContent) || "";
-  const refs = globalThis[Symbol.for("belljar.isolated.dom")]?.__belljarP?.refSymbol;
+  const refs = globalThis[Symbol.for("belljar.isolated.dom")]?.pristine.refSymbol;
   const tag = (el) => String(el.tagName || "").toUpperCase();
   let active = doc.activeElement;
   for (let depth = 0; active && depth < 10; depth++) {
@@ -372,7 +354,7 @@ export class Settlement {
     if (slot) slot.isAsked = true;
     const kept = { keep, before: sent.before, focusCounts: this.#focusCounts };
     const lateMs = Math.max(0, this.#noticedBy - Date.now());
-    const read = place.call<After>("settle", keep ? kept : { snapshot: slot?.wanted, lateMs });
+    const read = place.call("settle", keep ? kept : { snapshot: slot?.wanted, lateMs });
     read.catch(ignored("settlement: page"));
     const leaving = new AbortController();
     const gone = until(
@@ -592,9 +574,7 @@ export class Settlement {
       !control.targets.hasCompany &&
       place.frameIndex === undefined;
     if (!isAlone()) return false;
-    const isOver = await place
-      .call<boolean>("isOver", { calmMs: CALM_MS })
-      .catch(ignored("settlement: still going"));
+    const isOver = await place.call("isOver", { calmMs: CALM_MS }).catch(ignored("settlement: still going"));
     return isOver === true && isAlone();
   }
 
@@ -653,7 +633,7 @@ export class Settlement {
     const { place, traffic, departure } = this.on;
     const rest = () => {
       const timeoutMs = Math.min(GLIDE_MS, Math.max(1, this.#deadline - Date.now()));
-      const still = place.call<boolean>("rest", { timeoutMs }).catch(ignored("settlement: rest"));
+      const still = place.call("rest", { timeoutMs }).catch(ignored("settlement: rest"));
       const gone = until(() => (departure.isGone ? 0 : Number.POSITIVE_INFINITY), this.#deadline, [
         departure.onChange,
       ]);
@@ -824,7 +804,7 @@ export class Settlement {
       );
       const asked = { urlContains, textContains, timeoutMs: Math.max(1, this.#deadline - Date.now()) };
       const shown = place
-        .call<{ matched: boolean }>("waitPredicate", asked)
+        .call("waitPredicate", asked)
         .then(({ matched }) => matched, ignored("settlement: expectation"));
       const isShown = await Promise.race([shown, interrupted.then(() => undefined)]);
       over.abort();

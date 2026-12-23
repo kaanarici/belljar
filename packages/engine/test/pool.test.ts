@@ -13,8 +13,8 @@ import { type CdpTransport, QuietCdpClient, QuietCdpViolationError } from "../sr
 import { buildChromeArgs } from "../src/chrome.ts";
 import { generateChromeBrandList } from "../src/identity.ts";
 import { LocalLeaseProvider } from "../src/local-provider.ts";
-import { PAGE_FACTS } from "../src/page-reads.ts";
 import { buildPersonaUserAgent } from "../src/persona.ts";
+import { PAGE_FACTS } from "../src/worlds.ts";
 
 import { FakeChrome, until } from "./fake-chrome.ts";
 
@@ -438,8 +438,7 @@ exec sleep 60
         deadlineMs: deadline,
       });
       const { control: ctrl } = await pending.ready;
-      const blockOn = (status: number | null = null) =>
-        ctrl.call<{ blockSignal: string | null }>(PAGE_FACTS, "handoffSignals", status);
+      const blockOn = (status: number | null = null) => ctrl.call(PAGE_FACTS, "handoffSignals", status);
 
       const ebayNav = await ctrl.navigate(`${akamaiOrigin}/akamai-ebay-403`);
       expect(ebayNav.status).toBe(403);
