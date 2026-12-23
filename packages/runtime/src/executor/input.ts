@@ -9,7 +9,7 @@ import type { QuietBrowserControl } from "@belljar/engine";
 import { pause } from "../waiting.ts";
 import { type Box, Hand, type Pace, type Pointer, type Send } from "./hand.ts";
 import { isHeard } from "./listeners.ts";
-import { type Aim, type Before, DEFAULT_TIMEOUT_MS, makeReady, type Ready } from "./place.ts";
+import { type Aim, type Before, DEFAULT_TIMEOUT_MS, type Field, makeReady, type Ready } from "./place.ts";
 import type { Sent } from "./settlement.ts";
 
 const MAX_UPLOAD_FILES = 20;
@@ -34,8 +34,10 @@ export interface InputContext {
   readonly check: () => void;
   /** Lets the caller write the step down before it happens. `recheck` finds the target again. */
   readonly guard: (recheck?: () => Promise<void>) => Promise<void>;
+  /** Set if the caller has to know before the page may notice anything. */
+  readonly beforeEffect?: unknown;
   /** From here on the page may notice. */
-  readonly begin: () => void;
+  readonly begin: () => Promise<void>;
 }
 
 /** Sends one step's input, and returns what is needed to find out what it did. */
@@ -50,6 +52,7 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
     on.pointer,
     pace,
     on.check,
+    secret !== undefined,
   );
 
   /** For a step without an element: only what the page does next is watched. */
@@ -58,13 +61,29 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
     await on.guard();
     return { before, rerenderSurvived: false, box: aim.point ?? { x: 0, y: 0 } };
   };
-  const ready = async (needs: { isEnabled?: boolean; isUncovered?: boolean } = {}): Promise<Ready> => {
+  /** With nobody to tell and nothing to look at first, what comes next happens in the same call. */
+  const isDirect =
+    on.beforeEffect === undefined &&
+    secret === undefined &&
+    place.frameIndex === undefined &&
+    !hand.isHumanPointing;
+  const ready = async (
+    needs: { isEnabled?: boolean; isUncovered?: boolean; also?: "focus" | "prepare" } = {},
+  ): Promise<Ready> => {
     if (aim.point) return observe();
     if (target === undefined)
       throw new ActionRefusalError("target_not_found", `${step.op} step missing valid target`);
-    let found = await makeReady(aim, { ...needs, timeoutMs });
+    if (needs.also && isDirect) {
+      const beforeTry = async () => {
+        on.check();
+        await on.begin();
+      };
+      return makeReady(aim, { ...needs, timeoutMs, beforeTry });
+    }
+    const { also: _, ...rest } = needs;
+    let found = await makeReady(aim, { ...rest, timeoutMs });
     await on.guard(async () => {
-      found = await makeReady(aim, { ...needs, timeoutMs: 0 });
+      found = await makeReady(aim, { ...rest, timeoutMs: 0 });
     });
     return found;
   };
@@ -73,7 +92,7 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
   switch (step.op) {
     case "hover": {
       const { box, ...found } = await ready({ isEnabled: false });
-      on.begin();
+      await on.begin();
       await hand.point(box);
       await hand.dwell();
       return found;
@@ -87,16 +106,16 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
       const isAsked = !mayAct && place.frameIndex === undefined;
       const { isHeard: heard, frameId } = isAsked ? await isHeard(control, "click", box) : {};
       await hand.dwell(26, 88);
-      on.begin();
+      await on.begin();
       await hand.click();
       const sent = { before, rerenderSurvived, isUnheard: heard === false, frameId, point: box };
       return { ...sent, endedAtMs: Date.now() };
     }
     case "press": {
-      const { before, rerenderSurvived } =
-        target === undefined ? await observe() : await ready({ isUncovered: false });
-      if (target !== undefined) await call("focus");
-      on.begin();
+      const { before, rerenderSurvived, done } =
+        target === undefined ? await observe() : await ready({ isUncovered: false, also: "focus" });
+      if (target !== undefined && !done) await call("focus");
+      if (!done) await on.begin();
       await hand.press(step.key);
       return { before, rerenderSurvived, endedAtMs: Date.now() };
     }
@@ -106,12 +125,14 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
         secret === undefined
           ? ((step.op === "fill" ? step.value : step.text) ?? "")
           : await reveal(on, secret);
-      const { box, before, rerenderSurvived } = await ready();
+      const { box, before, rerenderSurvived, done } = await ready(
+        step.op === "fill" ? { also: "prepare" } : {},
+      );
       const sent = { before, rerenderSurvived, text };
       // Chrome gives keys to whatever has the focus, and the page around a frame can take that away from it. So
       // there a secret is written by our own code in the frame and never travels as keys.
       const isTyped = secret === undefined || place.frameIndex === undefined;
-      on.begin();
+      if (!done) await on.begin();
       if (isTyped && hand.isHumanPointing) {
         await hand.point(box);
         await hand.dwell(26, 88);
@@ -123,20 +144,20 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
         else await call("fill", { phase: "set", append: true, value: text });
         return sent;
       }
-      const field = isTyped
-        ? await call<{ ok: boolean; isTextControl: boolean; hasValue: boolean }>("fill", { phase: "prepare" })
-        : undefined;
+      const field = isTyped ? (done ?? (await call<Field>("fill", { phase: "prepare" }))) : undefined;
       if (field && !field.ok) throw gone();
       if (field?.isTextControl) {
         // What was there is selected, so the first key replaces it.
         if (!text || (hand.isHumanTyping && field.hasValue)) await pause(await hand.press("Backspace"));
         if (hand.isHumanTyping) await hand.type(text);
         else if (text) await hand.paste(text);
-        const synced = await call<Refusable & { rerenderSurvived: boolean }>("fill", {
+        const synced = await call<Refusable & Pick<Sent, "after"> & { rerenderSurvived: boolean }>("fill", {
           phase: "sync",
           value: text,
+          isLooking: secret === undefined,
         });
-        if (synced.ok) return { ...sent, rerenderSurvived: rerenderSurvived || synced.rerenderSurvived };
+        const { ok, after } = synced;
+        if (ok) return { ...sent, after, rerenderSurvived: rerenderSurvived || synced.rerenderSurvived };
       }
       const set = await call<Refusable & { rerenderSurvived: boolean }>("fill", {
         phase: "set",
@@ -147,7 +168,7 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
     }
     case "select": {
       const { box: _, ...found } = await ready();
-      on.begin();
+      await on.begin();
       const done = await call<{ ok: boolean; selected?: string; error?: string }>("select", {
         value: step.value,
       });
@@ -240,7 +261,7 @@ async function scroll(
     scrollChanged,
     value: { scrollTop, scrollHeight, clientHeight },
   });
-  on.begin();
+  await on.begin();
   if (pace?.scroll && (deltaY !== undefined || y !== undefined)) {
     const start = await ask("locate");
     const { rect } = start;
@@ -284,7 +305,7 @@ async function upload(
   }
   const before = await place.call<Before>("observe");
   await on.guard();
-  on.begin();
+  await on.begin();
   const input = `globalThis[Symbol.for("belljar.isolated.action")].fileInput(${JSON.stringify({ target, snapshotId })})`;
   if (await control.setFiles(input, paths, place.frameIndex)) return { before };
   throw new ActionRefusalError("target_not_found", `upload target is not an <input type=file>: ${target}`);

@@ -253,6 +253,7 @@ async function visitOnce(open: () => ReturnType<BelljarBrowser["open"]>, url: st
   const seen: VisitEvidence = { title: "", text: "" };
   let session: BrowserSession | undefined;
   let snapshotTokens = 0;
+  let durationMs: number | undefined;
   try {
     session = await open();
     const nav = await session.goto(url, { waitUntil: "domcontentloaded", timeoutMs, throwOnRefusal: false });
@@ -269,6 +270,10 @@ async function visitOnce(open: () => ReturnType<BelljarBrowser["open"]>, url: st
       await new Promise((resolve) => setTimeout(resolve, 250));
     } while (performance.now() < deadline);
     snapshotTokens = (await session.snapshot({ maxNodes: 150 })).estimatedTokens;
+    durationMs = performance.now() - started;
+    // The text is there before the pictures, and what they weigh is what stripping is about.
+    const rest = { op: "waitFor", networkIdle: true, idleMs: 250, timeoutMs: 3_000 } as const;
+    await session.act(rest, { throwOnRefusal: false });
   } catch (error) {
     seen.error = redactLiveError(error);
   }
@@ -277,7 +282,7 @@ async function visitOnce(open: () => ReturnType<BelljarBrowser["open"]>, url: st
   return {
     classification: classifyVisit(seen),
     ...(seen.httpStatus === undefined ? {} : { httpStatus: seen.httpStatus }),
-    durationMs: Math.round(performance.now() - started),
+    durationMs: Math.round(durationMs ?? performance.now() - started),
     billedBytes,
     snapshotTokens,
     ...(seen.error ? { error: seen.error } : {}),

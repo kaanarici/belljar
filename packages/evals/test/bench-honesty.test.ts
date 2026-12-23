@@ -99,9 +99,16 @@ test("proxied cohorts need the operator's proxy, and its credentials never reach
 });
 
 test("the live runner reports good, missing and unreachable sites side by side", async () => {
+  const picture = Buffer.alloc(200_000);
   const site = http.createServer((req, res) => {
+    if (req.url === "/picture.png") {
+      res.writeHead(200, { "content-type": "image/png" });
+      // Later than the text, as pictures are.
+      setTimeout(() => res.end(picture), 50);
+      return;
+    }
     res.writeHead(req.url === "/ok" ? 200 : 404, { "content-type": "text/html" });
-    res.end(`<title>Site</title><p>${"Words for a person to read. ".repeat(20)}</p><img src="/pixel.png">`);
+    res.end(`<title>Site</title><p>${"Words for a person to read. ".repeat(20)}</p><img src="/picture.png">`);
   });
   await new Promise<void>((resolve) => site.listen(0, "127.0.0.1", resolve));
   const origin = `http://127.0.0.1:${(site.address() as net.AddressInfo).port}`;
@@ -124,7 +131,8 @@ test("the live runner reports good, missing and unreachable sites side by side",
       [true, "error"],
     ]);
     expect(report.usableRate.full).toBeCloseTo(1 / 3);
-    expect(report.byteSavingsPct).toBeGreaterThan(0);
+    // Chrome's own calls home are on both bills.
+    expect(report.byteSavingsPct).toBeGreaterThan(50);
     expect(report.leakedPids).toEqual([]);
   } finally {
     site.close();
