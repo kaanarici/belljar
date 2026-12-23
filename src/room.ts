@@ -5,6 +5,7 @@ import { basename, join } from "node:path";
 import { startChrome } from "./chrome.ts";
 import { Door } from "./door.ts";
 import { Line } from "./line.ts";
+import { Login } from "./login.ts";
 import { RoomRecord } from "./record.ts";
 import { openRelay } from "./relay.ts";
 import { type Secret, StandIns } from "./secrets.ts";
@@ -21,6 +22,8 @@ export interface RoomOptions {
   readonly start: string;
   readonly sites: readonly string[];
   readonly secrets?: readonly Secret[];
+  /** The name of a saved login to start from and to save at the end. */
+  readonly login?: string;
   readonly minutes?: number;
   readonly requests?: number;
   /** Whether a site may be this computer or in its network. A name that leads there never is by itself. */
@@ -89,6 +92,8 @@ export async function openRoom(options: RoomOptions) {
     if (!CHROMES_OWN.test(what)) record.held("CONNECT", what, why);
   });
   const profile = join(home, "profile");
+  const login = options.login === undefined ? undefined : new Login(options.login);
+  login?.putStorage(profile);
   const chrome = await startChrome({
     profile,
     wall: wall.place,
@@ -105,6 +110,7 @@ export async function openRoom(options: RoomOptions) {
   sockets = new Sockets(line, secrets, record, () => void (spent() && wall.cut()));
   await line.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
   await sockets.watch();
+  await login?.putCookies(line);
 
   const shell: ShellOptions = { folder, readOnly: [record.path, downloads], env: secrets.env };
   let copies = 0;
@@ -141,13 +147,13 @@ export async function openRoom(options: RoomOptions) {
   const page = await firstPage(line, targetId);
   until = Date.now() + minutes * 60_000;
 
-  const close = () => {
+  /** At once, and nothing is saved. */
+  const drop = () => {
     relay.close();
     chrome.kill();
     wall.close();
     rmSync(home, { recursive: true, force: true });
   };
-  const timer = setTimeout(close, until - Date.now());
   return {
     ended: chrome.ended,
     chromePid: chrome.pid,
@@ -159,9 +165,14 @@ export async function openRoom(options: RoomOptions) {
       browser: relay.place,
       env: { ...shell.env, BROWSER: relay.address },
     } satisfies ShellOptions,
-    close() {
-      clearTimeout(timer);
-      close();
+    drop,
+    async close() {
+      // From here on nobody but this room has the browser.
+      relay.close();
+      await login
+        ?.save(line, profile, chrome.ended)
+        .catch((error) => console.error(`Login not saved: ${error.message}`));
+      drop();
     },
   };
 }

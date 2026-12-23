@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Browser of a room</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --ground: light-dark(#f4f4f2, #161616);
+      --bar: light-dark(#fff, #212121);
+      --line: light-dark(#dcdcd8, #383838);
+      --ink: light-dark(#1b1b1a, #ededeb);
+      --faint: light-dark(#6b6b66, #a3a39d);
+      --mine: light-dark(#0b6b3a, #4cc38a);
+    }
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      height: 100dvh;
+      display: flex;
+      flex-direction: column;
+      background: var(--ground);
+      color: var(--ink);
+      font: 14px/1.4 system-ui, sans-serif;
+    }
+    header {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      padding: 8px 12px;
+      background: var(--bar);
+      border-bottom: 1px solid var(--line);
+    }
+    select,
+    input,
+    button {
+      font: inherit;
+      color: inherit;
+      background: var(--ground);
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      min-height: 36px;
+      padding: 0 12px;
+    }
+    select {
+      max-width: 30%;
+    }
+    input {
+      flex: 1;
+      min-width: 0;
+      /* A phone zooms into anything smaller. */
+      font-size: 16px;
+    }
+    button {
+      white-space: nowrap;
+      cursor: pointer;
+    }
+    #take {
+      font-weight: 600;
+      color: var(--bar);
+      background: var(--mine);
+      border-color: transparent;
+    }
+    #said {
+      margin: 0;
+      padding: 6px 12px;
+      color: var(--faint);
+    }
+    main {
+      flex: 1;
+      min-height: 0;
+      padding: 0 12px 12px;
+      display: grid;
+      place-items: center;
+      position: relative;
+    }
+    #view {
+      max-width: 100%;
+      max-height: 100%;
+      display: block;
+      border: 2px solid var(--line);
+      border-radius: 6px;
+      touch-action: none;
+    }
+    .mine #view {
+      border-color: var(--mine);
+    }
+    /* Takes what is typed, also by a phone's keyboard or an input method. */
+    #keys {
+      position: absolute;
+      opacity: 0;
+      pointer-events: none;
+      width: 1px;
+      height: 1px;
+      font-size: 16px;
+    }
+    @media (max-width: 600px) {
+      #tabs {
+        display: none;
+      }
+    }
+  </style>
+  <header>
+    <button id="back" type="button" aria-label="Back" hidden>←</button>
+    <select id="tabs" aria-label="Page" hidden></select>
+    <input id="address" aria-label="Address" readonly spellcheck="false" autocapitalize="off" />
+    <button id="take" type="button">Take over</button>
+  </header>
+  <p id="said" role="status">Connecting…</p>
+  <main>
+    <img id="view" alt="The page in the room's browser" draggable="false" />
+    <textarea id="keys" aria-label="Typing goes to the page" autocapitalize="off" autocomplete="off"></textarea>
+  </main>
+  <script type="module">
+    const [view, keys, tabs, address, take, back, said] = ["view", "keys", "tabs", "address", "take", "back", "said"].map((id) =>
+      document.getElementById(id),
+    );
+    const WATCHING = "You are watching. Nothing you do here reaches the page until you take over.";
+    const MINE = "The browser is yours, and programs wait. Hand it back when you are done.";
+    const pages = new Map();
+    const waiting = new Map();
+    let [last, session, target, size, isMine, isOver] = [0, undefined, undefined, { width: 1, height: 1 }, false, false];
+
+    const socket = new WebSocket(`${location.href.replace(/^http/, "ws").replace(/\/[^/]*$/, "")}/person`);
+    const call = (method, params = {}, sessionId = session) =>
+      new Promise((resolve) => {
+        last += 1;
+        waiting.set(last, resolve);
+        socket.send(JSON.stringify({ id: last, method, params, sessionId: sessionId ?? undefined }));
+      });
+    socket.onopen = async () => {
+      said.textContent = WATCHING;
+      await call("Target.setDiscoverTargets", { discover: true, filter: [{ type: "page" }] }, null);
+    };
+    socket.onclose = () => {
+      setMine(false);
+      take.hidden = true;
+      said.textContent = isOver ? "Handed back. You can close this page." : "The room is closed, or the connection was lost.";
+    };
+    socket.onmessage = ({ data }) => {
+      const { id, result, method, params, sessionId } = JSON.parse(data);
+      if (id) {
+        waiting.get(id)?.(result);
+        waiting.delete(id);
+      } else if (method === "Page.screencastFrame" && sessionId === session) {
+        const { deviceWidth, deviceHeight } = params.metadata;
+        size = { width: deviceWidth, height: deviceHeight };
+        view.src = `data:image/jpeg;base64,${params.data}`;
+        void call("Page.screencastFrameAck", { sessionId: params.sessionId });
+      } else if (method === "Page.javascriptDialogOpening" && isMine) {
+        const answer = params.type === "prompt" ? prompt(params.message, params.defaultPrompt) : confirm(params.message);
+        void call("Page.handleJavaScriptDialog", { accept: answer !== false && answer !== null, promptText: answer || "" });
+      } else if (method === "Target.targetCreated" || method === "Target.targetInfoChanged") onPage(params.targetInfo);
+      else if (method === "Target.targetDestroyed") {
+        pages.delete(params.targetId);
+        if (params.targetId === target) void show([...pages.keys()].at(-1));
+        list();
+      }
+    };
+
+    function onPage({ targetId, type, url, title }) {
+      if (type !== "page") return;
+      const isNew = !pages.has(targetId);
+      pages.set(targetId, { url, title });
+      // The page opened last is what everyone is waiting to see.
+      if (isNew) void show(targetId);
+      list();
+    }
+    function list() {
+      tabs.replaceChildren(...[...pages].map(([id, { url, title }]) => new Option(title || url, id, false, id === target)));
+      tabs.hidden = pages.size < 2;
+      if (document.activeElement !== address) address.value = pages.get(target)?.url ?? "";
+    }
+    async function show(id) {
+      if (!id || id === target) return;
+      if (session) void call("Target.detachFromTarget", { sessionId: session }, null);
+      target = id;
+      const attached = await call("Target.attachToTarget", { targetId: id, flatten: true }, null);
+      if (!attached || target !== id) return;
+      session = attached.sessionId;
+      void call("Page.enable");
+      void call("Page.bringToFront");
+      const scale = Math.min(devicePixelRatio, 2);
+      void call("Page.startScreencast", {
+        format: "jpeg",
+        quality: 80,
+        maxWidth: Math.round(innerWidth * scale),
+        maxHeight: Math.round(innerHeight * scale),
+      });
+      list();
+    }
+
+    function setMine(mine) {
+      if (mine === isMine) return;
+      isMine = mine;
+      if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ hold: mine }));
+      document.body.classList.toggle("mine", mine);
+      take.textContent = mine ? "Hand back" : "Take over";
+      back.hidden = !mine;
+      address.readOnly = !mine;
+      said.textContent = mine ? MINE : WATCHING;
+      if (mine) keys.focus({ preventScroll: true });
+    }
+    take.onclick = () => {
+      if (!isMine) return setMine(true);
+      isOver = true;
+      setMine(false);
+      // Told apart from a page that was merely closed.
+      socket.close(4000, "done");
+    };
+    tabs.onchange = () => void show(tabs.value);
+    back.onclick = () => void call("Runtime.evaluate", { expression: "history.back()" });
+    address.onkeydown = (event) => {
+      if (event.key !== "Enter" || !isMine) return;
+      const url = /^\w+:/.test(address.value) ? address.value : `https://${address.value}`;
+      void call("Page.navigate", { url });
+      keys.focus({ preventScroll: true });
+    };
+
+    const BUTTONS = ["left", "middle", "right"];
+    const heldKeys = (event) => (event.altKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) | (event.metaKey ? 4 : 0) | (event.shiftKey ? 8 : 0);
+    const mouse = (type, event, more = {}) => {
+      if (!isMine) return;
+      const box = view.getBoundingClientRect();
+      const x = ((event.clientX - box.left) * size.width) / box.width;
+      const y = ((event.clientY - box.top) * size.height) / box.height;
+      void call("Input.dispatchMouseEvent", { type, x, y, modifiers: heldKeys(event), buttons: event.buttons ?? 0, ...more });
+    };
+    let [finger, clicks, lastDown] = [undefined, 0, 0];
+    view.onpointerdown = (event) => {
+      if (!isMine) return;
+      event.preventDefault();
+      keys.focus({ preventScroll: true });
+      view.setPointerCapture(event.pointerId);
+      if (event.pointerType === "touch") finger = { x: event.clientX, y: event.clientY, isScroll: false };
+      else {
+        clicks = event.timeStamp - lastDown < 400 ? clicks + 1 : 1;
+        lastDown = event.timeStamp;
+        mouse("mousePressed", event, { button: BUTTONS[event.button] ?? "none", clickCount: clicks });
+      }
+    };
+    view.onpointermove = (event) => {
+      if (event.pointerType !== "touch") return mouse("mouseMoved", event);
+      if (!finger) return;
+      const [deltaX, deltaY] = [finger.x - event.clientX, finger.y - event.clientY];
+      if (!finger.isScroll && Math.hypot(deltaX, deltaY) < 8) return;
+      finger = { x: event.clientX, y: event.clientY, isScroll: true };
+      const scale = size.height / view.getBoundingClientRect().height;
+      mouse("mouseWheel", event, { deltaX: deltaX * scale, deltaY: deltaY * scale });
+    };
+    view.onpointerup = (event) => {
+      if (event.pointerType !== "touch")
+        return mouse("mouseReleased", event, { button: BUTTONS[event.button] ?? "none", clickCount: clicks });
+      if (finger && !finger.isScroll) {
+        mouse("mouseMoved", event);
+        mouse("mousePressed", event, { button: "left", buttons: 1, clickCount: 1 });
+        mouse("mouseReleased", event, { button: "left", clickCount: 1 });
+      }
+      finger = undefined;
+    };
+    view.oncontextmenu = (event) => event.preventDefault();
+    view.addEventListener(
+      "wheel",
+      (event) => {
+        event.preventDefault();
+        mouse("mouseWheel", event, { deltaX: event.deltaX, deltaY: event.deltaY });
+      },
+      { passive: false },
+    );
+
+    // A plain key goes as that key. What an input method, a dead key or a phone makes of keys goes as its text.
+    const EDITS = { a: "selectAll", z: "undo", y: "redo" };
+    const CODES = { Enter: 13, Tab: 9, Backspace: 8, Escape: 27, Delete: 46, " ": 32, PageUp: 33, PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40 };
+    const isPlain = (event) =>
+      !event.isComposing && !["Unidentified", "Process", "Dead"].includes(event.key) && (event.key.length === 1 || event.key in CODES);
+    const press = (type, event) => {
+      const isCommand = event.ctrlKey || event.metaKey;
+      // Paste comes as its own event, with the text.
+      if (!isPlain(event) || (isCommand && "vcx".includes(event.key.toLowerCase()))) return;
+      event.preventDefault();
+      const text = isCommand ? "" : event.key === "Enter" ? "\r" : event.key.length === 1 ? event.key : "";
+      const windowsVirtualKeyCode = CODES[event.key] ?? event.key.toUpperCase().charCodeAt(0);
+      const edit = isCommand && EDITS[event.key.toLowerCase()];
+      void call("Input.dispatchKeyEvent", {
+        type: type === "keyUp" ? "keyUp" : text ? "keyDown" : "rawKeyDown",
+        key: event.key,
+        code: event.code,
+        text: type === "keyUp" ? "" : text,
+        modifiers: heldKeys(event),
+        windowsVirtualKeyCode,
+        commands: edit && type !== "keyUp" ? [edit] : [],
+      });
+    };
+    keys.onkeydown = (event) => isMine && press("keyDown", event);
+    keys.onkeyup = (event) => isMine && press("keyUp", event);
+    const pass = () => {
+      const text = keys.value;
+      keys.value = "";
+      if (text && isMine) void call("Input.insertText", { text });
+    };
+    keys.oninput = (event) => event.isComposing || pass();
+    keys.addEventListener("compositionend", pass);
+  </script>
+</html>

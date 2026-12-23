@@ -4,6 +4,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { HOME } from "./home.ts";
 import { sinceThen } from "./record.ts";
 import type { RoomOptions } from "./room.ts";
 import { endRoom, findRoom, homeOf, type RoomState, startRoom } from "./rooms.ts";
@@ -112,7 +113,7 @@ export function serveRooms({ key, host, port, rooms, mayBePrivate }: ServerOptio
     return timingSafeEqual(Buffer.from(digest(given)), Buffer.from(digest(key)));
   };
   const all = () => {
-    const place = homeOf(".");
+    const place = join(HOME, "rooms");
     mkdirSync(place, { recursive: true, mode: 0o700 });
     return readdirSync(place).flatMap((id) => {
       const state = findRoom(homeOf(id));
@@ -126,7 +127,7 @@ export function serveRooms({ key, host, port, rooms, mayBePrivate }: ServerOptio
     if (!asked?.start || !URL.canParse(asked.start))
       return say(
         400,
-        'Send {"start": "https://…"}, and "sites", "secrets", "minutes", "requests" as you need them',
+        'Send {"start": "https://…"}, and "sites", "secrets", "login", "minutes", "requests" as you need them',
       );
     if (new Set([...all().map(({ id }) => id), ...opening]).size >= rooms)
       return say(503, `All ${rooms} rooms are taken`);
@@ -134,10 +135,10 @@ export function serveRooms({ key, host, port, rooms, mayBePrivate }: ServerOptio
     const id = idOf(token);
     opening.add(id);
     try {
-      const folder = homeOf(join("..", "folders", id));
+      const folder = join(HOME, "folders", id);
       mkdirSync(folder, { recursive: true, mode: 0o700 });
-      const { start, sites = [], secrets, minutes, requests } = asked;
-      const wanted = { start, sites, secrets, minutes, requests, mayBePrivate };
+      const { start, sites = [], secrets, login, minutes, requests } = asked;
+      const wanted = { start, sites, secrets, login, minutes, requests, mayBePrivate };
       const { until, page } = await startRoom({ folder, home: homeOf(id), ...wanted });
       // A proxy in front of this one may have taken the TLS off.
       const scheme = request.headers.get("x-forwarded-proto") ?? "http";

@@ -11,11 +11,12 @@ import { endRoom, findRoom, homeOf, startRoom } from "./rooms.ts";
 import { serveRooms } from "./server.ts";
 import { inRoom } from "./shell.ts";
 
-const USAGE = `belljar open <url> [--allow <site>]... [--secret NAME@<site>]... [--minutes 60] [--requests <n>]
+const USAGE = `belljar open <url> [--allow <site>]... [--secret NAME@<site>]... [--login <name>] [--minutes 60] [--requests <n>]
   A browser at <url> and this folder, with a wall around both. It reaches the url's site and those of --allow, for
   example https://cdn.example or "*.example.com"; "*" is every public site. The value of a secret is taken from the
   variable NAME; it goes to addresses that begin with <site> only, so https://shop.example/login is safer than
-  https://shop.example.
+  https://shop.example. An otpauth:// address there gives one-time codes. --login starts from a saved login, if there
+  is one, and saves it when the room ends.
 belljar run <command>
   Runs a command in the room: bun, node, python3, a shell line. With BELLJAR_ROOM=<link>, in that room of a server.
 belljar close
@@ -41,6 +42,7 @@ async function open(args: string[]): Promise<void> {
     options: {
       allow: { type: "string", multiple: true, default: [] },
       secret: { type: "string", multiple: true, default: [] },
+      login: { type: "string" },
       minutes: { type: "string" },
       requests: { type: "string" },
     },
@@ -64,6 +66,7 @@ async function open(args: string[]): Promise<void> {
     start,
     sites: values.allow,
     secrets,
+    login: values.login,
     minutes,
     requests,
     mayBePrivate: true,

@@ -2,9 +2,9 @@
 // The rooms of this computer. Each lives in a process of its own, so it outlasts whoever opened it, and is found again
 // by the file it writes about itself.
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { killChrome } from "./chrome.ts";
+import { HOME } from "./home.ts";
 import { openRoom, type RoomOptions } from "./room.ts";
 import type { ShellOptions } from "./shell.ts";
 
@@ -19,8 +19,7 @@ export interface RoomState {
   readonly shell: ShellOptions;
 }
 
-export const homeOf = (id: string) =>
-  join(process.env.BELLJAR_HOME ?? join(homedir(), ".belljar"), "rooms", id);
+export const homeOf = (id: string) => join(HOME, "rooms", id);
 const stateFile = (home: string) => join(home, "room.json");
 const isAlive = (pid: number) => {
   try {
@@ -80,11 +79,16 @@ export async function endRoom({ pid }: RoomState): Promise<void> {
 async function live(): Promise<void> {
   const options: RoomOptions = await Bun.stdin.json();
   const room = await openRoom(options);
-  const end = () => process.exit(0);
   // Also when this process fails: a browser without its room is not looked after by anyone.
-  process.on("exit", room.close);
+  process.on("exit", room.drop);
+  let isEnding = false;
+  const end = () => {
+    if (!isEnding) void room.close().then(() => process.exit(0));
+    isEnding = true;
+  };
   for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.on(signal, end);
   void room.ended.then(end);
+  setTimeout(end, room.until - Date.now());
   const { chromePid, until, browser, page, shell } = room;
   const file = stateFile(options.home);
   writeFileSync(`${file}.new`, JSON.stringify({ pid: process.pid, chromePid, until, browser, page, shell }), {

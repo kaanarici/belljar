@@ -44,6 +44,7 @@ export class Line {
     this.#last += 1;
     const id = this.#last;
     return new Promise<T>((resolve, reject) => {
+      if (this.#socket.readyState !== WebSocket.OPEN) return reject(new Error("Chrome is gone"));
       this.#waiting.set(id, { resolve: resolve as (result: Params) => void, reject });
       this.#socket.send(JSON.stringify({ id, method, params, sessionId }));
     });
