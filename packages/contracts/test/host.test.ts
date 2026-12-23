@@ -5,7 +5,7 @@ import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { readLinuxMemory, readLinuxPressure, ThisHost } from "../src/host.ts";
+import { readLinuxMemory, readLinuxPressure, ThisHost, waitingShare } from "../src/host.ts";
 
 const GIB = 2 ** 30;
 const dir = mkdtempSync(join(tmpdir(), "belljar-host-"));
@@ -52,6 +52,14 @@ test("limits of a group further out count as well, and the soft ones", () => {
     "sys/fs/cgroup/system.slice/memory.current": `${3 * GIB}\n`,
   });
   expect(readLinuxMemory(root)).toEqual({ memoryMiB: 4_096, availableMiB: 1_024 });
+});
+
+test("a machine that is half busy has time to spare when it has many processors", () => {
+  // A Mac says only how busy it is. Above 0.2 nothing is started ahead of demand, above 0.5 no more sessions are let in.
+  expect(waitingShare(0.5, 18)).toBeLessThan(0.05);
+  expect(waitingShare(0.5, 1)).toBeCloseTo(0.5);
+  expect(waitingShare(0.95, 18)).toBeGreaterThan(0.5);
+  expect([waitingShare(0, 8), waitingShare(1, 8)]).toEqual([0, 1]);
 });
 
 test("this machine has memory and processors, and knows what a program and its children use", async () => {

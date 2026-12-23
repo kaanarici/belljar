@@ -145,6 +145,12 @@ function memoryOnMac(mac: Mac, pids: readonly number[]): Map<number, number> {
   return new Map(pids.map((pid) => [pid, familyMiB(pid)]));
 }
 
+/**
+ * About how often work finds every processor taken, when they are busy for this part of the time: of 18 that are half
+ * busy, one is nearly always free. (Sakasegawa's approximation for a queue with several servers.)
+ */
+export const waitingShare = (busy: number, cores: number): number => busy ** (Math.sqrt(2 * (cores + 1)) - 1);
+
 export class ThisHost implements Host {
   readonly #mac = process.platform === "darwin" ? openMac() : undefined;
   #last = { waited: 0, all: 0, atMs: 0, pressure: 0 };
@@ -154,15 +160,15 @@ export class ThisHost implements Host {
     const now = performance.now();
     const last = this.#last;
     if (last.atMs && now - last.atMs < PRESSURE_MS) return last.pressure;
-    const { waited, all } = this.#waited(now);
-    const pressure = last.atMs ? Math.min(1, (waited - last.waited) / Math.max(1, all - last.all)) : 0;
+    const counted = process.platform === "linux" ? readLinuxPressure() : undefined;
+    const { waited, all } = counted === undefined ? this.#busy() : { waited: counted, all: now };
+    const share = last.atMs ? Math.min(1, (waited - last.waited) / Math.max(1, all - last.all)) : 0;
+    const pressure = counted === undefined ? waitingShare(share, availableParallelism()) : share;
     this.#last = { waited, all, atMs: now, pressure };
     return pressure;
   }
-  /** Where the kernel does not say how long work waits, being busy has to do. */
-  #waited(now: number): { waited: number; all: number } {
-    const waited = process.platform === "linux" ? readLinuxPressure() : undefined;
-    if (waited !== undefined) return { waited, all: now };
+  /** For where the kernel does not say how long work waits. */
+  #busy(): { waited: number; all: number } {
     const times = cpus().map((cpu) => cpu.times);
     const idle = times.reduce((sum, time) => sum + time.idle, 0);
     const all = times.reduce((sum, time) => sum + time.idle + time.user + time.nice + time.sys + time.irq, 0);
