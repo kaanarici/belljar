@@ -4,7 +4,7 @@
 import { CatalogOpError, ignored, takeTurn } from "@belljar/contracts";
 import type { Params, QuietCdpClient } from "./cdp.ts";
 import type { SecretVault } from "./egress.ts";
-import { type LaidOutDocument, Needles, overlap, PageText, type Place, STYLES } from "./page-text.ts";
+import { type LaidOutDocument, overlap, PageText, type Place, STYLES } from "./page-text.ts";
 import { coverPng, pngSize, type Rect } from "./png-cover.ts";
 import { boxOf, type Target, type Targets } from "./targets.ts";
 import type { Worlds } from "./worlds.ts";
@@ -148,12 +148,8 @@ export class SecretCover {
     const isNew = this.targets
       .apart(tab)
       .some(({ target }) => !documents.some((one) => one.target === target));
-    const needles = this.#needles();
+    const { needles } = this.vault;
     return isNew || texts.some((text) => !text || needles.isIn(text));
-  }
-
-  #needles(): Needles {
-    return new Needles(this.vault.spellings());
   }
 
   async #look(tab: Target, signal: AbortSignal): Promise<Look> {
@@ -212,7 +208,7 @@ export class SecretCover {
       documents: LaidOutDocument[];
       strings: string[];
     }>("DOMSnapshot.captureSnapshot", params, { sessionId: target.sessionId, timeoutMs, signal });
-    const needles = this.#needles();
+    const { needles } = this.vault;
     const remote = new Map<number, Rect>();
     const seen: { target: Target; frameId: string }[] = [];
     const read = async (index: number): Promise<{ places: Place[]; size: Rect; scroll: Point }> => {

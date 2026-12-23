@@ -2,13 +2,14 @@
 import { setImmediate as nextLoop } from "node:timers/promises";
 import type * as Contracts from "@belljar/contracts";
 import { isValidSecretName, SecretVaultError } from "@belljar/contracts";
+import { dense, densePlaces, type Found, MIN_READABLE, Needles } from "../needles.ts";
 import { CopyFinder, copiesOf, remainsOf, STEP, written } from "./secret-copies.ts";
 import { decodeBase32, generateTotp, TOTP_PERIOD_MS } from "./totp.ts";
 
 export const SECRET_SCAN_BODY_LIMIT = 256 * 1024;
 const DEFAULT_MIN_LENGTH = 6;
-/** Shorter cuts of a secret are too common to redact. */
-const MIN_CUT_LENGTH = 6;
+/** A number this long is a card's or a key's, whatever digit stands beside it. */
+const MIN_LONG_NUMBER = 12;
 const MIN_TOTP_KEY_BYTES = 10;
 /** A code still works in the window after its own. */
 const TOTP_GUARDED_WINDOWS = 2;
@@ -338,45 +339,81 @@ export class SecretVault implements Contracts.SecretResolver {
 
   redact(text: string): string {
     if (!this.size) return text;
-    let out = text;
-    for (const charset of charsetsOf(text)) out = this.#redactCopies(out, charset);
-    const beforeEllipses = out.split("…");
-    const rest = beforeEllipses.pop() ?? "";
-    return beforeEllipses.map((part) => this.#redactCut(part)).join("") + rest;
-  }
-  #redactCopies(text: string, charset: "utf8" | "latin1"): string {
-    const bytes = Buffer.from(text, charset);
-    const copies = this.#copies.find(bytes, () => true);
-    copies.sort((a, b) => a.start - b.start || b.end - a.end);
-    let [out, from] = ["", 0];
-    for (const { start, end, owner } of copies) {
-      if (start >= from)
-        out += `${bytes.toString(charset, from, start)}[REDACTED:${owner.secret.handle.name}]`;
-      from = Math.max(from, end);
-    }
-    return copies.length ? out + bytes.toString(charset, from) : text;
-  }
-
-  /** What each secret looks like where somebody shows it. */
-  spellings(): readonly string[] {
-    const values = ({ value, guarded, issued }: StoredSecret) => [
-      asShown(value),
-      ...written([...guarded, ...issued.map(({ code }) => code)]).map(({ bytes }) => bytes.toString()),
+    const found = [
+      ...charsetsOf(text).flatMap((charset) => this.#copiesIn(text, charset)),
+      ...this.#readIn(text),
     ];
-    return this.#once("spellings", () => [...new Set(this.#all().flatMap(values))]);
+    found.sort((a, b) => a.from - b.from || b.to - a.to);
+    let [out, done] = ["", 0];
+    for (const { name, from, to } of found) {
+      if (from >= done) out += `${text.slice(done, from)}[REDACTED:${name}]`;
+      done = Math.max(done, to);
+    }
+    return out + text.slice(done);
+  }
+  /** For texts that stand beside each other, such as fields for one digit each: a secret may take up several. */
+  redactRow(texts: readonly string[]): string[] {
+    const out = texts.map((text) => this.redact(text));
+    if (!this.size || texts.length < 2) return out;
+    const parts = texts.map(dense);
+    const starts = new Map<number, number>();
+    let length = 0;
+    for (const [i, part] of parts.entries()) {
+      if (part) starts.set(length, i);
+      length += part.length;
+    }
+    for (const { name, from, to } of this.#readable.find(parts.join(""))) {
+      const first = starts.get(from);
+      const next = to === length ? parts.length : starts.get(to);
+      // Where it takes up only a part of a text, the rest is about something else.
+      if (to - from < MIN_READABLE || first === undefined || next === undefined || next - first < 2) continue;
+      for (let i = first; i < next; i++) if (parts[i]) out[i] = `[REDACTED:${name}]`;
+    }
+    return out;
   }
 
-  /** A snapshot shows a long value as `<start of value>…`, which no whole needle matches. */
-  #redactCut(beforeEllipsis: string): string {
-    for (const { value, handle } of this.#all()) {
-      const shown = asShown(value);
-      for (let length = Math.min(shown.length, beforeEllipsis.length); length >= MIN_CUT_LENGTH; length--) {
-        if (beforeEllipsis.endsWith(shown.slice(0, length))) {
-          return `${beforeEllipsis.slice(0, -length)}[REDACTED:${handle.name}]`;
-        }
-      }
-    }
-    return `${beforeEllipsis}…`;
+  #copiesIn(text: string, charset: "utf8" | "latin1"): Found[] {
+    const bytes = Buffer.from(text, charset);
+    const copies = this.#copies.find(bytes, () => true).sort((a, b) => a.start - b.start);
+    const isPlain = bytes.length === text.length;
+    let [at, chars] = [0, 0];
+    return copies.map(({ start, end, owner }) => {
+      if (!isPlain) chars += bytes.toString(charset, at, start).length;
+      at = start;
+      const from = isPlain ? start : chars;
+      const to = isPlain ? end : from + bytes.toString(charset, start, end).length;
+      return { name: owner.secret.handle.name, from, to };
+    });
+  }
+  /** Where a text has what is no exact copy, but is still read as a secret. */
+  #readIn(text: string): Found[] {
+    const found = this.#readable.find(dense(text)).filter(({ from, to }) => to - from >= MIN_READABLE);
+    if (!found.length) return found;
+    const places = densePlaces(text);
+    const isDigit = (at: number) => /\d/.test(text.charAt(at));
+    return found.flatMap(({ name, from, to }) => {
+      const [start = 0, last = 0] = [places[from], places[to - 1]];
+      const end = last + String.fromCodePoint(text.codePointAt(last) ?? 0).length;
+      // A code is not a part of a longer number.
+      const isInNumber = (isDigit(start) && isDigit(start - 1)) || (isDigit(last) && isDigit(end));
+      if (isInNumber && to - from < MIN_LONG_NUMBER) return [];
+      return { name, from: start, to: text.charAt(end) === "…" ? end + 1 : end };
+    });
+  }
+  /** What the secrets look like where somebody shows them, also as a part of an address. */
+  get needles(): Needles {
+    return this.#once("needles", () =>
+      this.#looks((texts) => [...texts, ...written(texts).map(({ bytes }) => `${bytes}`)]),
+    );
+  }
+  /** Copies in an address are found as they are, so a text is searched only for what a person reads. */
+  get #readable(): Needles {
+    return this.#once("readable", () => this.#looks((texts) => texts));
+  }
+  #looks(as: (texts: readonly string[]) => readonly string[]): Needles {
+    const looksOf = ({ value, guarded, issued, handle }: StoredSecret) =>
+      as([value, ...guarded, ...issued.map(({ code }) => code)]).map((look) => [look, handle.name] as const);
+    return new Needles(this.#all().flatMap(looksOf));
   }
 
   /** Stops filling and registering while the session closes; guarding and redaction go on. */
@@ -436,9 +473,6 @@ export class SecretVault implements Contracts.SecretResolver {
     };
   }
 }
-
-/** How a snapshot renders the value. */
-const asShown = (value: string) => value.replace(/\s+/g, " ").trim();
 
 /** Header values with every secret redacted. */
 export function scrubHeaderValues(

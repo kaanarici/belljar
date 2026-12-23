@@ -102,8 +102,13 @@ export interface SecretResolver {
    * `SecretVaultError` (fail closed). A principal-scoped secret looks unknown to every other principal.
    */
   resolveForOrigin(name: string, currentOrigin: string, principalId?: string): string;
-  /** Replaces every raw, encoded, and truncated (`…`) secret variant in `text` with `[REDACTED:<name>]`. */
+  /**
+   * Replaces every copy of a secret in `text` with `[REDACTED:<name>]`: raw, encoded, cut off (`…`), or as somebody
+   * still reads it, in capitals or in groups.
+   */
   redact(text: string): string;
+  /** `redact` for texts that stand beside each other, where a secret may take up several: a field for each digit. */
+  redactRow(texts: readonly string[]): string[];
   /** Metadata view for `name` (respecting principal scope), or `undefined` when missing. */
   getHandle?(name: string, principalId?: string): SecretHandle | undefined;
 }

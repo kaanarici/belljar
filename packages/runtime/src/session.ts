@@ -16,6 +16,7 @@ import {
 import { type QuietBrowserControl, redactUrl } from "@belljar/engine";
 import {
   AUTOMATION,
+  type RawSnapshotResult,
   type Screencast,
   sendHumanInput,
   type WriterGate,
@@ -37,7 +38,7 @@ import { Absence, HandoffController } from "./handoff.ts";
 import { type Captured, captureProfile, restoreProfile } from "./page-state.ts";
 import { prepareReceiptEvidence, type ReceiptSigning, signPreparedReceiptEvidence } from "./receipts.ts";
 import { Recorder, type RecordingVideoExportOptions } from "./recorder.ts";
-import { redactSecrets } from "./redaction.ts";
+import { redactPage, redactSecrets } from "./redaction.ts";
 import * as SessionFiles from "./session-files.ts";
 import { captureSnapshot, describeSource, SnapshotTracker, withLimits } from "./snapshot.ts";
 import {
@@ -295,12 +296,13 @@ export class RuntimeSession {
 
   /** No secret reaches the caller: not from a field, nor where a page has put one in its address or title. */
   readonly #redact = <T>(raw: T): T => redactSecrets(raw, this.#vault);
+  readonly #redactPage = (raw: RawSnapshotResult) => redactPage(raw, this.#vault);
   /** A look that leaves the refs of the session alone. */
   async #watch(
     options: Contracts.SnapshotOptions,
     tracker = new SnapshotTracker(),
   ): Promise<Contracts.PageSnapshot> {
-    return captureSnapshot(this.control, options, tracker, { isReadOnly: true, redact: this.#redact });
+    return captureSnapshot(this.control, options, tracker, { isReadOnly: true, redact: this.#redactPage });
   }
   async #look(
     options: Contracts.SnapshotOptions & Contracts.SnapshotCatalogInput = {},
@@ -312,7 +314,7 @@ export class RuntimeSession {
     const page = await captureSnapshot(this.control, options, this.#snapshots, {
       taken,
       isAttached,
-      redact: this.#redact,
+      redact: this.#redactPage,
     });
     this.#url = page.url;
     this.#last = page;
