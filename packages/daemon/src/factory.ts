@@ -103,7 +103,12 @@ export function startDaemon(options: DaemonOptions): DaemonServer & { readonly r
     options.backend ??
     (firecracker
       ? firecrackerProvider(firecracker, admission)
-      : new LocalLeaseProvider({ caBundlePem: options.caBundlePem, admission, warmPoolSize: 0, ...local }));
+      : new LocalLeaseProvider({
+          caBundlePem: options.caBundlePem,
+          admission,
+          warmPoolSize: "demand",
+          ...local,
+        }));
 
   const databases: Promise<Db>[] = [];
   const open = (location = ":memory:", tables: readonly string[] = []) => {

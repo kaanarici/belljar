@@ -32,7 +32,7 @@ function firecrackerOptions(config: DaemonConfig): FirecrackerLeaseProviderOptio
   ] as const)
     if (config[name] && config[name] !== signed)
       throw new OptionError(`--${name} (${config[name]}) does not match the signed manifest (${signed})`);
-  const warmVmPoolSize = config["fc-warm-pool"] ?? config["warm-pool"];
+  const warmVmPoolSize = config["fc-warm-pool"] ?? config["warm-pool"] ?? 0;
   return {
     manifest,
     manifestPublicKeyPem: key.includes("BEGIN PUBLIC KEY") ? key : readFileSync(key, "utf8"),
@@ -88,7 +88,7 @@ function daemonOptions(config: DaemonConfig, logins: LoginFolder): DaemonOptions
     port: config.port,
     local: {
       maxConcurrent: config["max-concurrent"],
-      warmPoolSize: config["warm-pool"],
+      warmPoolSize: config["warm-pool"] ?? "demand",
       executablePath: config["chrome-path"],
       extraChromeArgs: config["chrome-arg"],
     },
