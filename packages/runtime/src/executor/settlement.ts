@@ -250,6 +250,8 @@ export interface SettlementOptions {
   readonly traffic: Traffic;
   readonly departure: Departure;
   readonly place: Place;
+  /** The frame of another site that the step acts in. */
+  readonly frameId?: string;
   readonly step: Contracts.ActionStep;
   readonly sent: Sent;
   readonly run: Pick<Contracts.BatchRunOptions, "settle" | "settleMaxMs">;
@@ -301,7 +303,8 @@ export class Settlement {
   /** The step's own requests: those of the tab, and of its origin's API that the page does not make by itself. */
   #look(): Sight {
     const { control, traffic, sent } = this.on;
-    const { before, isUnheard, frameId = control.targets.active.mainFrameId } = sent;
+    const { mainFrameId } = control.targets.active;
+    const { before, isUnheard, frameId = this.on.frameId ?? mainFrameId } = sent;
     const { endedAtMs = Number.POSITIVE_INFINITY } = sent;
     const origin = URL.parse(before.url)?.origin;
     const sight: Sight = { open: [] };
@@ -311,7 +314,8 @@ export class Settlement {
       const { answer, end, method } = request;
       const isApi = isData(call) && call.origin === origin;
       if (isQuiet || !(isApi || request.type === "document")) continue;
-      if (!before.targetInSubframe && frameId && (request.frameId ?? frameId) !== frameId) continue;
+      const isOurs = [undefined, frameId, isApi ? undefined : mainFrameId].includes(request.frameId);
+      if (!before.targetInSubframe && frameId && !isOurs) continue;
       const isLate = request.startedAtMs > endedAtMs + SAME_TURN_MS;
       const isKnown = before.ambientResourcePaths?.includes(call.origin + call.pathname);
       if (isApi && (traffic.isHabit(call) || (isKnown && (isRead(method) || isLate)))) continue;
@@ -369,11 +373,23 @@ export class Settlement {
       this.#heldBack ??= after?.heldBack;
       return after ?? (await this.#readNew());
     } catch (error) {
-      if (departure.isGone || isReplaced(error)) return this.#readNew();
-      return { ...NOWHERE };
+      if (departure.isGone) return this.#readNew();
+      if (this.on.frameId !== undefined) return this.#readFrame(this.on.frameId);
+      return isReplaced(error) ? this.#readNew() : { ...NOWHERE };
     } finally {
       leaving.abort();
     }
+  }
+
+  /** What is in the frame once its document has gone. */
+  async #readFrame(frameId: string): Promise<After> {
+    const { control, place } = this.on;
+    for (const deadline = Date.now() + READ_NEW_MS; Date.now() < deadline; await pause(RETRY_MS)) {
+      if (!control.targets.hasFrame(frameId)) break;
+      const after = await place.call("settle", {}).catch(ignored("settlement: frame"));
+      if (after) return after;
+    }
+    return { ...NOWHERE };
   }
 
   /** The page the tab went to. */
@@ -459,7 +475,7 @@ export class Settlement {
     const { value, rerenderSurvived } = this.on.sent;
     const { url, title } = after;
     const settledMs = this.#isPatient ? Math.round(performance.now() - this.#startedAt) : undefined;
-    const page = title === undefined ? undefined : { url, title };
+    const page = title === undefined || this.#isInFrame ? undefined : { url, title };
     return {
       effect,
       evidence: this.#evidence(after, evidence),
@@ -500,12 +516,23 @@ export class Settlement {
     });
   }
 
-  /** The step's request for another page in this tab. */
+  /** What happened in a frame does not say where the page is. */
+  get #isInFrame(): boolean {
+    return this.on.frameId !== undefined && !this.on.departure.isGone;
+  }
+  /** The step's request for another page in this tab, or in the frame it acts in. */
   get #pageRequest(): Call | undefined {
-    const { mainFrameId } = this.on.control.targets.active;
-    return this.on.traffic.caused.findLast(
-      ({ request }) => request.type === "document" && (request.frameId ?? mainFrameId) === mainFrameId,
+    const { control, departure, frameId, traffic } = this.on;
+    const { mainFrameId } = control.targets.active;
+    const wanted = departure.isGone ? mainFrameId : (frameId ?? mainFrameId);
+    return traffic.caused.findLast(
+      ({ request }) => request.type === "document" && (request.frameId ?? mainFrameId) === wanted,
     );
+  }
+  /** The document in the frame has gone, and what was watched with it. The frame may be gone too. */
+  #isFrameReplaced({ observerPresent, url }: After): boolean {
+    const { control, frameId } = this.on;
+    return frameId !== undefined && !observerPresent && (url !== "" || !control.targets.hasFrame(frameId));
   }
 
   /** The session may not reach the page that the step went for. The request never left. */
@@ -522,7 +549,8 @@ export class Settlement {
     const { url } = page;
     const failure = formatEgressRefusedMessage(url, reason);
     const more = { outcome: isDnsFailure(reason) ? "action_failed" : "egress_refused", failure } as const;
-    return (after) => ({ ...this.#result("refused", after, { reason }, more), page: { url, title: "" } });
+    const at = this.#isInFrame ? undefined : { url, title: "" };
+    return (after) => ({ ...this.#result("refused", after, { reason }, more), page: at });
   }
 
   // Clicks and keys, which may do anything
@@ -546,7 +574,10 @@ export class Settlement {
         seen = toSee;
         const after = await this.#read(true);
         const { open: started, ...meanwhile } = this.#look();
-        const isQuiet = !started.length && !departure.isLeaving && !Object.values(meanwhile).some(Boolean);
+        // Of a form sent in a frame the first word comes later than this look, and not from the page itself.
+        const isSending = this.on.frameId !== undefined && after.submitEventFired === true;
+        const isQuiet =
+          !isSending && !started.length && !departure.isLeaving && !Object.values(meanwhile).some(Boolean);
         if (isQuiet && !sent.opensTab && this.#isTargetChanged(after))
           return this.#result("confirmed", after, {});
         if (isQuiet && this.#isTaken(after)) break;
@@ -596,7 +627,7 @@ export class Settlement {
       return { ...kept, outcome: "egress_refused", failure };
     }
     if (rejected) return this.#refused(after, "server_rejected", rejected);
-    if (departure.isGone) {
+    if (departure.isGone || this.#isFrameReplaced(after)) {
       const isError = (this.#pageRequest?.request.answer?.status ?? 0) >= 400;
       return isError
         ? this.#result("suspected_noop", after, { domMutated: true, reason: "nav_server_rejected" })

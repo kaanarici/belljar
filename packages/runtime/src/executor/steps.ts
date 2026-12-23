@@ -225,6 +225,7 @@ async function perform(
   const departure = new Departure(control);
   const { sessionId: tab } = control;
   let aim: Aim = { place: new Place(control) };
+  let frameId: string | undefined;
   let [downloadsBefore, receiptsBefore] = [0, 0];
   const begin = async () => {
     // Asked for before anything else of the step, so this is known by now.
@@ -245,6 +246,11 @@ async function perform(
     if (drop?.node) run.onFound?.(drop.node, "to");
     aim = await aimAt(control, "target" in step ? step : {}, snapshotId);
     const { place, node } = aim;
+    if (place.frameIndex !== undefined) {
+      const frame = control.targets.frame(place.frameIndex);
+      frameId = frame.id;
+      await traffic.watchFrame(frame.target);
+    }
     if (node) run.onFound?.(node, "target");
     const expect = "expect" in step ? step.expect : undefined;
     // What the page shows already proves nothing when it shows it afterwards.
@@ -280,6 +286,7 @@ async function perform(
       traffic,
       departure,
       place,
+      frameId,
       step,
       sent,
       run: options,
