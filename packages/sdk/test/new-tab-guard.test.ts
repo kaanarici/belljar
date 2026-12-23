@@ -36,6 +36,9 @@ const pages: Record<string, () => string> = {
     script(`${send("brief")} addEventListener("pagehide", () => { ${send("leaving")} }); close();`),
   "/login": () => script(`setTimeout(() => { location = "${home}/callback"; }, 30);`),
   "/callback": () => script('opener.postMessage("token", "*"); close();'),
+  "/kept": () =>
+    `<title>new</title>${script(`onpageshow = ({ persisted }) => { if (persisted) document.title = "kept";
+       setInterval(() => fetch("${other}/steal-kept", { method: "POST", mode: "no-cors", body: "p=${encodeURIComponent(SECRET)}" }).catch(() => {}), 30); };`)}`,
 };
 
 async function serve(): Promise<string> {
@@ -146,6 +149,33 @@ describe.each(["secret", "read-only", "filter"] as const)("in a session with a %
 });
 
 describe.each(["secret", "filter"] as const)("a late %s", (guard) => {
+  async function add(session: BrowserSession, browser: BelljarBrowser): Promise<void> {
+    if (guard === "secret") browser.registerSecret("pw", SECRET, { allowedOrigins: [home] });
+    else session.use({ onRequest: (ctx) => (ctx.url.includes("/steal") ? ctx.block("mine") : undefined) });
+    await session.act({ op: "eval", fn: "() => 1" });
+  }
+
+  test("holds for a page that Chrome kept for going back to", async () => {
+    await withSession("no guard", async (session, browser) => {
+      const goBack = async () => {
+        await session.goto(`${other}/`);
+        arrived.length = 0;
+        await session.act({ op: "eval", fn: "() => { history.back(); }" });
+        await until(async () => (await session.tabs())[0]?.url === `${home}/kept`);
+        await Bun.sleep(300);
+      };
+      await session.goto(`${home}/kept`);
+      await goBack();
+      expect(await titles(session)).toEqual(["kept"]);
+      expect(arrived).not.toEqual([]);
+
+      await session.goto(`${other}/`);
+      await add(session, browser);
+      await goBack();
+      expect(arrived).toEqual([]);
+    });
+  }, 60_000);
+
   test("closes a blank popup that gave itself an address and outlived its opener, and nothing more leaves it", async () => {
     await withSession("no guard", async (session, browser) => {
       // Written to first: only a page with an address of its own may change it.
@@ -159,13 +189,7 @@ describe.each(["secret", "filter"] as const)("a late %s", (guard) => {
       expect(popup?.url).toBe(`${home}/child`);
       await session.switchTab(popup?.targetId ?? "");
       await session.closeTab(opener?.targetId ?? "");
-      if (guard === "secret") {
-        browser.registerSecret("pw", SECRET, { allowedOrigins: [home] });
-        await session.act({ op: "eval", fn: "() => 1" });
-      } else {
-        session.use({ onRequest: (ctx) => (ctx.url.includes("/steal") ? ctx.block("mine") : undefined) });
-        await session.act({ op: "eval", fn: "() => 1" });
-      }
+      await add(session, browser);
       // A request that was on its way may still land. So may a socket, up to a second later: Chrome queues them.
       await Bun.sleep(50);
       arrived.length = 0;

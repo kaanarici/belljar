@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Pages are watched for secrets only once there is one, and then nothing leaves or reaches a page before they are.
 import { describe, expect, test } from "bun:test";
+import { ignored } from "@belljar/contracts";
+import { withPatience } from "../src/cdp.ts";
 import { SecretVault } from "../src/egress.ts";
-import { FakeChrome, tick } from "./fake-chrome.ts";
+import { FakeChrome, tick, until } from "./fake-chrome.ts";
 
 const SCOPE = { allowedOrigins: ["https://login.example.org"] };
 const register = (vault: SecretVault, name = "PASSWORD", value = "hunter2-secret") =>
@@ -226,15 +228,50 @@ describe("a secret that comes later", () => {
   test("a frame that ends before it answers does not hold the others up", async () => {
     const { chrome, control, vault, frame, end } = await lease();
     await frame("child-1", "frame-1");
-    chrome.hold("Fetch.disable");
+    // Chrome never answers what it was sent before it ended.
+    chrome.answers["Fetch.disable"] = ({ sessionId }) =>
+      sessionId === "child-1" ? new Promise<object>(() => {}) : {};
     register(vault);
     const watched = control.guarded().then(() => "watched");
     await settle();
-    await chrome.release("Fetch.disable");
-    // Chrome never answers what it was sent before it ended.
     await end("child-1");
     expect(await Promise.race([watched, Bun.sleep(1_000).then(() => "still waiting")])).toBe("watched");
   });
+
+  // Chrome answers a tab only once its navigation has ended, and renews only what has arrived.
+  test("a page that was on its way when the pause began has new connections too before the secret counts", async () => {
+    const { chrome, control, vault } = await lease();
+    chrome.hold("Runtime.evaluate");
+    register(vault);
+    const guarding = control.guarded();
+    await chrome.heldBack("Runtime.evaluate");
+    const before = chrome.of("Fetch.disable").length;
+    await chrome.releaseAll("Runtime.evaluate");
+    await guarding;
+    expect(chrome.of("Fetch.disable").length).toBe(before + 1);
+  });
+
+  for (const [stuck, sessionId] of Object.entries({ page: "sess-A", frame: "child-1" }))
+    test(`does not count while a ${stuck} is stuck, and goto still leads away from it`, async () => {
+      const { chrome, control, vault, frame } = await lease();
+      await frame("child-1", "frame-1");
+      const { promise: ended, resolve: end } = Promise.withResolvers<void>();
+      chrome.answers["Runtime.evaluate"] = async (asked) => {
+        if (asked.sessionId === sessionId) await ended;
+        return {};
+      };
+      chrome.answers["Runtime.terminateExecution"] = (asked) => {
+        if (asked.sessionId === sessionId) end();
+        return {};
+      };
+      await withPatience(40, async () => {
+        register(vault);
+        await expect(control.guarded()).rejects.toThrow("not responding");
+        control.navigate("https://1.1.1.1/").catch(ignored("test: goto"));
+        await until(() => chrome.of("Page.navigate").length > 0, "Page.navigate");
+      });
+      await control.close();
+    });
 
   test("holds though the tab in front has closed itself", async () => {
     const answers = {
@@ -420,6 +457,33 @@ describe("a tab that a page opens", () => {
     await control.guarded();
     expect(withoutSockets()).toEqual(["sess-A", "sess-popup"]);
     expect(closed).toEqual([]);
+  });
+
+  // It sends over copies of the opener's connections, and those are still the old ones.
+  test("a late secret closes a blank one that opened before its opener had new connections", async () => {
+    const { chrome, control, vault, start, closed, reasons } = await lease();
+    chrome.hold("Fetch.disable");
+    register(vault);
+    const guarding = control.guarded();
+    await chrome.heldBack("Fetch.disable");
+    await start("page", "between");
+    await chrome.releaseAll("Fetch.disable");
+    await guarding;
+    expect([closed, reasons()]).toEqual([["between"], ["new_tab_closed"]]);
+  });
+
+  // The page that opened it stands still meanwhile, and Chrome would never let it go on.
+  test("a late secret closes one that Chrome still holds only after letting it run", async () => {
+    const { chrome, control, vault, start, closed, running } = await lease();
+    chrome.hold("Target.setAutoAttach");
+    await start("page", "popup");
+    register(vault);
+    const guarding = control.guarded();
+    await settle();
+    expect([running(), closed]).toEqual([[], []]);
+    await chrome.releaseAll("Target.setAutoAttach");
+    await guarding;
+    expect([running(), closed]).toEqual([["sess-popup"], ["popup"]]);
   });
 
   test("a late secret closes one that has loaded no page of its own, whatever its address says", async () => {
