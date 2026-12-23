@@ -102,6 +102,8 @@ export class Traffic {
   readonly #timesInStep = new Map<string, number>();
   #caused: Call[] = [];
   #isInStep = false;
+  /** The frame of another site that the step acts in, if that has a session of its own. */
+  #frame?: PageRequest["tab"];
   #hasTalked = false;
   /** Until then what the page does may still be the late end of a step. */
   #lateUntilMs = 0;
@@ -181,6 +183,13 @@ export class Traffic {
   endStep(): void {
     if (this.#isInStep) this.#lateUntilMs = Date.now() + this.limits.lingerMs;
     this.#isInStep = false;
+    const frame = this.#frame;
+    this.#frame = undefined;
+    if (!frame?.parent) return;
+    // It may go away, and then nobody hears the end of these.
+    for (const request of this.#open.keys()) if (request.tab === frame) this.#open.delete(request);
+    const { sessionId } = frame;
+    this.control.send("Network.disable", undefined, { sessionId }).catch(ignored("traffic: frame"));
   }
   /** Since the step began the page has asked nobody for anything, not even for a picture. */
   get isSilent(): boolean {
@@ -199,7 +208,10 @@ export class Traffic {
       if (!call) return;
       if (request.answer) this.#onAnswer(call, request.answer);
       if (request.end) this.#onEnd(call);
-    } else if (request.tab === this.control.targets.active && !/^(?:data|blob):/.test(request.url)) {
+    } else if (
+      [this.control.targets.active, this.#frame].includes(request.tab) &&
+      !/^(?:data|blob):/.test(request.url)
+    ) {
       this.#onStart(request);
     }
     this.#changed();
@@ -234,7 +246,7 @@ export class Traffic {
   #onEnd(call: Call): void {
     this.#open.delete(call.request);
     const { error, isRedirected } = call.request.end ?? {};
-    if (!call.isApi || error || isRedirected || this.#isClosed) return;
+    if (!call.isApi || error || isRedirected || this.#isClosed || call.request.tab.parent) return;
     const reading = this.#read(call).catch(ignored("traffic: body"));
     this.#reads.add(reading);
     void reading.finally(() => {
@@ -344,6 +356,12 @@ export class Traffic {
     // Whoever acts next finds out by themselves that the browser is gone.
     if (capability !== "read" && !this.#isClosed)
       await targets.watch(targets.active).catch(ignored("traffic: watch"));
+  }
+  /** Follows a frame too, until the step is over. */
+  async watchFrame(target: PageRequest["tab"]): Promise<void> {
+    if (!target.parent) return;
+    this.#frame = target;
+    await this.control.targets.watch(target).catch(ignored("traffic: frame"));
   }
 
   /** Nobody acts any more. */

@@ -16,6 +16,7 @@ import { isBuiltin } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { withPageCode } from "./page-code.ts";
 
 const root = join(import.meta.dir, "..");
 const { values: args } = parseArgs({ options: { out: { type: "string" } } });
@@ -81,6 +82,7 @@ const cliBuild = await Bun.build({
   naming: "cli.js",
   target: "bun",
   format: "esm",
+  plugins: [withPageCode],
 });
 if (!cliBuild.success) {
   for (const log of cliBuild.logs) console.error(log);
