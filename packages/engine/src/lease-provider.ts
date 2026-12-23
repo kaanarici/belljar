@@ -9,13 +9,12 @@ import {
   ignored,
   LeaseRefusedError,
   type Place,
+  type Refusal,
 } from "@belljar/contracts";
 
 import type { SecretVault } from "./egress.ts";
 import { BrowserLease, type LeaseSpec, type Machine } from "./lease.ts";
 import type { ControlOptions } from "./targets.ts";
-
-const RETRY_AFTER_MS = 250;
 
 /** What a machine has to know before it starts. Only one with the same key can stand in for it, and without a key none. */
 export interface Kind {
@@ -27,16 +26,18 @@ interface Running<M> extends Kind {
   readonly place: Place;
 }
 
+const refused = ({ reason, retryAfterMs }: Refusal) => new LeaseRefusedError(reason, retryAfterMs);
+
 export interface LeaseProviderOptions {
-  readonly admission?: HostAdmissionOptions;
-  /** Leases at the same time (default: 8). */
+  /** Has the machine decide how many there can be. Without it, or with `false`, only `maxConcurrent` counts. */
+  readonly admission?: HostAdmissionOptions | false;
+  /** Leases at the same time (default: 8, or with `admission` as many as there is room for). */
   readonly maxConcurrent?: number;
   /** Browsers of each kind to have ready. */
   readonly warmPoolSize: number;
 }
 
 export abstract class LeaseProvider<K extends Kind, M extends Machine> {
-  readonly #maxConcurrent: number;
   readonly #warmPoolSize: number;
   readonly #admission: HostAdmission;
   readonly #leases = new Set<BrowserLease<M>>();
@@ -48,18 +49,20 @@ export abstract class LeaseProvider<K extends Kind, M extends Machine> {
   #isClosing = false;
   #closing?: Promise<void>;
 
-  protected constructor({ admission, maxConcurrent = 8, warmPoolSize }: LeaseProviderOptions) {
-    this.#maxConcurrent = Math.max(1, maxConcurrent);
+  protected constructor({ admission = false, maxConcurrent, warmPoolSize }: LeaseProviderOptions) {
     this.#warmPoolSize = Math.max(0, warmPoolSize);
-    this.#admission = new HostAdmission({ maxActiveSlots: this.#maxConcurrent, ...admission });
+    this.#admission = new HostAdmission(
+      admission,
+      maxConcurrent === undefined ? undefined : Math.max(1, maxConcurrent),
+    );
   }
 
   /** What kind of browsers these are. */
   abstract readonly about: Pick<CapacityV1, "engineDigest" | "isolation" | "renderModes">;
   /** What a lease needs. Throws when no machine here can do that. */
   protected abstract kindOf(spec: LeaseSpec): K;
-  /** Starts a machine. It calls `onGone` once it is destroyed. */
-  protected abstract start(kind: K, isWarm: boolean, onGone: () => void): M;
+  /** Starts a machine when it is its turn. It calls `onGone` once it is destroyed. */
+  protected abstract start(kind: K, isWarm: boolean, onGone: () => void, turn: Promise<void>): M;
   /** Holds the secrets of one lease. Undefined where nothing would keep them from leaving. */
   protected newVault?(): SecretVault | undefined;
   protected readonly onExfilAttempt?: ControlOptions["onExfilAttempt"];
@@ -80,16 +83,13 @@ export abstract class LeaseProvider<K extends Kind, M extends Machine> {
 
   /** Lends a browser, which may still have to start. Throws `LeaseRefusedError` when there is none. */
   acquire(spec: LeaseSpec, requestId: string = randomUUID()): BrowserLease<M> {
-    if (this.#leases.size >= this.#maxConcurrent)
-      throw new LeaseRefusedError(`max_concurrent_reached (${this.#maxConcurrent})`, RETRY_AFTER_MS);
     if (spec.deadlineMs <= Date.now()) throw new LeaseRefusedError("deadline_already_expired");
     const kind = this.kindOf(spec);
     const [warm] = this.#ready(kind);
-    const running = warm ?? this.launch(kind, "active");
-    const refusal = typeof running === "string" ? running : warm?.place.turn("active");
-    if (typeof running === "string" || refusal) throw new LeaseRefusedError(refusal ?? "", RETRY_AFTER_MS);
-    const { machine } = running;
-    const lease = new BrowserLease(spec, requestId, machine, this.newVault?.(), this.onExfilAttempt);
+    const refusal = warm?.place.lend();
+    if (refusal) throw refused(refusal);
+    const { machine, place } = warm ?? this.launch(kind, "active");
+    const lease = new BrowserLease(spec, requestId, machine, place, this.newVault?.(), this.onExfilAttempt);
     this.#leases.add(lease);
     const refill = () => this.#refillLater(kind);
     lease.ready.then(refill, refill);
@@ -97,15 +97,22 @@ export abstract class LeaseProvider<K extends Kind, M extends Machine> {
     return lease;
   }
 
-  /** Starts a browser, or says why the host has no room for one. */
-  protected launch(kind: K, use: "active" | "starting"): Running<M> | string {
-    const place = this.#isClosing ? "provider_closed" : this.#admission.enter(use);
-    if (typeof place === "string") return place;
+  /** Starts a browser. Throws `LeaseRefusedError` when the host has no room for one. */
+  protected launch(kind: K, use: "active" | "starting", isNeededToStart?: boolean): Running<M> {
+    if (this.#isClosing) throw new LeaseRefusedError("provider_closed");
+    const place = this.#admission.enter(use, isNeededToStart);
+    if ("reason" in place) throw refused(place);
     const onGone = () => {
       this.#running.delete(running);
       place.release();
     };
-    const machine = this.start(kind, use !== "active", onGone);
+    const machine = this.start(kind, use !== "active", onGone, place.turn);
+    place.pid = () => machine.pid;
+    place.evict = () => {
+      const lease = [...this.#leases].find((lease) => lease.machine === machine);
+      return lease?.onEvict() ?? machine.destroy();
+    };
+    machine.up.then(place.started, place.started);
     const running: Running<M> = { key: kind.key, machine, place };
     this.#running.add(running);
     return running;
@@ -126,16 +133,20 @@ export abstract class LeaseProvider<K extends Kind, M extends Machine> {
     const starting = () => [...this.#starting].filter(([{ key }]) => key === kind.key);
     let failure: unknown;
     while (!failure && !this.#isStopped && this.#ready(kind).length + starting().length < count) {
-      const running = this.launch(kind, "starting");
-      if (typeof running !== "string") {
-        const started = this.#raise(running)
-          .catch((error) => {
-            failure ??= error;
-          })
-          .finally(() => this.#starting.delete(running));
-        this.#starting.set(running, started);
-      } else if (this.#starting.size) await Promise.race(this.#starting.values());
-      else break;
+      let running: Running<M>;
+      try {
+        running = this.launch(kind, "starting");
+      } catch (error) {
+        // Not a failure: there is no more room.
+        if (error instanceof LeaseRefusedError) break;
+        throw error;
+      }
+      const started = this.#raise(running)
+        .catch((error) => {
+          failure ??= error;
+        })
+        .finally(() => this.#starting.delete(running));
+      this.#starting.set(running, started);
     }
     await Promise.all(starting().map(([, started]) => started));
     if (failure) throw failure;
@@ -144,7 +155,7 @@ export abstract class LeaseProvider<K extends Kind, M extends Machine> {
   async #raise({ machine, place }: Running<M>): Promise<void> {
     try {
       await machine.up;
-      place.turn("warm");
+      place.wait();
     } catch (error) {
       await machine.destroy();
       throw error;

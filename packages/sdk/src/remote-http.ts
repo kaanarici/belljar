@@ -121,7 +121,7 @@ function sessionError(refusal: RemoteHttpError, { leaseId, generation }: LeaseRe
     case "stale_generation":
       return new StaleGenerationError(leaseId, generation, -1);
     case "lease_expired":
-      return new LeaseExpiredError(leaseId, Date.now());
+      return new LeaseExpiredError(leaseId, Date.now(), reason.startsWith("host_") ? reason : undefined);
     case "forbidden":
       // Other reasons are about what was asked for, not about who may ask.
       if (/capability|grant|interact/.test(reason))

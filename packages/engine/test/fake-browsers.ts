@@ -31,9 +31,11 @@ export class FakeMachine implements Machine {
     private readonly browsers: FakeBrowsers,
     readonly isWarm: boolean,
     private readonly onGone: () => void,
+    turn: Promise<void>,
+    readonly pid?: number,
   ) {
     this.rotateProxy = browsers.rotateProxy;
-    this.up = browsers.before.ready();
+    this.up = turn.then(() => browsers.before.ready());
     this.up.catch(() => {});
   }
 
@@ -80,8 +82,7 @@ export class FakeBrowsers extends LeaseProvider<Kind, FakeMachine> {
   isGuarded = true;
 
   constructor(options: Partial<LeaseProviderOptions> = {}) {
-    const admission = { hostMemoryMiB: 1e9, hostPhysicalCores: 1e6 };
-    super({ maxConcurrent: 1_000, warmPoolSize: 0, admission, ...options });
+    super({ maxConcurrent: 1_000, warmPoolSize: 0, ...options });
   }
   get active(): number {
     return [...this.leases.values()].filter(({ retirement }) => !retirement).length;
@@ -96,9 +97,9 @@ export class FakeBrowsers extends LeaseProvider<Kind, FakeMachine> {
   }
   /** One kind for every language, as a browser cannot change its own. */
   protected kindOf = ({ renderProfile }: LeaseSpec): Kind => ({ key: renderProfile.locale });
-  protected start = (_kind: Kind, isWarm: boolean, onGone: () => void) => {
+  protected start = (_kind: Kind, isWarm: boolean, onGone: () => void, turn: Promise<void>) => {
     this.calls.start += 1;
-    return new FakeMachine(this, isWarm, onGone);
+    return new FakeMachine(this, isWarm, onGone, turn, this.calls.start);
   };
   warm = (count?: number, key = "en-US") => this.fill({ key }, count);
   protected override newVault = () => (this.isGuarded ? new SecretVault() : undefined);

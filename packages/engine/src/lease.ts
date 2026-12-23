@@ -2,7 +2,7 @@
 // A browser on loan, from the place found for it on the host to the confirmed end of its process.
 import { randomUUID } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
-import { ignored, LeaseExpiredError } from "@belljar/contracts";
+import { ignored, LeaseExpiredError, type Place } from "@belljar/contracts";
 
 import { QuietBrowserControl } from "./control.ts";
 import type { HostEgressBroker, SecretVault } from "./egress.ts";
@@ -45,6 +45,8 @@ export interface Machine {
   readonly up: Promise<unknown>;
   /** False once it died on its own. */
   readonly isAlive: boolean;
+  /** The process that everything of it descends from, once there is one. */
+  readonly pid?: number;
   /** Gives it to a lease, with the lease's rules and secrets. Before that it reaches nothing. */
   bind(lease: BrowserLease): Promise<Bound>;
   /** Cuts it off, at once, from the network and from whoever drives it. */
@@ -73,6 +75,8 @@ export class BrowserLease<M extends Machine = Machine> {
   retirement?: Contracts.RetirementReceipt;
   /** What happens when its time is up, for owners who have more to do than to end it. */
   onExpire: () => Promise<unknown> = () => this.end("deadline_expired");
+  /** The same for when it has to go because the machine runs out of memory. */
+  onEvict: () => Promise<unknown> = () => this.end("engine_crash");
   readonly #gone = Promise.withResolvers<Contracts.RetirementReceipt>();
   #control?: QuietBrowserControl;
   #reason?: Contracts.RetirementReason;
@@ -85,6 +89,7 @@ export class BrowserLease<M extends Machine = Machine> {
     readonly spec: LeaseSpec,
     readonly requestId: string,
     readonly machine: M,
+    readonly place: Pick<Place, "queuedMs" | "startsInMs">,
     /** What its session can fill, and nobody else may see. Undefined where nothing would keep it from leaving. */
     readonly vault?: SecretVault,
     private readonly onExfilAttempt?: ControlOptions["onExfilAttempt"],
@@ -104,12 +109,13 @@ export class BrowserLease<M extends Machine = Machine> {
   };
 
   async #start(): Promise<ReadyBrowser> {
-    const { leaseId, requestId, acquiredAtMs, spec, machine, vault, onExfilAttempt } = this;
+    const { leaseId, requestId, acquiredAtMs, spec, machine, place, vault, onExfilAttempt } = this;
     const { principalId, deadlineMs, renderProfile, egressPolicy, capability = "full" } = spec;
     try {
       await machine.up;
       this.assertActive();
       const upAtMs = Date.now();
+      const queueMs = machine.isWarm ? 0 : place.queuedMs();
       this.generation += 1;
       const { generation } = this;
       const { engineVersion, engineDigest, rebindMs = 0, ...bound } = await machine.bind(this);
@@ -124,8 +130,8 @@ export class BrowserLease<M extends Machine = Machine> {
         bootMode: machine.isWarm ? "warm_pool" : "cold_spawn",
         isolationClass: machine.isolation,
         phases: {
-          queueMs: 0,
-          allocateMs: upAtMs - acquiredAtMs,
+          queueMs,
+          allocateMs: upAtMs - acquiredAtMs - queueMs,
           rebindMs,
           contextMs: readyAtMs - upAtMs - rebindMs,
           totalReadyMs: readyAtMs - acquiredAtMs,
