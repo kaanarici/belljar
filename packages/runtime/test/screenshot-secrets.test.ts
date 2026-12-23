@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Pictures of pages that show a registered secret. Secrets are written in red and nothing else is, so a red pixel
-// is a part of a secret somebody could read. The green square has to survive: a black picture protects nobody.
+// is a part of a secret somebody could read. Other text is blue: on Linux the edges of black letters are reddish.
+// The green square has to survive: a black picture protects nobody.
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -11,7 +12,7 @@ const CODE = "482913";
 const PASSWORD = "Hunter2-zebra";
 const FULL = { captureBeyondViewport: true };
 const STYLE = `<!doctype html><meta charset=utf-8><style>
-  * { box-sizing: border-box } body { margin: 20px; font: 20px Arial; color: #000 }
+  * { box-sizing: border-box; color: #00f } body { margin: 20px; font: 20px Arial }
   .s, .s * { color: #f00; caret-color: transparent } input { font: 20px Arial; outline: none }
   #keep { width: 40px; height: 40px; background: #0f0; margin-bottom: 20px }
 </style><div id=keep></div>`;
