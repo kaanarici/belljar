@@ -150,7 +150,10 @@ export const GATE_HOOK_DEFAULT_TIMEOUT_MS = 60_000;
 export const GATE_HOOK_MAX_TIMEOUT_MS = 300_000;
 
 export interface AttachControllerOptions {
-  /** `exclusive` (default) holds the baton: `act`/`run`/`goto` refuse with `controller_busy` until release. */
+  /**
+   * `exclusive` (default) holds the baton: `act`/`run`/`goto` refuse with `controller_busy` until release, and after
+   * a controller that did more than look until `handoff().resume(undefined, { reviewed: true })`.
+   */
   mode?: "exclusive" | "shared";
   ttlMs?: number;
   /** `playwright` relaxes quiet-CDP guards for a Playwright/Puppeteer client; `quiet` (default) keeps them. */

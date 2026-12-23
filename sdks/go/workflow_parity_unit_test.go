@@ -261,6 +261,8 @@ func TestHandoffDetectPauseResumeCancel(t *testing.T) {
 				},
 				"meta": map[string]any{"seq": 1},
 			})
+		case "goto":
+			writeJSON(w, 409, map[string]any{"error": map[string]any{"code": "bad_request", "reason": "action_refused:controller_busy", "message": unreviewed}})
 		case "handoffPause":
 			writeJSON(w, 200, map[string]any{"value": map[string]any{"state": "paused_for_human"}, "meta": map[string]any{"seq": 2}})
 		case "handoffResume":
@@ -286,6 +288,9 @@ func TestHandoffDetectPauseResumeCancel(t *testing.T) {
 	ctx := context.Background()
 	sess := makeTestSession(t, srv.URL, "lease-1", 1, "sess_tok")
 
+	if _, err := sess.Goto(ctx, "http://127.0.0.1/", nil); err == nil || !strings.Contains(err.Error(), "ResumeHandoff and Reviewed: true") {
+		t.Fatalf("Goto after a driver = %v", err)
+	}
 	det, err := sess.DetectHandoff(ctx)
 	if err != nil || !det.Needed || det.Reason != "auth_required" || det.URL != "http://127.0.0.1/login" {
 		t.Fatalf("DetectHandoff = %+v err=%v", det, err)

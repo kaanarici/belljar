@@ -438,8 +438,13 @@ Existing Playwright code can drive a session, local or remote:
 ```ts
 const { wsEndpoint, headers, release } = await session.attach({ compatibility: "playwright" });
 const pw = await chromium.connectOverCDP(wsEndpoint, { headers }); // from playwright-core
+// ...
 await release();
+// Nobody here saw what Playwright did, so look at the page (or at `snapshot` in the answer) and take control back.
+await session.handoff().resume(undefined, { reviewed: true });
 ```
+
+Until then `goto`, `act` and `run` refuse with `controller_busy`. A driver that only looked leaves nothing to review: control is back after `release()`.
 
 The [self-check](#measured-numbers) covers default settings, not Playwright compatibility mode.
 

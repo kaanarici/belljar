@@ -114,6 +114,8 @@ export const FIELDS_OF_TOOLS: AdviceWords = {
   look: "browser_snapshot shows what is on the page",
   allow: (origin) => `To allow it, call browser_open with ${JSON.stringify(origin)} in "allow"`,
   takeBack: `browser_yield with "action": "resume" works once the person has returned control`,
+  review:
+    "The program that lent this session to the driver can take it back. Otherwise go on in a new one with browser_open",
   giveFile: "browser_upload gives it one, and returns the path to use",
 };
 
