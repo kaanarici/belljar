@@ -589,7 +589,11 @@ job("hooks: deny, replace, observe requests, exclusive controller", async ({ ori
   has(await tree(s), "Faked");
   un();
   const c = await s.attach({ mode: "exclusive" });
-  eq((await s.act({ op: "click", target: "#go" })).evidence.reason, "controller_busy", "busy");
+  eq(
+    (await s.act({ op: "click", target: "#go" }, { throwOnRefusal: false })).evidence.reason,
+    "controller_busy",
+    "busy",
+  );
   await c.release();
   await s.goto(`${origin}/`);
   eq((await s.act({ op: "click", target: "#go" })).effect, "confirmed", "after release");
@@ -624,7 +628,8 @@ job("human review: a no holds, a yes continues; the reviewer can type", async ({
   });
   eq(no, "cancel", "cancel");
   eq(
-    (await s.act({ op: "click", target: { role: "button", name: "Send" } })).evidence.reason,
+    (await s.act({ op: "click", target: { role: "button", name: "Send" } }, { throwOnRefusal: false }))
+      .evidence.reason,
     "controller_busy",
     "held after no",
   );
@@ -653,7 +658,11 @@ job("human review expires into a held pause", async ({ origin }) => {
   await s.goto(`${origin}/`);
   const d = await s.withHumanControl(() => new Promise<Json>(() => {}), { ttlMs: 1500 });
   eq(d, "cancel", "expired");
-  eq((await s.act({ op: "click", target: "#go" })).evidence.reason, "controller_busy", "held");
+  eq(
+    (await s.act({ op: "click", target: "#go" }, { throwOnRefusal: false })).evidence.reason,
+    "controller_busy",
+    "held",
+  );
 });
 job("live view: watch link streams, input refused, revoke cuts it", async ({ origin }) => {
   await using x = await open(origin);
@@ -696,7 +705,11 @@ job("openHandoffEndpoint: status, resume", async ({ origin }) => {
   const h = await s.openHandoffEndpoint({ includeViewerUrl: true });
   const au = { authorization: `Bearer ${h.token}` };
   eq((await fetch(h.viewerUrl!.split("#")[0]!)).status, 200, "viewer");
-  eq((await s.act({ op: "click", target: "#go" })).evidence.reason, "controller_busy", "paused");
+  eq(
+    (await s.act({ op: "click", target: "#go" }, { throwOnRefusal: false })).evidence.reason,
+    "controller_busy",
+    "paused",
+  );
   const r = await fetch(h.resumeUrl, {
     method: "POST",
     headers: { ...au, "content-type": "application/json" },
@@ -809,9 +822,8 @@ job("read-only egress lets reads out and stops writes", async ({ site, origin })
 job("offsite redirects are refused unless allowed", async ({ other, origin }) => {
   await using x = await open(origin);
   const n = other.hits.length;
-  const r = await x.session.goto(`${origin}/redirect?to=${encodeURIComponent(`${other.origin}/about`)}`);
-  eq(r.status, 403, "blocked");
-  ok(r.receipt.outcome !== "ok", "outcome");
+  const away = `${origin}/redirect?to=${encodeURIComponent(`${other.origin}/about`)}`;
+  await throws(() => x.session.goto(away), /offsite_redirect_blocked/, "blocked");
   eq(other.hits.length, n, "not reached");
   await using y = await open(origin, {
     egressPolicy: { followOffsiteRedirects: true, allowLoopbackOrigins: [other.origin] },

@@ -200,16 +200,22 @@ test("in a session that may only read, a step that wanted to send something thro
 
 test("a recording knows the control that a name has found, and is replayed on that one only", async () => {
   await go("/");
+  await click("Save");
   const recording = session.startTraceRecording({ traceId: "by-name" });
   await go("/");
+  // What was named before the recording is no part of it.
+  await session.act({
+    op: "fill",
+    target: (await session.snapshot()).find({ name: "Name" })?.ref ?? "",
+    value: "Ada",
+  });
   await click("draft");
   const workflow = compileTrace(await recording.stop());
-  const { step, targetDescriptor } = workflow.steps.find((step) => step.kind === "browser_action") as {
-    step: object;
-    targetDescriptor?: object;
-  };
-  expect(step).toMatchObject({ target: { name: "draft" } });
-  expect(targetDescriptor).toEqual({ role: "button", name: "Save draft" });
+  const acted = workflow.steps.filter((step) => step.kind === "browser_action");
+  expect(acted.map(({ targetDescriptor }) => targetDescriptor)).toEqual([
+    { role: "textbox", name: "Name" },
+    { role: "button", name: "Save draft" },
+  ]);
   await workflow.run({ session, egressPolicy: { allowLoopbackOrigins: [site.url.origin] } });
   expect(await read()).toBe("draft");
 }, 30_000);

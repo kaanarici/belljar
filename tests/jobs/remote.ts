@@ -161,10 +161,14 @@ job("remote: human review holds on the server and only a yes resumes", async ({ 
     return "cancel";
   });
   eq(no, "cancel", "no");
-  eq((await s.act({ op: "click", target: "button" })).evidence.reason, "controller_busy", "held");
+  eq(
+    (await s.act({ op: "click", target: "button" }, { throwOnRefusal: false })).evidence.reason,
+    "controller_busy",
+    "held",
+  );
   const again = await b.attachSession(s.lease.leaseId);
   eq(
-    (await again.act({ op: "click", target: "button" })).evidence.reason,
+    (await again.act({ op: "click", target: "button" }, { throwOnRefusal: false })).evidence.reason,
     "controller_busy",
     "a second client is held too",
   );

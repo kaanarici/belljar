@@ -383,16 +383,17 @@ export class SessionTracer {
     this.#running?.add({ kind: "snapshot", url, snapshotId, tree, estimatedTokens });
   }
 
-  /** The control the step that comes next has named. */
+  /** The control that the step under way has named. */
   found(node: SnapshotNode): void {
     this.#found = node;
   }
 
   acted(step: ActionStep, { effect, url, evidence }: Pick<ActReceipt, "effect" | "url" | "evidence">): void {
+    const found = this.#found;
+    this.#found = undefined;
     if (!this.#running) return;
     const target = "target" in step ? step.target : undefined;
-    const node = this.#found ?? targetNode(target, this.#running.page);
-    this.#found = undefined;
+    const node = found ?? targetNode(target, this.#running.page);
     const asJson = (key: string, value: unknown) => {
       if (key === "target") return refOf(value as ActionTarget) ?? value;
       return value instanceof RegExp ? String(value) : value;
