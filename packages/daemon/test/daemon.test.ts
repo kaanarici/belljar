@@ -102,6 +102,27 @@ describe("creating", () => {
     expect((await daemon.create("later")).status).toBe(201);
   });
 
+  test("a day of refusals, or of finished sessions, takes no room from the next session", async () => {
+    await using daemon = new Daemon();
+    const { manager } = daemon.server;
+    const actor = { principalId: "tenant-a", keyId: "a", capability: "full" } as const;
+    const create = (key: string) => manager.create(actor, key, { ttlMs: 30_000 }, { waitMs: 0 });
+    daemon.browsers.slots = 0;
+    for (let i = 0; i < 4_100; i++)
+      expect(await create(`no-${i}`).catch(({ reason }) => reason)).toBe("max_active_slots_reached");
+    daemon.browsers.slots = 8;
+    expect((await daemon.create()).status).toBe(201);
+    const { body: first } = await daemon.create("first");
+    for (let i = 0; i < 4_100; i++) {
+      const { reply } = await create(`done-${i}`);
+      const lease = manager.leases.get(reply.handle);
+      if (lease) await manager.end(lease, "completed");
+    }
+    expect((await daemon.create()).status).toBe(201);
+    // Only what is over makes room: a running session is still what its key stands for.
+    expect((await daemon.create("first")).body.handle).toBe(first.handle);
+  }, 60_000);
+
   test("a browser that could not even be asked for leaves the key free", async () => {
     await using daemon = new Daemon();
     const { browsers } = daemon;
@@ -385,6 +406,25 @@ describe("operations", () => {
     expect(answers.map(({ body }) => body.value)).toEqual([{ count: 1 }, { count: 1 }, { count: 1 }]);
     expect(refusal(await once("b"))).toEqual([409, "idempotency_conflict", "op_args_mismatch"]);
     expect((await once("b", "other")).body.value).toEqual({ count: 2 });
+  });
+
+  test("a repeated action says that it is a repeat, and a changed one is refused as in a local session", async () => {
+    await using daemon = new Daemon();
+    const { op, leaseId } = await daemon.open();
+    const press = (key: string) =>
+      op("act", { step: { op: "press", key }, options: { settle: false } }, { "idempotency-key": "k" });
+    const [first, second] = await Promise.all([press("Tab"), press("Tab")]);
+    const third = await press("Tab");
+    const receipts = [first, second, third].map(({ body }) => body.value);
+    expect(receipts.map(({ idempotentReplay }) => idempotentReplay)).toEqual([false, true, true]);
+    expect(new Set(receipts.map(({ actionId }) => actionId)).size).toBe(1);
+    expect(receipts[0].leaseId).toBe(leaseId);
+    expect((await press("Enter")).body.value).toMatchObject({
+      ok: false,
+      effect: "refused",
+      evidence: { reason: "idempotency_conflict" },
+      idempotentReplay: false,
+    });
   });
 
   test("bad arguments and unknown operations are refused by name", async () => {
