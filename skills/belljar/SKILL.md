@@ -113,8 +113,8 @@ In the shell and over MCP the person lists them in a file only they can read (`c
 `"type": "totp"` makes a base32 seed fill the code of the moment. In the SDK:
 
 ```ts
-browser.registerSecret("app_pw", process.env.APP_PW ?? "", { allowedOrigins: ["https://app.example.com"] });
-browser.registerSecret("app_totp", process.env.APP_TOTP_SEED ?? "", {
+await session.registerSecret("app_pw", process.env.APP_PW, { allowedOrigins: ["https://app.example.com"] });
+await session.registerSecret("app_totp", process.env.APP_TOTP_SEED, {
   allowedOrigins: ["https://app.example.com"],
   type: "totp", // base32 seed; each fill resolves the current 6-digit code
 });
@@ -122,15 +122,15 @@ await session.act({ op: "fill", target: { name: "Password" }, secret: "app_pw" }
 await session.act({ op: "fill", target: { name: "Code" }, secret: "app_totp" });
 ```
 
-The value is resolved only on its allowed origins, redacted from receipts, snapshots and traces, and requests carrying it (or common encodings of it) to any other origin are blocked. On a remote session, register it on the session: `await session.registerSecret("app_pw", value, { allowedOrigins })`.
+The value is resolved only on its allowed origins, redacted from receipts, snapshots and traces, and requests carrying it (or common encodings of it) to any other origin are blocked.
 
 In a screenshot a striped box covers every line and field where a registered secret can be read. The box means the value is there, not that the field is empty or broken. While the page holds a secret, its canvases are striped too, because a canvas can't be searched. If covering fails there is no picture and the error gives the reason: `secret_search_failed` and `secret_cover_failed` (try again, or use `snapshot`), or `secret_needs_png` (ask raw CDP for a PNG). Recordings leave out the moments when a secret can be read. A PDF, a live view, and a secret inside an image or video are not covered: don't open those to look for one.
 
 ## Native dialogs, uploads, cookies
 
 - `alert`/`confirm`/`prompt` dialogs are auto-handled by policy instead of hanging and reported on action receipts when they fire. A click whose only effect is an `alert` is `confirmed` with `evidence.alertRaised`, so do not click again. A `confirm` or `prompt` is a question, and the default answer is no: the click is then `unverifiable` and what it asked about has not happened. If you want it to happen, accept the next dialog (`belljar browse dialog accept`, MCP `browser_dialog` with `action: "accept"`, or `session.setDialogPolicy({ accept: true, once: true })`) and click again. Default is dismiss (and accept `beforeunload`). A policy applies only to **future** dialogs: arm it before the step that opens one. Use `await session.setDialogPolicy("accept")`, `await session.setDialogPolicy({ accept: true, promptText: "Ada", once: true })` (next dialog only, then dismiss), or a local handler `(d) => ({ accept: true, promptText: "Ada" })`. `belljar browse dialog accept [--text "Ada"]` and MCP `browser_dialog` `action: "accept"` are one-shot by default; add `--persist` or `persist: true` to keep accepting. A one-shot accept (`once: true`) disarms back to dismiss when the next action or batch ends, even if no dialog fired. It also disarms when that action is denied before it runs: a refusal (for example `stale_snapshot` or `controller_busy`), a `beforeAction` hook deny or fault, or an MCP `browser_act` rejected on its arguments. Only that unspent one-shot accept disarms; a persistent accept or a newer policy stays. Arm it right before the step that opens the dialog. Read what happened with `await session.dialogs()` or `belljar browse dialogs`.
-- Uploads read only from allowed roots: `browser.open({ allow, uploadRoots: ["/abs/dir"] })`. Paths outside them, or with `..`, are refused. A file that was sent to the session first needs no root: SDK `session.uploadFile(name, source)`, `belljar browse upload <path>` and MCP `browser_upload` return the path for the `upload` step.
-- Downloads: `belljar browse downloads` lists them and `belljar browse download <filename> --out <folder>` saves one under the name the page gave it. It never replaces a file.
+- An `upload` step takes only files the session was given, by the path that returns: SDK `session.uploadFile(path)`, `belljar browse upload <path>` or MCP `browser_upload`. `await session.waitForDownload()` returns the next download, and `session.downloadFile(file.filename, dest)` fetches it.
+- To stay signed in between runs, open with a name and save once signed in. Shell: `belljar browse open <url> --profile acct`, then `belljar browse save-profile`. MCP: `browser_open` with `profile`, then `browser_save_profile`. SDK: `browser.open({ allow, profile: "acct" })`, then `session.saveProfile()`. The first time it is empty, and the answer says so (`isNew`). The name works in all three.
 - `session.cookieHeader(url)` returns the `Cookie` header the browser would send (for credentialed replay).
 
 ## Login walls and humans
@@ -169,10 +169,11 @@ belljar mcp --print-config                                         # JSON for an
 
 Answers are short unless you ask for more. `browser_open` gives the address, title and status, `browser_act` and `browser_fill_secret` what changed; `snapshot: true` on any of them adds the whole page.
 
-- `browser_open` (`url`, `allow`): a new session. `readOnly: true` lets no write out.
+- `browser_open` (`url`, `allow`, `profile`): a new session. `readOnly: true` lets no write out.
 - `browser_snapshot`: the page as text with refs. On a long page use `search`, or `interactive` for controls only.
 - `browser_act`: `steps`, with the fields listed above, after `gotoUrl` if given. `eval` needs a server started with `--allow-eval`.
 - `browser_fill_secret`: a password or one-time code by name.
+- `browser_save_profile`: after signing in, keeps the login for the next `browser_open` with the same `profile`.
 - `browser_screenshot`, `browser_pdf`, `browser_tabs`, `browser_watch` (wait for the page to change).
 - `browser_dialog`: answer the next alert, confirm or prompt; arm it before the step that opens one.
 - `browser_download`: list downloads, or save one with `filename`. `browser_upload`: send a file, whose path an `upload` step takes.

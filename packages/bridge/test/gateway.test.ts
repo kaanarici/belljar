@@ -4,7 +4,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WIRE_LIMITS, WS_CLOSE_CODES } from "@belljar/contracts";
-import { SecretVault } from "@belljar/engine";
 import { type Answer, connect, withLease } from "./driver.ts";
 
 const REFUSED = -32003;
@@ -182,8 +181,6 @@ describe("raw CDP", () => {
   }, 40_000);
 
   test("a driver's pictures have no registered secret in them, of a page in the background either", async () => {
-    const vault = new SecretVault();
-    vault.register("greeting", "Hello driver", { allowedOrigins: [origin()] });
     await withLease(
       async ({ control, endpoint }) => {
         const owner = await endpoint("owner");
@@ -219,7 +216,7 @@ describe("raw CDP", () => {
         expect(driver.messages.filter(({ method }) => method === "Page.screencastFrame")).toEqual([]);
       },
       [origin()],
-      vault,
+      { greeting: "Hello driver" },
     );
   }, 40_000);
 });

@@ -17,6 +17,8 @@ const COMMANDS: Readonly<Record<string, readonly [about: string, more?: string]>
     `It reaches the site of <url> and no other, unless --allow lists those it may. Private and cloud-metadata addresses
 stay blocked, also with '*'. The list cannot grow later.
 
+--profile keeps you signed in from one session to the next: open with a name, sign in, then belljar browse save-profile.
+
 --secrets-file is a file only you can read (chmod 600), such as:
   {"secrets":[{"name":"pw","env":"APP_PASSWORD","allowedOrigins":["https://app.example.com"]}]}
 Then: belljar browse fill --name Password --secret pw`,
@@ -56,6 +58,11 @@ Then: belljar browse fill --name Password --secret pw`,
   ],
   dialogs: ["List those that were answered"],
   watch: ["Print what changed on the page since a cursor"],
+  "save-profile": [
+    "Save the login of this session, for the next one opened with the same --profile",
+    `Saved logins are encrypted, on this machine in ~/.belljar/profiles or by the server. On this machine their key lies
+beside them unless BELLJAR_PROFILE_KEY names one: that protects a copied login, not a stolen laptop.`,
+  ],
   handoff: ["Pause the session", PAUSE],
   resume: ["Take a paused session back, and print the page"],
   stop: ["Pause it now, whoever is at work in it", PAUSE],

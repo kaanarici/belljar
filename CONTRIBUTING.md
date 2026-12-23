@@ -53,7 +53,7 @@ sudo env "PATH=$PATH" bun test packages/sandbox/test/network-linux.test.ts
 2. **No main-world CDP.** Never call `Runtime.enable` on a page's main world. Run DOM reads and actions in `Page.createIsolatedWorld`.
 3. **No leaked processes.** Every test, eval and benchmark must leave no Chrome or VMM processes behind.
 4. **Keep failures in benchmarks.** Never drop failed or timed-out runs from denominators or percentiles.
-5. **No secrets on argv or disk.** Router and daemon secrets come from `0600` files or environment variables. Intent stores keep non-secret metadata only, never `owner.token`.
+5. **No secrets on argv or disk.** Router and daemon secrets come from `0600` files or environment variables. The one secret Belljar writes itself is the key of saved logins, `~/.belljar/profiles/master.key`, `0600`, when nobody gave one. Intent stores keep non-secret metadata only, never `owner.token`.
 
 ## Size
 

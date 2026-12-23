@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // What sessions did, in the audit log: secrets by name, refused requests by origin.
-import { type AuditLog, isPlainObject, type OpReply, type OpRequest } from "@belljar/contracts";
+import {
+  type AuditLog,
+  type AuditRecord,
+  isPlainObject,
+  type OpReply,
+  type OpRequest,
+  type SecretHandle,
+} from "@belljar/contracts";
 import type { Lease } from "./lease.ts";
 
 /** Records requests refused since the last look. A failed connection is not a refusal. */
@@ -16,6 +23,20 @@ export function auditEgress(audit: AuditLog, lease: Lease): void {
     audit.record({ event, principalId, leaseId, outcome: "denied", resourceId: origin, reason, meta });
   }
 }
+
+export const registered = (
+  { principalId, leaseId, keyId: credentialId }: Lease,
+  { name: resourceId, type, allowedOrigins }: SecretHandle,
+  more: AuditRecord["meta"] = {},
+): AuditRecord => ({
+  event: "secret.registered",
+  principalId,
+  credentialId,
+  leaseId,
+  resourceId,
+  outcome: "ok",
+  meta: { type: type ?? "literal", origins: allowedOrigins.length, ...more },
+});
 
 /** Records which secrets an action was asked to fill, and whether it did. */
 export function auditSecrets(audit: AuditLog, lease: Lease, { op, args }: OpRequest, reply: OpReply): void {

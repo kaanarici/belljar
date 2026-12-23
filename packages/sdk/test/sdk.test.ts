@@ -12,8 +12,6 @@ import { join } from "node:path";
 import {
   createBrowser,
   EgressRefusedError,
-  EncryptedProfileStore,
-  generateProfileMasterKey,
   generateReceiptSigningKeyPair,
   ReceiptCleanCertificationError,
   verifyReceipt,
@@ -267,8 +265,6 @@ describe("local sessions (real Chrome)", () => {
 
   test("without options a session lasts five minutes and reaches nothing, and the refusal teaches", async () => {
     await using browser = createBrowser({ warmPoolSize: 0, maxConcurrent: 1 });
-    const store = new EncryptedProfileStore({ masterKey: generateProfileMasterKey() });
-    await expect(browser.open({ profile: { store, profileId: "p" } })).rejects.toThrow("principalId");
     await expect(browser.open({ allow: [], ttlMs: -10 })).rejects.toThrow();
     await using session = await browser.open({ quietDenyAllWarning: true });
     const { deadlineMs, acquiredAtMs } = session.lease;
@@ -308,7 +304,6 @@ describe("local sessions (real Chrome)", () => {
     expect(await handoff.waitForResolution()).toMatchObject({
       status: "resumed",
       reason: "interactive_challenge",
-      profileSaved: false,
     });
     expect(session.humanInteractionSeq).toBe(1);
     expect((await session.act({ op: "click", target: "#go" })).ok).toBe(true);

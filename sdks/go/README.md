@@ -9,7 +9,7 @@ Zero third-party runtime dependencies (Go 1.22+ standard library only).
 go get github.com/kaanarici/belljar/sdks/go
 ```
 
-For local sessions, make sure the compiled `belljar` binary is on `PATH` (or pass `BinaryPath` / set `BELLJAR_BIN`).
+**On this machine** the first session starts a private server that ends a minute after the last one. Built in a clone it runs the clone itself, with [Bun](https://bun.sh). Elsewhere it needs the `belljar` program on `PATH`, or its path in `BELLJAR_BIN`. **On a server** set `BELLJAR_ENDPOINT` and `BELLJAR_API_KEY`. The program stays the same.
 
 ## Usage
 
@@ -74,46 +74,57 @@ func main() {
 
 `Goto` and `Act` return an `*ActionRefusalError` for a step that was refused or failed, beside the receipt. Its text says what to do next, and `Reason` is a code such as `target_not_found` or `origin_not_allowed`. A step that may have worked is no error: its receipt has the `effect` `unverifiable` or `suspected_noop`. A loop that hands every receipt to a model passes `map[string]any{"throwOnRefusal": false}`. A click that opens a tab names it in `receipt["openedTab"]`.
 
-Start a server on your own machine, or point at a router:
-
-```bash
-BELLJAR_DAEMON_API_KEY=dev-secret belljar daemon --port 8790
-```
-
-Log in once and save it, then open later sessions already signed in. The server keeps saved logins encrypted in `~/.belljar/profiles`, with their key beside them, so anyone who can read both files can use the logins. [Saved logins](../../docs/DEPLOYMENT.md#saved-logins) says how to keep the key elsewhere, and what to do behind a router.
+## Sign in once
 
 ```go
-browser := belljar.CreateBrowser(belljar.Options{
-	Endpoint: "http://127.0.0.1:8790",
-	APIKey:   "dev-secret",
-})
-defer browser.Close()
-site := []string{"https://example.com"}
-
-first, err := browser.Open(ctx, belljar.OpenOptions{Allow: site})
+site := "https://app.example.com"
+session, err := browser.Open(ctx, belljar.OpenOptions{Allow: []string{site}, Profile: "acct"})
 if err != nil {
 	log.Fatal(err)
 }
-if _, err := first.Goto(ctx, site[0], nil); err != nil {
-	log.Fatal(err)
-}
-// Sign in here, then keep the login. A session with nothing to keep is refused.
-if _, err := first.SaveProfile(ctx, belljar.SaveProfileOptions{ProfileID: "acct", AllowedOrigins: site}); err != nil {
-	log.Fatal(err)
-}
-_ = first.Close(ctx, "client_ended")
+defer session.Close(ctx, "")
 
-session, err := browser.Open(ctx, belljar.OpenOptions{
-	Allow:   site,
-	Profile: &belljar.ProfileOptions{ProfileID: "acct", AllowedOrigins: site},
-})
-if err != nil {
+if _, err := session.Goto(ctx, site+"/account", nil); err != nil {
 	log.Fatal(err)
 }
-defer session.Close(ctx, "client_ended")
+if session.Profile.IsNew() { // Nothing was saved under this name yet.
+	secret := belljar.SecretOptions{AllowedOrigins: []string{site}}
+	if _, err := session.RegisterSecret(ctx, "pw", os.Getenv("PW"), secret); err != nil {
+		log.Fatal(err) // "pw is empty" when PW is not set
+	}
+	for _, step := range []map[string]any{
+		{"op": "fill", "target": map[string]any{"name": "Email"}, "value": "ada@example.com"},
+		{"op": "fill", "target": map[string]any{"name": "Password"}, "secret": "pw"},
+		{"op": "click", "target": map[string]any{"role": "button", "name": "Sign in"}},
+	} {
+		if _, err := session.Act(ctx, step, nil); err != nil {
+			log.Fatal(err)
+		}
+	}
+	if _, err := session.SaveProfile(ctx, belljar.SaveProfileOptions{}); err != nil {
+		log.Fatal(err)
+	}
+}
+```
 
-_, _ = session.Goto(ctx, site[0], nil) // already signed in
-_, _ = session.Upload(ctx, "hello.txt", strings.NewReader("hello")) // or an open *os.File, up to 100 MiB
+[Where logins are kept, and what the key protects](../../SECURITY.md#the-key-of-saved-logins).
+
+## Files
+
+```go
+resume, _ := session.UploadFile(ctx, "./resume.pdf")
+_, _ = session.Act(ctx, map[string]any{"op": "upload", "target": "input[type=file]", "files": []string{resume.Path}}, nil)
+
+_, _ = session.Act(ctx, map[string]any{"op": "click", "target": map[string]any{"name": "Get CSV"}}, nil)
+file, _ := session.WaitForDownload(ctx, 0) // each call returns the next one
+_, _ = session.DownloadFile(ctx, file.Filename, "./report.csv")
+```
+
+An `upload` step sends only files the session was given, and its own downloads. `Upload` takes any `io.Reader`. Both stream, up to 100 MiB.
+
+## People and drivers
+
+```go
 live, _ := session.CreateLiveViewGrant(ctx, belljar.LiveViewGrantOptions{Mode: "watch", TTLMs: 30_000})
 _, _ = session.FetchLiveFrame(ctx, live.Token)
 cdp, _ := session.CreateCdpGrant(ctx, belljar.CdpGrantOptions{Scope: "cdp_owner", TTLMs: 30_000})
@@ -122,10 +133,10 @@ _, _ = session.PauseHandoff(ctx, "manual")
 _, _ = session.ResumeHandoff(ctx, belljar.HandoffResumeOptions{Reviewed: true})
 ```
 
-`Goto` returns an `*EgressRefusedError` when the session may not reach the site, and waits up to 30 s for a page. `DownloadTo` streams a download into any `io.Writer`. A session lasts 5 minutes unless you set `TTLMs` (at most 24 hours; it ends sooner after 30 minutes without use). An interactive live view link keeps the session alive for its own `TTLMs`.
+`Goto` waits up to 30 s for a page. A session lasts 5 minutes unless you set `TTLMs` (at most 24 hours; it ends sooner after 30 minutes without use). An interactive live view link keeps the session alive for its own `TTLMs`.
 
 ## When the connection breaks
 
 A session is yours until the server says it is gone. `Open` and `Close` ask again, under the same key, when an answer is lost. `browser.Close()` ends every session it opened and returns `*SessionsLeftOpenError` if one may still be open; call it again to try again. A session is ended even if its context is over.
 
-When the context of an action ends, or its answer is lost, the client asks the server whether it had begun. If not, it never will, and you get the context's error or a retryable `network_error`. If it had begun, or nobody can say, you get an `*HTTPError` with code `action_unknown_after_dispatch`: look at the page before you repeat it. `session.ProfileVersion` is the version of the saved profile it was opened with.
+When the context of an action ends, or its answer is lost, the client asks the server whether it had begun. If not, it never will, and you get the context's error or a retryable `network_error`. If it had begun, or nobody can say, you get an `*HTTPError` with code `action_unknown_after_dispatch`: look at the page before you repeat it.

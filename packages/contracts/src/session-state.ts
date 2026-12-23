@@ -207,8 +207,6 @@ export interface HandoffResolution {
   status: Exclude<HandoffEndpointStatus, "paused">;
   reason: HandoffReason;
   resolvedAtMs: number;
-  profileSaved: boolean;
-  profileMetadata?: EncryptedProfileMetadata;
 }
 
 export interface DownloadReceipt {
@@ -365,6 +363,12 @@ export interface ProfileBundleData {
   cookies: SessionCookieState[];
   origins: ProfileOriginStorage[];
   savedAtMs: number;
+}
+
+/** The saved login a session was opened with. Version 0 has never been saved. */
+export interface OpenedProfile {
+  readonly name: string;
+  readonly version: number;
 }
 
 export interface EncryptedProfileMetadata {

@@ -15,6 +15,7 @@ const SAY: AdviceWords = {
   allow: (origin) => `To allow it, open the session with allow: [${JSON.stringify(origin)}, ...]`,
   takeBack:
     "If this pause is yours, end it with session.handoff().resume(); if a person is reviewing the page, wait for them",
+  giveFile: "Give it one with session.uploadFile(path), and use the path that returns",
 };
 
 type Options = { readonly throwOnRefusal?: boolean };

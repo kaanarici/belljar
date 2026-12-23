@@ -15,6 +15,7 @@ import { closeAndFindLeaks } from "./torture.ts";
 export async function runOracle(goldenMode?: GoldenMode): Promise<OracleReport & { leakedPids: number[] }> {
   const [server, sites] = await Promise.all([startOracleServer(), startEvalSites()]);
   const browser = createBrowser({
+    endpoint: "",
     defaultRenderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 }, locale: "en-US" },
     defaultSpkiPins: [server.pin],
   });

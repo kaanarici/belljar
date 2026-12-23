@@ -29,6 +29,7 @@ import {
   matchCdpDiscoveryPath,
   object,
   parseIfMatchGeneration,
+  profileName,
   readJson,
   serveLeaseArchive,
   text,
@@ -37,7 +38,7 @@ import {
   WIRE_LIMITS,
 } from "@belljar/contracts";
 import type { Server } from "bun";
-import { auditEgress, auditSecrets } from "./audit.ts";
+import { auditEgress, auditSecrets, registered } from "./audit.ts";
 import { type DaemonCredentials, forbidden, requireActor, unauthorized } from "./auth.ts";
 import { gatewayFor, handleControl } from "./control.ts";
 import { actOnce } from "./effects.ts";
@@ -366,7 +367,7 @@ const secrets: Record<"register" | "list" | "remove", Route> = {
     openToChange(call);
     const { name, value, ...scope } = await readBody(call.req, decodeRegisterLeaseSecretRequest);
     const { managed, control: browser } = openToChange(call);
-    const { principalId, leaseId, keyId: credentialId } = managed;
+    const { principalId } = managed;
     // Nothing may be filled before the guards that stop a secret from leaving are in place.
     const arm = () =>
       browser.guarded().catch(() => {
@@ -375,16 +376,7 @@ const secrets: Record<"register" | "list" | "remove", Route> = {
         });
       });
     const handle = await vaultFor(managed).registerArmed(name, value, { ...scope, principalId }, arm);
-    const meta = { type: handle.type ?? "literal", origins: handle.allowedOrigins.length };
-    call.manager.options.audit.record({
-      event: "secret.registered",
-      principalId,
-      credentialId,
-      leaseId,
-      resourceId: name,
-      outcome: "ok",
-      meta,
-    });
+    call.manager.options.audit.record(registered(managed, handle));
     return jsonReply(201, handle, call.requestId);
   },
   list: (call) =>
@@ -428,7 +420,7 @@ const rotateProxy: Route = async (call) => {
 
 const profileSave = object<{ profileId: string; allowedOrigins?: string[]; expectedVersion?: number }>(
   {
-    profileId: text(128, /^[\w.-]+$/),
+    profileId: profileName,
     allowedOrigins: list(text(2048), 64),
     expectedVersion: int(0, Number.MAX_SAFE_INTEGER),
   },

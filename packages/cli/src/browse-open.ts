@@ -34,6 +34,7 @@ import {
 } from "./command.ts";
 import { serverFor } from "./local-daemon.ts";
 import { looksFrom, STEALTH_OPTIONS } from "./looks.ts";
+import { profileFrom } from "./profile-option.ts";
 import type { SavedSessions } from "./saved-sessions.ts";
 
 const DEFAULT_TTL_MS = 5 * 60_000;
@@ -45,6 +46,7 @@ export const OPEN_OPTIONS = {
   ),
   replace: flag("End the session of this name first, if there is one"),
   "secrets-file": option("<path>", "Secrets that fill --secret may use, by name"),
+  profile: option("<name>", "Start with the login saved under this name, such as acct; empty the first time"),
   "read-only": flag("Only GET, HEAD and OPTIONS leave the browser"),
   "ttl-ms": option("<ms>", `Lifetime (default: ${DEFAULT_TTL_MS}; at most a day, or 30 minutes without use)`),
   "no-pdf-viewer": flag("Download PDFs instead of showing them"),
@@ -86,7 +88,7 @@ async function attach(server: RemoteServer, { handle, status: first }: Contracts
       );
     status = await server.json(`${HTTP_V1_ROUTES.lease(handle)}?waitMs=2000&include=owner`);
   }
-  const { ready, owner, leaseId, generation, deadlineMs } = status;
+  const { ready, owner, leaseId, generation, deadlineMs, profile } = status;
   const { grant, meta, secretsSupported } = await server.json<Contracts.ControlAttachReply>(
     HTTP_V1_ROUTES.leaseControl(handle),
     {
@@ -97,7 +99,7 @@ async function attach(server: RemoteServer, { handle, status: first }: Contracts
     },
   );
   const lease = { handle, leaseId, generation, deadlineMs, token: grant.token, seen: meta };
-  return { ready, lease: { ...lease, hasSecrets: secretsSupported } };
+  return { ready, profile, lease: { ...lease, hasSecrets: secretsSupported, profile: profile?.name } };
 }
 
 export async function openSession(
@@ -109,6 +111,7 @@ export async function openSession(
   const extensionIds = flags.list("extension-id");
   const readOnly = flags.on("read-only");
   const workspaceId = flags.text("workspace");
+  const profileId = profileFrom(flags);
   const allow = allowedBy(flags, url);
   const ttlMs = flags.whole("ttl-ms", 1_000) ?? DEFAULT_TTL_MS;
   const why = tooLong(ttlMs);
@@ -119,6 +122,7 @@ export async function openSession(
     egress: { ...policyFor(allow), readOnly: readOnly || undefined },
     ...looksFrom(flags),
     enablePdfViewer: flags.on("no-pdf-viewer") ? false : undefined,
+    profileId,
     workspaceId,
     extensionIds: extensionIds.length ? extensionIds : undefined,
   };
@@ -161,7 +165,7 @@ export async function openSession(
 
   const { handle, status } = created;
   try {
-    const { ready, lease } = await attach(server, created);
+    const { ready, lease, profile } = await attach(server, created);
     const session = new OpenSession(name, { ...lease, endpoint, isLocal, readOnly }, saved);
     // Before the page is there, so that nothing of it is shown that has one in it.
     for (const secret of secrets) await session.post("/secrets", secret);
@@ -175,12 +179,22 @@ export async function openSession(
     const { persona, humanize } = ready;
     const names = secrets.length ? secrets.map(({ name }) => name) : undefined;
     const { finalUrl, status: httpStatus, navMs, isLoading } = nav;
-    const about = { leaseId, generation, url: finalUrl, status: httpStatus, navMs, isLoading, readOnly };
+    const login = profile && { ...profile, isNew: profile.version === 0 };
+    const about = {
+      leaseId,
+      generation,
+      url: finalUrl,
+      status: httpStatus,
+      navMs,
+      isLoading,
+      readOnly,
+      profile: login,
+    };
     // Where `upload` steps find them.
     const workspaceFiles = workspaceId && (await session.files.uploads());
     return {
       payload: { ...about, persona, humanize, secrets: names, ...(workspaceFiles && { workspaceFiles }) },
-      text: `Opened ${finalUrl} (session=${name}, status=${httpStatus ?? "n/a"}${names ? `, secrets=${names.join(",")}` : ""})${stillLoading(nav)}`,
+      text: `Opened ${finalUrl} (session=${name}, status=${httpStatus ?? "n/a"}${names ? `, secrets=${names.join(",")}` : ""})${stillLoading(nav)}${login?.isNew ? `\nNothing is saved as "${login.name}" yet. Sign in, then: belljar browse save-profile` : ""}`,
     };
   } catch (error) {
     const lease = { handle, generation: status.generation };

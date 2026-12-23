@@ -20,7 +20,7 @@ const run = async (cmd: string[], cwd: string, env: Record<string, string>) => {
 const PY = `
 import json, os, sys
 sys.path.insert(0, os.environ["SDK"])
-from belljar import ProfileOptions, create_browser
+from belljar import create_browser
 o = os.environ["ORIGIN"]
 def common(session):
     session.goto(o + "/")
@@ -34,14 +34,9 @@ if os.environ.get("ENDPOINT"):
         with browser.open(allow=[o]) as session:
             common(session); session.goto(o + "/")
             r = session.act({"op": "click", "target": "#go"}); assert "clicked 1" in session.snapshot()["tree"], r
-            receipt = session.upload("hello.txt", b"hello"); assert receipt
+            assert session.upload_file("hello.txt", b"hello").path
             session.goto(o + "/download"); session.act({"op": "click", "target": "a"})
-            import time
-            for _ in range(100):
-                d = session.list_downloads()
-                if d: break
-                time.sleep(0.05)
-            assert session.download("report.csv") == b"a,b\\n1,2\\n"
+            assert session.download_file(session.wait_for_download().suggested_filename).data == b"a,b\\n1,2\\n"
             live = session.create_live_view_grant(mode="watch", ttl_ms=30_000); assert session.fetch_live_frame(live)
             cdp = session.create_cdp_grant(scope="cdp_owner", ttl_ms=30_000); assert cdp.discovery_url and cdp.ws_url
             session.pause_handoff(reason="manual")
@@ -51,14 +46,14 @@ if os.environ.get("ENDPOINT"):
             assert held, "paused session must refuse"
             session.resume_handoff(reviewed=True)
 else:
-    with create_browser(binary_path=os.environ["BIN"], allow_loopback_egress=True) as browser:
+    with create_browser(binary_path=os.environ["BIN"]) as browser:
         with browser.open(allow=[o]) as session: common(session)
 print("python ok")
 `;
 const GO = `package main
 import ("context";"fmt";"log";"os";"strings";"time"; belljar "github.com/kaanarici/belljar/sdks/go")
 func must(err error) { if err != nil { log.Fatal(err) } }
-func main() { ctx := context.Background(); o := os.Getenv("ORIGIN"); opts := belljar.Options{Endpoint: os.Getenv("ENDPOINT"), APIKey: os.Getenv("KEY")}; if opts.Endpoint == "" { opts = belljar.Options{BinaryPath: os.Getenv("BIN"), AllowLoopbackEgress: true} }
+func main() { ctx := context.Background(); o := os.Getenv("ORIGIN"); opts := belljar.Options{Endpoint: os.Getenv("ENDPOINT"), APIKey: os.Getenv("KEY")}; if opts.Endpoint == "" { opts = belljar.Options{BinaryPath: os.Getenv("BIN")} }
  b := belljar.CreateBrowser(opts); defer b.Close(); s, err := b.Open(ctx, belljar.OpenOptions{Allow: []string{o}}); must(err); defer s.Close(ctx, "client_ended")
  _, err = s.Goto(ctx, o+"/", nil); must(err); snap, err := s.Snapshot(ctx, belljar.SnapshotCatalogInput{IncludeProvenance: belljar.Ptr(true)}); must(err); if !strings.Contains(snap["tree"].(string), "Press me") { log.Fatal(snap["tree"]) }
  t, err := s.OpenTab(ctx, o+"/about"); must(err); shot, err := s.Screenshot(ctx); must(err); if shot.Bytes < 100 { log.Fatal("shot") }; must(s.CloseTab(ctx, t.TargetID)); w, err := s.WatchPoll(ctx, belljar.WatchCatalogInput{After: belljar.Ptr(0), WaitMs: belljar.Ptr(0)}); must(err); if len(w["events"].([]any)) < 1 { log.Fatal("watch") }

@@ -42,7 +42,7 @@ export interface SecretScopeOptions {
 export type SecretType = "literal" | "totp";
 
 /** Options accepted when registering a secret. */
-export type RegisterSecretOptions = SecretScopeOptions;
+export type RegisterSecretOptions = Omit<SecretScopeOptions, "principalId">;
 
 /** Public view of a registered secret. Never carries the plaintext value. */
 export interface SecretHandle {
@@ -111,7 +111,7 @@ export interface SecretResolver {
 export const MAX_SECRETS_PER_LEASE = 64;
 export const MAX_SECRET_VALUE_BYTES = 16 * 1024;
 
-export type RegisterLeaseSecretRequest = Omit<SecretScopeOptions, "principalId"> & {
+export type RegisterLeaseSecretRequest = RegisterSecretOptions & {
   readonly name: string;
   readonly value: string;
 };

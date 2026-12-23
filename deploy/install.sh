@@ -159,7 +159,7 @@ if [[ ! -f "${CONFIG_DIR}/daemon.env" ]]; then
 # Loopback egress is disabled by default; never enable --allow-loopback-egress
 # (BELLJAR_DAEMON_ALLOW_LOOPBACK_EGRESS=1) on multi-tenant hosts.
 BELLJAR_DAEMON_NODE_ID=${NODE_HOST_ID}
-BELLJAR_DAEMON_API_KEY_FILE=${CONFIG_DIR}/daemon-api.key
+BELLJAR_API_KEY_FILE=${CONFIG_DIR}/daemon-api.key
 BELLJAR_DAEMON_CAPACITY_KEY_FILE=${CONFIG_DIR}/capacity.key
 BELLJAR_DAEMON_ROUTER_SERVICE_TOKEN_FILE=${CONFIG_DIR}/node-service.key
 BELLJAR_DAEMON_ADMIN_TOKEN_FILE=${CONFIG_DIR}/admin.key

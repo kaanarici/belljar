@@ -85,9 +85,9 @@ async function visit(mode: "secret" | "read-only" | "filter", path: string) {
   arrived.length = 0;
   const browser = createBrowser({ warmPoolSize: 0, caBundlePem: readFileSync(cert, "utf8") });
   try {
-    if (mode === "secret") browser.registerSecret("pw", SECRET, { allowedOrigins: [home] });
     const readOnly = mode === "read-only" ? { egressPolicy: { readOnly: true } } : {};
     const session = await browser.open({ allow: [home, other], ...readOnly });
+    if (mode === "secret") await session.registerSecret("pw", SECRET, { allowedOrigins: [home] });
     if (mode === "filter") {
       session.use({ onRequest: (ctx) => (ctx.url.endsWith("/first") ? ctx.block("mine") : undefined) });
     }
@@ -127,7 +127,7 @@ describe.each(["secret", "filter"] as const)("a late %s", (mode) => {
       const session = await browser.open({ allow: [home, other] });
       await session.goto(`${home}/busy`);
       if (mode === "secret") {
-        browser.registerSecret("pw", SECRET, { allowedOrigins: [home] });
+        await session.registerSecret("pw", SECRET, { allowedOrigins: [home] });
         await session.act({ op: "eval", fn: "() => 1" });
       } else {
         session.use({ onRequest: (ctx) => (ctx.url.endsWith("/first") ? ctx.block("mine") : undefined) });
@@ -166,7 +166,7 @@ test("an extension that runs already is watched from the first secret on, and go
     await session.goto(home);
     for (let i = 0; i < 100 && !arrived.includes("POST /first leaked"); i++) await Bun.sleep(50);
     expect(arrived).toContain("POST /first leaked");
-    browser.registerSecret("pw", SECRET, { allowedOrigins: [home] });
+    await session.registerSecret("pw", SECRET, { allowedOrigins: [home] });
     await session.act({ op: "eval", fn: "() => 1" });
     await Bun.sleep(100);
     arrived.length = 0;
