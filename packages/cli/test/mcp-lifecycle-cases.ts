@@ -220,7 +220,7 @@ describe("MCP lifecycle races and stable tool identity (fake browser)", () => {
         ]);
         gate.resolve();
         const [a, b] = (await both).map((r) => h.meta(r));
-        expect(a?.url).toBe(b?.url);
+        expect(a?.viewerUrl).toBe(b?.viewerUrl);
         expect(a?.status).toBe("paused");
         const opened = h.log.handoffCalls.filter((call) => call.startsWith("live_view"));
         expect(opened).toHaveLength(1);

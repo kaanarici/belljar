@@ -23,6 +23,8 @@ export interface SavedSession {
   readonly deadlineMs: number;
   readonly readOnly: boolean;
   readonly token: string;
+  /** Whether it can be given secrets. */
+  readonly hasSecrets?: boolean;
   /** How the last command left it. Where somebody else has been since, the next one is refused. */
   seen: Pick<SessionMetaDelta, "latestSnapshotId" | "humanInteractionSeq" | "turn">;
   unanswered?: Unanswered;

@@ -7,6 +7,7 @@ import {
   canonicalWireJson,
   formatGenerationEtag,
   HTTP_V1_ROUTES,
+  isLoopbackHost,
   isProcessAlive,
   messageOf,
   sha256Hex,
@@ -27,6 +28,7 @@ import {
   endOf,
   FLAGS,
   type Flags,
+  isRefused,
   type Options,
   refusal,
 } from "./command.ts";
@@ -65,24 +67,39 @@ export function assertArrived(url: string, { receipt }: Contracts.NavigateResult
   const { outcome, detail, refusalReason: reason = outcome } = receipt;
   if (outcome === "egress_refused")
     throw refusal({ reason, detail: detail ?? `${url} was refused`, url }, IN_BROWSE);
-  if (outcome !== "ok") throw new CliError("navigation_failed", `${url} did not load: ${detail ?? outcome}`);
+  if (outcome !== "ok")
+    throw refusal(
+      { reason: "navigation_failed", detail: `${url} did not load: ${detail ?? outcome}` },
+      IN_BROWSE,
+    );
 }
 
 export function savedSession(name: string, saved: SavedSessions): SavedSession {
   const { session, isLost } = saved.read(name);
   if (session) return session;
   if (isLost) throw lostWithServer(name);
-  const hint = `Run "belljar browse open <url>" first.`;
-  throw new CliError("no_active_session", `No active session "${name}". ${hint}`, EXIT_STALE);
+  throw new CliError("no_active_session", `No active session "${name}". ${REOPEN}`, EXIT_STALE);
 }
 
+const REOPEN = "Run: belljar browse open <url>";
 /** Its browser belonged to a server that is not there any more. */
-const lostWithServer = (name: string) =>
+export const lostWithServer = (name: string) =>
   new CliError(
     "session_lost",
-    `Session "${name}" ended because its server stopped. Open a new one with "belljar browse open <url>".`,
+    `The Belljar server is gone, so session "${name}" ended. ${REOPEN}`,
     EXIT_STALE,
   );
+/** A server on this machine that nobody can reach is gone. One elsewhere may only be out of reach. */
+const isServerGone = (error: unknown, { endpoint }: SavedSession) =>
+  isRefused(error) && isLoopbackHost(new URL(endpoint).hostname);
+const outOfReach = (name: string, { endpoint, deadlineMs }: SavedSession) => {
+  const leftS = Math.max(0, Math.round((deadlineMs - Date.now()) / 1000));
+  return new CliError(
+    "endpoint_unavailable",
+    `${endpoint} does not answer, so nobody can say whether session "${name}" is still there. It ends by itself in ${leftS} s. To go on without it: belljar browse open <url> --replace`,
+    EXIT_UNKNOWN,
+  );
+};
 
 export class OpenSession {
   readonly server: RemoteServer;
@@ -143,6 +160,11 @@ export class OpenSession {
       saved.write(name, { session: state });
       return reply;
     } catch (error) {
+      if (isServerGone(error, state)) {
+        saved.write(name, { isLost: true });
+        throw lostWithServer(name);
+      }
+      if (isRefused(error)) throw outOfReach(name, state);
       if (!(error instanceof RemoteHttpError))
         throw durable
           ? new CliError("action_unknown_after_dispatch", messageOf(error), EXIT_UNKNOWN)
@@ -150,7 +172,12 @@ export class OpenSession {
       const { code, status } = error;
       // Another server than the one it was opened on does not know it.
       const isLost = [401, 404].includes(status) && state.isLocal && this.server.origin !== state.endpoint;
-      if (isLost || status === 410 || code === "lease_expired" || code === "lease_lost") saved.forget(name);
+      // Kept in mind, so that the next command, such as `close`, knows what became of it.
+      if (isLost) saved.write(name, { isLost });
+      else if (status === 410 || code === "lease_expired" || code === "lease_lost") {
+        saved.forget(name);
+        throw new CliError(code, `Session "${name}" is over (${error.message}). ${REOPEN}`, EXIT_STALE);
+      }
       throw isLost ? lostWithServer(name) : refusalOf(error);
     }
   }
@@ -177,17 +204,6 @@ export class OpenSession {
   }
 }
 
-/** Whether its server says that it is over. One that cannot be asked, or does not know it, has ended nothing. */
-export async function isOver(name: string, saved: SavedSessions, flags: Flags): Promise<boolean> {
-  try {
-    const session = await OpenSession.find(name, saved, flags);
-    const { state } = await session.request<Contracts.LeaseStatus>("");
-    return state === "revoked" || state === "reaped";
-  } catch (error) {
-    return error instanceof RemoteHttpError && error.status === 410;
-  }
-}
-
 /** Ends a session and forgets it. Undefined when it was over already. */
 export async function endSession(
   saved: SavedSessions,
@@ -209,15 +225,45 @@ export async function endSession(
   return receipt;
 }
 
-/** With the API key, as a session's own token may not end it. */
+/** The server a session is on, with the API key, as a session's own token may not end it. Undefined if it is gone. */
+async function serverOf(session: SavedSession, flags: Flags): Promise<RemoteServer | undefined> {
+  if (!session.isLocal)
+    return new RemoteServer(remoteServer(flags, flags.text("endpoint") ?? session.endpoint));
+  const daemon = new LocalDaemon();
+  return (await daemon.isGone()) ? undefined : new RemoteServer(await daemon.connect());
+}
+
+/** Whether it is surely over: its server says so, or is gone. One that cannot be asked has ended nothing. */
+export async function isOver(session: SavedSession, flags: Flags): Promise<boolean> {
+  try {
+    const server = await serverOf(session, flags);
+    if (!server) return true;
+    const { state } = await server.json<Contracts.LeaseStatus>(HTTP_V1_ROUTES.lease(session.handle));
+    return state === "revoked" || state === "reaped";
+  } catch (error) {
+    // Only this user's own server knows all of its sessions.
+    const isUnknown = error instanceof RemoteHttpError && error.status === 404 && session.isLocal;
+    const isGone = error instanceof RemoteHttpError && error.status === 410;
+    return isGone || isUnknown || isServerGone(error, session);
+  }
+}
+
+/** How it ended, or why there was nothing left to end. */
 export async function closeSession(
   saved: SavedSessions,
   name: string,
   session: SavedSession,
   flags: Flags,
-): Promise<Contracts.RetirementReceipt | undefined> {
-  const server = session.isLocal
-    ? await new LocalDaemon().connect()
-    : remoteServer(flags, flags.text("endpoint") ?? session.endpoint);
-  return endSession(saved, name, session, new RemoteServer(server));
+): Promise<Contracts.RetirementReceipt | CliError> {
+  try {
+    const server = await serverOf(session, flags);
+    const receipt = server && (await endSession(saved, name, session, server));
+    if (receipt) return receipt;
+    const isSame = server?.origin === session.endpoint || !session.isLocal;
+    if (isSame) return new CliError("session_over", `Session "${name}" was over already.`);
+  } catch (error) {
+    if (!isServerGone(error, session)) throw isRefused(error) ? outOfReach(name, session) : error;
+  }
+  saved.forget(name);
+  return lostWithServer(name);
 }

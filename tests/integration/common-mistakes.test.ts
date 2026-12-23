@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createMcpHandler } from "@belljar/cli";
 import { startDaemon } from "@belljar/daemon";
-import { type ActionStep, type BelljarBrowser, createBrowser } from "@belljar/sdk";
+import { type ActionStep, type BelljarBrowser, createBrowser, EgressRefusedError } from "@belljar/sdk";
 
 const ROOT = resolve(import.meta.dir, "../..");
 const KEY = "belljar_sk_mistakes_0123456789abcdef";
@@ -42,7 +42,9 @@ interface Told {
   readonly effect?: string;
   readonly openedUrl?: string;
 }
-type Answers = Record<Mistake | "elsewhere" | "gone" | "tolerated", Told>;
+type Answers = Record<Mistake | "elsewhere" | "gone" | "nowhere" | "tolerated", Told>;
+/** Mistyped. DNS never knows a name that ends so. */
+const NOWHERE = "https://examplle.invalid";
 
 let site: ReturnType<typeof Bun.serve>;
 let other: ReturnType<typeof Bun.serve>;
@@ -102,6 +104,7 @@ const env = () => {
     BELLJAR_RUNTIME_DIR: join(tmp, "run"),
     SITE: site.url.origin,
     GONE: gone,
+    NOWHERE,
     OTHER: `${other.url.origin}/x`,
     STEPS: JSON.stringify(STEPS),
   };
@@ -138,9 +141,11 @@ function check(
     ["blocked", "ssrf_private_ip_blocked", ["not in this session's allow list", say.allow]],
     ["elsewhere", "ssrf_private_ip_blocked", ["not in this session's allow list", say.allow]],
     ["gone", "navigation_failed", [`${gone} did not load`]],
+    ["nowhere", "navigation_failed", ["did not load: no site at examplle.invalid", "Check the spelling"]],
     ["field", "invalid_step", ['eval has no field "expression"; it takes "fn"']],
     ["paused", "controller_busy", [say.takeBack]],
   ];
+  expect(told.nowhere.error).not.toContain("refused");
   for (const [mistake, reason, words] of mistakes) {
     const { error, ...rest } = told[mistake];
     for (const part of words) expect(`${mistake}: ${error}`).toContain(part);
@@ -154,7 +159,7 @@ function check(
 
 async function inTypeScript(browser: BelljarBrowser): Promise<Answers> {
   await using _browser = browser;
-  await using session = await browser.open({ allow: [site.url.origin, gone], ttlMs: 60_000 });
+  await using session = await browser.open({ allow: [site.url.origin, gone, NOWHERE], ttlMs: 60_000 });
   const told: Partial<Answers> = {};
   const tell = async (
     name: keyof Answers,
@@ -176,6 +181,7 @@ async function inTypeScript(browser: BelljarBrowser): Promise<Answers> {
   await session.handoff().resume();
   await tell("elsewhere", async () => void (await session.goto(`${other.url.origin}/x`)) as never);
   await tell("gone", async () => void (await session.goto(gone)) as never);
+  await tell("nowhere", async () => void (await session.goto(NOWHERE)) as never);
   await tell("tolerated", () => session.act(STEPS.missing, { throwOnRefusal: false }));
   return told as Answers;
 }
@@ -200,6 +206,32 @@ test("TypeScript, on a server", async () => {
   expect(told.tolerated).toEqual({ effect: "refused" });
 }, 60_000);
 
+test("a name that DNS does not know, behind a link, in a new tab and without a browser", async () => {
+  const servers = { local: {}, remote: { endpoint: daemon.origin, apiKey: KEY } };
+  for (const [where, server] of Object.entries(servers)) {
+    await using browser = createBrowser(server);
+    await using session = await browser.open({ allow: [site.url.origin, NOWHERE] });
+    await session.goto(site.url.href);
+    const link = `Object.assign(document.createElement("a"), { href: "${NOWHERE}/x", textContent: "Nowhere" })`;
+    await session.act({ op: "eval", fn: `() => void document.body.append(${link})` });
+    const ways = {
+      link: () => session.act({ op: "click", target: { name: "Nowhere" } }),
+      tab: () => session.newTab(NOWHERE),
+      fetch: () => browser.fetch(NOWHERE, { allowedOrigins: [NOWHERE] }),
+    };
+    for (const [way, go] of Object.entries(ways)) {
+      const error: Error = await go().then(
+        () => new Error("it went there"),
+        (error) => error,
+      );
+      expect([where, way, error instanceof EgressRefusedError]).toEqual([where, way, false]);
+      expect(`${where} ${way}: ${error.message}`).toContain("no site at examplle.invalid");
+      expect(`${where} ${way}: ${error.message}`).not.toContain("refused");
+    }
+    expect(await session.tabs()).toHaveLength(1);
+  }
+}, 60_000);
+
 const PYTHON = `
 import json, os
 from belljar import ActionRefusalError, EgressRefusedError, create_browser
@@ -212,7 +244,7 @@ def tell(name, work):
     except ActionRefusalError as error:
         assert isinstance(error, EgressRefusedError) == (name in ("blocked", "elsewhere")), (name, error)
         told[name] = {"error": str(error), "reason": error.reason, "hasReceipt": bool(error.receipt)}
-with create_browser() as browser, browser.open(allow=[os.environ["SITE"], os.environ["GONE"]]) as session:
+with create_browser() as browser, browser.open(allow=[os.environ[one] for one in ("SITE", "GONE", "NOWHERE")]) as session:
     for name, step in json.loads(os.environ["STEPS"]).items():
         session.goto(os.environ["SITE"])
         if name == "paused": session.pause_handoff()
@@ -220,6 +252,7 @@ with create_browser() as browser, browser.open(allow=[os.environ["SITE"], os.env
     session.resume_handoff()
     tell("elsewhere", lambda: session.goto(os.environ["OTHER"]))
     tell("gone", lambda: session.goto(os.environ["GONE"]))
+    tell("nowhere", lambda: session.goto(os.environ["NOWHERE"]))
     tell("tolerated", lambda: session.act(json.loads(os.environ["STEPS"])["missing"], options={"throwOnRefusal": False}))
 print(json.dumps(told))
 `;
@@ -261,7 +294,7 @@ func main() {
 	ctx, site := context.Background(), os.Getenv("SITE")
 	browser := belljar.CreateBrowser(belljar.Options{})
 	defer browser.Close()
-	session, err := browser.Open(ctx, belljar.OpenOptions{Allow: []string{site, os.Getenv("GONE")}})
+	session, err := browser.Open(ctx, belljar.OpenOptions{Allow: []string{site, os.Getenv("GONE"), os.Getenv("NOWHERE")}})
 	must(err)
 	defer session.Close(ctx, "")
 	told := map[string]map[string]any{}
@@ -297,6 +330,8 @@ func main() {
 	tell("elsewhere", nil, err)
 	_, err = session.Goto(ctx, os.Getenv("GONE"), nil)
 	tell("gone", nil, err)
+	_, err = session.Goto(ctx, os.Getenv("NOWHERE"), nil)
+	tell("nowhere", nil, err)
 	receipt, err := session.Act(ctx, steps["missing"], map[string]any{"throwOnRefusal": false})
 	tell("tolerated", receipt, err)
 	out, err := json.Marshal(told)
@@ -335,7 +370,7 @@ const browse = (...args: string[]) => run([process.execPath, CLI, "browse", ...a
 
 test("the command line", async () => {
   const { origin } = site.url;
-  const open = await browse("open", origin, "--allow", origin, "--allow", gone);
+  const open = await browse("open", origin, "--allow", origin, "--allow", gone, "--allow", NOWHERE);
   expect([open.err, open.code]).toEqual(["", 0]);
   try {
     // Straight after opening, without a snapshot, by what the page calls them.
@@ -372,6 +407,7 @@ test("the command line", async () => {
     await browse("resume");
     await tell("elsewhere", "goto", `${other.url.origin}/x`);
     await tell("gone", "goto", gone);
+    await tell("nowhere", "goto", NOWHERE);
     check(told as Answers, {
       name: '--name "Send"',
       look: '"belljar browse snapshot" shows',
@@ -444,7 +480,8 @@ test("MCP", async () => {
       return { error: said.error.message, reason: said.error.code };
     };
     const elsewhere = await opening(`${other.url.origin}/x`, site.url.origin);
-    check({ ...told, elsewhere, gone: await opening(gone, gone) } as Answers, {
+    const nowhere = await opening(NOWHERE, NOWHERE);
+    check({ ...told, elsewhere, gone: await opening(gone, gone), nowhere } as Answers, {
       name: '"target": { "name": "Send" }',
       look: "browser_snapshot shows",
       allow: `browser_open with "${other.url.origin}" in "allow"`,

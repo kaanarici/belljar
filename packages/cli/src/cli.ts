@@ -1,3 +1,4 @@
+#!/usr/bin/env bun
 // SPDX-License-Identifier: Apache-2.0
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -25,11 +26,16 @@ import { VIEW } from "./view.ts";
 const HELP = [
   "belljar <command> [options]",
   "",
+  "Start here:",
+  "  belljar open https://news.ycombinator.com     print a page",
+  "  belljar browse --help                         click, fill in, download, one command at a time",
+  "  belljar skill                                 the same for agents",
+  "",
   "Commands:",
   "  doctor                  Check Chrome, cold launch, deny-all egress, and process reaping",
   "  fetch <url> --allow <o> Fetch a URL to Markdown, text, HTML, or JSON without Chrome",
-  "  open <url> --allow <o>  Open a URL in a single-use browser and print its snapshot",
-  "  browse <subcommand>     Stateful session: open, goto, snapshot, click, fill, act, tabs, handoff, resume, close",
+  "  open <url>              Print a page as text, from a browser that is gone afterwards",
+  "  browse <command>        A browser that stays open between commands: open, snapshot, click, fill, close",
   "  mcp [--allow <o>]       Serve browser tools over MCP (stdio, or loopback HTTP with --http)",
   "  view <trace>            Render a .belljartrace, receipts JSON, or remote leaseHandle[:traceId] as HTML",
   "  trace <sub> <file>      Compile or deterministically replay a signed .belljartrace (compile, replay)",

@@ -8,7 +8,6 @@ export interface JsonSchema {
   readonly description?: string;
   readonly properties?: Readonly<Record<string, JsonSchema>>;
   readonly required?: readonly string[];
-  readonly additionalProperties?: boolean;
   readonly items?: JsonSchema;
   readonly enum?: readonly string[];
   readonly minimum?: number;
@@ -65,36 +64,48 @@ export const answer = (payload: unknown, ...long: (string | undefined)[]): ToolR
   ),
 });
 
+/** What clients go by when they ask a person first. What the protocol takes for granted is left out. */
 export interface Hints {
-  readonly title: string;
+  readonly title?: string;
   readonly readOnlyHint?: boolean;
   readonly destructiveHint?: boolean;
-  readonly idempotentHint?: boolean;
-  readonly openWorldHint?: boolean;
 }
-export const looking = (title: string): Hints => ({ title, readOnlyHint: true, openWorldHint: false });
+export const LOOKING: Hints = { readOnlyHint: true };
 /** Does something, but takes nothing away. */
-export const adding = (title: string, openWorldHint = false): Hints => ({
-  title,
-  readOnlyHint: false,
-  destructiveHint: false,
-  openWorldHint,
-});
-export const changing = (title: string): Hints => ({
-  title,
-  readOnlyHint: false,
-  destructiveHint: true,
-  idempotentHint: false,
-  openWorldHint: true,
-});
+export const ADDING: Hints = { destructiveHint: false };
+/** May take something away: that is what the protocol expects of a tool that says nothing. */
+export const CHANGING: Hints = {};
 
 export interface Tool {
   readonly name: string;
   readonly description: string;
   readonly inputSchema: JsonSchema;
-  readonly annotations: Hints;
+  readonly annotations?: Hints;
   /** `signal` tells that the client no longer wants to know. */
   call(args: unknown, signal: AbortSignal): Promise<ToolResult>;
+}
+
+/**
+ * A schema as an agent gets it, which has all of them in its context on every turn. Limits are left out:
+ * `call` checks them, and says what they are when one is not kept.
+ */
+export function briefly({
+  type,
+  description,
+  properties,
+  required,
+  items,
+  enum: values,
+}: JsonSchema): object {
+  const fields = properties && Object.entries(properties).map(([name, field]) => [name, briefly(field)]);
+  return {
+    type,
+    description: description || undefined,
+    properties: fields && Object.fromEntries(fields),
+    required,
+    items: items && briefly(items),
+    enum: values,
+  };
 }
 
 /** What to do next, as tools and their fields. */
@@ -163,13 +174,14 @@ export function tool<F extends Fields = Record<never, never>, Needed extends key
   return {
     name,
     description,
-    inputSchema: { type: "object", properties: fields, required, additionalProperties: false },
-    annotations,
+    inputSchema: { type: "object", properties: fields, required },
+    annotations: Object.keys(annotations).length ? annotations : undefined,
     async call(args = {}, signal) {
       if (!isPlainObject(args)) throw invalid("arguments must be an object");
       for (const [field, value] of Object.entries(args)) {
         const schema = Object.hasOwn(fields, field) ? fields[field] : undefined;
-        if (!schema) throw invalid(`Unknown argument "${field}"`);
+        if (!schema)
+          throw invalid(`Unknown argument "${field}". ${name} takes ${Object.keys(fields).join(", ")}`);
         const why = value === undefined ? undefined : misfit(field, schema, value);
         if (why) throw invalid(why);
       }

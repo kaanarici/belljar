@@ -266,8 +266,9 @@ job("cli: one-shot open, fetch, stealth flags, skill, help", async ({ origin, tm
   const o = await belljar(["open", `${origin}/env`, "--allow", origin, "--stealth", "--geo", "DE"], { env });
   eq(o.code, 0, o.err);
   has(o.out, "Europe/Berlin");
-  const no = await belljar(["open", origin], { env });
-  ok(no.code !== 0, "allow is required");
+  const alone = await belljar(["open", `${origin}/about`], { env });
+  eq(alone.code, 0, alone.err);
+  has(alone.out, "/about");
   const f = await belljar(["fetch", "https://example.com/", "--allow", "https://example.com"], { env });
   eq(f.code, 0, f.err);
   has(f.out, "documentation examples");

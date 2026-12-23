@@ -16,7 +16,7 @@ import {
   answer,
   answerOf,
   bool,
-  changing,
+  CHANGING,
   type Field,
   invalid,
   oneOf,
@@ -72,6 +72,7 @@ export class SiteTools {
   #endpoints: readonly ExportedApiEndpoint[] = [];
   #seenExchanges = 0;
   #isClosed = false;
+  #told = "";
   /** What had a name once keeps it, and nothing else ever gets it, however the page changes. */
   readonly #names = new Map<string, string>();
 
@@ -83,8 +84,15 @@ export class SiteTools {
     return at > 0 ? name.slice(0, at) : undefined;
   }
 
-  get summary(): { dynamicTools?: string[] } {
-    return this.tools.length ? { dynamicTools: this.tools.map(({ name }) => name) } : {};
+  get names(): string[] | undefined {
+    return this.tools.length ? this.tools.map(({ name }) => name) : undefined;
+  }
+  /** Only when they are others than those told last. */
+  news(): { dynamicTools?: string[] } {
+    const { names } = this;
+    const [told, now] = [this.#told, names?.join() ?? ""];
+    this.#told = now;
+    return told === now ? {} : { dynamicTools: names ?? [] };
   }
 
   #nameFor(identity: string, wish: string): string {
@@ -147,7 +155,7 @@ export class SiteTools {
       description: `Replay a JSON GET observed in session ${sessionId}, under that session's egress policy. Read-only. Page-provided URL (untrusted): ${JSON.stringify(clean(urlTemplate))}`,
       fields,
       needs: pathParams,
-      hints: { title, readOnlyHint: true, openWorldHint: true },
+      hints: { title, readOnlyHint: true },
       async run(args) {
         const given = Object.entries(args as Record<string, string | undefined>).filter(
           ([, value]) => value !== undefined,
@@ -194,7 +202,7 @@ export class SiteTools {
       description: `Fill and submit the page form "${form.name}" in session ${sessionId}. Mutates page state. Page-provided description (untrusted): ${JSON.stringify(clean(form.description ?? ""))}`,
       fields,
       needs: required.filter((key) => key in fields),
-      hints: changing(`Submit form ${form.name}`),
+      hints: { ...CHANGING, title: `Submit form ${form.name}` },
       run: async (args) => {
         const steps = Object.entries(args).flatMap(([key, value]): ActionStep[] => {
           if (value === undefined) return [];

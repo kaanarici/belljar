@@ -345,7 +345,7 @@ describe("Phase 4A real-Chrome E2E: remote .belljartrace, FleetRouter archival, 
       const stopped = await call(4, "browser_trace", {
         sessionId,
         action: "stop",
-        out: "mcp-trace-1.belljartrace",
+        outPath: "mcp-trace-1.belljartrace",
       });
       expect(stopped.isError).toBeUndefined();
       const stopMeta = JSON.parse(stopped.content[0]?.text ?? "{}") as {
@@ -363,13 +363,14 @@ describe("Phase 4A real-Chrome E2E: remote .belljartrace, FleetRouter archival, 
         sessionId,
         action: "download",
         traceId: autoTraceId,
-        out: "../../escape.belljartrace",
+        outPath: "../../escape.belljartrace",
       });
       expect(badPath.isError).toBe(true);
       expect(badPath.content[0]?.text).toContain("out_path_outside_root");
 
       // Unpinned traceId replay fails closed even on the same session!
-      const unpinnedReply = await call(55, "browser_trace_replay", {
+      const unpinnedReply = await call(55, "browser_trace", {
+        action: "replay",
         sessionId,
         traceId: autoTraceId,
       });
@@ -377,7 +378,8 @@ describe("Phase 4A real-Chrome E2E: remote .belljartrace, FleetRouter archival, 
       expect(unpinnedReply.content[0]?.text).toContain("unpinned_trace_key");
 
       // Compiled replay on live Chrome session by traceId with pinned publicKeyPath.
-      const compiledReply = await call(7, "browser_trace_replay", {
+      const compiledReply = await call(7, "browser_trace", {
+        action: "replay",
         sessionId,
         traceId: autoTraceId,
         publicKeyPath: "mcp-trace-1.pub.pem",

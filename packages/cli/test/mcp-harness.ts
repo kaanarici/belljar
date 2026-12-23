@@ -31,6 +31,11 @@ export interface FakeControl {
   failOpen?: boolean;
   liveViewGate?: Promise<void>;
   liveViewCloseFails?: boolean;
+  /** What a snapshot shows, and what a step changed. */
+  tree?: string;
+  changes?: string;
+  /** What the browser says once it has crashed. */
+  gone?: Error;
   /** Set by the fake once a page is shown: the person presses Return control (or Resume) on it. */
   personReturns?: () => void;
 }
@@ -64,6 +69,17 @@ function fakeBrowser(log: FakeLog, opts: FakeOptions = {}): () => BelljarBrowser
         const tabs = [{ targetId: "t1", url: "https://a.test/", title: "Fake", active: true }];
         const apiOrigin = opts.apiOrigin ?? "https://a.test";
         const webMcpTools = () => (ctl.formNames ?? (opts.forms ? ["add_item"] : [])).map(formTool);
+        const shown = (how: unknown) => {
+          const isDiff = how === "diff";
+          const tree = isDiff ? (ctl.changes ?? DIFF_TREE) : (ctl.tree ?? TREE);
+          const page = {
+            snapshotId: 2,
+            diffMode: isDiff ? "diff" : "full",
+            tree,
+            webMcpTools: webMcpTools(),
+          };
+          return how === "none" ? undefined : page;
+        };
         const personaSummary =
           o.persona !== undefined || o.stealth
             ? { id: "fake-desktop:de", preset: "desktop", geo: "DE" }
@@ -81,19 +97,20 @@ function fakeBrowser(log: FakeLog, opts: FakeOptions = {}): () => BelljarBrowser
             await ctl.gotoGate;
             return { url, status: 200, receipt: { outcome: "ok" } };
           },
-          snapshot: async ({ search }: { search?: string } = {}) => ({
+          snapshot: async ({ search, diff }: { search?: string; diff?: boolean } = {}) => ({
             ...(search && {
               searchMatch: { matchText: 'button @e1 "Say \\"hi\\""', totalLines: 3, matchedLines: 1 },
             }),
             snapshotId: 1,
             url: "https://a.test/",
             title: "Fake",
-            diffMode: "full",
+            diffMode: diff ? "diff" : "full",
             nodes: { "@e1": {}, "@e2": {} },
-            tree: TREE,
+            tree: ctl.tree ?? TREE,
             webMcpTools: webMcpTools(),
           }),
           run: async (steps: Array<{ op: string }>, options?: Record<string, unknown>) => {
+            if (ctl.gone) throw ctl.gone;
             log.runs.push({ session: index, steps, ...(options ? { options } : {}) });
             return {
               ok: true,
@@ -101,7 +118,7 @@ function fakeBrowser(log: FakeLog, opts: FakeOptions = {}): () => BelljarBrowser
               url: "https://a.test/",
               title: "Fake",
               steps: steps.map((s, i) => ({ index: i, op: s.op, ok: true })),
-              snapshot: { snapshotId: 2, diffMode: "diff", tree: DIFF_TREE, webMcpTools: webMcpTools() },
+              snapshot: shown(options?.returnSnapshot),
             };
           },
           apiExchanges: () => (opts.api ? [{}] : []),
@@ -118,6 +135,7 @@ function fakeBrowser(log: FakeLog, opts: FakeOptions = {}): () => BelljarBrowser
           }),
           ...handoffTools(log, opts, ctl, index),
           tabs: async () => {
+            if (ctl.gone) throw ctl.gone;
             log.tabCalls.push("list");
             return tabs;
           },
