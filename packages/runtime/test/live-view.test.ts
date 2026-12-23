@@ -18,6 +18,7 @@ afterEach(async () => {
 async function fakeSession(answers?: Record<string, object>) {
   const chrome = new FakeChrome({ "Page.captureScreenshot": { data: STILL }, ...answers });
   return {
+    chrome,
     session: new RuntimeSession(await chrome.control()),
     show(picture: Uint8Array | string, deviceWidth = 800, deviceHeight = 600) {
       const data = Buffer.from(picture).toString("base64");
@@ -161,6 +162,40 @@ describe("a local live view", () => {
     expect(returned).toBe(1);
     session.writers.takeBack();
     session.writers.enter(AUTOMATION)[Symbol.dispose]();
+  });
+
+  test("input that a browser sends again, because its connection broke, reaches the page once", async () => {
+    const { open, count } = await setup();
+    const { ask } = await open();
+    watch(await ask("/stream"));
+    const send = async (text: string, once?: string) =>
+      (await ask("/input", { type: "type", text, once })).json();
+    const [first, again] = await Promise.all([send("0", "visit 1"), send("0", "visit 1")]);
+    expect(again).toEqual(first);
+    expect(count("Input.insertText")).toBe(1);
+    await send("0", "visit 2");
+    await send("0");
+    await send("0");
+    expect(count("Input.insertText")).toBe(4);
+  });
+
+  test("control stays with the person until a page that froze has taken what they did", async () => {
+    const { open, session, chrome } = await setup({
+      "Input.insertText": () => Promise.reject(new Error("no answer in time")),
+    });
+    const { ask } = await open();
+    watch(await ask("/stream"));
+    expect((await ask("/input", { type: "type", text: "0" })).ok).toBe(false);
+    chrome.hold("Runtime.evaluate");
+    let status = 0;
+    const returning = ask("/return", {}).then((res) => {
+      status = res.status;
+    });
+    await chrome.heldBack("Runtime.evaluate");
+    expect([status, session.writers.interval?.state]).toEqual([0, "open"]);
+    await chrome.releaseAll("Runtime.evaluate");
+    await returning;
+    expect(status).toBe(200);
   });
 
   test("a watch-only link sees and cannot touch", async () => {
