@@ -2,7 +2,14 @@
 // The lease's tabs, and the frames and workers inside them: each is a CDP session of its own. None runs a line of
 // the page's code before it has the browser's identity and pauses the requests somebody has to look at.
 import type * as Contracts from "@belljar/contracts";
-import { ActionRefusalError, defined, ignored, inTurn, TabError } from "@belljar/contracts";
+import {
+  ActionRefusalError,
+  defined,
+  ignored,
+  inTurn,
+  PageNotRespondingError,
+  TabError,
+} from "@belljar/contracts";
 import type { CdpSendOptions, Params, QuietCdpClient } from "./cdp.ts";
 import { type HostEgressBroker, redactUrl, type SecretVault } from "./egress.ts";
 import { applyIdentity, type CoherentIdentity } from "./identity.ts";
@@ -23,8 +30,9 @@ export interface Target {
   /** Which sockets it was last told to refuse. */
   told?: { readonly sockets: string; readonly done: Promise<unknown> };
   /**
-   * It began before the browser paused requests, on connections that cannot be brought under that any more: a shared
-   * or service worker, or a tab that a page opened and that has loaded nothing of its own.
+   * It began before every request was paused, on connections that cannot be brought under that any more: a shared or
+   * service worker, or a tab that a page opened and that has loaded nothing of its own. Such a tab sends over copies
+   * of its opener's connections.
    */
   isOutside?: boolean;
   /** Set on the tab in front once it has closed itself. */
@@ -160,6 +168,8 @@ export class Targets {
   #pausing?: string;
   /** Nothing is left outside of that. */
   #isWhole = false;
+  /** How many pages tabs have loaded. Chrome may keep each but the last as it was, for when its tab goes back. */
+  #loaded = 0;
   /** From then on Chrome holds what opens. Until then it attaches to what is there, also to the tab we have. */
   #isHolding = false;
   /** Service workers that were let run. They may start again without loading their script. */
@@ -206,7 +216,9 @@ export class Targets {
         if (!target || parentId) return;
         Object.assign(target, { mainFrameId: id, address: url + urlFragment });
         // Only a load is reported here, whatever a script does to the address.
-        if (!url.startsWith("about:")) target.isOutside = false;
+        if (url.startsWith("about:")) return;
+        target.isOutside = false;
+        this.#loaded++;
       }),
       this.cdp.on("Page.navigatedWithinDocument", ({ frameId, url }, sessionId = "") => {
         const target = this.#all.get(sessionId);
@@ -340,31 +352,46 @@ export class Targets {
   /** Tells everybody. A frame or worker that is gone does not count. */
   async tellAll(): Promise<void> {
     await this.#tellBrowser();
-    if (this.#pausing !== undefined && !this.#isWhole) {
-      await this.#ofAll((target) => this.#renew(target));
-      await this.#closeOutside();
+    if (this.#pausing !== undefined) {
+      if (!this.#isWhole) {
+        // Twice: a document that was on its way has old connections too, and is there once its tab has answered.
+        for (let i = 0; i < 2; i++) await this.#ofAll((target) => this.#renew(target));
+        // Chrome lets go of the pages it keeps when it empties its cache.
+        if (this.#loaded > 1) await this.#send(this.active, "Network.clearBrowserCache");
+      }
       this.#isWhole = true;
+      await this.#closeOutside();
     }
     await this.#ofAll((target) => this.tell(target));
   }
+  /** Ends the scripts of whoever did not answer when last asked. */
+  async endScripts(): Promise<void> {
+    const stuck = [...this.#all.keys()].filter((sessionId) => this.cdp.isLost(sessionId));
+    await Promise.all(stuck.map((sessionId) => this.cdp.endScript(sessionId)));
+  }
   async #ofAll(run: (target: Target) => Promise<unknown>): Promise<void> {
-    const isGone = (target: Target) => target.parent || target.isGone || !this.#all.has(target.sessionId);
     await Promise.all(
       [...this.#all.values()].map((target) =>
         run(target).catch((error) => {
-          if (target.type === "page" && !isGone(target)) throw error;
+          const isThere = !target.isGone && this.#all.has(target.sessionId);
+          const isVital = target.type === "page" && !target.parent;
+          if (isThere && (isVital || error instanceof PageNotRespondingError)) throw error;
           ignored("targets: rules")(error);
         }),
       ),
     );
   }
 
-  /** Any pause of its own has a tab or frame make new connections, which then follow the browser's. */
+  /**
+   * Any pause of its own has a tab or frame make new connections, which then follow the browser's. Chrome says yes when
+   * it has sent them. The page has them once it answers, and so do its workers and what it opens from then on.
+   */
   async #renew(target: Target): Promise<void> {
-    if (target.type !== "page" && target.type !== "iframe") return;
+    const isPage = target.type === "page" || target.type === "iframe";
     await Promise.all([
-      this.#send(target, "Fetch.enable", { patterns: NO_REQUESTS }),
-      this.#send(target, "Fetch.disable"),
+      isPage && this.#send(target, "Fetch.enable", { patterns: NO_REQUESTS }),
+      isPage && this.#send(target, "Fetch.disable"),
+      (isPage || target.parent) && this.#send(target, "Runtime.evaluate", { expression: "0" }),
     ]);
   }
 
@@ -392,10 +419,11 @@ export class Targets {
     const target: Target = { sessionId, type, id, url, parent };
     const held = parent ? INSIDE_A_PAGE : this.options.hasExtensions ? HOLD_EXTENSIONS : HOLD_NEW;
     if (!held.filter.some((one) => one.type === type)) return;
+    const { openerId } = targetInfo;
     target.isOutside =
-      this.#pausing === undefined &&
-      (type === "page" ? targetInfo.openerId !== undefined : SHARED_WORKERS.includes(type)) &&
-      !this.#isChromes(target);
+      type === "page"
+        ? openerId !== undefined && (!this.#isWhole || this.#tabWith(openerId)?.isOutside === true)
+        : SHARED_WORKERS.includes(type) && this.#pausing === undefined && !this.#isChromes(target);
     const admission = parent ? this.#admit(target) : this.#admitShared(target, targetInfo, this.#isHolding);
     this.#admissions.add(admission);
     if (type === "page") this.#opening.set(id, admission);
@@ -578,6 +606,8 @@ export class Targets {
 
   /** Closes a tab, but never the last. If it was in front, `nextId` or another one comes forward first. */
   async close(targetId: string, nextId?: string): Promise<void> {
+    // One that is still held takes the page that opened it along: Chrome never lets that go on.
+    await this.#opening.get(targetId);
     await this.info(targetId);
     const others = (await this.list()).filter((tab) => tab.targetId !== targetId);
     const next = others.find((tab) => tab.targetId === nextId) ?? others[0];

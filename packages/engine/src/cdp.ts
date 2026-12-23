@@ -2,7 +2,7 @@
 // The Chrome DevTools Protocol, spoken quietly: nothing a page could notice is ever switched on.
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Readable, Writable } from "node:stream";
-import { BelljarError, PageNotRespondingError, settlesWithin } from "@belljar/contracts";
+import { BelljarError, ignored, PageNotRespondingError, settlesWithin } from "@belljar/contracts";
 import { assertBoundWriterLive } from "./writer-gate.ts";
 
 /** Half of this without an answer, and a page is asked whether it still runs; the other half is for saying so. */
@@ -179,6 +179,12 @@ export class QuietCdpClient {
   /** Whether a page did not answer when it was last asked. */
   isLost(sessionId: string): boolean {
     return this.#asked.get(sessionId)?.isLost === true;
+  }
+
+  /** Ends the script that keeps a page from answering. */
+  async endScript(sessionId: string): Promise<void> {
+    const options = { sessionId, timeoutMs: AGAIN_MS };
+    await this.send("Runtime.terminateExecution", undefined, options).catch(ignored("cdp: stuck page"));
   }
 
   /** Whether a page runs its code. `ms` is how long it may take to say so. */
