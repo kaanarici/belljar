@@ -52,8 +52,62 @@ describe("a picture of a session", () => {
     });
     chrome.page = () => ({ ratio: 1, zoom: 1, x: 0, y: 0, width: 100, height: 100 });
     const control = await chrome.control({ secretVault: vaultWith("482913") });
-    expect(await control.showsSecret()).toBe(true);
+    expect(await control.showsSecret(AbortSignal.timeout(1_000))).toBe(true);
     await expect(control.screenshot()).rejects.toMatchObject({ reason: "secret_cover_failed" });
+  });
+
+  const empty = {
+    documents: [
+      {
+        frameId: 0,
+        nodes: { parentIndex: [], nodeName: [], nodeValue: [], backendNodeId: [], attributes: [] },
+        layout: { nodeIndex: [], styles: [], bounds: [], text: [] },
+        textBoxes: { layoutIndex: [], bounds: [], start: [], length: [] },
+      },
+    ],
+    strings: [""],
+  };
+  for (const method of ["Page.captureScreenshot", "DOMSnapshot.captureSnapshot", "Runtime.evaluate"])
+    test(`is refused in time if Chrome never answers ${method}`, async () => {
+      const chrome = new FakeChrome({
+        "Page.captureScreenshot": { data: "AAAA" },
+        "DOMSnapshot.captureSnapshot": empty,
+      });
+      const control = await chrome.control({ secretVault: vaultWith("482913") });
+      chrome.hold(method);
+      const signal = AbortSignal.timeout(50);
+      await expect(control.send("Page.captureScreenshot", {}, { signal })).rejects.toMatchObject({
+        code: "operation_busy",
+        reason: "picture_timed_out",
+        message: expect.stringContaining("so a registered secret might be readable in it"),
+      });
+    });
+
+  test("is refused in time if a page never takes the rules for a new secret", async () => {
+    const chrome = new FakeChrome({ "Page.captureScreenshot": { data: "AAAA" } });
+    const vault = new SecretVault();
+    const control = await chrome.control({ secretVault: vault });
+    chrome.hold("Fetch.enable");
+    vault.register("code", "482913", { allowedOrigins: ["https://a.example"] });
+    const signal = AbortSignal.timeout(50);
+    await expect(control.send("Page.captureScreenshot", {}, { signal })).rejects.toMatchObject({
+      reason: "picture_timed_out",
+    });
+    expect(chrome.of("Page.captureScreenshot")).toEqual([]);
+  });
+
+  test("for a recording is given up as soon as another tab comes to the front", async () => {
+    const chrome = new FakeChrome({
+      "DOMSnapshot.captureSnapshot": empty,
+      "Target.attachToTarget": ({ params }) => ({ sessionId: `sess-${params.targetId}` }),
+    });
+    const control = await chrome.control({ secretVault: vaultWith("482913") });
+    chrome.hold("Page.captureScreenshot");
+    // `expect().rejects` would hold everything up until the picture is over.
+    const refused = control.cleanFrame(AbortSignal.timeout(60_000)).catch((error: unknown) => error);
+    await chrome.heldBack("Page.captureScreenshot");
+    await control.switchTab("B");
+    expect(await refused).toMatchObject({ reason: "picture_timed_out" });
   });
 });
 

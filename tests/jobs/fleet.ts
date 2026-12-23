@@ -152,12 +152,16 @@ job("fleet: secrets and CDP through the router", async ({ tmp }) => {
     ws.onerror = j as Json;
   });
   const got = new Promise<Json>((r) => {
-    ws.onmessage = (m) => r(JSON.parse(String(m.data)));
+    ws.onmessage = (m) => {
+      const said = JSON.parse(String(m.data));
+      if (said.id === 1) r(said);
+    };
   });
-  ws.send(JSON.stringify({ id: 1, method: "Browser.getVersion" }));
+  ws.send(JSON.stringify({ id: 1, method: "Page.navigate", params: { url: `${site}/driven` } }));
   ok((await got).result, "cdp reply");
   ws.close();
-  await release();
+  has((await release()).url, "/driven", "release shows the page as the driver left it");
+  await s.goto(`${site}/`);
   const v = await s.openLiveView();
   eq(
     (await fetch(v.frameUrl, { headers: { authorization: `Bearer ${v.token}` } })).status,

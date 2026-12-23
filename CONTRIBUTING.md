@@ -36,6 +36,8 @@ bun run check          # check:static plus all tests (several tests launch your 
 
 `bun run check:ci` is the full local suite. It adds the SDK build, the customer jobs (`bun run jobs`: what the README and docs promise, done by scripts in [tests/jobs](tests/jobs) from the packed tarballs alone), `doctor` (Chrome cold launch and deny-all egress), the 55-signal self-check (`oracle --strict`; 50 signals on GPU-less Linux) and the 15-scenario torture eval. All of them need Chrome.
 
+**Samples are tests.** `tests/readme-examples.test.ts` runs every sample of the README, of the guides in `docs/` that use the practice shop, and of the Python and Go pages. It compares what they print with the comment behind the line that prints, or with the `text` block below. `...` stands for anything. A sample that says nothing about what it prints fails.
+
 If you change Linux sandbox or deploy scripts, also run on Linux:
 
 ```bash

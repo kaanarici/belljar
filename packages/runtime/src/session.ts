@@ -680,16 +680,21 @@ export class RuntimeSession {
   }
   /** The next finished download that no earlier call returned. */
   async waitForDownload(timeoutMs = 10_000): Promise<Contracts.LeaseDownloadEntry> {
-    await this.enableDownloads();
-    const { filePath, receivedBytes, sha256, suggestedFilename, url } =
-      await this.#traffic.downloads.next(timeoutMs);
-    return this.#shown({
-      filename: basename(filePath),
-      bytes: receivedBytes,
-      sha256,
-      suggestedFilename,
-      url,
-    });
+    const done = this.control.use();
+    try {
+      await this.enableDownloads();
+      const { filePath, receivedBytes, sha256, suggestedFilename, url } =
+        await this.#traffic.downloads.next(timeoutMs);
+      return this.#shown({
+        filename: basename(filePath),
+        bytes: receivedBytes,
+        sha256,
+        suggestedFilename,
+        url,
+      });
+    } finally {
+      done();
+    }
   }
   /** A file keeps the name it has, since it is asked for by that. */
   #shown(download: Contracts.LeaseDownloadEntry): Contracts.LeaseDownloadEntry {

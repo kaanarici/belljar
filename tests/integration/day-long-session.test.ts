@@ -146,6 +146,10 @@ describe("nobody uses it", () => {
           expect((await session.snapshot()).title).toBe("Day");
         }
 
+        // So does waiting for a download, also for one that does not come.
+        await expect(session.waitForDownload(2 * IDLE)).rejects.toThrow("no new download");
+        expect(await session.isOver()).toBe(false);
+
         const { wsUrl, headers } = await session.openCdpEndpoint({ role: "observer", ttlMs: DAY });
         const driver = new WebSocket(wsUrl, { headers } as never);
         await new Promise((resolve, reject) => Object.assign(driver, { onopen: resolve, onerror: reject }));

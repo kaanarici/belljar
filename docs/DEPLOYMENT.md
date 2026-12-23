@@ -135,7 +135,15 @@ With `--owner-dir` the daemon in front decides for all its sessions. One that it
 - `belljar-sdk-<version>.tgz`: `@belljar/sdk`, bundled ESM and self-contained `.d.ts`. Runs on Node 24+ and Bun 1.4.4+.
 - `belljar-cli-<version>.tgz`: the `belljar` bin with a bundled CLI, daemon and `skills/belljar/SKILL.md`. Runs on Bun 1.4.4+.
 
-Both have zero npm dependencies, so `bun add ./belljar-*.tgz` or `npm install ./belljar-*.tgz` works offline. Remove them with `bun remove belljar @belljar/sdk` after `belljar daemon stop`.
+Neither is on npm yet. Copy them to any machine and install them into your own project, also offline, as they need nothing from npm:
+
+```bash
+sha256sum -c SHA256SUMS.txt
+bun add ./belljar-sdk-0.1.0.tgz ./belljar-cli-0.1.0.tgz   # or: npm install ./belljar-*.tgz
+bunx belljar doctor
+```
+
+The `belljar` program needs Bun on `PATH`, also under `npx`. Remove them with `bun remove belljar @belljar/sdk` after `belljar daemon stop`.
 
 ## Build pairing and rollback
 

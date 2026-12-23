@@ -1,101 +1,120 @@
-# Belljar Python SDK
+# Belljar for Python
 
-Python client for Belljar sessions, covering snapshots, watching page changes, navigation, actions, tabs, screenshots, human handoff, downloads and uploads, encrypted profiles, live view grants, and CDP endpoint grants.
-Zero third-party runtime dependencies (Python 3.10+ standard library only).
-
-## Install
+The [ten jobs](../../README.md#ten-jobs) in Python 3.10 or later, with nothing but the standard library. Steps are the same JSON as in [every other client](../../docs/STEPS.md), and [CI runs these samples](../../tests/readme-examples.test.ts), too.
 
 ```bash
 pip install ./sdks/python
 ```
 
-It also works straight from a clone, without installing: `PYTHONPATH=sdks/python/src python3 script.py`.
+Or leave that out, and run scripts from the clone with `PYTHONPATH=sdks/python/src`. The first session starts a private server that ends a minute after the last one. In a clone that needs [Bun](https://bun.sh); elsewhere, the `belljar` program on `PATH` or in `BELLJAR_BIN`.
 
-**On this machine** the first session starts a private server that ends a minute after the last one. In a clone it runs the clone itself, with [Bun](https://bun.sh). Installed elsewhere it needs the `belljar` program on `PATH`, or its path in `BELLJAR_BIN`. **On a server** set `BELLJAR_ENDPOINT` and `BELLJAR_API_KEY`. The script stays the same.
+## 1. Read a page
 
-## Usage
+Start the practice shop with `bun run shop` in another terminal.
 
 ```python
 from belljar import create_browser
 
-with create_browser() as browser:
-    with browser.open(allow=["https://news.ycombinator.com"]) as session:
-        session.goto("https://news.ycombinator.com")
-        snap = session.snapshot()
-        print(snap["tree"])
-        print(snap.find(role="link", name="login"))
+shop = "http://127.0.0.1:4000"
+browser = create_browser()
+session = browser.open(allow=[shop])
 
-        # A step names its target as the page does. It raises when it was refused or failed.
-        session.act({"op": "click", "target": {"role": "link", "name": "More"}})
-        # Also: {"op": "drag", "target": "#card", "to": "#done"}, {"op": "click", "target": {"x": 420, "y": 130}},
-        # "button": "right", "count": 2, "modifiers": ["Shift"], and "reload"
-
-        # Tabs and screenshots
-        tab2 = session.open_tab("https://news.ycombinator.com/newest")
-        print(len(session.list_tabs()))
-        shot = session.screenshot()
-        print(shot.format, shot.bytes, shot.sha256)
-        session.switch_tab(tab2.target_id)
-        session.close_tab(tab2.target_id)
-
-        # Watch changes
-        initial = session.watch_poll(after=0, wait_ms=0)
-        print(initial["cursor"], len(initial["events"]))
+session.goto(shop)
+print(session.snapshot()["tree"])
+browser.close()
 ```
 
-`goto()` and `act()` raise `ActionRefusalError`, or its subclass `EgressRefusedError` for a site the session may not reach. The message says what to do next, `error.reason` is a code and `error.receipt` is the receipt. A step that may have worked does not raise: its receipt has the `effect` `unverifiable` or `suspected_noop`. A loop that hands every receipt to a model passes `options={"throwOnRefusal": False}`. A click that opens a tab names it: `session.switch_tab(receipt["openedTab"]["targetId"])`.
+```text
+page "Practice shop" (http://127.0.0.1:4000/)
+...
+  text "[Desk lamp @e5 /item/lamp] $49"
+...
+```
 
-## Sign in once
+Both also work as `with create_browser() as browser, browser.open(allow=[shop]) as session:`, which closes them whatever happens. **The other samples go below the `open` line.**
+
+## 2. Fill in a form
+
+```python
+session.goto(f"{shop}/order")
+session.act({"op": "fill", "target": {"name": "Name"}, "value": "Ada"})
+session.act({"op": "click", "target": {"role": "button", "name": "Send"}})
+print(session.act({"op": "extract", "selector": "h1"})["value"])  # Thank you, Ada
+```
+
+## 3. and 4. Sign in without showing the password, and stay signed in
 
 ```python
 import os
 
-from belljar import create_browser
-
-site = "https://app.example.com"
-with create_browser() as browser:
-    with browser.open(allow=[site], profile="acct") as session:
-        session.goto(f"{site}/account")
-        if session.profile.is_new:  # Nothing was saved under this name yet.
-            session.register_secret("pw", os.environ.get("PW"), allowed_origins=[site])
-            session.act({"op": "fill", "target": {"name": "Email"}, "value": "ada@example.com"})
-            session.act({"op": "fill", "target": {"name": "Password"}, "secret": "pw"})
-            session.act({"op": "click", "target": {"role": "button", "name": "Sign in"}})
-            session.save_profile()
+mine = browser.open(allow=[shop], profile="acct")
+mine.goto(f"{shop}/account")
+if mine.profile.is_new:
+    mine.register_secret("pw", os.environ.get("PW"), allowed_origins=[shop])
+    mine.act({"op": "fill", "target": {"name": "User"}, "value": "ada"})
+    mine.act({"op": "fill", "target": {"name": "Password"}, "secret": "pw"})
+    mine.act({"op": "click", "target": {"role": "button", "name": "Sign in"}})
+    mine.save_profile()
+print(mine.act({"op": "extract", "selector": "h1"})["value"])  # Hello, ada
 ```
 
-A secret is filled only on its `allowed_origins`, sent nowhere else, and hidden in what the session returns. [Where logins are kept, and what the key protects](../../SECURITY.md#the-key-of-saved-logins).
+Run it with `PW="correct horse 9"`. [What is hidden, and where logins are kept](../../docs/LOGINS.md).
 
-## Files
+## 5. Upload and download
 
 ```python
-resume = session.upload_file("./resume.pdf")
-session.act({"op": "upload", "target": "input[type=file]", "files": [resume.path]})
+from pathlib import Path
 
+Path("resume.txt").write_text("my resume")
+session.goto(f"{shop}/files")
+resume = session.upload_file("resume.txt")
+session.act({"op": "upload", "target": {"name": "Resume"}, "files": [resume.path]})
 session.act({"op": "click", "target": {"name": "Get CSV"}})
 file = session.wait_for_download()  # each call returns the next one
-session.download_file(file.filename, "./report.csv")
+print(session.download_file(file.filename, "./report.csv").bytes)  # 17
 ```
 
-An `upload` step sends only files the session was given, and its own downloads. `upload_file(name, content)` takes bytes or an open file instead. Both stream, up to 100 MiB.
+`upload_file(name, content)` takes bytes or an open file. Both directions stream, up to 100 MiB.
 
-## People and drivers
+## 6. and 7. With your own model
+
+Not in Python. Use [TypeScript, the shell or MCP](../../docs/AGENT-TOOLS.md#with-your-own-model). In a loop of your own, pass `options={"throwOnRefusal": False}` to `act()` and hand every receipt to your model.
+
+## 8. Ask a person
 
 ```python
-live = session.create_live_view_grant(mode="watch", ttl_ms=30_000)
-frame = session.fetch_live_frame(live)
-
-cdp = session.create_cdp_grant(scope="cdp_owner", ttl_ms=30_000)
-print(cdp.discovery_url, cdp.ws_url)
-
-session.pause_handoff(reason="manual")
-session.resume_handoff(reviewed=True)
+session.goto(f"{shop}/pay")
+session.pause_handoff()
+live = session.create_live_view_grant(mode="interactive", ttl_ms=300_000)
+print(f"Pay at {live.url} and press Enter here")  # Pay at http://127.0.0.1:... and press Enter here
+input()
+print(session.resume_handoff(reviewed=True).state)  # resumed
 ```
 
+## 9. Give the browser to another program
+
+```python
+cdp = session.create_cdp_grant(scope="cdp_owner", ttl_ms=30_000)
+print(cdp.ws_url)  # ws://127.0.0.1:...
+```
+
+Any program that speaks Chrome's DevTools protocol can connect there. `compatibility="playwright"` is for Playwright.
+
+## 10. Run it on a server
+
+Set `BELLJAR_ENDPOINT` and `BELLJAR_API_KEY`. The script stays the same. [Start one](../../README.md#10-run-it-on-a-server).
+
+## When a step is refused
+
+```python
+from belljar import ActionRefusalError
+
+try:
+    session.goto("https://example.com")
+except ActionRefusalError as error:
+    print(error.reason)  # origin_not_allowed
+```
+
+The message says what to do next, and `error.receipt` is the receipt. A step that may have worked doesn't raise: [every outcome](../../docs/STEPS.md#did-it-work). `browser.close()` raises `SessionsLeftOpenError` when a server doesn't say that a session has ended; call it again to try again. When a step gets no answer and may have begun, `BelljarHttpError` has the code `action_unknown_after_dispatch`: look at the page before you repeat it.
+
 Every method says what it does: `help(belljar.BrowserSession)`.
-
-`goto()` waits up to 30 s for a page. A session lasts 5 minutes unless you pass `ttl_ms` (at most 24 hours; it ends sooner after 30 minutes without use). An interactive live view link keeps the session alive for its own `ttl_ms`.
-
-## When the connection breaks
-
-A session is yours until the server says it is gone. `open()` and `close()` ask again, under the same key, when an answer is lost. `browser.close()` ends every session it opened and raises `SessionsLeftOpenError` if one may still be open; call it again to try again. `act(step, timeout=5)` gives up after that many seconds. When an action gets no answer, the client asks the server whether it had begun. If not, it never will, and you get a retryable `network_error`. If it had begun, or nobody can say, it raises `BelljarHttpError` with code `action_unknown_after_dispatch`: look at the page before you repeat it.

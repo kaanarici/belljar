@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Pictures of a page without the secrets of the vault. The picture is painted over on its way out: the page is
 // only read, so it cannot notice, and whoever watches it live sees no change.
-import { CatalogOpError, ignored } from "@belljar/contracts";
+import { CatalogOpError, ignored, takeTurn } from "@belljar/contracts";
 import type { Params, QuietCdpClient } from "./cdp.ts";
 import type { SecretVault } from "./egress.ts";
 import { type LaidOutDocument, Needles, overlap, PageText, type Place, STYLES } from "./page-text.ts";
@@ -12,6 +12,8 @@ import type { Worlds } from "./worlds.ts";
 /** A page that takes longer to say what is on it gets no picture, and a frame is covered whole. */
 const PAGE_MS = 10_000;
 const FRAME_MS = 2_000;
+/** All of a picture. Chrome may never take one of a tab that leaves the front meanwhile. */
+const PICTURE_MS = 30_000;
 
 /** All text of a document but that of closed shadow roots: a cheap way to see that no secret has come up. */
 const TEXT = `(() => {
@@ -63,6 +65,8 @@ const refusal = (reason: string, why: string, cause?: unknown) => {
     `No picture: ${why}, so a registered secret might be readable in it`,
   );
 };
+/** To the session of a page about one of its frames. Without an answer the frame is covered whole. */
+const inTime = ({ sessionId }: Target, signal: AbortSignal) => ({ sessionId, timeoutMs: FRAME_MS, signal });
 const hull = (a: Rect, b: Rect): Rect => {
   const [x, y] = [Math.min(a.x, b.x), Math.min(a.y, b.y)];
   const width = Math.max(a.x + a.width, b.x + b.width) - x;
@@ -80,38 +84,65 @@ export class SecretCover {
   ) {}
 
   /** Whether somebody who sees the tab could read a secret. */
-  async isShown(tab: Target): Promise<boolean> {
-    const { places, size } = await this.#look(tab);
+  async isShown(tab: Target, signal: AbortSignal): Promise<boolean> {
+    const { places, size } = await this.#look(tab, signal);
     return places.some((place) => overlap(place, size));
   }
 
-  /** The picture `shoot` takes of a tab with these `Page.captureScreenshot` params, covered where it has to be. */
-  async take<P extends { data: string }>(tab: Target, params: Params, shoot: () => Promise<P>): Promise<P> {
+  /**
+   * The picture `shoot` takes of a tab with these `Page.captureScreenshot` params, covered where it has to be. It
+   * waits for `ready` first. Whatever does not answer, it ends: when `wanted` does, or its time is up.
+   */
+  async take<P extends { data: string }>(
+    tab: Target,
+    params: Params,
+    ready: () => Promise<void>,
+    shoot: (signal: AbortSignal) => Promise<P>,
+    wanted?: AbortSignal,
+  ): Promise<P> {
+    const limit = AbortSignal.timeout(PICTURE_MS);
+    const signal = wanted ? AbortSignal.any([wanted, limit]) : limit;
+    try {
+      await takeTurn(ready(), signal);
+      return await this.#take(tab, params, () => shoot(signal), signal);
+    } catch (error) {
+      throw signal.aborted ? refusal("picture_timed_out", "Chrome did not take one in time", error) : error;
+    }
+  }
+
+  async #take<P extends { data: string }>(
+    tab: Target,
+    params: Params,
+    shoot: () => Promise<P>,
+    signal: AbortSignal,
+  ): Promise<P> {
     // Chrome reads the page before it draws it again, and the reading overlaps with the encoding.
-    const [before, picture] = await Promise.all([this.#look(tab), shoot()]);
-    if (!before.places.length && !(await this.#hasText(tab, before))) return picture;
-    const after = await this.#look(tab);
-    if (isSame(before, after)) return this.#cover(tab, params, picture, [after]);
+    const [before, picture] = await Promise.all([this.#look(tab, signal), shoot()]);
+    if (!before.places.length && !(await this.#hasText(tab, before, signal))) return picture;
+    const after = await this.#look(tab, signal);
+    if (isSame(before, after)) return this.#cover(tab, params, picture, [after], signal);
 
     // Something moves. Watch it while the picture is taken, and cover all of its way.
-    const looks = [await this.#look(tab)];
+    const looks = [await this.#look(tab, signal)];
     let isTaken = false;
     const taking = shoot().finally(() => {
       isTaken = true;
     });
     taking.catch(ignored("secret cover: picture"));
-    while (!isTaken) looks.push(await this.#look(tab));
+    while (!isTaken) looks.push(await this.#look(tab, signal));
     const moved = await taking;
-    return this.#cover(tab, params, moved, [...looks, await this.#look(tab)]);
+    return this.#cover(tab, params, moved, [...looks, await this.#look(tab, signal)], signal);
   }
 
   // Searching
 
   /** Whether a secret is in the text of the page now, shown or not. */
-  async #hasText(tab: Target, { documents }: Look): Promise<boolean> {
+  async #hasText(tab: Target, { documents }: Look, signal: AbortSignal): Promise<boolean> {
     const texts = await Promise.all(
       documents.map(({ target, frameId }) =>
-        this.worlds.evaluate<string[]>(target, TEXT, frameId).catch(ignored("secret cover: text")),
+        takeTurn(this.worlds.evaluate<string[]>(target, TEXT, frameId), signal).catch(
+          ignored("secret cover: text"),
+        ),
       ),
     );
     const isNew = this.targets
@@ -125,12 +156,12 @@ export class SecretCover {
     return new Needles(this.vault.spellings());
   }
 
-  async #look(tab: Target): Promise<Look> {
+  async #look(tab: Target, signal: AbortSignal): Promise<Look> {
     // Both are sent before anything is waited for.
-    const page = this.#read(tab, PAGE_MS);
+    const page = this.#read(tab, PAGE_MS, signal);
     const frames = this.targets.apart(tab).map((frame) => ({
       ...frame,
-      part: this.#read(frame.target, FRAME_MS).catch(ignored("secret cover: frame")),
+      part: this.#read(frame.target, FRAME_MS, signal).catch(ignored("secret cover: frame")),
     }));
     const top = await page.catch((error) => {
       throw refusal("secret_search_failed", "the page did not say what is on it", error);
@@ -141,7 +172,11 @@ export class SecretCover {
         frames.map(async (frame) => {
           if (frame.owner !== owner) return undefined;
           const element = await this.cdp
-            .send<{ backendNodeId: number }>("DOM.getFrameOwner", { frameId: frame.id }, owner.sessionId)
+            .send<{ backendNodeId: number }>(
+              "DOM.getFrameOwner",
+              { frameId: frame.id },
+              inTime(owner, signal),
+            )
             .catch(ignored("secret cover: frame element"));
           const nodeId = element?.backendNodeId;
           const box = part.remote.get(nodeId ?? 0);
@@ -150,7 +185,7 @@ export class SecretCover {
           documents.push(...(contents?.documents ?? []));
           if (!contents) return { nodeId, places: [{ ...box, key: `${frame.id}:whole` }] };
           const places = await inside(frame.target, contents);
-          return { nodeId, places: await this.#fromFrame(owner, nodeId, box, contents.size, places) };
+          return { nodeId, places: await this.#fromFrame(owner, nodeId, box, contents.size, places, signal) };
         }),
       );
       const found = known.filter((frame) => frame !== undefined);
@@ -164,16 +199,19 @@ export class SecretCover {
         ...strangers.map(([nodeId, box]) => ({ ...box, key: `${owner.sessionId}:${nodeId}:whole` })),
       ];
     };
-    return { ...top, places: await inside(tab, top), documents };
+    const places = await inside(tab, top);
+    // What failed because time was up says nothing about the page.
+    signal.throwIfAborted();
+    return { ...top, places, documents };
   }
 
   /** Searches the documents of one session. Places are as seen from its own window. */
-  async #read(target: Target, timeoutMs: number): Promise<Part> {
+  async #read(target: Target, timeoutMs: number, signal: AbortSignal): Promise<Part> {
     const params = { computedStyles: STYLES, includePaintOrder: true };
     const { documents, strings } = await this.cdp.send<{
       documents: LaidOutDocument[];
       strings: string[];
-    }>("DOMSnapshot.captureSnapshot", params, { sessionId: target.sessionId, timeoutMs });
+    }>("DOMSnapshot.captureSnapshot", params, { sessionId: target.sessionId, timeoutMs, signal });
     const needles = this.#needles();
     const remote = new Map<number, Rect>();
     const seen: { target: Target; frameId: string }[] = [];
@@ -191,7 +229,9 @@ export class SecretCover {
           continue;
         }
         const inner = await read(document);
-        places.push(...(await this.#fromFrame(target, nodeId, seenFrom(box), inner.size, inner.places)));
+        places.push(
+          ...(await this.#fromFrame(target, nodeId, seenFrom(box), inner.size, inner.places, signal)),
+        );
       }
       const [x = 0, y = 0, width = 0, height = 0] = page.layout.bounds[0] ?? [];
       return { places, size: { x, y, width, height }, scroll };
@@ -206,10 +246,11 @@ export class SecretCover {
     box: Rect,
     size: Rect,
     places: readonly Place[],
+    signal: AbortSignal,
   ): Promise<Place[]> {
     if (!places.length) return [];
     const reply = await this.cdp
-      .send<{ model?: { content?: number[] } }>("DOM.getBoxModel", { backendNodeId }, owner.sessionId)
+      .send<{ model?: { content?: number[] } }>("DOM.getBoxModel", { backendNodeId }, inTime(owner, signal))
       .catch(ignored("secret cover: frame box"));
     const quad = reply?.model?.content ?? [];
     const window = boxOf(quad);
@@ -241,12 +282,13 @@ export class SecretCover {
     { format = "png", clip, captureBeyondViewport }: Params,
     picture: P,
     looks: readonly Look[],
+    signal: AbortSignal,
   ): Promise<P> {
     if (!looks.some(({ places }) => places.length)) return picture;
     try {
-      const { ratio, zoom, ...window } = await this.worlds.evaluate<Rect & { ratio: number; zoom: number }>(
-        tab,
-        WINDOW,
+      const { ratio, zoom, ...window } = await takeTurn(
+        this.worlds.evaluate<Rect & { ratio: number; zoom: number }>(tab, WINDOW),
+        signal,
       );
       const cut = clip as (Rect & { readonly scale?: number }) | undefined;
       // Of the whole page, where scrolling moves nothing, or of the window.

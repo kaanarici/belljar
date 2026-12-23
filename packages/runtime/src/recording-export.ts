@@ -53,7 +53,7 @@ export interface EncodeRecordingVideoInput {
 
 const FPS = 25;
 /** Longer spans are refused up front: an encode must finish well inside one request. */
-export const MAX_EXPORT_DURATION_MS = WIRE_LIMITS.MAX_TTL_MS;
+export const MAX_EXPORT_DURATION_MS = WIRE_LIMITS.MAX_REVIEWED_SESSION_MS;
 
 /** Pixel size from a JPEG's start-of-frame marker, or undefined when the bytes are not a JPEG. */
 export function jpegSize(bytes: Uint8Array): { width: number; height: number } | undefined {
@@ -94,7 +94,7 @@ export function concatList(
 
 function runFfmpeg(ffmpeg: string, args: string[], timeoutMs: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
-    execFile(ffmpeg, args, { timeout: timeoutMs, signal }, (error, _, stderr) => {
+    execFile(ffmpeg, args, { timeout: timeoutMs, signal, killSignal: "SIGKILL" }, (error, _, stderr) => {
       const fail = (code: RecordingExportErrorCode, message: string) =>
         reject(new RecordingExportError(code, message));
       if (!error) resolve();
