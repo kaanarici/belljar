@@ -462,7 +462,8 @@ await until("every place was free again, which", TTL_MS + 30_000, async () => {
   });
   return (await Promise.all(active)).every((count) => count === 0);
 });
-await until("every Chrome was gone, which", 15_000, () => chromes().length === 0);
+// Spare ones go a minute after the last session.
+await until("every Chrome was gone, which", 75_000, () => chromes().length === 0);
 await until("every session's own process was gone, which", 30_000, () => running(ownerDir).length <= 1);
 await until("every folder was gone, which", 15_000, () => readdirSync(temp).length === 0);
 await until("every session's file was gone, which", 15_000, () =>

@@ -15,6 +15,7 @@ const { values } = parseArgs({
 });
 const endpoint = values.endpoint ?? "http://127.0.0.1:8780";
 const apiKey = process.env.BELLJAR_API_KEY ?? "";
+const SPARES_GONE_MS = 75_000;
 const JOB_TIMEOUT_MS = 90_000;
 
 const site = startSite(values["site-ip"]);
@@ -176,7 +177,8 @@ async function load(concurrency: number, total: number, waitMs = 0) {
   const seconds = (performance.now() - started) / 1_000;
   clearInterval(sampler);
   const longestPauses = await stalls();
-  await Bun.sleep(2_000);
+  // A spare browser is kept while sessions come, and goes a minute after the last one.
+  for (const end = Date.now() + SPARES_GONE_MS; chromeCount() > 0 && Date.now() < end; ) await Bun.sleep(500);
   return summarize(`${concurrency} at once${waitMs > 0 ? ", waiting" : ""}`, results, {
     jobsPerMinute: Math.round((results.filter((r) => r.ok).length / seconds) * 60),
     idleMiB,
