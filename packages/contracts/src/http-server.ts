@@ -26,7 +26,8 @@ export class HttpError extends Error {
   }
 }
 
-export const badRequest = (reason: string) => new HttpError(400, "bad_request", reason);
+export const badRequest = (reason: string, message?: string) =>
+  new HttpError(400, "bad_request", reason, undefined, { message });
 
 export const jsonReply = (
   status: number,

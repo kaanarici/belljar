@@ -35,7 +35,7 @@ import { LocalSession } from "./local-session.ts";
 import {
   assertRemoteSession,
   type CreateBrowserOptions,
-  DEFAULT_SESSION_TTL_MS,
+  endsAt,
   mergeEgressPolicy,
   type OpenSessionOptions,
   type SessionSpec,
@@ -117,7 +117,8 @@ export class BelljarBrowser {
 
   async open(options: OpenSessionOptions = {}): Promise<BrowserSession> {
     this.#assertOpen();
-    const { allow, egressPolicy, ttlMs = DEFAULT_SESSION_TTL_MS, ...rest } = options;
+    const { allow, egressPolicy, ttlMs, ...rest } = options;
+    const deadlineMs = endsAt(ttlMs, options.deadlineMs);
     if (this.#remote) assertRemoteSession(options);
     if (options.extensions?.length && this.#remote)
       throw new ExtensionValidationError(
@@ -140,7 +141,7 @@ export class BelljarBrowser {
       ...rest,
       principalId,
       egressPolicy: mergeEgressPolicy(allow, egressPolicy),
-      deadlineMs: options.deadlineMs ?? Date.now() + ttlMs,
+      deadlineMs,
       isDeadlineFixed: options.deadlineMs !== undefined,
       // A persona brings its own geometry, so only a session without one takes the caller's default.
       renderProfile:
@@ -257,14 +258,14 @@ export class BelljarBrowser {
     parent: BrowserSession,
     { profile: _, loaded: _login, requestId: _once, waitMs: _wait, ...spec }: SessionSpec,
     count: number,
-    { egressPolicy, ttlMs = DEFAULT_SESSION_TTL_MS }: Contracts.ForkSessionOptions,
+    { egressPolicy, ttlMs }: Contracts.ForkSessionOptions,
   ): Promise<BrowserSession[]> {
     const { renderProfile, persona, humanize } = parent;
     const forked: SessionSpec = {
       ...spec,
       extensions: spec.extensions?.map(readExtension),
       egressPolicy: narrowEgressPolicy(spec.egressPolicy, egressPolicy),
-      deadlineMs: Date.now() + ttlMs,
+      deadlineMs: endsAt(ttlMs),
       render: renderProfile && { renderProfile, persona, humanize },
     };
     const captured = await capture(parent);

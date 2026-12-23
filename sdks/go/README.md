@@ -120,6 +120,8 @@ _, _ = session.PauseHandoff(ctx, "manual")
 _, _ = session.ResumeHandoff(ctx, belljar.HandoffResumeOptions{Reviewed: true})
 ```
 
+A session lasts 5 minutes unless you set `TTLMs` (at most 24 hours; it ends sooner after 30 minutes without use).
+
 ## When the connection breaks
 
 A session is yours until the server says it is gone. `Open` and `Close` ask again, under the same key, when an answer is lost. `browser.Close()` ends every session it opened and returns `*SessionsLeftOpenError` if one may still be open; call it again to try again. A session is ended even if its context is over.

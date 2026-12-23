@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 import type * as Contracts from "@belljar/contracts";
-import { isLoopbackHost } from "@belljar/contracts";
+import { isLoopbackHost, tooLong } from "@belljar/contracts";
 import { type LocalLeaseProviderOptions, parseTargetUrl } from "@belljar/engine";
 import type { LoadedProfile, SessionRender } from "@belljar/runtime";
 import { UnsupportedRemoteOperationError } from "./remote-http.ts";
 
 /** Default session lease TTL: 5 minutes (300,000 ms). */
 export const DEFAULT_SESSION_TTL_MS = 5 * 60_000;
+
+/** Checked before anything starts. Every server holds the same limit, or a lower one of its own. */
+export function endsAt(ttlMs = DEFAULT_SESSION_TTL_MS, deadlineMs?: number): number {
+  const why = tooLong(deadlineMs === undefined ? ttlMs : deadlineMs - Date.now());
+  if (why) throw new RangeError(why);
+  return deadlineMs ?? Date.now() + ttlMs;
+}
 
 export interface OpenSessionOptions extends Contracts.SessionStealthOptions {
   /** Whose session and saved logins these are, on this machine. A server goes by the API key instead. */
@@ -30,7 +37,10 @@ export interface OpenSessionOptions extends Contracts.SessionStealthOptions {
   quietDenyAllWarning?: boolean;
   egressPolicy?: Contracts.EgressPolicy;
   upstreamProxy?: Contracts.UpstreamProxyConfig;
-  /** Session lease lifetime in milliseconds. Defaults to 300,000 ms (5 minutes). */
+  /**
+   * How long the session may last: 5 minutes unless you say, and at most 24 hours. It ends sooner once nobody has
+   * used it for 30 minutes. A call, a driver, somebody watching a live view and an open review count as use.
+   */
   ttlMs?: number;
   /**
    * How long to keep asking for a browser when every one is busy. The session's `ttlMs` starts once it has one.

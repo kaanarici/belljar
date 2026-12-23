@@ -62,6 +62,7 @@ Rules that keep you out of trouble:
 - **Use refs or names, not CSS selectors,** and use the newest snapshot's refs. Refs from an old snapshot are refused rather than clicking the wrong thing, and a name that fits several controls is refused with all of them listed.
 - **A refused or failed step is an error.** The SDK throws, `browse` exits with 1 and MCP answers `isError`. The message says what to do next.
 - **Read receipts.** `effect` tells you what happened (`confirmed`, `partial`, `unverifiable`, `suspected_noop`, `refused`). `unverifiable` and `suspected_noop` are no errors: the step was sent, and nothing shows that it worked, so look at the page before you repeat it. A click that opens a tab names it in `openedTab`; go there with `switchTab`. A refusal names its reason (`evidence.reason` in the SDK, `refusalReason` in MCP `browser_act`, for example `stale_snapshot`, `ambiguous_ref` or `controller_busy`); fix the cause instead of retrying blindly.
+- **A session lasts 5 minutes** unless you ask for more (`--ttl-ms`, `ttlMs`; at most 24 hours). However long you ask for, it ends after 30 minutes in which nobody used it (`idle_expired`): open a new one.
 - **Keep snapshots small.** Prefer diffs. In code, `applySnapshotTokenBudget(snap, 3000)` trims static text but keeps every interactive ref.
 
 ## SDK

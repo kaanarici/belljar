@@ -92,6 +92,8 @@ session.resume_handoff(reviewed=True)
 
 Every method says what it does: `help(belljar.BrowserSession)`.
 
+A session lasts 5 minutes unless you pass `ttl_ms` (at most 24 hours; it ends sooner after 30 minutes without use).
+
 ## When the connection breaks
 
 A session is yours until the server says it is gone. `open()` and `close()` ask again, under the same key, when an answer is lost. `browser.close()` ends every session it opened and raises `SessionsLeftOpenError` if one may still be open; call it again to try again. `act(step, timeout=5)` gives up after that many seconds. When an action gets no answer, the client asks the server whether it had begun. If not, it never will, and you get a retryable `network_error`. If it had begun, or nobody can say, it raises `BelljarHttpError` with code `action_unknown_after_dispatch`: look at the page before you repeat it.

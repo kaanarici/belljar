@@ -150,12 +150,14 @@ export class RuntimeSession {
 
   /** One thing at a time, in the order they were asked for. The first starts at once, so nobody gets in between. */
   #inTurn<T>(work: () => Promise<T>): Promise<T> {
+    const done = this.control.use();
     const run = async () => {
       if (this.#isClosed) throw new CatalogOpError("lease_expired", "lease_ended");
       return work();
     };
     const turn = this.#turn ? this.#turn.then(run, run) : run();
     const isOver = () => {
+      done();
       if (this.#turn === turn) this.#turn = undefined;
     };
     this.#turn = turn;

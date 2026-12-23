@@ -82,12 +82,14 @@ export async function liveStream({ open }: LiveCall): Promise<Response> {
   const end = () => {
     if (isOver) return;
     isOver = true;
+    done();
     news.resolve();
     stopWatching();
     leave();
     // Losing the last view leaves whatever this person did for review.
     writers.release(viewer.id);
   };
+  const done = runtime.control.use();
   const leave = writers.addChannel(viewer.id, end);
   try {
     stopWatching = await screencast.watch({
@@ -213,8 +215,11 @@ export class LiveServer {
     const token = `pblv_${randomBytes(32).toString("base64url")}`;
     const view: LocalView = { ...options, id: randomUUID(), token, isInteractive: mode === "interactive" };
     this.#views.add(view);
+    // The person was asked, and may still come.
+    const done = view.isInteractive ? this.runtime.control.use() : undefined;
     const close = () => {
       clearTimeout(expiry);
+      done?.();
       if (this.#views.delete(view)) this.runtime.writers.revoke(view.id);
     };
     const expiry = setTimeout(close, Math.max(1, view.expiresAtMs - Date.now())).unref();

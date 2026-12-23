@@ -179,7 +179,8 @@ type OpenOptions struct {
 	// Allow lists the sites the session may reach, or "*" for the public internet.
 	Allow  []string
 	Egress map[string]any
-	// TTLMs is how long the session may last. Default: 5 minutes.
+	// TTLMs is how long the session may last: 5 minutes by default, at most 24 hours. It ends sooner when nobody has used
+	// it for 30 minutes.
 	TTLMs        int
 	Capability   string
 	ReadyTimeout time.Duration

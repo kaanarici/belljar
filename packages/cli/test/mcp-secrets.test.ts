@@ -97,6 +97,7 @@ function fakeSession(
         ({ ok: true, effect: "applied", outcome: "ok", snapshot: snap } as unknown as ActReceipt)
       );
     },
+    isOver: async () => false,
     close: async () => {
       overrides.onClose?.();
       return { outcome: "ok" };

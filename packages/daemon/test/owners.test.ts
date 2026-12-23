@@ -25,13 +25,13 @@ const origin = `http://127.0.0.1:${site.port}`;
 let front: ChildProcess;
 let at = "";
 
-async function start(): Promise<void> {
+async function start(env: Record<string, string> = {}): Promise<void> {
   const locator = join(dir, "locator.json");
   rmSync(locator, { force: true });
   const flags = ["--port=0", `--owner-dir=${ownerDir}`, "--max-concurrent=2", "--allow-loopback-egress"];
   const main = join(import.meta.dir, "../src/main.ts");
   front = spawn(process.execPath, [main, ...flags, `--locator-file=${locator}`], {
-    env: { ...process.env, BELLJAR_API_KEY: KEY },
+    env: { ...process.env, BELLJAR_API_KEY: KEY, ...env },
     stdio: ["ignore", "ignore", "inherit"],
   });
   await until(async () => {
@@ -48,7 +48,7 @@ async function stop(signal: NodeJS.Signals): Promise<void> {
   front.kill(signal);
   await isGone;
 }
-beforeAll(start, 20_000);
+beforeAll(() => start(), 20_000);
 afterAll(async () => {
   await stop("SIGTERM");
   site.stop(true);
@@ -57,15 +57,15 @@ afterAll(async () => {
 
 const call = (path: string, method?: string, options: Ask = {}) =>
   ask(`${at}${path}`, method, { token: KEY, ...options });
-async function create(key: string) {
+async function create(key: string, ttlMs = 60_000) {
   const answer = await call("/v1/leases?waitMs=20000", "POST", {
     headers: { "idempotency-key": key },
-    body: { ttlMs: 60_000, egress: { allowLoopbackOrigins: [origin] } },
+    body: { ttlMs, egress: { allowLoopbackOrigins: [origin] } },
   });
   return { ...answer, path: `/v1/leases/${answer.body.handle}` };
 }
-async function open(key: string) {
-  const { body, path } = await create(key);
+async function open(key: string, ttlMs?: number) {
+  const { body, path } = await create(key, ttlMs);
   let lease = body.status;
   while (!lease?.ready) lease = (await call(`${path}?waitMs=2000&include=owner`)).body;
   const headers = { "if-match": formatGenerationEtag(lease.generation) };
@@ -143,6 +143,32 @@ test("one whose process dies is reported lost, once, and makes room", async () =
   expect(await events("lease.lost")).toEqual([session.handle]);
   await (await open("next")).end();
 }, 60_000);
+
+test("a day-long session nobody uses gives its place back, also behind a daemon that did not start it", async () => {
+  const idle = { BELLJAR_TEST_IDLE_MS: "4000" };
+  const day = 24 * 60 * 60_000;
+  await stop("SIGTERM");
+  await start(idle);
+  const [before, after] = [await open("before", day), await open("after", day)];
+  // Its own process keeps the clock.
+  await stop("SIGKILL");
+  await start(idle);
+  expect(refusal(await create("early"))).toEqual([429, "capacity_refused", "max_active_slots_reached"]);
+  let next = await create("late-0", day);
+  for (let i = 1; next.status === 429 && i < 60; i++) {
+    await Bun.sleep(250);
+    next = await create(`late-${i}`, day);
+  }
+  expect(next.status).toBe(201);
+  for (const { path } of [before, after])
+    expect((await call(path)).body).toMatchObject({
+      state: "reaped",
+      retirement: { reason: "idle_expired" },
+    });
+  expect(refusal(await before.op("snapshot"))).toEqual([410, "lease_expired", "idle_expired"]);
+  await stop("SIGTERM");
+  await start();
+}, 90_000);
 
 test("stopping the daemon ends every session and leaves no process behind", async () => {
   await open("last");

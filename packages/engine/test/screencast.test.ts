@@ -5,7 +5,7 @@ import type { HandoffInputEvent } from "@belljar/contracts";
 import { sendHumanInput } from "../src/human-input.ts";
 import { type ScreencastFrame, TooManyWatchersError } from "../src/screencast.ts";
 import { AUTOMATION } from "../src/writer-gate.ts";
-import { FakeChrome } from "./fake-chrome.ts";
+import { FakeChrome, until } from "./fake-chrome.ts";
 
 type Reply = Record<string, unknown>;
 
@@ -165,6 +165,38 @@ describe("the shared screencast", () => {
     await page.close();
     expect(watching.every(({ ended }) => ended)).toBe(true);
     await expect(screencast.watch(watcher())).rejects.toThrow(/closed/);
+  });
+
+  test("a new tab that is still between two pages is filmed as soon as it has one", async () => {
+    const { page, screencast, replies, film, asked } = await fakePage();
+    const viewer = watcher();
+    const leave = await screencast.watch(viewer);
+    // Chrome may never answer this one then.
+    replies["Page.captureScreenshot"] = () => new Promise(() => {});
+    let refusals = 2;
+    replies[START] = async () => {
+      if (refusals-- > 0) throw new Error("Not attached to an active page");
+      return {};
+    };
+    await page.switchTab("B");
+    await until(() => asked(START).length === 4, "the third try");
+    await film("first");
+    expect(viewer.frames.at(-1)).toMatchObject({ data: "first", tabId: "B" });
+    leave();
+    await settle();
+    expect(asked(START, STOP).at(-1)).toEqual([STOP, "sess-B"]);
+  });
+
+  test("a film that could not start on a tab is started when somebody else comes", async () => {
+    const { page, screencast, replies, asked } = await fakePage();
+    await screencast.watch(watcher());
+    replies[START] = () => Promise.reject(new Error("no"));
+    await page.switchTab("B");
+    await until(() => asked(START).length === 2, "the failed start");
+    delete replies[START];
+    await screencast.watch(watcher());
+    expect(asked(START).at(-1)).toEqual([START, "sess-B"]);
+    expect(asked(START)).toHaveLength(3);
   });
 
   test("a film that does not start leaves nobody watching", async () => {

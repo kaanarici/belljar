@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // Every request, manifest and stored file from outside is checked by the shapes built here.
-export type DecodeResult<T> = { ok: true; value: T } | { ok: false; reason: string };
+export type DecodeResult<T> = { ok: true; value: T } | { ok: false; reason: string; message?: string };
 
 /** Returns the accepted value, or undefined when it is not one. May `refuse` with a reason of its own. */
 export type Check<T> = (raw: unknown) => T | undefined;
 
-class Refusal extends Error {}
+class Refusal extends Error {
+  constructor(
+    reason: string,
+    readonly inWords?: string,
+  ) {
+    super(reason);
+  }
+}
 
-export function refuse(reason: string): never {
-  throw new Refusal(reason);
+export function refuse(reason: string, inWords?: string): never {
+  throw new Refusal(reason, inWords);
 }
 
 /** Checks outside data. `reason` is reported when the value as a whole is not what was asked for. */
@@ -17,7 +24,7 @@ export function decode<T>(check: Check<T>, raw: unknown, reason = "body_must_be_
     const value = check(raw);
     return value === undefined ? { ok: false, reason } : { ok: true, value };
   } catch (error) {
-    if (error instanceof Refusal) return { ok: false, reason: error.message };
+    if (error instanceof Refusal) return { ok: false, reason: error.message, message: error.inWords };
     throw error;
   }
 }

@@ -268,7 +268,12 @@ export function serveDaemon(options: HttpOptions): DaemonServer {
     if (path.startsWith("/v1/leases/")) {
       const leaseId = decodeSegment(path.split("/")[3] ?? "", "invalid_lease_id");
       const answer = owners ? await owners.serve(req, url, leaseId, origin, server as never) : false;
-      return answer === false ? serveLease(req, url, server, requestId, { ...options, origin }) : answer;
+      if (answer !== false) return answer;
+      try {
+        return await serveLease(req, url, server, requestId, { ...options, origin });
+      } catch (error) {
+        throw await manager.explain(leaseId, error);
+      }
     }
     if (path.startsWith("/v1/effects/")) return serveEffects(req, credentials, requestId);
     if (under("/v1/graduated-reads")) return graduatedReads(req, requireActor(req, credentials), requestId);

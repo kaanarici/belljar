@@ -78,7 +78,7 @@ export async function readBody<T>(
   if (body.ok) return body.value;
   throw code
     ? new HttpError(400, code, body.reason, undefined, { retryable: false })
-    : badRequest(body.reason);
+    : badRequest(body.reason, body.message);
 }
 
 export function parseWait(url: URL, fallback: number, max: number): number {

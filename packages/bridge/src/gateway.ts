@@ -454,11 +454,14 @@ export class CdpGateway {
       toldSessions: new Set(),
       running: 0,
     };
+    const done = this.#control.use();
+    client.leave = done;
     if (this.options.role === "owner") {
       const { id } = this.#writer;
       const revoked = { code: WS_CLOSE_CODES.SCOPE_OR_REVOKED, reason: "control_revoked" };
       const remove = writers.addChannel(id, () => this.#drop(client, revoked));
       client.leave = () => {
+        done();
         remove();
         writers.release(id);
       };
