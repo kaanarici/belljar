@@ -73,6 +73,7 @@ async function personClicks(on: keyof typeof SPOTS): Promise<void> {
 async function during(
   step: ActionStep,
   { after: [method, type], pauseMs = 0, meanwhile, page = "", humanize = false }: Meanwhile,
+  options: { settleMaxMs?: number } = {},
 ): Promise<ActReceipt> {
   await session.goto(`${origin}/${page}`);
   log = [];
@@ -88,7 +89,7 @@ async function during(
   };
   cdp.send = spied as typeof send;
   try {
-    const receipt = await session.act(step, { humanize });
+    const receipt = await session.act(step, { humanize, ...options });
     await other;
     await Bun.sleep(40);
     return receipt;
@@ -103,6 +104,7 @@ interface Meanwhile {
   readonly page?: string;
   readonly humanize?: boolean;
 }
+const expectOf = ({ effect }: ActReceipt) => expect(effect);
 const PRESSED = ["Input.dispatchMouseEvent", "mousePressed"] as const;
 const RELEASED = ["Input.dispatchMouseEvent", "mouseReleased"] as const;
 const click = (target: string) => ({ op: "click", target }) as const;
@@ -134,6 +136,21 @@ describe("a person who clicks", () => {
         expect([on, pauseMs, receipt.effect]).not.toEqual([on, pauseMs, "confirmed"]);
       }
   }, 60_000);
+
+  test("does not fulfil what we expected of our own click", async () => {
+    for (const expect of [
+      { request: { method: "POST", path: "/log" } },
+      { textContains: "Written" },
+    ] as const) {
+      const isRequest = "request" in expect;
+      const receipt = await during(
+        { op: "click", target: "#idle", expect },
+        { after: RELEASED, pauseMs: 20, meanwhile: () => personClicks(isRequest ? "person" : "writes") },
+        { settleMaxMs: 400 },
+      );
+      expectOf(receipt).not.toBe("confirmed");
+    }
+  }, 30_000);
 
   test("does not take the credit for what we did", async () => {
     for (const pauseMs of [0, 5]) {

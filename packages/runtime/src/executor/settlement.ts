@@ -15,7 +15,7 @@ import type { Before } from "../page/before.ts";
 import type { Doing, Settled } from "../page/settle.ts";
 import type { Call, Traffic } from "../traffic.ts";
 import { pause, until } from "../waiting.ts";
-import { describeExpectation, findExpected, observed } from "./expectations.ts";
+import { describeExpectation, findExpected, type Match, observed } from "./expectations.ts";
 import type { Point } from "./hand.ts";
 import { isHeard } from "./listeners.ts";
 import { describeTarget, type Place } from "./place.ts";
@@ -705,6 +705,10 @@ export class Settlement {
     const { targetIsAnchorLink, targetHasInlineHandler } = this.on.sent.before;
     return this.on.departure.reason === "anchorClick" && !targetIsAnchorLink && !targetHasInlineHandler;
   }
+  #cutShort(after: After): StepResult {
+    const detail = `${this.#meddling} while the ${this.on.step.op} was going on, and the page got no click of ours`;
+    return this.#unknown("click_cut_short", detail, after);
+  }
   #meddled(after: After): StepResult {
     const detail = `${this.#meddling} meanwhile, so nobody can tell whether the ${this.on.step.op} did anything`;
     return this.#unknown("others_acted", detail, after);
@@ -716,10 +720,7 @@ export class Settlement {
     // A field takes the focus without anybody listening.
     if (sent.isUnheard && this.#isTargetChanged(after)) return this.#result("confirmed", after, {});
     if (sent.isUnheard) return this.#nothing(after);
-    if (this.#doing?.isCutShort) {
-      const detail = `${this.#meddling} while the ${step.op} was going on, and the page got no click of ours`;
-      return this.#unknown("click_cut_short", detail, after);
-    }
+    if (this.#doing?.isCutShort) return this.#cutShort(after);
     const { open, lost, isKept, rejected, answered } = this.#look();
     const refusal = this.#refusedPage();
     if (refusal) return refusal(after);
@@ -793,11 +794,13 @@ export class Settlement {
   async #settleChange(): Promise<StepResult> {
     const { departure, traffic, sent, step } = this.on;
     if (traffic.caused.length) await this.#ask();
-    const { open, lost, rejected, answered } = await this.#when(
+    const { open, lost } = await this.#when(
       (sight) => sight.lost || !sight.open.some(isData),
       this.#isPatient && step.op !== "eval",
     );
     const after = this.#seen() ?? (await this.#read());
+    // By now the page has said whose doing it was.
+    const { rejected, answered } = this.#look();
     if (lost && !departure.isGone) return this.#lost(lost, after);
     const unanswered = open.filter(isData);
     if (unanswered.length && Date.now() >= this.#deadline) return this.#unanswered(unanswered, after);
@@ -898,18 +901,20 @@ export class Settlement {
     const { request, urlContains, textContains } = expect;
     let answered: Call | undefined;
     if (request) {
-      let match = findExpected(
-        request,
-        traffic.caused.filter((call) => this.#isOurs(call)),
-      );
-      const msLeft = () => {
-        match = findExpected(
+      const find = () =>
+        findExpected(
           request,
           traffic.caused.filter((call) => this.#isOurs(call)),
         );
-        return match.lost || match.answered || match.rejected ? 0 : Number.POSITIVE_INFINITY;
-      };
-      await until(msLeft, this.#deadline, this.#signals);
+      const isDecided = ({ lost, answered, rejected }: Match) => lost ?? answered ?? rejected;
+      const msLeft = () => (isDecided(find()) ? 0 : Number.POSITIVE_INFINITY);
+      let match: Match;
+      do {
+        await until(msLeft, this.#deadline, this.#signals);
+        // It may have been somebody else's, and the page knows that.
+        if (traffic.caused.length) await this.#ask();
+        match = find();
+      } while (!isDecided(match) && Date.now() < this.#deadline);
       const { lost, rejected, open, closest } = match;
       answered = match.answered;
       if (lost) return this.#lost(lost, await this.#read());
@@ -929,6 +934,8 @@ export class Settlement {
       if (!isShown) return this.#unmet(expect, await this.#read());
     }
     const after = await this.#read();
+    if (this.#doing?.isCutShort) return this.#cutShort(after);
+    if (this.#meddling && !this.#isShown(after, answered)) return this.#meddled(after);
     const domMutated = answered !== undefined || after.totalMutations > 0 || after.url !== sent.before.url;
     const requestMatched = answered && observed(answered);
     const rejected = request ? undefined : this.#look().rejected;
