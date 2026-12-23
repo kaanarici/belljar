@@ -27,6 +27,7 @@ import {
 import { allOrNothing, type CapturedState, capture, hydrate } from "./fork-state.ts";
 import { isGone } from "./held-session.ts";
 import { HookBus, refusalHookReason, withTarget } from "./hooks.ts";
+import { assertKnown } from "./known-options.ts";
 import * as NetworkInspection from "./network-inspection.ts";
 import { assertArrived, assertDone } from "./refusal.ts";
 import type { DownloadedLeaseTrace, DownloadTraceOptions } from "./remote-files.ts";
@@ -147,6 +148,7 @@ export class BrowserSession {
   /** Adds hooks. Call what it returns to remove them. `onRequest` works on local sessions only. */
   use(hooks: Contracts.SessionHooks, options?: Contracts.SessionHookOptions): () => void {
     this.#custody.assertOpen();
+    assertKnown("use", hooks);
     if (hooks.onRequest && this.#on.isRemote) throw new UnsupportedRemoteOperationError("use({ onRequest })");
     const remove = this.#hooks.use(hooks, options);
     this.#armed().catch(log);
@@ -214,6 +216,7 @@ export class BrowserSession {
   // The page
 
   async goto(url: string, options?: Contracts.NavigateOptions): Promise<Contracts.NavigateResult> {
+    assertKnown("goto", options);
     const on = await this.#ready();
     const audit: Contracts.HookAuditEntry[] = [];
     const { step, denied } = await this.#hooks.beforeAction({ op: "goto", url }, audit);
@@ -227,6 +230,7 @@ export class BrowserSession {
 
   /** Takes one step. Throws when it was refused or failed; the error has the receipt. */
   async act(step: Contracts.ActionStep, options?: Contracts.ActOptions): Promise<Contracts.ActReceipt> {
+    assertKnown("act", options);
     const receipt = await this.#acting(async () =>
       this.#custody.isHeld
         ? refusedActReceipt(
@@ -295,6 +299,7 @@ export class BrowserSession {
     steps: readonly Contracts.ActionStep[],
     options?: Contracts.BatchRunOptions,
   ): Promise<Contracts.BatchActionReceipt> {
+    assertKnown("run", options);
     const receipt = await this.#acting(async () =>
       this.#custody.isHeld
         ? refusedBatchReceipt(
@@ -346,6 +351,7 @@ export class BrowserSession {
   async snapshot(
     options?: Contracts.SnapshotOptions & Contracts.SnapshotCatalogInput,
   ): Promise<Contracts.PageSnapshot> {
+    assertKnown("snapshot", options);
     return this.#open.snapshot(options);
   }
   /** The lines that hold this text, with refs you can click. Reads up to 10,000 nodes, unlike a snapshot. */
@@ -436,6 +442,7 @@ export class BrowserSession {
     value: string | undefined,
     options: Contracts.RegisterSecretOptions,
   ): Promise<Contracts.SecretHandle> {
+    assertKnown("registerSecret", options);
     if (!value)
       throw new SecretVaultError("invalid_secret", `${name} is empty. Is its environment variable set?`);
     return this.#secrets.register(name, value, options);
@@ -588,6 +595,8 @@ export class BrowserSession {
    * that can only be narrower.
    */
   async fork(count = 1, options: Contracts.ForkSessionOptions = {}): Promise<BrowserSession[]> {
+    assertKnown("fork", options);
+    assertKnown("egressPolicy", options.egressPolicy);
     const wanted = options.count ?? count;
     if (!Number.isInteger(wanted) || wanted < 1 || wanted > MAX_FORK_COUNT)
       throw new RangeError(`fork count must be an integer in 1..${MAX_FORK_COUNT}`);

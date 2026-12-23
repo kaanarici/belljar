@@ -198,6 +198,44 @@ describe.each(["secret", "filter"] as const)("a late %s", (guard) => {
   }, 60_000);
 });
 
+/** Sends what a driver sends over an endpoint, and returns what comes back for it. */
+function drive(driver: WebSocket, method: string, params: object): Promise<object> {
+  const id = Math.random();
+  const answer = new Promise<object>((resolve) =>
+    driver.addEventListener("message", ({ data }) => {
+      const said = JSON.parse(String(data));
+      if (said.id === id) resolve(said);
+    }),
+  );
+  driver.send(JSON.stringify({ id, method, params }));
+  return answer;
+}
+
+// Over https only Chrome can refuse a socket, by the same command that drivers use to slow the network.
+describe.each(["secret", "read-only"] as const)("with a %s", (mode) => {
+  test("a driver opens no socket again", async () => {
+    await withSession(mode, async (session) => {
+      const { wsUrl, headers } = await session.openCdpEndpoint();
+      const driver = new WebSocket(wsUrl, { headers } as never);
+      await once(driver, "open");
+      const all = { latency: 0, downloadThroughput: -1, uploadThroughput: -1 };
+      const expression = `new WebSocket("${other.replace("https", "wss")}/again")`;
+      for (const [method, params] of [
+        ["Network.emulateNetworkConditions", { ...all, offline: false }],
+        ["Network.emulateNetworkConditionsByRule", { matchedNetworkConditions: [] }],
+        ["Network.disable", {}],
+      ] as const) {
+        expect(await drive(driver, method, params)).not.toHaveProperty("error");
+        arrived.length = 0;
+        await drive(driver, "Runtime.evaluate", { expression });
+        await Bun.sleep(300);
+        expect([method, arrived]).toEqual([method, []]);
+      }
+      driver.close();
+    });
+  }, 60_000);
+});
+
 // Nobody is shown such a request, so neither a guard nor a filter could stop one.
 test("Chrome fetches nothing by itself at an address that a page names, and the page cannot tell", async () => {
   await withSession("secret", async (session) => {

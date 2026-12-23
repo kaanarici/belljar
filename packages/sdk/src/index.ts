@@ -88,6 +88,7 @@ export type {
 } from "./custody.ts";
 export { SessionClosedError, type SessionClosedReason, SessionsLeftOpenError } from "./errors.ts";
 export type { ExecuteGraduatedReadCallOptions } from "./graduated-reads.ts";
+export { UnknownOptionError } from "./known-options.ts";
 export {
   agentDriver,
   createAgent,
