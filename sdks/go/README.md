@@ -57,7 +57,7 @@ page "Practice shop" (http://127.0.0.1:4000/)
 must(session.Goto(ctx, shop+"/order", nil))
 must(session.Act(ctx, map[string]any{"op": "fill", "target": map[string]any{"name": "Name"}, "value": "Ada"}, nil))
 must(session.Act(ctx, map[string]any{"op": "click", "target": map[string]any{"name": "Send"}}, nil))
-fmt.Println(must(session.Act(ctx, map[string]any{"op": "extract", "selector": "h1"}, nil))["value"]) // Thank you, Ada
+fmt.Println(must(session.Extract(ctx, "h1"))) // Thank you, Ada
 ```
 
 ## 3. and 4. Sign in without showing the password, and stay signed in
@@ -76,7 +76,7 @@ if mine.Profile.IsNew() {
 	}
 	must(mine.SaveProfile(ctx, belljar.SaveProfileOptions{}))
 }
-fmt.Println(must(mine.Act(ctx, map[string]any{"op": "extract", "selector": "h1"}, nil))["value"]) // Hello, ada
+fmt.Println(must(mine.Extract(ctx, "h1"))) // Hello, ada
 ```
 
 Run it with `PW="correct horse 9"`. [What is hidden, and where logins are kept](../../docs/LOGINS.md).
