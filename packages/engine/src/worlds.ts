@@ -3,38 +3,26 @@
 // document: after that, a call is one small message.
 import { ignored } from "@belljar/contracts";
 import { CdpProtocolError, type QuietCdpClient } from "./cdp.ts";
-import { ISOLATED_PRISTINE_DOM_HELPERS, SNAPSHOT_SOURCE } from "./dom-snapshot.ts";
+import { type AnswerOf, type ArgsOf, type OpOf, type PageModule, pageCode, placeOf } from "./page-code.ts";
 import type { Target } from "./targets.ts";
 
-/** Page code: `source` evaluates to an object of functions, which stays in the world as `name`. */
-export interface PageModule {
-  readonly name: string;
-  readonly source: string;
-  /** Modules it reads when it is installed. */
-  readonly needs?: readonly PageModule[];
-  /** Nothing it does changes the page, so a session that may only look can call it. */
-  readonly isReadOnly?: boolean;
-}
-
-/** Without what only people read: the page gets all of it once per document. */
-const lean = (source: string) => source.replace(/^\s+(?:\/\/.*|\/\*\*.*\*\/)?$|^\s+/gm, "");
-
 /** Ways to read a page that scripts of the page cannot bend, and the snapshot. */
-export const DOM: PageModule = {
+export const DOM: PageModule<typeof import("./page/dom.ts")> = {
   name: "dom",
-  source: lean(`(() => {
-${ISOLATED_PRISTINE_DOM_HELPERS}
-${SNAPSHOT_SOURCE}
-  return Object.freeze({
-    __belljarP, __belljarSnapshotSlot, __pTag, __pId, __pAttr, __pHasAttr, __pConnected, __pText,
-    __pChildren, __pChildNodes, __pShadow, __pOwnerDoc, __pRootNode, __pRect, __pIframeDoc, __pVal,
-    __pChecked, __pDisabled, __pClean, __pStyle, __pVisible, __pStrictlyVisible, __pInferRole,
-    __pIsInteractive, __pLabelFor, __pUp, __pNodeValue, __pRowTextNodes, __pIsRow, __pIsRepeatingCard,
-    __pRowContainer, __pRowContext, __pFrameOrigin, __belljarViewportRect, __belljarResolvePinned,
-    __belljarProbeTarget, __belljarResolveAll, __belljarTextIncludes, __belljarWalkVisible,
-    snapshot: __belljarSnapshot,
-  });
-})()`),
+  entry: new URL("./page/dom.ts", import.meta.url),
+};
+/** Reads of elements. */
+export const PAGE_READS: PageModule<typeof import("./page/reads.ts")> = {
+  name: "reads",
+  entry: new URL("./page/reads.ts", import.meta.url),
+  needs: DOM,
+  isReadOnly: true,
+};
+/** Questions about the page as a whole. */
+export const PAGE_FACTS: PageModule<typeof import("./page/facts.ts")> = {
+  name: "facts",
+  entry: new URL("./page/facts.ts", import.meta.url),
+  isReadOnly: true,
 };
 
 interface World {
@@ -49,7 +37,6 @@ interface Evaluated {
   };
 }
 
-const slot = (name: string) => `globalThis[Symbol.for("belljar.isolated.${name}")]`;
 /** Parsed inside the page, so nothing a caller passes is ever run as code. */
 const literal = (args: unknown) =>
   args === undefined ? "" : `JSON.parse(${JSON.stringify(JSON.stringify(args))})`;
@@ -141,21 +128,28 @@ export class Worlds {
   }
 
   /** Calls one of a module's functions. The first call in a document brings the module along. */
-  call<T>(target: Target, module: PageModule, op: string, args?: unknown, frameId?: string): Promise<T> {
-    const modules = [...(module.needs ?? []), module];
+  call<F, K extends OpOf<F>>(
+    target: Target,
+    module: PageModule<F>,
+    op: K,
+    args?: ArgsOf<F, K>,
+    frameId?: string,
+  ): Promise<AnswerOf<F, K>> {
+    const modules: readonly PageModule[] = module.needs ? [module.needs, module] : [module];
     return this.#in(target, frameId, async ({ installed }, contextId) => {
       const ask = async (missing: readonly PageModule[]) => {
-        const install = missing.map(({ name, source }) => `${slot(name)}??=${source};`).join("");
+        const codes = await Promise.all(missing.map(pageCode));
+        const install = missing.map(({ name }, i) => `if(!${placeOf(name)}){${codes[i]}}`).join("");
         const call = `m?{value:await m[${JSON.stringify(op)}](${literal(args)})}:{isGone:true}`;
         // As one string: Chrome copies an object property by property, and converts it twice on its way here.
-        const expression = `(async()=>{${install}const m=${slot(module.name)};return JSON.stringify(${call})})()`;
+        const expression = `(async()=>{${install}const m=${placeOf(module.name)};return JSON.stringify(${call})})()`;
         const reply = await this.#evaluate(target, contextId, expression);
         for (const { name } of missing) installed.add(name);
-        return JSON.parse(String(reply?.value)) as { value?: T; isGone?: true };
+        return JSON.parse(String(reply?.value)) as { value?: AnswerOf<F, K>; isGone?: true };
       };
       const reply = await ask(modules.filter(({ name }) => !installed.has(name)));
       // The document was replaced without a word: everything has to be sent again.
-      return (reply.isGone ? await ask(modules) : reply).value as T;
+      return (reply.isGone ? await ask(modules) : reply).value as AnswerOf<F, K>;
     });
   }
 }

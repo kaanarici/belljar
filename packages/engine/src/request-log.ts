@@ -49,6 +49,7 @@ interface NetworkEvent {
 /** A request of a tab. It is updated in place until it is over. */
 export interface PageRequest extends SentRequest {
   readonly id: string;
+  /** The tab, or the frame if that has a session of its own. */
   readonly tab: Target;
   /** Chrome's word for what it loads, in lower case. */
   readonly type: string;
@@ -93,7 +94,7 @@ export class RequestLog {
     return this.receipts.dropped + this.#missed;
   }
 
-  /** Calls back whenever a request of a tab starts, gets its answer, or is over. */
+  /** Calls back whenever a request of a tab, or of a frame that is watched, starts, gets its answer, or is over. */
   onRequest(listener: (request: PageRequest) => void): () => void {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
@@ -116,12 +117,17 @@ export class RequestLog {
     broker.getReceipts().forEach(keep);
     const on = (method: string, handler: (event: NetworkEvent, tab: Target) => PageRequest | undefined) =>
       this.cdp.on(method, (params, sessionId) => {
-        const tab = this.targets.tab(sessionId);
+        const tab = this.targets.tab(sessionId) ?? this.targets.frameTarget(sessionId);
         const changed = tab && handler(params as unknown as NetworkEvent, tab);
         if (changed) this.#changed(changed);
       });
     return [
       broker.onReceipt(keep),
+      // Of what a frame had open nobody hears the end, except of its next document: that goes on where it will be.
+      this.cdp.on("Target.detachedFromTarget", ({ sessionId }) => {
+        for (const { id, tab, type } of this.#open.values())
+          if (tab.sessionId === sessionId && type !== "document") this.#open.delete(id);
+      }),
       on("Network.requestWillBeSent", (event, tab) => this.#onSent(event, tab)),
       on("Network.responseReceived", (event, tab) => this.#onAnswered(event, tab)),
       on("Network.loadingFinished", (event) => this.#onOver(event)),
@@ -169,6 +175,8 @@ export class RequestLog {
     this.#open.delete(id);
     request.end = { bytes, error: this.#refusals.get(id) ?? errorText, isCanceled: canceled === true };
     this.#refusals.delete(id);
+    // Of a frame only whoever acts in it wants to know. Its traffic is counted by the proxy.
+    if (request.tab.parent) return request;
     const { startedAtMs, answer } = request;
     const { status, mimeType: contentType, headers } = answer ?? {};
     const allowed = errorText === undefined;

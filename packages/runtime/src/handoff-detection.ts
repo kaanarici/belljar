@@ -6,14 +6,6 @@ import { ignored } from "@belljar/contracts";
 import type { QuietBrowserControl } from "@belljar/engine";
 import { PAGE_FACTS } from "@belljar/engine/internal";
 
-interface Signals {
-  readonly url: string;
-  readonly visibleTextLength: number;
-  readonly challengeSignal: string | null;
-  readonly blockSignal: string | null;
-  readonly authSignal: string | null;
-}
-
 const AKAMAI_COOKIES = new Set(["bm_sc", "bm_so", "_abck", "ak_bmsc"]);
 const CHALLENGES = new Map<string, HandoffKind>([
   ["datadome_interstitial", "datadome_challenge"],
@@ -27,7 +19,7 @@ const CHALLENGES = new Map<string, HandoffKind>([
 /** Akamai answers 200 with an empty page that only runs its script. The cookies are the only other sign. */
 async function isAkamaiShell(
   control: QuietBrowserControl,
-  { url, visibleTextLength }: Signals,
+  { url, visibleTextLength }: { readonly url: string; readonly visibleTextLength: number },
   status = 200,
 ): Promise<boolean> {
   if (visibleTextLength > 0 || status < 200 || status >= 300 || !url.startsWith("http")) return false;
@@ -39,7 +31,7 @@ async function isAkamaiShell(
 
 export async function detectHandoff(control: QuietBrowserControl): Promise<HandoffDetection> {
   const { status, headers = {} } = control.targets.active;
-  const signals = await control.call<Signals>(PAGE_FACTS, "handoffSignals", status ?? null);
+  const signals = await control.call(PAGE_FACTS, "handoffSignals", status ?? null);
   const { url, challengeSignal, blockSignal, authSignal } = signals;
   const isLimited = status === 429;
   const isKasada =
