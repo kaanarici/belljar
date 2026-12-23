@@ -241,13 +241,9 @@ function commandOf({ language, code }: Sample, cwd: string): string[] {
     .replaceAll("bun run belljar", "belljar")
     .split("\n")
     .filter((line) => !SETUP.test(line))
-    // A reader sees when a server is up. It ends with the script.
+    // A reader sees when a server is up. It ends with the script, by $! because dash has no jobs in $(jobs -p).
     .map((line) => (/ &(?: |$)/.test(line) ? `${line}\n${ready}` : line));
-  return [
-    "sh",
-    "-e",
-    save("sample.sh", `trap 'kill $(jobs -p) 2> /dev/null || true' EXIT\n${lines.join("\n")}`),
-  ];
+  return ["sh", "-e", save("sample.sh", `trap 'kill $! 2> /dev/null || true' EXIT\n${lines.join("\n")}`)];
 }
 
 describe("every sample prints what its guide says", () => {

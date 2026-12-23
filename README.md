@@ -182,7 +182,7 @@ page "Practice shop" (http://127.0.0.1:4000/)
 ...
 ```
 
-The script is the same, only its environment changes. [Docker, systemd, several machines and limits](docs/DEPLOYMENT.md).
+The script is the same, only its environment changes. `kill %1` stops the server. [Docker, systemd, several machines and limits](docs/DEPLOYMENT.md).
 
 ## When a step is refused
 
