@@ -6,6 +6,7 @@ import {
   type Check,
   decode,
   describeSessionCapabilities,
+  hasFailed,
   PAGE_OPS,
   type PageOp,
   type PageOpField,
@@ -21,6 +22,7 @@ import { OPEN_OPTIONS, openSession } from "./browse-open.ts";
 import {
   assertArrived,
   closeSession,
+  IN_BROWSE,
   OpenSession,
   refusalOf,
   type SessionVerb,
@@ -29,12 +31,11 @@ import {
 import {
   type Answer,
   badRequest,
-  CliError,
-  EXIT_STALE,
   type Flags,
   flag,
   type Options,
   option,
+  refusal,
   runCommand,
 } from "./command.ts";
 import { runtimeDir, SERVER_OPTIONS, serverFor } from "./local-daemon.ts";
@@ -52,15 +53,17 @@ const HELP = [
   "  snapshot [--diff] [--search TEXT] [--query TEXT] [--interactive] [--max-nodes N] [--max-text-length N] [--read-only]",
   "                                     Show the page as text with @eN refs (--diff: only what changed)",
   "  watch [--after N] [--limit N] [--wait-ms MS] [--query TEXT] [--interactive]     Read changed events from cursor",
-  "  click <target>                     Click an @eN ref or CSS selector",
+  "  click <target>                     Click a control. A target is --name N [--role R] [--exact], such as",
+  "                                     --name Send --role button, or an @eN ref, or a CSS selector",
   "  hover <target>                     Hover a target",
-  "  fill <target> [<value> | --stdin]  Fill an input (value is never echoed)",
+  "  fill <target> [<value> | --stdin]  Fill an input (value is never echoed): fill --name Email ada@example.com",
   "  type <target> [<text> | --stdin]   Type into a target key by key",
   "  select <target> <value>            Choose a <select> option",
   "  press <key> [<target>]             Press a key such as Enter or Tab",
   "  scroll <deltaY>                    Scroll by px (use -- before negatives: scroll -- -400)",
   "  back | forward                     History navigation",
-  '  act \'<json-step>\'                  Run one raw ActionStep, e.g. \'{"op":"click","target":"@e3"}\'',
+  "  act '<json-step>'                  Run one raw step. extract and eval print their value:",
+  '                                     \'{"op":"extract","selector":"h1"}\'  \'{"op":"eval","fn":"() => document.title"}\'',
   '  do "<instruction>"                 Natural-language act: your model picks one step, Belljar runs it',
   '  observe "<instruction>"            Typed candidate steps for an instruction (runs nothing)',
   '  extract "<instruction>" --schema F Data that strictly matches the JSON schema in file F',
@@ -123,104 +126,159 @@ const dialogLines = (dialogs: readonly Contracts.JavaScriptDialogEvent[] = []) =
     ({ type, message, handledAction }) => `Dialog ${type} ${JSON.stringify(message)} ${handledAction}`,
   );
 
+const AIM_OPTIONS = { name: option(), role: option(), exact: flag() };
+
+/** What a step aims at: a control by `--name` and `--role`, or else the first argument. */
+function aimed(
+  args: readonly string[],
+  flags: Flags,
+): [target: Contracts.ActionTarget | undefined, ...rest: string[]] {
+  const [name, role, exact] = [flags.text("name"), flags.text("role"), flags.on("exact") || undefined];
+  if (name || role) return [{ role, name, exact }, ...args];
+  if (exact) throw badRequest("--exact needs --name");
+  const [target, ...rest] = args;
+  return [target, ...rest];
+}
+
 /** A command that takes one step on the page. */
 const taking = (
   usage: string,
   takes: readonly [number, number],
-  plan: (args: readonly string[], flags: Flags) => { step: Contracts.ActionStep; told: string },
+  plan: (args: readonly string[], flags: Flags) => Contracts.ActionStep,
   options: Options = DURABLE_OPTIONS,
 ): SessionVerb => ({
   usage,
   takes,
   options,
   async run(session, args, flags) {
-    const { step, told } = plan(args, flags);
+    const step = plan(args, flags);
     const { expect, durable } = durableFrom(flags);
     const receipt = await session.act(step, { expect, humanize: humanizeFrom(flags) }, durable);
-    const { ok, op, effect, evidence, error, url } = receipt;
-    const { reason } = evidence;
-    if (effect === "refused" && reason === "stale_snapshot")
-      throw new CliError(
-        reason,
-        `Target ref is stale (snapshotId=${session.state.seen.latestSnapshotId}). Run "belljar browse snapshot" and retry with the fresh ref.`,
-        EXIT_STALE,
-      );
+    const { op, effect, outcome, evidence, error, url, value, openedTab } = receipt;
     const isTyped = op === "fill" || op === "type";
-    const failure = (!isTyped && error) || `${op} failed (${effect})`;
     const tell = (text: string) => [text, ...dialogLines(receipt.dialogs)].join("\n");
-    if (!ok) throw new CliError(reason ?? "action_failed", tell(failure));
+    if (hasFailed(receipt)) {
+      // A page can make what was typed its own, and then nobody knows it by sight.
+      const why = (effect === "refused" || !isTyped) && error;
+      const typed = (step.op === "fill" && step.value) || (step.op === "type" && step.text);
+      const shown = why && typed ? why.replaceAll(typed, "[what was typed]") : why;
+      const detail = tell(shown || `${op} failed (${effect})`);
+      const reason = evidence.reason ?? outcome;
+      const target = "target" in step ? step.target : undefined;
+      throw refusal({ reason, detail, target, url: "url" in step ? step.url : url }, IN_BROWSE);
+    }
+    if (op === "extract" || op === "eval")
+      return {
+        payload: { receipt },
+        text: tell(typeof value === "string" ? value : JSON.stringify(value ?? null, null, 2)),
+      };
     // A page may put what was typed into its address.
     const where = isTyped ? "" : `, url=${url}`;
-    return { payload: { receipt }, text: tell(`${told} (effect=${effect}${where})`) };
+    const tab = openedTab
+      ? `\nOpened a tab: ${openedTab.url} (belljar browse tabs switch ${openedTab.targetId})`
+      : "";
+    const doubt =
+      outcome === "action_unknown_after_dispatch"
+        ? "\nNobody can say whether it worked: look at the page before you do it again"
+        : "";
+    const done = [DONE[op] ?? `Ran ${op}`, op === "press" ? step.op === "press" && step.key : receipt.target]
+      .filter(Boolean)
+      .join(" ");
+    return { payload: { receipt }, text: tell(`${done} (effect=${effect}${where})${tab}${doubt}`) };
   },
 });
+const DONE: Partial<Record<Contracts.ActionStep["op"], string>> = {
+  click: "Clicked",
+  hover: "Hovered",
+  fill: "Filled",
+  type: "Typed into",
+  select: "Selected in",
+  press: "Pressed",
+  scroll: "Scrolled",
+  back: "Went back",
+  forward: "Went forward",
+};
 
 /** What is typed, from the command line or, so that no process list shows it, from stdin. */
-function typed([, given]: readonly string[], flags: Flags): string {
+function typed(given: string | undefined, flags: Flags): string {
   const isPiped = flags.on("stdin");
   if (isPiped === (given !== undefined)) throw badRequest("Pass either a value or --stdin");
   return given ?? readFileSync(0, "utf8").replace(/\r?\n$/, "");
 }
-const TYPED_OPTIONS = { stdin: flag(), ...DURABLE_OPTIONS };
+const AIMED = "<target> | --name N [--role R]";
+/** A step that aims at something and takes from `min` to `max` arguments more. */
+const aiming = (
+  verb: string,
+  more: string,
+  [min, max]: readonly [min: number, max: number],
+  plan: (target: Contracts.ActionTarget, rest: readonly string[], flags: Flags) => Contracts.ActionStep,
+  options: Options = {},
+) => {
+  const usage = `${verb} (${AIMED})${more}`;
+  return taking(
+    usage,
+    [min, max + 1],
+    (args, flags) => {
+      const [target, ...rest] = aimed(args, flags);
+      if (target && rest.length >= min && rest.length <= max) return plan(target, rest, flags);
+      throw badRequest(`Usage: belljar browse ${usage}`);
+    },
+    { ...AIM_OPTIONS, ...options },
+  );
+};
 
 const STEP_VERBS: Readonly<Record<string, SessionVerb>> = {
-  click: taking("click <target>", [1, 1], ([target = ""]) => ({
-    step: { op: "click", target },
-    told: `Clicked ${target}`,
-  })),
-  hover: taking(
-    "hover <target>",
+  click: aiming("click", "", [0, 0], (target) => ({ op: "click", target }), DURABLE_OPTIONS),
+  hover: aiming("hover", "", [0, 0], (target) => ({ op: "hover", target }), HUMANIZE_OPTIONS),
+  fill: aiming(
+    "fill",
+    " [<value> | --stdin]",
+    [0, 1],
+    (target, [value], flags) => ({ op: "fill", target, value: typed(value, flags) }),
+    { stdin: flag(), ...DURABLE_OPTIONS },
+  ),
+  type: aiming(
+    "type",
+    " [<text> | --stdin]",
+    [0, 1],
+    (target, [text], flags) => ({ op: "type", target, text: typed(text, flags) }),
+    { stdin: flag(), ...DURABLE_OPTIONS },
+  ),
+  select: aiming(
+    "select",
+    " <value>",
     [1, 1],
-    ([target = ""]) => ({ step: { op: "hover", target }, told: `Hovered ${target}` }),
-    HUMANIZE_OPTIONS,
+    (target, [value = ""]) => ({ op: "select", target, value }),
+    DURABLE_OPTIONS,
   ),
-  fill: taking(
-    "fill <target> [<value> | --stdin]",
+  press: taking(
+    "press <key> [<target> | --name N [--role R]]",
     [1, 2],
-    (args, flags) => ({
-      step: { op: "fill", target: args[0] ?? "", value: typed(args, flags) },
-      told: `Filled ${args[0]}`,
-    }),
-    TYPED_OPTIONS,
+    ([key = "", ...args], flags) => {
+      const [target, extra] = aimed(args, flags);
+      if (extra !== undefined) throw badRequest("Pass either a target or --name");
+      return { op: "press", key, target };
+    },
+    { ...AIM_OPTIONS, ...DURABLE_OPTIONS },
   ),
-  type: taking(
-    "type <target> [<text> | --stdin]",
-    [1, 2],
-    (args, flags) => ({
-      step: { op: "type", target: args[0] ?? "", text: typed(args, flags) },
-      told: `Typed into ${args[0]}`,
-    }),
-    TYPED_OPTIONS,
-  ),
-  select: taking("select <target> <value>", [2, 2], ([target = "", value = ""]) => ({
-    step: { op: "select", target, value },
-    told: `Selected "${value}" in ${target}`,
-  })),
-  press: taking("press <key> [<target>]", [1, 2], ([key = "", target]) => ({
-    step: { op: "press", key, target },
-    told: `Pressed ${key}`,
-  })),
   scroll: taking(
     "scroll <deltaY>",
     [1, 1],
     ([by]) => {
       const deltaY = Number(by);
       if (!Number.isFinite(deltaY)) throw badRequest("Usage: belljar browse scroll <deltaY>");
-      return { step: { op: "scroll", deltaY }, told: `Scrolled ${deltaY}px` };
+      return { op: "scroll", deltaY };
     },
     HUMANIZE_OPTIONS,
   ),
-  back: taking("back", [0, 0], () => ({ step: { op: "back" }, told: "Went back" }), {}),
-  forward: taking("forward", [0, 0], () => ({ step: { op: "forward" }, told: "Went forward" }), {}),
+  back: taking("back", [0, 0], () => ({ op: "back" }), {}),
+  forward: taking("forward", [0, 0], () => ({ op: "forward" }), {}),
   act: taking("act '<json-step>'", [1, 1], ([json = ""]) => {
-    let step: Contracts.ActionStep;
     try {
-      step = JSON.parse(json);
+      return JSON.parse(json);
     } catch {
       throw badRequest("act expects one JSON ActionStep object");
     }
-    if (typeof step?.op !== "string") throw badRequest('act step must be an object with a string "op"');
-    return { step, told: `Ran ${step.op}` };
   }),
 };
 

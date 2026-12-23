@@ -4,10 +4,8 @@
 /** A link, button or field in a line. The rest of it is in the `nodes` of the snapshot. */
 export interface PageControl {
   readonly ref: string;
-  /** What a person reads on it, unless that is its name. */
+  /** What to write in place of its name, when that is written below it. */
   readonly words?: string;
-  /** Its name, when that says something else than its words. */
-  readonly label?: string;
   /** Its `href` as a whole address, but without the site of the page. Left out when it is the same. */
   readonly address?: string;
 }
@@ -96,6 +94,8 @@ export const LINES = String.raw`  const CELL = {};
     }
     head = "text";
   };
+  /** What holds other things is named by their words, but not by all of them. */
+  const MAX_GROUP_NAME = 500;
   const isSame = (one, other) => one.replace(/[\s:*]+$/, "") === other.replace(/[\s:*]+$/, "");
   /** A field has a line of its own, and its label is not said again before it. */
   const addField = (control, name, depth) => {
@@ -125,7 +125,7 @@ export const LINES = String.raw`  const CELL = {};
     readInside();
     endLine();
     const [first, second] = lines.slice(at, at + 2);
-    if (second || !first?.parts || first.head || first.parts.length !== 1 || typeof first.parts[0] !== "string") return Boolean(first);
+    if (line.control?.words || second || !first?.parts || first.head || first.parts.length !== 1 || typeof first.parts[0] !== "string") return Boolean(first);
     lines.length = at;
     if (line.control) line.control.words = first.parts[0];
     else line.parts = first.parts;

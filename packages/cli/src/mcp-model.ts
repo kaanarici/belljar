@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // MCP tools that ask the operator's own model. They are only there if the operator has named one.
+import { hasFailed } from "@belljar/contracts";
 import {
   ActionCache,
   type AgentTurnResult,
@@ -16,7 +17,7 @@ import {
 } from "@belljar/sdk";
 import { CliError } from "./command.ts";
 import type { McpSessions } from "./mcp-sessions.ts";
-import { answer, bool, changing, loose, oneOf, type Tool, text, texts, whole } from "./mcp-tool.ts";
+import { answer, answerOf, bool, changing, loose, oneOf, type Tool, text, texts, whole } from "./mcp-tool.ts";
 import { costLimits, type Env, PRICES } from "./model-costs.ts";
 
 export function modelTools(sessions: McpSessions, model: ModelPort, env: Env): Tool[] {
@@ -43,7 +44,10 @@ export function modelTools(sessions: McpSessions, model: ModelPort, env: Env): T
       async run({ session }, { instruction }) {
         const nl = nlOf(session);
         const { ref, step, receipt } = await nl.act(instruction);
-        return answer({ ok: receipt.ok, ref, step, receipt, metrics: nl.metrics() });
+        return answerOf(
+          hasFailed(receipt),
+          answer({ ok: receipt.ok, ref, step, receipt, metrics: nl.metrics() }),
+        );
       },
     }),
     sessions.tool({
@@ -81,7 +85,7 @@ export function modelTools(sessions: McpSessions, model: ModelPort, env: Env): T
         // No secret is authorized, so a step that fills one is refused.
         const receipts = await replaySemanticSteps(session, steps);
         const ok = receipts.length === steps.length && receipts.every((receipt) => receipt.ok);
-        return answer({ ok, steps, receipts });
+        return answerOf(receipts.some(hasFailed), answer({ ok, steps, receipts }));
       },
     }),
     sessions.tool({

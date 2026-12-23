@@ -125,6 +125,15 @@ async function withFrames(
   return fill(page);
 }
 
+/** Every control on the page and in its frames as they are now, for a step that names its target. */
+export async function lookUpControls(control: QuietBrowserControl): Promise<ReadPage["nodes"]> {
+  const options = { interactive: true, maxNodes: Number.MAX_SAFE_INTEGER };
+  const scope = { refs: "named" } as const;
+  const unwritten = (raw: RawSnapshotResult): ReadPage => ({ ...raw, lines: raw.lines.map(() => "") });
+  return (await withFrames(control, unwritten(await control.walk(options, scope)), options, scope, unwritten))
+    .nodes;
+}
+
 const DEFAULT_LENGTHS: Lengths = { text: 3_000, address: 200 };
 
 /** A page somebody was given, whole or as what had changed since the one before. */

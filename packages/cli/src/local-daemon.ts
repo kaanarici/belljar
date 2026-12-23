@@ -125,7 +125,7 @@ export class LocalDaemon {
   }
 
   /** Ends it and its sessions. */
-  stop(): Promise<{ stopped: boolean; stale: boolean; pid?: number; forced?: boolean }> {
+  stop(): Promise<{ stopped: boolean; stale: boolean; pid?: number; forced?: boolean; ended: string[] }> {
     return this.#alone(async () => {
       const { pid } = (await this.running()) ?? {};
       const stale = !pid && this.last !== undefined;
@@ -139,8 +139,9 @@ export class LocalDaemon {
       }
       rmSync(this.#locator, { force: true });
       const saved = new SavedSessions(this.#dir);
-      for (const { name, session } of saved.list()) if (session?.isLocal) saved.forget(name);
-      return { stopped: pid !== undefined, stale, pid, forced };
+      const ended = saved.list().flatMap(({ name, session }) => (session?.isLocal ? [name] : []));
+      for (const name of ended) saved.write(name, { isLost: true });
+      return { stopped: pid !== undefined, stale, pid, forced, ended };
     });
   }
 }
@@ -153,12 +154,13 @@ export const LOCAL_DAEMON: Command = {
   async run([action]) {
     const daemon = new LocalDaemon();
     if (action === "stop") {
-      const ended = await daemon.stop();
-      const was = `Local daemon was not running${ended.stale ? "; removed stale locator" : ""}`;
-      const text = ended.stopped
-        ? `Stopped local daemon (pid=${ended.pid}${ended.forced ? ", forced" : ""})`
+      const { ended, ...stopped } = await daemon.stop();
+      const was = `Local daemon was not running${stopped.stale ? "; removed stale locator" : ""}`;
+      const lost = ended.length ? `. Sessions that ended with it: ${ended.join(", ")}` : "";
+      const text = stopped.stopped
+        ? `Stopped local daemon (pid=${stopped.pid}${stopped.forced ? ", forced" : ""})${lost}`
         : was;
-      return { payload: { ok: true, ...ended }, text };
+      return { payload: { ok: true, ...stopped, endedSessions: ended }, text };
     }
     const found = await daemon.running();
     const { last } = daemon;

@@ -26,6 +26,7 @@ const __belljarP = (() => {
     documentId: Math.random(),
     refSymbol: Symbol("belljar.snapshot.ref"),
     readOnlyRefSymbol: Symbol("belljar.snapshot.read_only.ref"),
+    namedRefSymbol: Symbol("belljar.snapshot.named.ref"),
     nodeType: g(NP, "nodeType"),
     nodeValue: g(NP, "nodeValue"),
     textContent: g(NP, "textContent"),
@@ -81,7 +82,9 @@ const __belljarP = (() => {
 })();
 
 const __belljarSnapshotSlot = (scope) =>
-  scope === "read_only"
+  scope === "named"
+    ? { key: "__belljarNamedState", nextRefKey: "__belljarNextNamedId", refSymbol: __belljarP.namedRefSymbol }
+    : scope === "read_only"
     ? { key: "__belljarReadOnlySnapshotState", nextRefKey: "__belljarReadOnlyNextRefId", refSymbol: __belljarP.readOnlyRefSymbol }
     : { key: "__belljarSnapshotState", nextRefKey: "__belljarNextRefId", refSymbol: __belljarP.refSymbol };
 

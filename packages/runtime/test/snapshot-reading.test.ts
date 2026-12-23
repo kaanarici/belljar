@@ -34,6 +34,10 @@ const PAGES: Record<string, string> = {
     type=checkbox id=x value=yes><label for=x> Express delivery</label><input placeholder=Search><textarea aria-label=Note></textarea><button>Send</button>
     <div>City:</div><input aria-label=City> <label><input type=radio> I agree to the <a href="/terms">Terms</a>.</label>
     <label for=q><h2>Find a shop</h2></label><input id=q><label for=c>Colour</label><button id=c role=combobox>Dark red</button></form>`,
+  names: `<div><button aria-label="Show navigation menu">Menu</button></div><div><button aria-label="Delete row 2">Delete</button></div>
+    <div><button aria-label="Delete row 3">Delete</button></div><div><button title=Close>×</button></div>
+    <div><a href="/all" title=Tip>All of ${"these words ".repeat(20)}count</a></div><label>Email <b>address</b><input></label>
+    <div><button role=combobox aria-label=Colour>Dark red</button></div><div tabindex=0>Open the map</div>`,
   toolbar: `<div><a href="/">Home</a> | <a href="/shop">Shop</a> <button>Search</button></div><p>Page 2 of 9 <button>Next</button></p>
     <table role=grid><tr><td><button>1</button></td><td><button>2</button></td></tr></table>`,
   faint: `<h2 style="display:inline">Plans</h2> <a href="/edit">edit</a><div tabindex=0 style="opacity:0"><p>Fades in later.</p></div><button style="opacity:0">Ghost</button>`,
@@ -116,6 +120,28 @@ describe("text", () => {
       '  textbox @ "Find a shop"',
       '  combobox @ "Colour" [val="Dark red"]',
     ]);
+  });
+
+  test("whatever a snapshot prints for a name is one for find and for a target", async () => {
+    const { tree, find } = await read("names");
+    const printed = [...tree.matchAll(/^ *(\w+) (@e\d+) "(.*?)"(?: \("(.*?)"\))?/gm)];
+    expect(printed.map(([, role, , name, label]) => [role, name, label])).toEqual([
+      ["button", "Menu", "Show navigation menu"],
+      ["button", "Delete", "Delete row 2"],
+      ["button", "Delete", "Delete row 3"],
+      ["button", "Close", undefined],
+      ["link", `All of ${"these words ".repeat(20)}count`, undefined],
+      ["textbox", "Email address", undefined],
+      ["combobox", "Colour", undefined],
+      ["div", "Open the map", undefined],
+    ]);
+    for (const [, role = "", ref, words, label] of printed) {
+      const name = label ?? words ?? "";
+      expect(find({ role, name, exact: true })?.ref).toBe(ref ?? "");
+      await session.act({ op: "hover", target: { role, name, exact: true } });
+    }
+    expect(find({ name: "menu" })?.label).toBe("Show navigation menu");
+    expect(() => find({ name: "Delete" })).toThrow('button "Delete row 2"');
   });
 
   test("links and buttons are in a line only with words, or in a calendar", async () => {

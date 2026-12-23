@@ -9,7 +9,7 @@ export const REF = /(?<= )@(?:f\d+)?e\d+(?=[ \]]|$)/g;
 /** A line that is a control. */
 const REF_SLOT = /^\s*[\w-]+ @(?:f\d+)?e\d+(?: |$)/;
 /** `@wN` is what watches call theirs. */
-const REF_LIKE = /(?<![\w.%+-])@(?=(?:f\d+)?[ew]\d)/gi;
+const REF_LIKE = /(?<![\w.%+-])@(?=(?:f\d+)?[enw]\d)/gi;
 /** Nobody sees these, and they could keep a word from being found or a ref from being recognized. */
 const INVISIBLE = /[\u00ad\u200b\u2060\ufeff\u202a-\u202e\u2066-\u2069\u{e0000}-\u{e007f}]/gu;
 const BREAKS = /[\s\p{Cc}]+/gu;
@@ -38,10 +38,18 @@ const shownAddress = (address: string): string =>
 const nameOf = (name?: string): string => (name ? `[${paired(shown(name))}]` : "");
 
 type Nodes = PageSnapshot["nodes"];
-function told({ ref, words, label, address }: PageControl, nodes: Nodes) {
-  const { role = "", name = "", href = "", value, checked, disabled } = nodes[ref] ?? {};
+function told({ ref, words, address }: PageControl, nodes: Nodes) {
+  const { role = "", name = "", label, href = "", value, checked, disabled } = nodes[ref] ?? {};
   const states = [checked !== undefined && `checked=${checked}`, disabled && "disabled"];
-  return { role, ref, words: words ?? name, label, value, states, address: address ?? href };
+  return {
+    role,
+    ref,
+    words: words ?? name,
+    label: words === undefined && label,
+    value,
+    states,
+    address: address ?? href,
+  };
 }
 
 function inLine(control: PageControl, nodes: Nodes): string {

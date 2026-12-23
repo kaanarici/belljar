@@ -39,6 +39,12 @@ interface RpcReply {
 
 type ToolJson = Record<string, unknown>;
 
+/** What a tool says about steps that were refused. */
+function refusedJson(reply: RpcReply | null): ToolJson {
+  expect(reply?.result?.isError).toBe(true);
+  return JSON.parse(reply?.result?.content?.[0]?.text ?? "");
+}
+
 function toolJson(reply: RpcReply | null): ToolJson {
   const text = reply?.result?.content?.[0]?.text;
   if (reply?.result?.isError || text === undefined) {
@@ -979,7 +985,8 @@ describe("MCP dialogs and read-only egress (real Chrome)", () => {
       expect(toolJson(await call("browser_capabilities", { sessionId: ro.sessionId }))).toMatchObject({
         readOnly: true,
       });
-      await act(ro.sessionId, "#w", "blocked");
+      const write = { sessionId: ro.sessionId, steps: [{ op: "click", target: "#w" }] };
+      expect(refusedJson(await call("browser_act", write))).toMatchObject({ outcome: "egress_refused" });
       expect(posts).toBe(1);
     } finally {
       await handler.close();
@@ -1006,22 +1013,19 @@ describe("MCP dialogs and read-only egress (real Chrome)", () => {
     const origin = `http://127.0.0.1:${(fixture.address() as net.AddressInfo).port}`;
     const handler = createMcpHandler({ allowLoopbackEgress: true });
     let id = 0;
-    const call = async (name: string, args: unknown) =>
-      toolJson(
-        (await handler.handle({
-          jsonrpc: "2.0",
-          id: ++id,
-          method: "tools/call",
-          params: { name, arguments: args },
-        })) as RpcReply,
-      );
+    const send = async (name: string, args: unknown) =>
+      (await handler.handle({
+        jsonrpc: "2.0",
+        id: ++id,
+        method: "tools/call",
+        params: { name, arguments: args },
+      })) as RpcReply;
+    const call = async (name: string, args: unknown) => toolJson(await send(name, args));
     try {
       const { sessionId } = await call("browser_open", { url: `${origin}/`, allow: [origin] });
       await call("browser_dialog", { sessionId, action: "accept" });
-      const refused = await call("browser_act", {
-        sessionId,
-        steps: [{ op: "click", target: "#d", snapshotId: 9_999 }],
-      });
+      const stale = { op: "click", target: "#d", snapshotId: 9_999 };
+      const refused = refusedJson(await send("browser_act", { sessionId, steps: [stale] }));
       expect(refused).toMatchObject({
         ok: false,
         steps: [{ ok: false, effect: "refused", refusalReason: "stale_snapshot" }],

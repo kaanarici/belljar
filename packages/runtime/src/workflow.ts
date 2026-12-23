@@ -12,7 +12,6 @@ import {
   type PageSnapshot,
   type SnapshotOptions,
 } from "@belljar/contracts";
-import { isQuery } from "./executor/place.ts";
 import { inferJsonSchema, jsonDifferences } from "./json-schema.ts";
 import { asRefusal, type RequestOptions, request } from "./request.ts";
 import {
@@ -140,7 +139,7 @@ export interface CompiledWorkflowSession {
   goto(url: string, options?: { signal?: AbortSignal }): Promise<{ readonly finalUrl: string }>;
   act(
     step: ActionStep,
-    options?: { signal?: AbortSignal },
+    options?: { signal?: AbortSignal; throwOnRefusal?: boolean },
   ): Promise<{
     readonly ok: boolean;
     readonly effect: ActionEffect;
@@ -460,7 +459,6 @@ async function replayAction(
   fail: Fail,
 ): Promise<CompiledStepResult> {
   let action = step;
-  const target = "target" in step ? step.target : undefined;
   if (targetDescriptor) {
     const page = await session.snapshot(UNSEEN);
     const { role, name = "" } = targetDescriptor;
@@ -469,11 +467,13 @@ async function replayAction(
     const matches = hit ? 1 + others.length : 0;
     if (!hit || others.length) throw fail({ kind: "target_drift", descriptor: targetDescriptor, matches });
     action = { ...step, target: hit.ref, snapshotId: page.snapshotId } as ActionStep;
-  } else if (target && isQuery(target)) await session.snapshot(UNSEEN);
-  const receipt = await session.act(action, { signal }).catch((error: Error & { reason?: unknown }) => {
-    if (typeof error.reason !== "string") throw error;
-    throw fail({ kind: "action_refused", reason: error.reason, detail: error.message });
-  });
+  }
+  const receipt = await session
+    .act(action, { signal, throwOnRefusal: false })
+    .catch((error: Error & { reason?: unknown }) => {
+      if (typeof error.reason !== "string") throw error;
+      throw fail({ kind: "action_refused", reason: error.reason, detail: error.message });
+    });
   const { ok, effect, url, evidence, value, error: detail } = receipt;
   if (!ok || effect === "refused")
     throw fail({ kind: "action_refused", reason: evidence.reason ?? effect, detail });

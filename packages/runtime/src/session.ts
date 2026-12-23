@@ -11,6 +11,7 @@ import {
   sha256Hex,
   streamWatch,
   toDialogPolicy,
+  wrongStep,
 } from "@belljar/contracts";
 import type { QuietBrowserControl } from "@belljar/engine";
 import {
@@ -364,6 +365,8 @@ export class RuntimeSession {
   ): Promise<Contracts.ActReceipt> {
     const refuse = (reason: Contracts.ActionRefusalReason, detail: string) =>
       refusedActReceipt(this.control, step, reason, detail);
+    const wrong = wrongStep(step);
+    if (wrong) return Promise.resolve(refuse(wrong.reason, wrong.detail));
     return this.#once(options, { step, snapshotId: options.snapshotId }, refuse, () =>
       this.#perform(options, refuse, durable, async (context) => {
         const receipt = await runAct(step, options, context);
@@ -381,6 +384,10 @@ export class RuntimeSession {
     const { snapshotId, stopOnError = true } = options;
     const refuse = (reason: Contracts.ActionRefusalReason, detail: string) =>
       refusedBatchReceipt(this.control, reason, detail);
+    for (const [index, step] of steps.entries()) {
+      const wrong = wrongStep(step);
+      if (wrong) return Promise.resolve(refuse(wrong.reason, `steps[${index}]: ${wrong.detail}`));
+    }
     const onStep = (step: Contracts.ActionStep, done: Contracts.StepReceipt) => {
       this.#url = done.url || this.#url;
       const { effect = done.ok ? "confirmed" : "refused", evidence = {} } = done;
@@ -444,7 +451,7 @@ export class RuntimeSession {
         try {
           claimed = this.writers.enter(AUTOMATION, options.expectedTurn);
         } catch (error) {
-          if (options.throwOnRefusal || !(error instanceof ActionRefusalError)) throw error;
+          if (!(error instanceof ActionRefusalError)) throw error;
           return refuse(error.reason, error.message);
         }
         using turn = claimed;
@@ -479,9 +486,9 @@ export class RuntimeSession {
       latestSnapshotId,
       ...durable,
       uploadRoots: dir ? [...this.#uploadRoots, dir] : this.#uploadRoots,
-      page: this.#last?.snapshotId === latestSnapshotId ? this.#last : undefined,
       humanInputs: () => this.#humanInputs,
       isLive: () => turn.live(),
+      onFound: (node) => this.tracer.found(node),
       onNavigation: () => this.#snapshots.resetBaselines(),
     };
   }

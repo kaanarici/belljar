@@ -30,7 +30,7 @@ test("the most specific variable says where it is", () => {
   }
 });
 
-test("a daemon that died is not taken for one that runs, and its sessions are forgotten", async () => {
+test("a daemon that died is not taken for one that runs, and its sessions say so", async () => {
   const env = { BELLJAR_RUNTIME_DIR: dir };
   expect(await run(["daemon", "status"], env)).toEqual({ code: 1, out: "Local daemon not running" });
   // Its number belongs to another program by now: this one.
@@ -52,5 +52,6 @@ test("a daemon that died is not taken for one that runs, and its sessions are fo
   expect([code, JSON.parse(out)]).toMatchObject([1, { running: false, stale: true, pid: process.pid }]);
   expect(await run(["daemon", "stop", "--json"], env)).toMatchObject({ code: 0 });
   expect(saved.list().map(({ name }) => name)).toEqual(["there"]);
+  expect(saved.read("here")).toEqual({ isLost: true });
   expect((await run(["daemon", "dance"], env)).code).toBe(1);
 });

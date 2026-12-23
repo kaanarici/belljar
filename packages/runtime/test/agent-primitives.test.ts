@@ -248,7 +248,7 @@ describe("agent primitives on real Chrome", () => {
     expect(none).toMatchObject({ ok: false, effect: "refused", evidence: { reason: "target_not_found" } });
   });
 
-  test("point clicks dispatch raw coordinates; query targets resolve against the latest snapshot", async () => {
+  test("point clicks dispatch raw coordinates; a role and a name find what is on the page now", async () => {
     await session.goto(`${origin}/pad`);
     const point = await session.act({ op: "click", target: { x: 150, y: 130 } });
     expect(point).toMatchObject({ ok: true, target: "point(150,130)" });
@@ -259,12 +259,13 @@ describe("agent primitives on real Chrome", () => {
     });
 
     await session.goto(`${origin}/form`);
-    // No snapshot since navigating: a query target fails closed instead of guessing.
-    expect(await session.act({ op: "click", target: { role: "button", name: "Cancel" } })).toMatchObject({
-      ok: false,
-      evidence: { reason: "target_not_found" },
-    });
-    await session.snapshot();
+    // No snapshot since navigating.
+    const named = (name: string) =>
+      ({ op: "click", target: { role: "button", name }, timeoutMs: 100 }) as const;
+    expect(await session.act(named("Cancel"))).toMatchObject({ ok: true, target: 'button "Cancel"' });
+    const missing = await session.act(named("Discard"));
+    expect(missing).toMatchObject({ ok: false, evidence: { reason: "target_not_found" } });
+    expect(missing.error).toStartWith('There is no button "Discard" on the page; there is button "');
     await session.act({ op: "click", target: { role: "button", name: "save" } });
     expect(await outText()).toBe("save");
     await session.act({ op: "click", target: { role: "button", name: "Save d" } });
@@ -274,7 +275,11 @@ describe("agent primitives on real Chrome", () => {
       evidence: { reason: "ambiguous_ref" },
     });
     expect(
-      await session.act({ op: "click", target: { role: "button", name: "Sav", exact: true } }),
+      await session.act({
+        op: "click",
+        target: { role: "button", name: "Sav", exact: true },
+        timeoutMs: 100,
+      }),
     ).toMatchObject({
       ok: false,
       evidence: { reason: "target_not_found" },

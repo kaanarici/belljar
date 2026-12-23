@@ -246,7 +246,11 @@ export const INTERACTIVE_REF = `      const isField = __P_LABEL_CONTROLS.has(tag
           signature,
           rect,
         };
-        node.name = (isField && isWord && __pClean(words, MAX_TEXT)) || given || (isWord && __pClean(words, MAX_TEXT)) || name || undefined;
+        // What is chosen in a list that is no <select> is its value, not its name.
+        const isValue = !isField && isWord && given && given !== words && /^(?:combobox|textbox|searchbox|spinbutton|slider)$/.test(role);
+        node.name = (isWord && !isValue && (isLeaf ? words : __pClean(words, MAX_GROUP_NAME))) || given || name || words || undefined;
+        if (isValue) node.value = __pClean(words, MAX_TEXT);
+        else if (!isField && given && given !== node.name) node.label = given;
         const shadowDepth = __pShadowDepth(el);
         if (shadowDepth > 0) node.shadowDepth = shadowDepth;
         if (framePath.length > 0) node.framePath = framePath;
@@ -275,12 +279,7 @@ export const INTERACTIVE_REF = `      const isField = __P_LABEL_CONTROLS.has(tag
         }
         nodes[ref] = node;
 
-        // What is chosen in a list that is no <select> is its value, not its name.
-        const isValue = !isField && isWord && given && given !== __pClean(words, MAX_TEXT) && /^(?:combobox|textbox|searchbox|spinbutton|slider)$/.test(role);
-        if (isValue) node.value = __pClean(words, MAX_TEXT);
         const control = { ref };
-        if (!isValue && words && words !== node.name && (isWord || !node.name)) control.words = words;
-        if (!isValue && !isField && isWord && given && given !== __pClean(words, MAX_TEXT)) control.label = given;
         const address = node.href ? addressOf(el, node.href) : "";
         if (address !== (node.href || "")) control.address = address;
         if ((isLeaf || isValue) && role !== "link" && role !== "button" && !__belljarP.querySelector.call(el, CONTROLS)) {
@@ -290,12 +289,17 @@ export const INTERACTIVE_REF = `      const isField = __P_LABEL_CONTROLS.has(tag
           add(control, depth);
           if (!isInLine && !solid) endLine();
         } else {
-          // What it says is below, with the controls in it.
-          const said = control.words;
+          // What it says is below, with the controls in it, or if that is one line of text, on its own.
+          if (given) {
+            node.name = given;
+            delete node.label;
+          }
           if (INCLUDE_TEXT) control.words = given;
-          delete control.label;
+          const others = interactiveCount;
           const hasMore = around({ depth, control }, () => walk(el, depth + 1, place, hidden, style));
-          if (!hasMore) control.words = said;
+          if (!hasMore || control.words === node.name) delete control.words;
+          // Words of a control inside are the name of that one.
+          if (!given && interactiveCount > others) delete node.name;
         }
         return;
       }`;

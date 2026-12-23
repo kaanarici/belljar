@@ -135,9 +135,10 @@ for (let step = 1; step <= MAX_STEPS && answer === undefined; step++) {
     answer = action.answer;
     break;
   }
-  const receipt = await session.act(toStep(action), { returnSnapshot: "diff" });
+  // The model reads what was refused and tries something else.
+  const receipt = await session.act(toStep(action), { returnSnapshot: "diff", throwOnRefusal: false });
   const observed = receipt.snapshot ? view(receipt.snapshot) : view(await session.snapshot({ diff: true }));
-  const status = receipt.ok ? "ok" : `refused (${receipt.evidence.reason ?? receipt.error ?? "unknown"})`;
+  const status = receipt.ok ? "ok" : `refused: ${receipt.error ?? receipt.evidence.reason}`;
   turns.push({ role: "user", content: `Result: ${status}\n\n${observed}` });
 }
 console.log(answer === undefined ? `stopped after ${MAX_STEPS} steps without done` : `answer: ${answer}`);

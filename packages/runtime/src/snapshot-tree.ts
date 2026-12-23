@@ -56,8 +56,8 @@ export function projectSnapshotQuery(view: View, query: string) {
   const wanted = [0];
   for (const [i, line] of view.lines.entries()) {
     const about = lineRefs(line).flatMap((ref) => {
-      const { name, role, placeholder, href, value } = view.nodes[ref] ?? {};
-      return [name, role, placeholder, href, value];
+      const { name, label, role, placeholder, href, value } = view.nodes[ref] ?? {};
+      return [name, label, role, placeholder, href, value];
     });
     const text = [line, ...about].join(" ").toLowerCase();
     if (!words.every((word) => text.includes(word))) continue;

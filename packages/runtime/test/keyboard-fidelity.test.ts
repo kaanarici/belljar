@@ -94,8 +94,7 @@ describe("US QWERTY keyboard synthesis fidelity", () => {
 
       await runtime.goto(`${origin}/`, { waitUntil: "load" });
       const snap = await runtime.snapshot();
-      const emailNode = snap.find({ role: "textbox" });
-      expect(emailNode).toBeDefined();
+      expect(snap.findAll({ role: "textbox" })).not.toBeEmpty();
       const t1 = await runtime.act({ op: "type", target: "#email", text: "a.b-c@d.com/x" });
       expect(t1.ok, t1.error).toBe(true);
       const t2 = await runtime.act({ op: "type", target: "#greeting", text: "Hello! café" });

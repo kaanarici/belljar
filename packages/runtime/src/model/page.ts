@@ -9,7 +9,7 @@ import {
   type PageSnapshot,
   type SnapshotNode,
 } from "@belljar/contracts";
-import { findByName, isQuery, refOf } from "../executor/place.ts";
+import { isQuery, refOf } from "../executor/place.ts";
 import { type ExtractSchema, validateExtracted } from "./extract-schema.ts";
 import { type ReplySchema, SemanticError } from "./port.ts";
 
@@ -53,11 +53,12 @@ export function showPage(
 ): string {
   const elements = Object.values(nodes)
     .slice(0, MAX_ELEMENTS)
-    .map(({ ref, role, name, href, placeholder, value, disabled }) =>
+    .map(({ ref, role, name, label, href, placeholder, value, disabled }) =>
       JSON.stringify({
         ref,
         role,
         name: name || undefined,
+        label,
         href,
         placeholder: placeholder || undefined,
         value,
@@ -168,7 +169,8 @@ const onPage = ({ nodes }: SemanticPage, ref: unknown): SnapshotNode | undefined
 function targetOf(page: SemanticPage, ref: unknown): { ref: string; target: ActionTarget } {
   const node = onPage(page, ref);
   if (!node) throw refuseReply(`ref ${ref} is not on the page`);
-  const { role, name = "" } = node;
+  // The one that tells it from others like it.
+  const { role, name: words = "", label: name = words } = node;
   if (!name.trim()) return { ref: node.ref, target: node.ref };
   const target = { role, name, exact: true };
   const alike = attachSnapshotHelpers({ ...page }).findAll(target);
@@ -239,10 +241,12 @@ export function assertSecretAuthorized(
   if (!origin?.trim() && !targetName?.trim()) throw refuse("for this call: name its origin or its field");
   if (origin !== undefined && (!webOrigin(origin) || webOrigin(origin) !== webOrigin(page.url)))
     throw refuse(`for ${page.url}`);
-  const node = onPage(page, isQuery(target) ? findByName(target, page).ref : refOf(target));
+  const node = isQuery(target)
+    ? attachSnapshotHelpers({ ...page }).find(target)
+    : onPage(page, refOf(target));
   const isField =
     node &&
-    (targetName === undefined || same(node.name, targetName)) &&
+    (targetName === undefined || same(node.name, targetName) || same(node.label, targetName)) &&
     (targetRole === undefined || same(node.role, targetRole));
   if (!isField) throw refuse(`for ${JSON.stringify(node ? `${node.role} ${node.name}` : target)}`);
 }

@@ -20,7 +20,10 @@ export interface SnapshotNode {
   ref: string;
   role: string;
   tag: string;
+  /** What a person reads on it, or for a field its label. The words that snapshots print and targets take. */
   name?: string;
+  /** What the page calls it besides, when that differs. Printed in brackets, and taken as a name too. */
+  label?: string;
   signature?: string;
   value?: string;
   placeholder?: string;
@@ -116,6 +119,10 @@ export type ActionRefusalReason =
   | "idempotency_conflict"
   | "idempotency_ledger_full"
   | "unsupported_op"
+  /** A field of the step is missing, unknown or of the wrong type. Nothing ran, also none of the other steps. */
+  | "invalid_step"
+  /** `goto` did not get to a page. */
+  | "navigation_failed"
   | "expect_unmet"
   | "server_rejected"
   | "hook_denied"
@@ -124,7 +131,9 @@ export type ActionRefusalReason =
   | "stale_turn"
   | "secret_origin_refused"
   /** An `upload` file is outside every allowed upload root, traverses with `..`, or is not a regular file. */
-  | "upload_path_refused";
+  | "upload_path_refused"
+  /** Why the network policy refused, or what went wrong. */
+  | (string & {});
 
 /** Viewport CSS pixel coordinates of the top-level page; dispatched as-is, with no element resolution. */
 export interface ActionPointTarget {
@@ -134,9 +143,10 @@ export interface ActionPointTarget {
 }
 
 /**
- * A semantic target resolved against the session's latest snapshot: exactly one interactive node must
- * match (`target_not_found` when none, `ambiguous_ref` when several). `name` matches case-insensitively,
- * as a substring unless `exact` is set.
+ * The one control on the page, as it is now, that has this role and name: `{ role: "button", name: "Send" }`.
+ * A part of the name is enough, in any case, unless `exact` is set. One whose whole name it is wins over others
+ * that only contain it. Several are refused (`ambiguous_ref`), and none is once `timeoutMs` is over
+ * (`target_not_found`).
  */
 export interface ActionQueryTarget {
   role?: string;
@@ -145,6 +155,7 @@ export interface ActionQueryTarget {
   ref?: never;
 }
 
+/** A control by role and name, a ref of the newest snapshot (`@e7`), a CSS selector, or a point. */
 export type ActionTarget = string | SnapshotNode | ActionPointTarget | ActionQueryTarget;
 
 export interface ActionRequestExpectation {
@@ -270,6 +281,14 @@ export type ActionStep =
   | { op: "extract"; selector?: string; schema?: Record<string, ExtractFieldSpec>; all?: boolean }
   | { op: "eval"; fn: string };
 
+export interface TabInfo {
+  targetId: string;
+  url: string;
+  title: string;
+  active: boolean;
+  openerId?: string;
+}
+
 export interface StepReceipt {
   index: number;
   op: ActionStep["op"];
@@ -285,6 +304,7 @@ export interface StepReceipt {
   rerenderSurvived?: boolean;
   value?: unknown;
   error?: string;
+  openedTab?: TabInfo;
 }
 
 export type ReturnSnapshotMode = "none" | "diff" | "full";
@@ -329,6 +349,11 @@ interface ActionRunOptions {
   /** Writer turn the caller observed; a newer turn (anyone else wrote, paused or took back) refuses before input. */
   expectedTurn?: number;
   idempotencyKey?: string;
+  /**
+   * Default true: a step that was refused or failed throws `ActionRefusalError`, or `EgressRefusedError` for a site
+   * the session may not reach. The error has the `receipt`. A step that may have worked returns it. Pass `false` to
+   * get every receipt back, for a model to read.
+   */
   throwOnRefusal?: boolean;
   /**
    * Speculatively push a post-settle snapshot (`"diff"` Myers diff or `"full"`) inline
@@ -366,6 +391,8 @@ export interface ActReceipt {
   title: string;
   value?: unknown;
   error?: string;
+  /** The tab this step opened. The session stays on its own until `switchTab(openedTab.targetId)`. */
+  openedTab?: TabInfo;
   handoff?: HandoffDetection;
   snapshot?: PageSnapshot;
   /** Session hook decisions that shaped this action (`session.use()`). */
@@ -402,46 +429,6 @@ export interface BatchActionReceipt extends ActionReceipt {
   hooks?: HookAuditEntry[];
   /** Native JS dialogs answered while the batch ran (omitted when none fired). */
   dialogs?: JavaScriptDialogEvent[];
-}
-
-export function attachSnapshotHelpers<T extends Pick<PageSnapshot, "nodes"> & Partial<PageSnapshot>>(
-  base: T,
-): T & Pick<PageSnapshot, "find" | "findAll"> {
-  if (!base || typeof base !== "object" || !base.nodes || typeof base.nodes !== "object")
-    return base as T & Pick<PageSnapshot, "find" | "findAll">;
-  const norm = (v: unknown, ci = true): string => {
-    const s = String(v ?? "")
-      .trim()
-      .replace(/\s+/g, " ");
-    return ci ? s.toLowerCase() : s;
-  };
-  const findAll = (q: SnapshotNodeQuery): SnapshotNode[] => {
-    const ci = !q?.caseSensitive;
-    const role = q?.role !== undefined ? norm(q.role) : undefined;
-    const tag = q?.tag !== undefined ? norm(q.tag) : undefined;
-    const re =
-      q?.name instanceof RegExp ? new RegExp(q.name.source, q.name.flags.replace(/[gy]/g, "")) : null;
-    const needle = q?.name !== undefined && !re ? norm(q.name, ci) : undefined;
-    return Object.values(base.nodes).filter((node) => {
-      if (!node || typeof node !== "object") return false;
-      if (role !== undefined && norm(node.role) !== role) return false;
-      if (tag !== undefined && norm(node.tag) !== tag) return false;
-      if (re) return re.test(norm(node.name, false));
-      if (needle === undefined) return true;
-      const label = norm(node.name, ci);
-      return q.exact ? label === needle : label.includes(needle);
-    });
-  };
-  const find = (q: SnapshotNodeQuery): SnapshotNode | undefined => {
-    const matches = findAll(q);
-    if (matches.length <= 1 || !q || typeof q.name !== "string" || q.exact) return matches[0];
-    return findAll({ ...q, exact: true })[0] ?? matches[0];
-  };
-  Object.defineProperties(base, {
-    find: { value: find, enumerable: false, configurable: true, writable: false },
-    findAll: { value: findAll, enumerable: false, configurable: true, writable: false },
-  });
-  return base as T & Pick<PageSnapshot, "find" | "findAll">;
 }
 
 export interface ForkSessionOptions {

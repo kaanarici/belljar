@@ -154,7 +154,7 @@ for (const where of ["local", "server"] as const) {
         egressPolicy: { allowLoopbackOrigins: [origin] },
       });
       await session.goto(`${origin}/`);
-      await session.act({ op: "fill", target: "input", value: "draft" }, { throwOnRefusal: true });
+      await session.act({ op: "fill", target: "input", value: "draft" });
 
       expect(await session.withHumanControl(async () => "cancel")).toBe("cancel");
       expect(await agentTriesToSend(session)).toEqual(Array(4).fill("controller_busy"));
@@ -185,7 +185,7 @@ for (const where of ["local", "server"] as const) {
       expect(await typed(" one", "cancel")).toBe("cancel");
       await expect(session.openLiveView({ mode: "interactive" })).rejects.toMatchObject(busy);
       expect(await typed(" two", "resume")).toBe("resume");
-      await session.act({ op: "click", target: "button" }, { throwOnRefusal: true });
+      await session.act({ op: "click", target: "button" });
       for (let i = 0; i < 100 && submissions.length === 0; i++) await Bun.sleep(20);
       expect(submissions).toEqual(["draft one two"]);
     } finally {
@@ -203,7 +203,7 @@ test("server: after a no, neither a second client nor the person's earlier retur
   try {
     const session = await app.open({ allow: [origin], egressPolicy: { allowLoopbackOrigins: [origin] } });
     await session.goto(`${origin}/`);
-    await session.act({ op: "click", target: "input" }, { throwOnRefusal: true });
+    await session.act({ op: "click", target: "input" });
     let late: Promise<unknown> | undefined;
     let answeredAt = 0;
     for (const presses of [false, true]) {
@@ -249,7 +249,7 @@ test("server: after a no, neither a second client nor the person's earlier retur
       return "resume";
     });
     expect(approved).toBe("resume");
-    await session.act({ op: "click", target: "button" }, { throwOnRefusal: true });
+    await session.act({ op: "click", target: "button" });
     for (let i = 0; i < 100 && submissions.length === 0; i++) await Bun.sleep(20);
     expect(submissions).toEqual(["abc"]);
   } finally {

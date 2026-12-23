@@ -195,7 +195,7 @@ describe("downloads, uploads and PDF across SDK, CLI and MCP (real daemon + Chro
       const staged = await session.uploadFile("sdk-upload.bin", payload);
       expect([staged.bytes, staged.sha256]).toEqual([payload.byteLength, sha(payload)]);
       await session.goto(`${origin}/form`);
-      await session.act({ op: "upload", target: "#f", files: [staged.path] }, { throwOnRefusal: true });
+      await session.act({ op: "upload", target: "#f", files: [staged.path] });
       await session.act({ op: "click", target: "#send" });
       await until(
         async () => received.get("sdk-upload.bin"),
