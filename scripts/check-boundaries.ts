@@ -684,7 +684,7 @@ const silentCatchViolations = checkEmptyCatchRatchet(srcTexts, EMPTY_CATCH_RATCH
 const cliSrcTexts = new Map([...srcTexts].filter(([rel]) => rel.startsWith("packages/cli/src/")));
 const cliStartupViolations = checkCliStartupImports(CLI_ENTRY, cliSrcTexts);
 
-// Check M: clients (CLI session commands, Python, Go, the benchmark runner) stay independent of the engine
+// Check M: clients (CLI session commands, Python, Go) stay independent of the engine
 const clientBoundaryViolations = checkClientBoundaries(REPO_ROOT, srcTexts);
 
 // Check A (root tests/): Ban packages/*/src/ deep imports from tests/

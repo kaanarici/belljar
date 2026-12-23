@@ -12,3 +12,4 @@ coverage/
 /uffd-pager
 dist-release/
 dist-bin/
+/bench/results/
