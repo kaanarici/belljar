@@ -3,6 +3,7 @@ import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { once } from "node:events";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createInterface } from "node:readline";
+import { WIRE_LIMITS } from "@belljar/contracts";
 import { isLoopbackHostname } from "./allow.ts";
 import type { JsonRpcId, JsonRpcResponse, McpHandler } from "./mcp-registry.ts";
 import { errorMessage, isRecord } from "./mcp-tools.ts";
@@ -76,16 +77,19 @@ const urlHostname = (raw: string): string | null => {
 
 const SESSION_ID_RE = /^[\x21-\x7e]{1,128}$/;
 const MAX_HTTP_SESSIONS = 1024;
-const IDLE_MS = 30 * 60_000;
+/** A client may wait as long as a browser session lasts, for a review say, before it calls again. */
+const MAX_IDLE_MS = WIRE_LIMITS.MAX_REVIEWED_SESSION_MS;
+/** How long an unused one is kept when a new client needs its place. */
+const CROWDED_IDLE_MS = WIRE_LIMITS.SESSION_IDLE_MS;
 
 function httpSessions(handler: McpHandler) {
   const sessions = new Map<string, { active: number; lastUsed: number }>();
   function close(id: string) {
     if (sessions.delete(id)) handler.closeScope(id);
   }
-  function get(id: string) {
+  function get(id: string, idleMs: number = MAX_IDLE_MS) {
     const session = sessions.get(id);
-    if (session && !session.active && Date.now() - session.lastUsed >= IDLE_MS) {
+    if (session && !session.active && Date.now() - session.lastUsed >= idleMs) {
       close(id);
       return undefined;
     }
@@ -93,7 +97,7 @@ function httpSessions(handler: McpHandler) {
   }
   function issue(id: string) {
     if (sessions.size >= MAX_HTTP_SESSIONS) {
-      for (const key of sessions.keys()) get(key);
+      for (const key of sessions.keys()) get(key, CROWDED_IDLE_MS);
       if (sessions.size >= MAX_HTTP_SESSIONS) return false;
     }
     sessions.set(id, { active: 0, lastUsed: Date.now() });

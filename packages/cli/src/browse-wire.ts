@@ -77,9 +77,9 @@ export async function wireRequest<T>(
   const parsed = parseJson(text) ?? null;
   if (!res.ok) {
     const errBody = parsed as WireErrorBody | null;
-    const msg = errBody?.error
-      ? `${errBody.error.code}${errBody.error.reason ? `: ${errBody.error.reason}` : ""}`
-      : `HTTP ${res.status}`;
+    const { code, reason, message } = errBody?.error ?? {};
+    const named = code ? `${code}${reason ? `: ${reason}` : ""}` : `HTTP ${res.status}`;
+    const msg = message?.startsWith(named) ? message : message ? `${named}. ${message}` : named;
     return { ok: false, status: res.status, error: errBody, message: msg };
   }
   return { ok: true, status: res.status, data: parsed as T };

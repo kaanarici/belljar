@@ -101,6 +101,8 @@ Rules:
 
 Source of truth: [packages/contracts/src/state-machine.ts](../packages/contracts/src/state-machine.ts).
 
+A lease lasts at most 24 hours (`WIRE_LIMITS.MAX_TTL_MS`, the one limit every client and server reads), or an API key's lower `maxTtlMs`. It also ends once nobody has used it for 30 minutes (`WIRE_LIMITS.SESSION_IDLE_MS`), with the reason `idle_expired`, so a client that dies holds its place no longer than that. Use is counted where the browser is held ([lease-use.ts](../packages/engine/src/lease-use.ts)): a call on the session, an attached CDP socket, a live viewer, and an interactive link until it expires or is revoked. Status requests and a running recording are not use.
+
 | State       | Entered by                                                   | Allowed next           | Fails closed when                                            |
 | ----------- | ------------------------------------------------------------ | ---------------------- | ------------------------------------------------------------ |
 | `pending`   | `acquire()`                                                  | `allocated`, `revoked` | capacity reached -> `capacity_refused` (with `retryAfterMs`) |
@@ -108,7 +110,7 @@ Source of truth: [packages/contracts/src/state-machine.ts](../packages/contracts
 | `rebinding` | egress policy and identity bound to the slot (generation +1) | `ready`, `revoked`     | stale generation                                             |
 | `ready`     | readiness receipt issued, owner token minted                 | `leased`, `revoked`    | token TTL or deadline                                        |
 | `leased`    | `openControl()`                                              | `revoked`              | stale generation, revoked token, egress violation            |
-| `revoked`   | `end()`, deadline, crash, shutdown                           | `reaped`               | n/a. `end()` is idempotent on a matching generation.         |
+| `revoked`   | `end()`, deadline, 30 minutes without use, crash, shutdown   | `reaped`               | n/a. `end()` is idempotent on a matching generation.         |
 | `reaped`    | process/VM killed, temp dirs removed                         | terminal               | leaked PIDs fail tests, oracle, and bench                    |
 
 ## Daemon node lifecycle

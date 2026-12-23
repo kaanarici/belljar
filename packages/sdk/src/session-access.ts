@@ -2,6 +2,8 @@ import { debuglog } from "node:util";
 // SPDX-License-Identifier: Apache-2.0
 import { createHandoffServer, type HandoffAuditEvent, type HandoffServer } from "@belljar/bridge";
 import type * as Contracts from "@belljar/contracts";
+import { expiryMessage } from "@belljar/contracts";
+import { leaseUse } from "@belljar/engine/internal";
 import { ActionRefusalError, type EncryptedProfileStore } from "@belljar/runtime";
 import { SessionClosedError, type SessionClosedReason } from "./errors.ts";
 import { UnsupportedRemoteOperationError } from "./remote-control.ts";
@@ -20,7 +22,7 @@ export interface SaveSessionProfileOptions {
 
 export interface OpenHandoffEndpointOptions {
   reason?: Contracts.HandoffReason;
-  /** How long the person has (default 5 minutes). The session stays alive for all of it, up to 31 minutes in total. */
+  /** How long the person has (default 5 minutes). The session stays alive for all of it, up to 24 hours in total. */
   ttlMs?: number;
   profileStore?: EncryptedProfileStore;
   profileId?: string;
@@ -135,13 +137,18 @@ export class SessionAccess {
     };
   }
 
+  /** Every call on the session passes here, so it also counts as use of a local browser. */
   assertOpen(): void {
-    if (this.closedReason) {
+    const use = leaseUse(this.control);
+    const reason = this.closedReason ?? use.endedBy;
+    if (reason) {
+      const why = expiryMessage(reason);
       throw new SessionClosedError(
-        this.closedReason,
-        `session ${this.lease.leaseId} is closed (${this.closedReason})`,
+        reason,
+        `session ${this.lease.leaseId} is closed (${reason})${why ? `. ${why}` : ""}`,
       );
     }
+    use.touch();
   }
 
   assertAvailable(): void {
@@ -264,7 +271,9 @@ export class SessionAccess {
     const handoff = this.runtime.handoff();
     const holder = {};
     this.baton = holder;
+    let dropUse = () => {};
     const release = () => {
+      dropUse();
       if (this.baton === holder) this.baton = null;
     };
 
@@ -301,6 +310,7 @@ export class SessionAccess {
         },
       });
       await handoff.pause(reason, { review: true });
+      dropUse = leaseUse(this.control).hold(server.expiresAtMs);
     } catch (error) {
       if (paused && !undecided && !this.closedReason)
         await handoff

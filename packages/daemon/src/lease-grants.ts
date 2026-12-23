@@ -8,6 +8,7 @@ import {
   ReviewTooLongError,
   WIRE_LIMITS,
 } from "@belljar/contracts";
+import { leaseUse } from "@belljar/engine/internal";
 import { capabilityExceeds, minCapability, type StoredGrantRecord } from "./actor-policy.ts";
 import * as Lease from "./lease-model.ts";
 import { DaemonHttpError } from "./ops.ts";
@@ -223,6 +224,8 @@ function handleIssue(
         discoveryPath: HTTP_V1_ROUTES.leaseCdpVersion(leaseId),
         wsPath: HTTP_V1_ROUTES.leaseCdpWs(leaseId),
       };
+  if (liveMode === "interactive" && managed.control)
+    managed.reviews.set(issuedGrant.grantId, leaseUse(managed.control).hold(expiresAtMs));
   if (request.scope === "live_view" && request.fps !== undefined) {
     managed.liveViewFps.set(issuedGrant.grantId, request.fps);
   }

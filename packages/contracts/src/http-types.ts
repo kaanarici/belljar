@@ -10,6 +10,9 @@ import type * as SessionState from "./session-state.ts";
 import type { EngineSlotInfo } from "./sticky-fingerprint.ts";
 import type * as Types from "./types.ts";
 
+/** The longest a session may last, on every client and server. An operator can set less with `maxTtlMs`. */
+const MAX_TTL_MS = 24 * 60 * 60_000;
+
 export const WIRE_LIMITS = {
   MAX_JSON_INPUT_BYTES: 1024 * 1024,
   MAX_JSON_OUTPUT_BYTES: 8 * 1024 * 1024,
@@ -31,14 +34,16 @@ export const WIRE_LIMITS = {
   MAX_CREATE_WAIT_MS: 1_000,
   MAX_GET_WAIT_MS: 2_000,
   MIN_TTL_MS: 1_000,
-  MAX_TTL_MS: 30 * 60_000,
+  MAX_TTL_MS,
+  /** A session nobody has used for this long ends, however much of its time is left. */
+  SESSION_IDLE_MS: 30 * 60_000,
   /** How long a person has to review a page unless told otherwise. */
   DEFAULT_REVIEW_MS: 5 * 60_000,
   /**
    * How long reviews may keep a session: a minute past `MAX_TTL_MS`, so a review of that length fits a session
    * that just opened. An operator's lower session limit holds for reviews too, exactly.
    */
-  MAX_REVIEWED_SESSION_MS: 31 * 60_000,
+  MAX_REVIEWED_SESSION_MS: MAX_TTL_MS + 60_000,
   DEFAULT_DEDUP_HORIZON_MS: 24 * 60 * 60_000,
   SCRIPT_MAX_CODE_BYTES: 256 * 1024,
   SCRIPT_DEFAULT_TIMEOUT_MS: 15_000,
@@ -478,7 +483,7 @@ export interface HealthReply {
   state: HealthState;
 }
 
-export type DecodeResult<T> = { ok: true; value: T } | { ok: false; reason: string };
+export type DecodeResult<T> = { ok: true; value: T } | { ok: false; reason: string; message?: string };
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -489,7 +494,11 @@ export function checkAllowedKeys(obj: Record<string, unknown>, allowed: Readonly
   return unknown === undefined ? null : `unknown_field:${unknown}`;
 }
 
-export const fail = (reason: string): DecodeResult<never> => ({ ok: false, reason });
+export const fail = (reason: string, message?: string): DecodeResult<never> => ({
+  ok: false,
+  reason,
+  ...(message ? { message } : {}),
+});
 export const isIntIn = (v: unknown, min: number, max: number): v is number =>
   typeof v === "number" && Number.isInteger(v) && v >= min && v <= max;
 export const isNumIn = (v: unknown, min: number, max: number): v is number =>

@@ -1071,3 +1071,42 @@ describe("Daemon Firecracker CLI flags & instant-revoke async VM reap", () => {
     });
   }
 });
+
+test("a drain that gives sessions time notices each one that runs out, and does not wait on after the last", async () => {
+  const { backend } = createDelayedReapMockBackend(1, 2);
+  const apiKey = "belljar_sk_drain_long_0123456789";
+  const daemon = startDaemon({
+    customBackend: backend,
+    apiKeys: [{ key: apiKey, principalId: "p" }],
+    port: 0,
+  });
+  const created = await fetch(`${daemon.origin}${HTTP_V1_ROUTES.leases}?waitMs=500`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${apiKey}`,
+      "content-type": "application/json",
+      "idempotency-key": randomUUID(),
+    },
+    body: JSON.stringify({ ttlMs: 1_500 }),
+  });
+  expect(created.status).toBe(201);
+  const startedMs = Date.now();
+  expect(await daemon.drain(40_000)).toEqual({ ok: true, timedOut: false, unreapedCount: 0 });
+  // Half the grace is for sessions: 20 s here, which nobody was using after the first two.
+  expect(Date.now() - startedMs).toBeLessThan(10_000);
+}, 30_000);
+
+test("a create key keeps naming its session for as long as that lives, also past the horizon", () => {
+  const journal = new DaemonJournal({ bootId: "b" });
+  const key = { principalId: "p", credentialId: "k", idempotencyKey: "day" };
+  const nowMs = Date.now();
+  journal.reserveCreate({ ...key, bodyHash: "h", nowMs });
+  journal.bindAccepted({ ...key, acquired: { leaseId: "l", generation: 1 } as never, nowMs });
+  const later = nowMs + 25 * 60 * 60_000;
+  journal.compact(later);
+  expect(journal.getCreate("p", "k", "day")?.leaseId).toBe("l");
+  journal.markRetired("l", { leaseId: "l", generation: 1 } as RetirementReceipt, later);
+  journal.compact(later);
+  expect(journal.getCreate("p", "k", "day")).toBeNull();
+  journal.close();
+});

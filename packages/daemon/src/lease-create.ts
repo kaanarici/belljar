@@ -2,7 +2,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
-import { canonicalWireJson } from "@belljar/contracts";
+import { canonicalWireJson, sessionTooLong } from "@belljar/contracts";
 import { ExtensionValidationError } from "@belljar/contracts/extensions";
 import { type EncryptedProfileStore, type LoadedProfile, RuntimeSession } from "@belljar/runtime";
 import { type AuthenticatedApiKey, buildPolicyEnforcedEgress } from "./actor-policy.ts";
@@ -163,7 +163,14 @@ export class LeaseCreator {
   ) {
     const { ctx } = this;
     if (body.ttlMs > actor.maxTtlMs)
-      throw new DaemonHttpError(400, "bad_request", "ttl_exceeds_policy_ceiling");
+      throw new DaemonHttpError(
+        400,
+        "bad_request",
+        "ttl_exceeds_policy_ceiling",
+        undefined,
+        undefined,
+        sessionTooLong(body.ttlMs, actor.maxTtlMs),
+      );
     if ((body.workspaceId !== undefined || body.extensionIds?.length) && !ctx.artifactStore) {
       throw artifactStoreUnavailable();
     }
@@ -267,6 +274,7 @@ export class LeaseCreator {
       cdpGateways: new Map(),
       cdpGatewayInFlight: new Map(),
       liveViewFps: new Map(),
+      reviews: new Map(),
       opLane: new LeaseOpLane(),
       waiters: new Set(),
       readySettled: false,

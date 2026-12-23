@@ -81,7 +81,7 @@ function mapWireErrorToDomain(
   if (code === "version_unsupported" || code === "invalid_argument" || code === "unknown_op")
     return new CatalogOpError(code, reason);
   if (code === "stale_generation") return new StaleGenerationError(leaseId, generation, -1);
-  if (code === "lease_expired") return new LeaseExpiredError(leaseId, Date.now());
+  if (code === "lease_expired") return new LeaseExpiredError(leaseId, Date.now(), reason);
   if (code === "action_unknown_after_dispatch") {
     return new ActionUnknownAfterDispatchError(
       "remote_op",
@@ -305,6 +305,29 @@ export class RemoteLeaseProvider implements Contracts.LeaseProvider, GraduatedRe
     this.tracked.set(leaseId, entry);
     const control = await this.openControl(ready.lease, capability);
     return { ...ready, control };
+  }
+
+  /**
+   * Whether the server says it has ended this lease, asked without using it. False while it cannot be reached or
+   * does not know the lease: a router also answers 404 for one on a host missing from its list.
+   */
+  async hasEnded(leaseId: string): Promise<boolean> {
+    const handle = this.tracked.get(leaseId)?.handle;
+    if (!handle) return true;
+    try {
+      const init = { method: "GET", bearer: this.apiKey };
+      const { data } = await this.requestJson<Contracts.LeaseStatus>(
+        HTTP_V1_ROUTES.lease(handle),
+        init,
+        NO_LEASE,
+      );
+      return data.state === "revoked" || data.state === "reaped";
+    } catch (error) {
+      return (
+        error instanceof LeaseExpiredError ||
+        (error instanceof RemoteControl.RemoteHttpError && error.status === 410)
+      );
+    }
   }
 
   async ready(lease: Contracts.PendingLease): Promise<Contracts.ReadyResult> {

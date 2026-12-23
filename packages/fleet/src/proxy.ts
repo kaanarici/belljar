@@ -60,6 +60,7 @@ export function jsonResponse(
 
 export interface RouterErrorOptions {
   reason?: string;
+  message?: string;
   retryable?: boolean;
   retryAfterMs?: number;
   traceId?: string;
@@ -77,6 +78,7 @@ export function makeRouterError(
     error: {
       code,
       ...(reason ? { reason } : {}),
+      ...(options.message ? { message: options.message.slice(0, 4 * MAX_ERROR_REASON_LENGTH) } : {}),
       ...(options.retryable !== undefined ? { retryable: options.retryable } : {}),
       ...(options.retryAfterMs !== undefined ? { retryAfterMs: options.retryAfterMs } : {}),
       requestId,

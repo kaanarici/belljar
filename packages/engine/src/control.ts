@@ -16,6 +16,7 @@ import {
 } from "./control-tabs.ts";
 import { dispatchGuardedCdp, type GuardedCdpSendOptions, subscribeGuardedEvents } from "./guarded-cdp.ts";
 import { callIsolatedModule } from "./isolated-lib.ts";
+import { leaseUse } from "./lease-use.ts";
 import { navigate } from "./navigation.ts";
 import type { ReadOnlyDomProbe } from "./read-only-probes.ts";
 import { SharedScreencast } from "./screencast-hub.ts";
@@ -420,7 +421,7 @@ export class QuietBrowserControl implements Contracts.BrowserControl {
       getLastMainDocumentStatus: () => this.getLastMainDocumentStatus(),
       getLastMainDocumentHeaders: () => this.getLastMainDocumentHeaders(),
       get screencast(): SharedScreencast {
-        self.#screencast ??= new SharedScreencast(this);
+        self.#screencast ??= new SharedScreencast(this, { onViewer: () => leaseUse(self).hold() });
         return self.#screencast;
       },
       writers: this.#writers,

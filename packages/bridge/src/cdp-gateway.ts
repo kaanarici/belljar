@@ -2,7 +2,7 @@
 import { debuglog } from "node:util";
 import { ActionRefusalError, type ControlRole, WS_CLOSE_CODES } from "@belljar/contracts";
 import { CdpProtocolError } from "@belljar/engine";
-import type { WriterTicket } from "@belljar/engine/internal";
+import { leaseUse, type WriterTicket } from "@belljar/engine/internal";
 import { createChannel, type GatewayChannel, socketChannel, subscribe } from "./gateway-channel.ts";
 import type { CdpGateway, CdpGatewayOptions, CdpGatewaySocket, ConnectionState } from "./gateway-protocol.ts";
 import { effectiveCommand, parseCommand } from "./gateway-protocol.ts";
@@ -232,6 +232,7 @@ export async function createCdpGateway<S extends CdpGatewaySocket = CdpGatewaySo
         inFlight: 0,
         closed: false,
         turn: channel.handle.writers.turn,
+        dropUse: leaseUse(channel.options.control).hold(),
       };
       if (role === "owner") {
         state.dropChannel = channel.handle.writers.addChannel(channel.writer.id, () =>
@@ -248,6 +249,7 @@ export async function createCdpGateway<S extends CdpGatewaySocket = CdpGatewaySo
       if (!conn) return;
       conn.closed = true;
       channel.connections.delete(socket);
+      conn.dropUse();
       channel.releaseWriter(conn);
       channel.emitAudit({ type: "ws_closed" });
     },

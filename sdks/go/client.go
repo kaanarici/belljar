@@ -212,7 +212,8 @@ type Options struct {
 type OpenOptions struct {
 	Allow  []string
 	Egress map[string]any
-	// TTLMs is how long the session lasts: 5 minutes by default, at most 30.
+	// TTLMs is how long the session may last: 5 minutes by default, at most 24 hours. It ends sooner when nobody
+	// has used it for 30 minutes.
 	TTLMs        int
 	Capability   string
 	ReadyTimeout time.Duration

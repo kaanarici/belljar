@@ -16,6 +16,7 @@ import {
   dispatchHumanInput as dispatchEngineHumanInput,
   extractRequestToken,
   getGuardedControlBridge,
+  leaseUse,
   ScreencastSubscriberLimitError,
   type SharedScreencast,
   wrapSinkWithEnd,
@@ -275,6 +276,7 @@ function createViewerServer(
     }
 
     if (path === framePath) {
+      leaseUse(options.control).touch();
       const frame = await screencast.frame();
       const recheck = authorize(rawToken);
       if (!recheck.ok) {
@@ -362,6 +364,8 @@ export async function createLiveViewServer(options: LiveViewServerOptions): Prom
   const port = (server.address() as net.AddressInfo).port;
   const origin = `http://127.0.0.1:${port}`;
 
+  /** A link a person may drive counts as use until it expires or is revoked, by token id. */
+  const reviews = new Map<string, { tokenHash: string; drop: () => void }>();
   let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
   let unsubscribeControlClose: () => void = () => {};
 
@@ -411,11 +415,20 @@ export async function createLiveViewServer(options: LiveViewServerOptions): Prom
         throw new Error(`Live view server for lease ${options.lease.leaseId} is closed`);
       }
       handle.assertControlActive();
-      return tokenStore.issue(options.lease, ttlMs, mode ? { mode } : {});
+      const token = tokenStore.issue(options.lease, ttlMs, mode ? { mode } : {});
+      const { tokenId, tokenHash, expiresAtMs } = token;
+      if (mode === "interactive")
+        reviews.set(tokenId, { tokenHash, drop: leaseUse(options.control).hold(expiresAtMs) });
+      return token;
     },
     revokeToken(tokenIdOrHash: string): boolean {
       const revoked = tokenStore.revokeToken(options.lease.leaseId, tokenIdOrHash);
       if (revoked) {
+        for (const [id, { tokenHash, drop }] of reviews) {
+          if (id !== tokenIdOrHash && !safeTokenHashEqual(tokenHash, tokenIdOrHash)) continue;
+          drop();
+          reviews.delete(id);
+        }
         handle.screencast.removeViewersMatching(
           (meta) =>
             meta.tokenId === tokenIdOrHash ||

@@ -1,6 +1,7 @@
 import { type CdpGateway, createCdpGateway } from "@belljar/bridge";
 import type * as Contracts from "@belljar/contracts";
-import { hashScopedToken, WS_CLOSE_CODES } from "@belljar/contracts";
+import { expiryMessage, hashScopedToken, WS_CLOSE_CODES } from "@belljar/contracts";
+import { leaseUse } from "@belljar/engine/internal";
 import type { EncryptedProfileStore, RuntimeSession } from "@belljar/runtime";
 import type { AuthenticatedApiKey, StoredGrantRecord } from "./actor-policy.ts";
 import { openEffectStore } from "./effect-gate.ts";
@@ -40,10 +41,40 @@ export class LeaseAccess {
       ...(generation !== undefined ? { generation } : {}),
     });
     if (!verified.ok) {
+      this.#refuseExpired(leaseId, verified);
       const status = scopes[0] === "live_view" && verified.status === 403 ? 401 : verified.status;
       throw Lease.grantHttpError(status, verified.reason, verified);
     }
     return verified.grant;
+  }
+
+  /**
+   * The lease's grants went with it, so say that its clock ended it, and which one, not that a token is unknown.
+   * As from the agent of session owners, the lease id is all this answer asks for: it opens nothing.
+   */
+  #refuseExpired(
+    leaseId: string,
+    { reason, ...caller }: { reason: string; principalId?: string; credentialId?: string },
+  ): void {
+    if (!["unknown_grant", "grant_revoked", "grant_expired"].includes(reason)) return;
+    const { leases, journal, journalClosed, backend } = this.ctx;
+    const managed = leases.get(leaseId);
+    let ended: Contracts.RetirementReason | undefined;
+    if (managed?.state.kind === "reaped") ended = managed.state.receipt.reason;
+    else if (managed) {
+      const due = backend.provider.endsAt?.(leaseId);
+      if (due && due.atMs <= Date.now()) ended = due.reason;
+    } else if (!journalClosed) ended = journal.getLeaseRecord(leaseId)?.retirement?.reason;
+    const message = expiryMessage(ended);
+    if (message)
+      throw new DaemonHttpError(
+        410,
+        "lease_expired",
+        ended,
+        undefined,
+        { retryable: false, ...caller },
+        message,
+      );
   }
 
   private activeGrant(leaseId: string, rawToken: string | undefined, use: "ops" | "live" | "cdp" | "files") {
@@ -78,6 +109,7 @@ export class LeaseAccess {
       if (use === "live") throw Lease.grantHttpError(401, "stale_generation", identity);
       throw new DaemonHttpError(409, "stale_generation", "generation_mismatch");
     }
+    leaseUse(managed.runtime.control).touch();
     return { managed, runtime: managed.runtime, currentGen, grant };
   }
 
@@ -206,6 +238,7 @@ export class LeaseAccess {
       }
     };
 
+    const dropUse = leaseUse(runtime.control).hold();
     const dispatched = managed.opLane.dispatch({
       runtime,
       generation,
@@ -229,6 +262,7 @@ export class LeaseAccess {
         : {}),
       assertAuthorized,
     });
+    dispatched.then(dropUse, dropUse);
     const audit = this.ctx.audit;
     if (!audit) return dispatched;
     return dispatched.then(

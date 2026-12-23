@@ -1,7 +1,6 @@
 import { readFileSync } from "node:fs";
 import { catalogCliOptionMap } from "@belljar/contracts";
 import { type CliOptionSpecMap, emitError, emitOutput, getTrimmedString, parseCommandArgs } from "./args.ts";
-import { listSessions } from "./browse-daemon.ts";
 import { EXIT_ERROR, EXIT_OK, resolveRuntimeDir, sessionCursorPaths } from "./browse-state.ts";
 import { HUMANIZE_ACTION_CLI_OPTIONS, STEALTH_SESSION_CLI_OPTIONS } from "./stealth-flags.ts";
 
@@ -202,12 +201,10 @@ export function parseBrowse(argv: readonly string[]) {
   const runtimeDir = resolveRuntimeDir();
   const { lockPath } = sessionCursorPaths(runtimeDir, sessionName);
 
-  if (sub === "ls") return listSessions(runtimeDir, jsonOnly);
-
   let apiKey: string | undefined;
   const apiKeyFile =
     getTrimmedString(values["api-key-file"]) ?? getTrimmedString(process.env.BELLJAR_API_KEY_FILE);
-  if (apiKeyFile !== undefined) {
+  if (apiKeyFile !== undefined && sub !== "ls") {
     try {
       apiKey = readFileSync(apiKeyFile, "utf8").trim();
     } catch (err) {

@@ -14,7 +14,7 @@ import {
 import { getTrimmedString } from "./args.ts";
 import { runAgentCommand } from "./browse-agent.ts";
 import { type BrowseRequest, browseUsage, parseBrowse } from "./browse-args.ts";
-import { recoverLocalBrowseEndpoint, retireCursor } from "./browse-daemon.ts";
+import { listSessions, recoverLocalBrowseEndpoint, retireCursor, sessionEnd } from "./browse-daemon.ts";
 import { type DurableFlags, parseDurableFlags, runEffectCommand } from "./browse-effect.ts";
 import { FILE_SUBCOMMANDS, runFilesCommand } from "./browse-files.ts";
 import { openSession } from "./browse-open.ts";
@@ -38,6 +38,7 @@ function readAllStdin(): string {
 export async function runBrowseCommand(argv: readonly string[]): Promise<number> {
   const command = parseBrowse(argv);
   if (typeof command === "number") return command;
+  if (command.sub === "ls") return listSessions(command.runtimeDir, command.values.json === true);
   if (command.sub === "open") return openSession(command);
   if (command.sub === "effect" || command.sub === "settle") return runEffectCommand(command);
   return Browse.withFileLock(command.lockPath, 15000, () => useSession(command));
@@ -73,6 +74,11 @@ function createRunner(
           ok: false,
           exitCode: fail("action_unknown_after_dispatch", res.message, Browse.EXIT_AMBIGUOUS),
         };
+      const over = res.error ? undefined : await sessionEnd(runtimeDir, { cursor, bearer });
+      if (over) {
+        Browse.clearSessionCursor(runtimeDir, sessionName);
+        return { ok: false, exitCode: fail("lease_expired", over, Browse.EXIT_STALE_OR_EXPIRED) };
+      }
       const code = res.error?.error.code;
       if (res.status === 410 || code === "lease_expired" || code === "lease_lost")
         Browse.clearSessionCursor(runtimeDir, sessionName);

@@ -109,7 +109,7 @@ Both have zero npm dependencies, so `bun add ./belljar-*.tgz` or `npm install ./
 ## Build pairing and rollback
 
 - Run the CLI, SDK, daemon and router from one build. Match them by a clean `belljarCommit` (no `-dirty` suffix) from each staged `package.json` or the `SHA256SUMS.txt` header; a matching version number alone is not enough.
-- Drain before replacing a daemon or router: `POST /v1/admin/drain?graceMs=<ms>`, wait until active leases reach zero, then stop the process. Replacing a host with live leases cuts those sessions off.
+- Drain before replacing a daemon or router: `POST /v1/admin/drain?graceMs=<ms>`, wait until active leases reach zero, then stop the process. Replacing a host with live leases cuts those sessions off. A session can last 24 hours (less with a key's `maxTtlMs`), and a daemon ends whatever is still open once half of `graceMs` has passed, so `graceMs=172800000` lets even the longest one finish.
 - Roll back as a unit. Revert callers (CLI, SDK, MCP clients) together with the daemon and router, and restore the SQLite intent file or Postgres intent table from the same point, so no store holds rows written by a newer build.
 - `capabilities()` reports what one session can do on this build. It does not negotiate versions, so never use it to decide whether a mixed-version client and server will interoperate on the wire.
 

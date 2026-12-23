@@ -325,6 +325,13 @@ test("R6 P2-7: intent eviction drops terminal entries first and counts evictions
   expect(hooks.evictedLive).toBe(1);
   expect(hooks.isTracked("h-live-1")).toBe(false);
   expect(hooks.isTracked("h-live-5")).toBe(true);
+
+  // A session in use all day stays tracked, however many open after it.
+  for (let i = 0; i < 20; i++) {
+    hooks.observeOps("h-live-5", "/ops", fetch);
+    placed(`later-${i}`, `h-later-${i}`);
+  }
+  expect(hooks.isTracked("h-live-5")).toBe(true);
 });
 
 test("two routers sharing their stores report one created and one terminal event per lease", async () => {

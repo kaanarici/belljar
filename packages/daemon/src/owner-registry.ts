@@ -150,6 +150,9 @@ export class OwnerRegistry {
   gone(leaseId: string): Tombstone["reason"] | undefined {
     return this.goneLeases.get(leaseId)?.reason;
   }
+  endReason(leaseId: string): RetirementReceipt["reason"] | undefined {
+    return this.goneLeases.get(leaseId)?.retirement?.reason;
+  }
   hasReceipt(leaseId: string): boolean {
     return Boolean(this.goneLeases.get(leaseId)?.retirement);
   }

@@ -59,7 +59,7 @@ Rules that keep you out of trouble:
 - **Read receipts.** `effect` tells you what happened (`confirmed`, `partial`, `unverifiable`, `suspected_noop`, `refused`). A refusal names its reason (`evidence.reason` in the SDK, `refusalReason` in MCP `browser_act`, for example `stale_snapshot`, `ambiguous_ref` or `controller_busy`); fix the cause instead of retrying blindly.
 - **A long page is cut at 500 nodes.** The snapshot then has `truncated: true` and ends with `... (page cut at 500 nodes; ...)`. Before you conclude something is not there, search: `browse snapshot --search "text"`, MCP `browser_snapshot` with `search`, or `session.searchSnapshot("text")`. A search reads up to 10,000 nodes, answers with at most 25,000 tokens (`--budget-tokens` for less), and its last line says when either cut something.
 - **A page gets 30 s to load.** After that the outcome is `action_unknown_after_dispatch` with "navigation timed out after 30 s", and MCP answers `ok: false`. `belljar browse open` then closes its session, so open again. Every other command, MCP and the SDK keep the session: look at the page or try again.
-- **A session lasts 5 minutes** unless you ask for more (`--ttl-ms`, `ttlMs`; at most 30 minutes).
+- **A session lasts 5 minutes** unless you ask for more (`--ttl-ms`, `ttlMs`; at most 24 hours). However long you ask for, it ends after 30 minutes in which nobody used it (`idle_expired`): open a new one.
 - **Keep snapshots small.** Prefer diffs. In code, `applySnapshotTokenBudget(snap, 3000)` trims static text but keeps every interactive ref.
 
 ## SDK
@@ -119,7 +119,7 @@ const decision = await session.withHumanControl(async ({ url, expiresAtMs }) =>
 if (decision === "resume") await session.snapshot();
 ```
 
-The person has 5 minutes unless you pass `{ ttlMs }`, and the session stays alive for all of it (up to 31 minutes in total). Only continue on `"resume"`. After cancellation, expiry or an error the session stays paused and every action is refused with `controller_busy`: call `withHumanControl()` again, or close the session. Never resume it yourself. `belljar browse handoff` only pauses; it does not open a viewer. `belljar browse resume` takes control back and prints a fresh snapshot: refs from before the handoff are stale. If a driver or person wrote and left without returning control, add `--reviewed` after you checked the page. `belljar browse stop` stops every writer at once, even while handed off. A watch view does not pause automation.
+The person has 5 minutes unless you pass `{ ttlMs }`, and the session stays alive for all of it (up to 24 hours in total). Only continue on `"resume"`. After cancellation, expiry or an error the session stays paused and every action is refused with `controller_busy`: call `withHumanControl()` again, or close the session. Never resume it yourself. `belljar browse handoff` only pauses; it does not open a viewer. `belljar browse resume` takes control back and prints a fresh snapshot: refs from before the handoff are stale. If a driver or person wrote and left without returning control, add `--reviewed` after you checked the page. `belljar browse stop` stops every writer at once, even while handed off. A watch view does not pause automation.
 
 One writer at a time: SDK actions, a raw CDP owner socket and interactive live input share one writer turn. A driver or person who writes holds control until they return it or the session takes it back; the others get `controller_busy`, and an action carrying an older turn gets `stale_turn`.
 

@@ -177,8 +177,9 @@ export class DaemonLeaseManager {
   }
 
   /**
-   * Ends each session when its time is up, as if its client had. The provider stops the browser then by itself, but
-   * nothing above it hears of that: not the journal, the webhooks, nor the agent that keeps a place for the session.
+   * Ends each session when its time is up or nobody uses it, as if its client had. The provider stops the browser
+   * then by itself, but nothing above it hears of that: not the journal, the webhooks, nor the agent that keeps a
+   * place for the session. A drain waits for sessions, so it needs to hear of it too.
    */
   private endExpired(): void {
     const { ctx } = this;
@@ -191,15 +192,19 @@ export class DaemonLeaseManager {
     };
     const end = (id: string): void => {
       const lease = ctx.leases.get(id);
-      if (!lease || lease.state.kind === "reaped" || ctx.drainPromise) return;
-      const left = lease.acquired.deadlineMs - Date.now();
+      if (!lease || lease.state.kind === "reaped" || ctx.journalClosed) return;
+      const due = ctx.backend.provider.endsAt?.(id) ?? {
+        atMs: lease.acquired.deadlineMs,
+        reason: "deadline_expired" as const,
+      };
+      const left = due.atMs - Date.now();
       if (left > 0) {
         wait(id, left);
         return;
       }
       const ending =
         Lease.teardownOf(lease.state) ??
-        this.reaper.startTeardown(lease, ctx.generationOf(lease), "deadline_expired", false);
+        this.reaper.startTeardown(lease, ctx.generationOf(lease), due.reason, false);
       ending.confirmed.catch(() => wait(id, EXPIRY_RETRY_MS));
     };
     ctx.onAdmitted = (id) => {
@@ -469,10 +474,6 @@ export class DaemonLeaseManager {
 
   private async performDrain(graceMs: number): Promise<Lease.DrainResult> {
     const { ctx } = this;
-    if (this.compactionTimer) {
-      clearInterval(this.compactionTimer);
-      this.compactionTimer = undefined;
-    }
 
     // Wake any readiness waiters so in-flight createLease calls settle immediately
     for (const managed of ctx.leases.values()) {
@@ -508,6 +509,10 @@ export class DaemonLeaseManager {
         t.unref?.();
       });
     }
+
+    // Kept until here: sessions can take a drain hours, and what has expired must still go.
+    clearInterval(this.compactionTimer);
+    this.compactionTimer = undefined;
 
     // 3. Force-retire all active & reap_failed leases, then 4. join remaining background reaps
     if (await this.reaper.forceRetireAll(overallCutoff)) timedOut = true;

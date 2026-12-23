@@ -385,6 +385,8 @@ export class ControlState {
 
   recordTerminalOutcome(receipt: Contracts.ActionReceipt): void {
     this.#lastTerminalOutcome = receipt.outcome;
+    // Half at a time: a server that sent these to a client can then still answer with only what is new.
+    if (this.actions.length >= 2 * MAX_RECEIPTS_PER_LEASE) this.actions.splice(0, MAX_RECEIPTS_PER_LEASE);
     this.actions.push(receipt);
   }
 

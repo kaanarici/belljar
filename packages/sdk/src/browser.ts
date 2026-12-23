@@ -226,7 +226,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
   async attachSession(leaseIdOrHandle: string): Promise<BrowserSession> {
     const ready = await this.#remote().attachSession(leaseIdOrHandle);
     const { principalId, deadlineMs } = ready.lease;
-    const spec = this.#spec({ principalId, deadlineMs, egressPolicy: {} });
+    const spec: Contracts.SessionSpec = { ...this.#spec({ principalId, egressPolicy: {} }), deadlineMs };
     return this.#adopt(ready, spec, { capability: ready.control.capability }, { attached: ready.control });
   }
 
@@ -321,12 +321,18 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
     egressPolicy: Contracts.EgressPolicy;
     ttlMs?: number;
   }): Contracts.SessionSpec {
+    const lastsMs =
+      fields.deadlineMs === undefined
+        ? (ttlMs ?? BrowserOptions.DEFAULT_SESSION_TTL_MS)
+        : fields.deadlineMs - Date.now();
+    BrowserOptions.assertSessionTime(lastsMs);
+    const deadlineMs = fields.deadlineMs ?? Date.now() + lastsMs;
     return {
       ...fields,
       principalId: fields.principalId ?? `principal-${randomUUID().slice(0, 8)}`,
       engineDigest: this.localProvider?.engineInfo.digest ?? "external",
       renderProfile: fields.renderProfile ?? this.defaultRenderProfile,
-      deadlineMs: fields.deadlineMs ?? Date.now() + (ttlMs ?? BrowserOptions.DEFAULT_SESSION_TTL_MS),
+      deadlineMs,
     };
   }
 
@@ -457,6 +463,7 @@ export class BelljarBrowser implements GraduatedReads.GraduatedReadClient {
     count: number,
     options: Contracts.ForkSessionOptions,
   ): Promise<BrowserSession[]> {
+    BrowserOptions.assertSessionTime(options.ttlMs ?? BrowserOptions.DEFAULT_SESSION_TTL_MS);
     const { reusePrincipalSlot: _reuse, ...inherited } = parentSpec;
     const spec: Contracts.SessionSpec = {
       ...inherited,

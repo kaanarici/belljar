@@ -2,6 +2,7 @@
 import type * as Contracts from "@belljar/contracts";
 import { describeSessionCapabilities } from "@belljar/contracts";
 import type * as Stealth from "@belljar/contracts/stealth";
+import { leaseUse } from "@belljar/engine/internal";
 import type * as Runtime from "@belljar/runtime";
 import { rotateSessionProxy } from "./browser-fetch.ts";
 import * as NetworkInspection from "./network-inspection.ts";
@@ -50,7 +51,7 @@ export class BrowserSession {
   readonly #actions: SessionActions;
   readonly #access: SessionAccess;
   readonly #challenge: SessionChallengeHelper;
-  readonly #runtime: SessionOpsFacade;
+  readonly #ops: SessionOpsFacade;
   readonly #control: Contracts.BrowserControl;
   private readonly provider: Contracts.LeaseProvider;
   private readonly onClosed: () => void;
@@ -93,12 +94,18 @@ export class BrowserSession {
       evalIsolated: <T = unknown>(expr: string) => this.#evalIsolatedChecked<T>(expr),
       withHumanControl: (review, liveView) => this.withHumanControl(review, liveView),
     });
-    this.#runtime = options.runtime;
+    this.#ops = options.runtime;
     this.#control = options.control;
     this.provider = options.provider;
     this._profileVersion = options.profileVersion;
     this.onClosed = options.onClosed;
     this.#lineage = options.lineage;
+  }
+
+  /** Every call reaches the browser through here, so each one counts as use of the session. */
+  get #runtime(): SessionOpsFacade {
+    leaseUse(this.#control).touch();
+    return this.#ops;
   }
 
   /** What this session supports (and why not), from its transport, role, capability and egress policy. */

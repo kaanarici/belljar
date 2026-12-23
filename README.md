@@ -83,7 +83,7 @@ console.log(receipt.effect);
 - One snapshot reads 500 nodes. When the page goes on, the snapshot has `truncated: true` and its last line says so. `browse snapshot --search "text"`, `session.searchSnapshot("text")` and MCP `search` look through up to 10,000 nodes.
 - To find controls on a long page, use `session.snapshot({ interactive: true, diff: false })`, `browse snapshot --interactive` or `interactive: true` on MCP `browser_open` and `browser_snapshot`. The view keeps the page header and each control's ancestors. Use a full snapshot to read status messages. Each view tracks its own diffs.
 - `goto()` waits up to 30 s for a page on every client; `timeoutMs` changes that. A page that takes longer returns the outcome `action_unknown_after_dispatch` with "navigation timed out after 30 s", so check `receipt.outcome`. A site the session may not reach throws.
-- A session closes itself after 5 minutes. Ask for up to 30 with `ttlMs`, `--ttl-ms`, `ttl_ms` in Python or `TTLMs` in Go.
+- A session closes itself after 5 minutes. Ask for up to 24 hours with `ttlMs`, `--ttl-ms`, `ttl_ms` in Python or `TTLMs` in Go. It ends sooner when nobody has used it for 30 minutes, so a client that dies does not hold a browser all day. Calls, an attached driver, someone watching a live view and an open review link count as use. Asking for its status and a running recording do not. The next call then says that nobody used it, with the reason `idle_expired`.
 - To use a daemon or router instead of local Chrome, pass `createBrowser({ endpoint, apiKey })`. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). When every browser is busy, `open()` throws `LeaseRefusedError`; `open({ waitMs: 60_000 })` waits for one instead.
 - On Node 24+, install the SDK tarball, or run `bun run build` and import `packages/sdk/dist/index.js` (self-contained ESM with `.d.ts`).
 
@@ -215,7 +215,7 @@ const decision = await session.withHumanControl(async ({ url, expiresAtMs }) =>
 if (decision === "resume") await session.snapshot();
 ```
 
-The person has 5 minutes unless you pass `{ ttlMs }`. The session stays alive for all of it, even when it was opened for less, up to 31 minutes from when it opened, or a lower limit the server's operator set. A review that does not fit is refused before the link is made. The same holds for `openLiveView({ mode: "interactive" })`, MCP `browser_yield`, and interactive links from Python and Go.
+The person has 5 minutes unless you pass `{ ttlMs }`. The session stays alive for all of it, even when it was opened for less, up to 24 hours from when it opened, or a lower limit the server's operator set. A review that does not fit is refused before the link is made. The same holds for `openLiveView({ mode: "interactive" })`, MCP `browser_yield`, and interactive links from Python and Go.
 
 Belljar pauses agent input before sharing the view and revokes it before resuming. Only continue on an explicit `"resume"`. On cancellation, expiry or a review error the session stays paused on the server: every action is refused with `controller_busy`. Call `withHumanControl()` again to continue, with whatever the person had typed still on the page, or close the session.
 

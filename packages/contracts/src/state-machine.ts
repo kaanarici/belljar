@@ -34,16 +34,45 @@ export class InvalidLeaseTransitionError extends BelljarError {
   }
 }
 
+/** `86_460_000` as "24 hours and 1 minute". */
+export function durationText(ms: number): string {
+  const s = Math.round(ms / 1_000);
+  const parts = [
+    [Math.floor(s / 3_600), "hour"],
+    [Math.floor(s / 60) % 60, "minute"],
+    [s % 60, "second"],
+  ] as const;
+  return parts.flatMap(([n, unit]) => (n > 0 ? [`${n} ${unit}${n === 1 ? "" : "s"}`] : [])).join(" and ");
+}
+
+/** Why no session can last `ttlMs`, or undefined when one can. */
+export function sessionTooLong(ttlMs: number, maxTtlMs: number = WIRE_LIMITS.MAX_TTL_MS): string | undefined {
+  if (ttlMs <= maxTtlMs) return undefined;
+  return `A session can last at most ${durationText(maxTtlMs)} (ttlMs ${maxTtlMs}); ${ttlMs} was asked for.`;
+}
+
+/** What to tell a caller whose session its own clock ended, or undefined when something else did. */
+export function expiryMessage(reason: string | undefined): string | undefined {
+  if (reason === "idle_expired")
+    return `This session ended because nobody used it for ${durationText(WIRE_LIMITS.SESSION_IDLE_MS)}. Open a new one.`;
+  if (reason === "deadline_expired")
+    return `This session reached the end of its time. Open a new one, for up to ${durationText(WIRE_LIMITS.MAX_TTL_MS)} with ttlMs.`;
+  return undefined;
+}
+
 export class LeaseExpiredError extends BelljarError {
   readonly code = "LEASE_EXPIRED";
   readonly leaseId: string;
   readonly deadlineMs: number;
+  /** `idle_expired` or `deadline_expired` when the server said which. */
+  readonly reason?: string;
 
-  constructor(leaseId: string, deadlineMs: number) {
-    super(`Lease ${leaseId} expired at ${deadlineMs}`);
+  constructor(leaseId: string, deadlineMs: number, reason?: string) {
+    super(expiryMessage(reason) ?? `Lease ${leaseId} expired at ${deadlineMs}`);
     this.name = "LeaseExpiredError";
     this.leaseId = leaseId;
     this.deadlineMs = deadlineMs;
+    if (reason !== undefined) this.reason = reason;
   }
 }
 
@@ -54,7 +83,7 @@ export class ReviewTooLongError extends BelljarError {
 
   constructor(maxSessionMs: number, leftMs: number) {
     super(
-      `This review does not fit: a review can keep a session for at most ${maxSessionMs / 60_000} minutes and this one can go on for ${Math.max(0, Math.floor(leftMs / 1000))} s more. Ask for less time or open a new session.`,
+      `This review does not fit: a review can keep a session for at most ${durationText(maxSessionMs)} and this one can go on for ${Math.max(0, Math.floor(leftMs / 1000))} s more. Ask for less time or open a new session.`,
     );
     this.name = "ReviewTooLongError";
   }

@@ -79,7 +79,7 @@ function mapTraceError(control: RemoteBrowserControl, error: unknown): unknown {
   if (error.status === 409 && (error.code === "stale_generation" || error.reason === "stale_generation"))
     return new StaleGenerationError(control.leaseId, control.generation, -1);
   if (error.status === 410 || error.code === "lease_expired")
-    return new LeaseExpiredError(control.leaseId, Date.now());
+    return new LeaseExpiredError(control.leaseId, Date.now(), error.reason);
   return error;
 }
 

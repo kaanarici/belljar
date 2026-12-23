@@ -73,4 +73,4 @@ with create_browser(endpoint="http://127.0.0.1:8790", api_key="dev-secret") as b
         session.resume_handoff(reviewed=True)
 ```
 
-`goto()` raises `EgressRefusedError` when the session may not reach the site, and waits up to 30 s for a page. A session lasts 5 minutes unless you pass `ttl_ms` (at most 30 minutes). An interactive live view link keeps the session alive for its own `ttl_ms`.
+`goto()` raises `EgressRefusedError` when the session may not reach the site, and waits up to 30 s for a page. A session lasts 5 minutes unless you pass `ttl_ms` (at most 24 hours; it ends sooner after 30 minutes without use). An interactive live view link keeps the session alive for its own `ttl_ms`.

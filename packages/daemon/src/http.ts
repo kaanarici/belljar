@@ -138,7 +138,7 @@ async function serveNodeRequest(
     );
     const decoded = decodeCreateLease(rest);
     if (!decoded.ok) {
-      return makeErrorResponse(400, "bad_request", requestId, { reason: decoded.reason });
+      return makeErrorResponse(400, "bad_request", requestId, decoded);
     }
     const result = await manager.creator.createLease({
       actor,

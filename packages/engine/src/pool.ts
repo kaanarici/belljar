@@ -295,6 +295,9 @@ export class LocalLeaseProvider implements Contracts.LeaseProvider {
   extendForReview(leaseId: string, generation: number, untilMs: number, maxTtlMs?: number): number {
     return this.custody.extendForReview(leaseId, generation, untilMs, maxTtlMs);
   }
+  endsAt(leaseId: string) {
+    return this.custody.endsAt(leaseId);
+  }
 
   revokeControlToken(leaseId: string, tokenIdOrHash: string): boolean {
     return this.custody.revokeControlToken(leaseId, tokenIdOrHash);
