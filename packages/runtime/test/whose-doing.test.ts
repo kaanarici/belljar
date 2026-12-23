@@ -220,3 +220,18 @@ test("a tab that came from elsewhere is not ours", async () => {
   expect(receipt.openedTab).toBeUndefined();
   expect(receipt.effect).not.toBe("confirmed");
 }, 30_000);
+
+test("a link to a site that is not allowed is refused, every single time", async () => {
+  const elsewhere = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("elsewhere") });
+  try {
+    for (let i = 0; i < 50; i++) {
+      await session.goto(`${origin}/?${i}`);
+      const expression = `document.getElementById("away").href = "${elsewhere.url.origin}/"`;
+      await control.evaluateIsolated(expression);
+      const { effect, outcome } = await session.act(click("#away"));
+      expect([i, effect, outcome]).toEqual([i, "refused", "egress_refused"]);
+    }
+  } finally {
+    await elsewhere.stop(true);
+  }
+}, 60_000);

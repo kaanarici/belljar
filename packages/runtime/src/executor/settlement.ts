@@ -101,6 +101,7 @@ export class Departure {
   /** The tab the page opened, and where Chrome said it would go. */
   opened?: { readonly targetId: string };
   #openedUrl?: string;
+  #mainFrameId?: string;
   #mayOpen = false;
   #stray?: { readonly targetId: string };
   url = "";
@@ -108,12 +109,13 @@ export class Departure {
   readonly #listeners = new Set<() => void>();
 
   constructor(private readonly control: QuietBrowserControl) {
+    this.#mainFrameId = control.targets.active.mainFrameId;
     const changed = () => {
       for (const listener of this.#listeners) listener();
     };
     const on = (event: string, handler: (params: { url?: string; frame?: Frame; reason?: string }) => void) =>
       control.on(`Page.${event}`, (params) => {
-        const { mainFrameId } = control.targets.active;
+        const { mainFrameId } = this;
         const { frameId = mainFrameId, frame } = params as { frameId?: string; frame?: Frame };
         if (frame?.parentId || frameId !== mainFrameId) return;
         handler(params);
@@ -181,6 +183,11 @@ export class Departure {
     this.#mayOpen = false;
   }
 
+  /** Of the tab. While one document takes the place of another the engine may not know it for a moment. */
+  get mainFrameId(): string | undefined {
+    this.#mainFrameId = this.control.targets.active.mainFrameId ?? this.#mainFrameId;
+    return this.#mainFrameId;
+  }
   /** The page asked for a tab that is not there yet. */
   get isOpening(): boolean {
     return this.#openedUrl !== undefined && !this.opened;
@@ -376,8 +383,8 @@ export class Settlement {
 
   /** The step's own requests: those of the tab, and of its origin's API that the page does not make by itself. */
   #look(): Sight {
-    const { control, traffic, sent } = this.on;
-    const { mainFrameId } = control.targets.active;
+    const { traffic, sent, departure } = this.on;
+    const { mainFrameId } = departure;
     const { before, isUnheard, frameId = this.on.frameId ?? mainFrameId } = sent;
     const { endedAtMs = Number.POSITIVE_INFINITY } = sent;
     const origin = URL.parse(before.url)?.origin;
@@ -603,8 +610,8 @@ export class Settlement {
   }
   /** The step's request for another page in this tab, or in the frame it acts in. */
   get #pageRequest(): Call | undefined {
-    const { control, departure, frameId, traffic } = this.on;
-    const { mainFrameId } = control.targets.active;
+    const { departure, frameId, traffic } = this.on;
+    const { mainFrameId } = departure;
     const wanted = departure.isGone ? mainFrameId : (frameId ?? mainFrameId);
     return traffic.caused.findLast(
       ({ request }) => request.type === "document" && (request.frameId ?? mainFrameId) === wanted,
