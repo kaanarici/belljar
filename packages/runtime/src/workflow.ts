@@ -10,6 +10,7 @@ import {
   type JsonSchemaSummary,
   type ObservedActionRequest,
   type PageSnapshot,
+  type SnapshotOptions,
 } from "@belljar/contracts";
 import { inferJsonSchema, jsonDifferences } from "./json-schema.ts";
 import { asRefusal, type RequestOptions, request } from "./request.ts";
@@ -148,7 +149,7 @@ export interface CompiledWorkflowSession {
     readonly value?: unknown;
     readonly error?: string;
   }>;
-  snapshot(): Promise<Pick<PageSnapshot, "snapshotId" | "findAll">>;
+  snapshot(options?: SnapshotOptions): Promise<Pick<PageSnapshot, "snapshotId" | "findAll">>;
   cookieHeader?(url: string): Promise<string | undefined>;
 }
 
@@ -454,6 +455,9 @@ async function replayHttp(
   return { kind: "http_replay", seq: step.seq, ...reply };
 }
 
+/** The caller does not get to see these pages, so no later one is told as a difference to them. */
+const UNSEEN = { diff: false, resetDiff: true };
+
 async function replayAction(
   {
     seq,
@@ -469,7 +473,7 @@ async function replayAction(
 ): Promise<CompiledStepResult> {
   let action = step;
   const named = Object.entries({ target: targetDescriptor, to: toDescriptor });
-  const page = named.some(([, descriptor]) => descriptor) ? await session.snapshot() : undefined;
+  const page = named.some(([, descriptor]) => descriptor) ? await session.snapshot(UNSEEN) : undefined;
   for (const [field, descriptor] of named) {
     if (!page || !descriptor) continue;
     const { role, name = "" } = descriptor;

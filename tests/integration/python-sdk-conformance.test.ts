@@ -105,7 +105,7 @@ function normalizeTree(tree: string): string {
 }
 
 function extractHrefs(tree: string): string[] {
-  return [...tree.matchAll(/href=([^\s\]]+)/g)].map((m) => m[1] ?? "").sort();
+  return [...tree.matchAll(/(?:"|@[ew]\d+) (\/[^\s\]]+)(?=\]|$)/gm)].map((m) => m[1] ?? "").sort();
 }
 
 function runChecked(

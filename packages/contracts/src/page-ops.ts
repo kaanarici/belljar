@@ -10,15 +10,24 @@ export interface PageOpField {
   readonly mcp?: boolean;
 }
 
+/** The most nodes one snapshot reads. */
+export const MAX_SNAPSHOT_NODES = 10_000;
+
 const SNAPSHOT_FIELDS = {
   maxNodes: {
     type: "integer",
     min: 1,
-    max: 10_000,
+    max: MAX_SNAPSHOT_NODES,
     mcp: true,
-    description: "Maximum DOM nodes to collect",
+    description: "Maximum lines and controls to read (default 500). What is on the screen is read first.",
   },
-  maxTextLength: { type: "integer", min: 1, max: 10_000, description: "Maximum text characters per node" },
+  maxTextLength: {
+    type: "integer",
+    min: 1,
+    max: 100_000,
+    mcp: true,
+    description: "Maximum characters of one piece of text (default 3000). What is cut is counted.",
+  },
   includeText: { type: "boolean", description: "Include non-interactive text nodes" },
   interactive: {
     type: "boolean",
@@ -114,7 +123,7 @@ export const PAGE_OPS = {
     fields: SNAPSHOT_FIELDS,
     title: "Snapshot page",
     description:
-      "Return metadata JSON, then the page's accessibility tree (stable @eN refs) as a raw text block. With search, the second block holds only matching lines plus their ancestors (refs are not renumbered).",
+      "Return metadata JSON, then the page as text in reading order, as a raw text block. A control in a sentence is [its words @eN address]; other text holds no refs. Open popups come first. With search, the second block holds only matching lines plus their ancestors, from the whole page (refs are not renumbered).",
   },
   watch: {
     fields: WATCH_FIELDS,

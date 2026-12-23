@@ -3,6 +3,7 @@
 import { describe, expect, test } from "bun:test";
 import vm from "node:vm";
 import { PAGE_FACTS, PAGE_READS } from "../src/page-reads.ts";
+import type { PageLine } from "../src/snapshot-lines.ts";
 import type { Target } from "../src/targets.ts";
 import { DOM, type PageModule, Worlds } from "../src/worlds.ts";
 import { FakeChrome } from "./fake-chrome.ts";
@@ -55,11 +56,11 @@ function runningPage() {
 describe("page code", () => {
   test("travels with the first call; every later one is small", async () => {
     const { call, sent, carries, chrome } = runningPage();
-    const { lines } = await call<{ lines: string[] }>(DOM, "snapshot", LOOK);
-    expect(lines[0]).toContain("Fake");
+    const { lines } = await call<{ lines: PageLine[] }>(DOM, "snapshot", LOOK);
+    expect(lines[0]).toMatchObject({ head: "page", name: "Fake" });
     expect(await call<object>(ACTION, "go", 1)).toEqual({ went: 1 });
     expect(await call<object>(ACTION, "go", 2)).toEqual({ went: 2 });
-    expect((await call<{ lines: string[] }>(DOM, "snapshot", LOOK)).lines).toEqual(lines);
+    expect((await call<{ lines: string[] }>(DOM, "snapshot", LOOK)).lines).toEqual(lines as never);
     expect([carries(DOM), carries(ACTION)]).toEqual([1, 1]);
     for (const expression of sent().slice(2)) expect(expression.length).toBeLessThan(250);
     expect(chrome.of("Page.createIsolatedWorld")).toHaveLength(1);
@@ -260,13 +261,24 @@ describe("the snapshot", () => {
       ["div", {}, "gone", { display: "none" }],
     ]);
     const { snapshot } = run(DOM.source) as {
-      snapshot: (wanted: object) => { lines: string[]; interactiveCount: number };
+      snapshot: (wanted: object) => {
+        lines: PageLine[];
+        nodes: Record<string, { name: string }>;
+        interactiveCount: number;
+      };
     };
     const scope = { refs: "owner", snapshotId: 4 };
-    const { lines, interactiveCount } = snapshot({ options: { maxNodes: 50 }, scope });
-    const text = lines.join("\n");
-    expect(text).toContain('"Go"');
-    for (const hidden of ["Ghost", "Faded", "gone"]) expect(text).not.toContain(hidden);
+    const { lines, nodes, interactiveCount } = snapshot({ options: { maxNodes: 50 }, scope });
+    // "Ghost" is there to read, but nobody who asks for controls is offered it.
+    expect(lines.map(({ control, parts }) => nodes[control?.ref ?? ""]?.name ?? parts?.[0])).toEqual([
+      undefined,
+      "Title",
+      "Go",
+      "Ghost",
+      "Link",
+      "Search",
+    ]);
+    expect(Object.values(nodes).map(({ name }) => name)).toEqual(["Go", "Link", "Search"]);
     expect(interactiveCount).toBe(3);
   });
 });

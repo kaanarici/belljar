@@ -20,7 +20,10 @@ export interface SnapshotNode {
   ref: string;
   role: string;
   tag: string;
+  /** What a person reads on it, or for a field its label. The words that snapshots print and targets take. */
   name?: string;
+  /** What the page calls it besides, when that differs. Printed in brackets, and taken as a name too. */
+  label?: string;
   signature?: string;
   value?: string;
   placeholder?: string;

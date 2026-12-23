@@ -19,7 +19,8 @@ import type { BrowserSession } from "./session.ts";
 
 /** All that a model gets to do with a session. */
 export const agentDriver = (session: BrowserSession): AgentDriver => ({
-  snapshot: () => session.snapshot({ diff: false }),
+  // Whoever holds the session does not get to see this one, so no later one is told as a difference to it.
+  snapshot: () => session.snapshot({ diff: false, resetDiff: true }),
   act: (step) => session.act(step, { throwOnRefusal: false }),
   detectHandoff: () => session.detectHandoff(),
 });

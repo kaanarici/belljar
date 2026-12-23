@@ -15,6 +15,8 @@ function makeSnapshot(lines: string[]): PageSnapshot {
   for (const line of lines) {
     const m = line.match(/^\s*(\S+) (@(?:f\d+)?e\d+)/);
     if (m?.[1] && m[2]) nodes[m[2]] = { ref: m[2], role: m[1], tag: m[1] === "link" ? "a" : m[1] };
+    for (const [, ref = ""] of line.matchAll(/ (@e\d+) [^\s\]]+\]/g))
+      nodes[ref] = { ref, role: "link", tag: "a" };
   }
   const tree = lines.join("\n");
   return attachSnapshotHelpers({
@@ -71,6 +73,25 @@ describe("snapshot ref identity", () => {
     expect(diff).toContain('+   button @e2 "Remove"');
   });
 
+  test("a budget takes the text around controls before it takes a control, and an open popup last", () => {
+    const [open, sentence] = ['      text "Are you sure?"', `Read ${"many words ".repeat(20)}`];
+    const lines = [
+      'page "Shop" (https://shop.test/)',
+      "  popup dialog",
+      open,
+      `  text "${sentence}[the terms @e1 /terms] or [ask us @e2 /ask], not \\@e3."`,
+      `  text "${"filler ".repeat(40)}"`,
+    ];
+    const { snapshot, budget } = applySnapshotTokenBudget(makeSnapshot(lines), 80);
+    expect(snapshot.tree.split("\n")).toEqual([
+      ...lines.slice(0, 3),
+      '  text "[the terms @e1 /terms] [ask us @e2 /ask]"',
+      "  ... (1 nodes omitted)",
+    ]);
+    expect(Object.keys(snapshot.nodes)).toEqual(["@e1", "@e2"]);
+    expect(budget).toMatchObject({ truncated: true, droppedNodes: 2 });
+  });
+
   test("a kept label cannot bring back an omitted control", () => {
     const snap = makeSnapshot(['page "Shop"', '  button @e1 "Ask @e99"', ...bigTree().slice(5)]);
     const { snapshot } = applySnapshotTokenBudget(snap, 64);
@@ -109,7 +130,7 @@ describe("applySnapshotTokenBudget", () => {
 
     expect(budget.truncated).toBe(true);
     expect(budget.estimatedTokens).toBeLessThanOrEqual(64);
-    expect(lines.at(-1)).toBe("... (truncated to ~64 tokens)");
+    expect(lines.at(-1)).toBe("... (truncated to ~64 tokens: search it, or raise budgetTokens)");
     expect(lines[0]).toBe('page "Shop" (https://shop.test/)');
     expect(snapshot.tree).not.toContain("@e99");
     expect(snapshot.nodes["@e99"]).toBeUndefined();
