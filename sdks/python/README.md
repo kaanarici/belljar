@@ -33,6 +33,16 @@ page "Practice shop" (http://127.0.0.1:4000/)
 
 Both also work as `with create_browser() as browser, browser.open(allow=[shop]) as session:`, which closes them whatever happens. **The other samples go below the `open` line.**
 
+A picture of the page is in `data`, as PNG:
+
+```python
+session.goto(shop)
+picture = session.screenshot()
+with open("shop.png", "wb") as file:
+    file.write(picture.data)
+print(picture.mime_type)  # image/png
+```
+
 ## 2. Fill in a form
 
 ```python
@@ -71,7 +81,7 @@ resume = session.upload_file("resume.txt")
 session.act({"op": "upload", "target": {"name": "Resume"}, "files": [resume.path]})
 session.act({"op": "click", "target": {"name": "Get CSV"}})
 file = session.wait_for_download()  # each call returns the next one
-print(session.download_file(file.filename, "./report.csv").bytes)  # 17
+print(file.filename, session.download_file(file.filename, "./report.csv").bytes)  # report.csv 17
 ```
 
 `upload_file(name, content)` takes bytes or an open file. Both directions stream, up to 100 MiB.

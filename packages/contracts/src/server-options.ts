@@ -2,6 +2,7 @@
 // Command-line options of the daemon and the router. Each also has an environment variable. Secrets are read
 // from a file or the environment only: `ps` shows arguments to everyone on the machine.
 import { createHash } from "node:crypto";
+import { existsSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { type ArtifactStore, localArtifacts, s3Artifacts } from "./artifacts.ts";
@@ -201,8 +202,12 @@ export function encryptionKey(options: StorageValues): Buffer | undefined {
   return key;
 }
 
-const digestOf = (value: string) => createHash("sha256").update(value).digest("hex");
-const isPath = (name: string) => /_(?:DIR|FILE|PATH|BUNDLE)$/.test(name);
+/** One digest for one folder, however it is written. */
+function digestOf(name: string, value: string): string {
+  const path = /_(?:DIR|FILE|PATH|BUNDLE)$/.test(name) ? resolve(value) : undefined;
+  const meant = path && existsSync(path) ? realpathSync(path) : (path ?? value);
+  return createHash("sha256").update(meant).digest("hex");
+}
 /**
  * What a private server tells its clients of the variables it was started with, so that theirs are not ignored in
  * silence: a digest of each, as some are secret. Those that `argv` settles are not in it, since they decide nothing.
@@ -218,7 +223,7 @@ export function settingsOf(
   );
   const told = [...names, "BELLJAR_CHROME_PATH", "BELLJAR_PROFILE_KEY"].map((name) => {
     const value = env[name]?.trim();
-    return [name, value ? digestOf(isPath(name) ? resolve(value) : value) : ""] as const;
+    return [name, value ? digestOf(name, value) : ""] as const;
   });
   return Object.fromEntries(told);
 }
@@ -226,6 +231,6 @@ export function settingsOf(
 export function ignoredSettings(settings: Readonly<Record<string, string>> = {}, env: Env): string[] {
   return Object.entries(settings).flatMap(([name, digest]) => {
     const value = env[name]?.trim();
-    return !value || digestOf(isPath(name) ? resolve(value) : value) === digest ? [] : name;
+    return !value || digestOf(name, value) === digest ? [] : name;
   });
 }

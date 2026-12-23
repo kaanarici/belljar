@@ -510,6 +510,10 @@ func assertFollowed(settings map[string]string) error {
 		for _, end := range []string{"_DIR", "_FILE", "_PATH", "_BUNDLE"} {
 			if absolute, err := filepath.Abs(value); err == nil && strings.HasSuffix(name, end) {
 				value = absolute
+				if there, err := filepath.EvalSymlinks(absolute); err == nil {
+					value = there
+				}
+				break
 			}
 		}
 		if sum := sha256.Sum256([]byte(value)); hex.EncodeToString(sum[:]) != digest {

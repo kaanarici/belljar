@@ -135,7 +135,7 @@ With `--owner-dir` the daemon in front decides for all its sessions. One that it
 - `belljar-sdk-<version>.tgz`: `@belljar/sdk`, bundled ESM and self-contained `.d.ts`. Runs on Node 24+ and Bun 1.4.4+.
 - `belljar-cli-<version>.tgz`: the `belljar` bin with a bundled CLI, daemon and `skills/belljar/SKILL.md`. Runs on Bun 1.4.4+.
 
-Neither is on npm yet. Copy them to any machine and install them into your own project, also offline, as they need nothing from npm:
+Neither is on npm yet. On the machine with the clone, `bun run add-to <your project>` packs the SDK and adds it in one go. Elsewhere, copy them to any machine and install them into your own project, also offline, as they need nothing from npm:
 
 ```bash
 sha256sum -c SHA256SUMS.txt

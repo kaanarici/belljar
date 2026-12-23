@@ -124,6 +124,7 @@ test("a variable that the running server does not follow is refused, in every cl
   const save = `
 with create_browser() as browser, browser.open(allow=["${site}"], profile="acct") as session:
     session.goto("${site}")
+    session.act({"op": "eval", "fn": "() => localStorage.setItem('login', 'ada')"})
     session.save_profile()`;
   expect(await python(save, { ...more, BELLJAR_PROFILE_DIR: "my-logins" })).toMatchObject({
     code: 0,

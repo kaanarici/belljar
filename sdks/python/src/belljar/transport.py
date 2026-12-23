@@ -74,9 +74,8 @@ def _network_errors(server: str = "", *, ends_sessions: bool = False) -> Iterato
         if ends_sessions and isinstance(getattr(exc, "reason", None), ConnectionRefusedError):
             words = f"The Belljar server at {server} is gone, so this session ended. Open a new one"
             raise BelljarHttpError(status=0, code="lease_lost", reason=reason, message=words) from exc
-        words = f"The Belljar server at {server} does not answer. Check that it runs there, then try again"
-        if not server or _may_be_sent(exc):
-            words = None
+        silent = f"The Belljar server at {server} does not answer. Check that it runs there, then try again"
+        words = silent if server and not _may_be_sent(exc) else None
         raise BelljarHttpError(status=0, code="network_error", retryable=True, reason=reason, message=words) from exc
 
 
@@ -440,7 +439,7 @@ def _assert_followed(settings: object) -> None:
     for name, digest in settings.items() if isinstance(settings, dict) else ():
         value = os.environ.get(name, "").strip()
         if value and name.endswith(("_DIR", "_FILE", "_PATH", "_BUNDLE")):
-            value = os.path.abspath(value)
+            value = os.path.realpath(value) if os.path.exists(value) else os.path.abspath(value)
         if value and hashlib.sha256(value.encode()).hexdigest() != digest:
             raise RuntimeError(
                 f"Your private Belljar server already runs, and was started without this {name}, so it would ignore it. "
