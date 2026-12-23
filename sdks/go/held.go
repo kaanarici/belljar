@@ -164,6 +164,8 @@ func (s *heldSession) ask(ctx context.Context) (map[string]any, error) {
 			s.leaseID = id
 		}
 	}
+	endsWithServer, _ := created["endsWithServer"].(bool)
+	s.http.sessionsEndWithIt.Store(endsWithServer)
 	s.path = "/v1/leases/" + url.PathEscape(handle)
 	s.generation = generationOf(created["status"])
 	return created, nil
@@ -175,7 +177,7 @@ func generationOf(status any) int {
 	return int(generation)
 }
 
-// close returns nil once the server has it back or no longer knows it, and an error when nobody can say. A
+// close returns nil once the server has it back, no longer knows it or is gone with it, and an error when nobody can say. A
 // caller who no longer waits for anything still wants it gone, so the end of ctx does not stop this.
 func (s *heldSession) close(ctx context.Context, reason string) error {
 	ctx = context.WithoutCancel(ctx)

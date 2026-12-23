@@ -17,7 +17,7 @@ export type RefScope = { refs: "owner"; snapshotId?: number } | { refs: "read_on
 
 export type RefRefusalReason = Extract<
   ActionRefusalReason,
-  "stale_snapshot" | "ambiguous_ref" | "node_detached"
+  "stale_snapshot" | "ambiguous_ref" | "node_detached" | "target_not_found"
 >;
 
 /** Result of a read-only probe that may resolve `@eN` refs: stale or ambiguous refs fail closed. */

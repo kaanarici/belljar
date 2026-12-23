@@ -2,7 +2,13 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { CatalogOpError, type DownloadReceipt, settlesWithin } from "@belljar/contracts";
+import {
+  CatalogOpError,
+  type DownloadReceipt,
+  freeName,
+  isSafeBasename,
+  settlesWithin,
+} from "@belljar/contracts";
 import type { QuietBrowserControl } from "@belljar/engine";
 import { createSessionDir } from "@belljar/engine/internal";
 
@@ -78,16 +84,20 @@ export class Downloads {
     const started = this.#started.get(guid);
     if (!started || (state !== "completed" && state !== "canceled")) return;
     this.#started.delete(guid);
-    const { url = "", suggestedFilename = guid, startedAtMs } = started;
+    const { url = "", suggestedFilename = "", startedAtMs } = started;
+    const wanted = isSafeBasename(suggestedFilename) ? suggestedFilename : guid;
+    const filename = freeName(wanted, (name) =>
+      this.#done.some((one) => one.state === "completed" && one.filename === name),
+    );
     // A driver may have asked Chrome to use the names of the files.
-    const paths = this.dir ? [join(this.dir, guid), join(this.dir, suggestedFilename)] : [""];
+    const paths = this.dir ? [join(this.dir, guid), join(this.dir, wanted)] : [""];
     const filePath = paths.find(existsSync) ?? paths[0] ?? "";
     const file = state === "completed" && existsSync(filePath) ? readFileSync(filePath) : undefined;
     const bytes = file?.byteLength ?? receivedBytes;
     const receipt: DownloadReceipt = {
       guid,
       url,
-      suggestedFilename,
+      filename,
       filePath,
       state,
       totalBytes: totalBytes || bytes,
@@ -107,7 +117,7 @@ export class Downloads {
       if (receipt) {
         this.#taken += 1;
         if (receipt.state === "completed") return receipt;
-        const why = `The download of ${receipt.suggestedFilename} was canceled`;
+        const why = `The download of ${receipt.filename} was canceled`;
         throw new CatalogOpError("not_found", "download_canceled", why);
       }
       if (this.#isClosed) throw new Error("the session closed while waiting for a download");

@@ -10,12 +10,14 @@ import {
 import { forbidden } from "./auth.ts";
 
 /** What the caller hears of it. What is wrong with this machine is told to whoever runs it. */
-export function profileRefusal(error: unknown): unknown {
+export function profileRefusal(error: unknown, store?: EncryptedProfileStore): unknown {
   if (error instanceof ProfileAuthError) return forbidden(`profile_${error.reason}`);
   if (error instanceof ProfileRefusedError) return refusedProfile(error);
   if (!(error instanceof ProfileStoreError)) return error;
   console.error(`belljar-daemon: ${error.message}`);
-  const message = "The server cannot use its saved logins. Its log says what is wrong";
+  const message = store?.isCallers
+    ? error.message
+    : `The server cannot use its saved logins (${error.reason}). Whoever runs it finds out why in its output, in the line that begins with "belljar-daemon: Saved logins"`;
   return new HttpError(500, "internal_error", `profile_${error.reason}`, undefined, {
     retryable: false,
     message,
@@ -33,7 +35,7 @@ export async function loadProfile(
 ): Promise<LoadedProfile | undefined> {
   if (!store) throw badRequest("profile_store_unavailable");
   const loaded = await store.loadAsync({ principalId, profileId }).catch((error: unknown) => {
-    throw profileRefusal(error);
+    throw profileRefusal(error, store);
   });
   if (!loaded) return undefined;
   audit.record({ event: "profile.loaded", principalId, resourceId: profileId, outcome: "ok" });

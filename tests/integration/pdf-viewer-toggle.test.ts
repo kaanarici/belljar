@@ -124,7 +124,7 @@ describe("enablePdfViewer toggle (real Chrome)", () => {
       expect(await navigateToPdf(session, `${origin}/report.pdf`)).toBe("source_blocked");
       const receipt = await session.waitForDownload(15_000);
       expect(receipt.sha256).toBe(PDF_SHA);
-      expect(receipt.suggestedFilename).toBe("report.pdf");
+      expect(receipt.filename).toBe("report.pdf");
       expect(Buffer.from((await session.downloadFile(receipt.filename)).data ?? [])).toEqual(PDF);
       const listed = await session.listDownloads();
       expect(listed.map((d) => d.sha256)).toEqual([PDF_SHA]);
@@ -158,7 +158,7 @@ describe("enablePdfViewer toggle (real Chrome)", () => {
         "one PDF download on the daemon",
       );
       expect(listed[0]?.sha256).toBe(PDF_SHA);
-      expect(listed[0]?.suggestedFilename).toBe("report.pdf");
+      expect(listed[0]?.filename).toBe("report.pdf");
       const file = await session.downloadFile(listed[0]?.filename ?? "");
       expect(file.sha256).toBe(PDF_SHA);
       expect(Buffer.from(file.data ?? new Uint8Array())).toEqual(PDF);

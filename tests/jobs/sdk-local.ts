@@ -309,7 +309,7 @@ job("downloads: wait, list, fetch bytes and to disk", async ({ origin, tmp }) =>
   const wait = s.waitForDownload(15_000);
   await click(s, "Get CSV", "link");
   const d = await wait;
-  eq(d.suggestedFilename, "report.csv", "name");
+  eq(d.filename, "report.csv", "name");
   const l = await s.listDownloads();
   eq(l.length, 1, "one");
   eq(l[0]!.bytes, 8, "bytes");

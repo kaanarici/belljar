@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -65,12 +66,17 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 @contextmanager
-def _network_errors(server: str = "") -> Iterator[None]:
+def _network_errors(server: str = "", *, ends_sessions: bool = False) -> Iterator[None]:
     try:
         yield
     except (OSError, http.client.HTTPException) as exc:
         reason = str(getattr(exc, "reason", None) or exc) or type(exc).__name__
-        words = f"The Belljar server at {server} does not answer" if server and not _may_be_sent(exc) else None
+        if ends_sessions and isinstance(getattr(exc, "reason", None), ConnectionRefusedError):
+            words = f"The Belljar server at {server} is gone, so this session ended. Open a new one"
+            raise BelljarHttpError(status=0, code="lease_lost", reason=reason, message=words) from exc
+        words = f"The Belljar server at {server} does not answer. Check that it runs there, then try again"
+        if not server or _may_be_sent(exc):
+            words = None
         raise BelljarHttpError(status=0, code="network_error", retryable=True, reason=reason, message=words) from exc
 
 
@@ -201,6 +207,8 @@ class HttpClient:
         if self.is_loopback:
             handlers.append(urllib.request.ProxyHandler({}))
         self._opener = urllib.request.build_opener(*handlers)
+        # The server said so of a session. One that is not on this machine may only be out of reach.
+        self.sessions_end_with_it = False
 
     def request_bytes(
         self,
@@ -230,7 +238,8 @@ class HttpClient:
     ) -> Any:
         """The open response; any failure or non-2xx reply is raised as ``BelljarHttpError``."""
         req = urllib.request.Request(f"{self.origin}{path}", data=data, headers=headers, method=method)
-        with _network_errors(self.origin):
+        is_lost = self.is_loopback and self.sessions_end_with_it and path.startswith("/v1/leases/")
+        with _network_errors(self.origin, ends_sessions=is_lost):
             try:
                 return self._opener.open(req, timeout=timeout)
             except urllib.error.HTTPError as exc:
@@ -426,6 +435,20 @@ def _kill_startup_child(proc: subprocess.Popen[bytes]) -> None:
         pass
 
 
+def _assert_followed(settings: object) -> None:
+    """Raises if a server with these ``settings`` ignores a variable that is set here. The shell and Go do the same."""
+    for name, digest in settings.items() if isinstance(settings, dict) else ():
+        value = os.environ.get(name, "").strip()
+        if value and name.endswith(("_DIR", "_FILE", "_PATH", "_BUNDLE")):
+            value = os.path.abspath(value)
+        if value and hashlib.sha256(value.encode()).hexdigest() != digest:
+            raise RuntimeError(
+                f"Your private Belljar server already runs, and was started without this {name}, so it would ignore it. "
+                '"belljar daemon stop" ends it and its sessions, and the next one follows it. '
+                "To keep both, set BELLJAR_RUNTIME_DIR to another folder"
+            )
+
+
 def resolve_or_start_local_daemon(
     *,
     binary_path: str | os.PathLike[str] | None = None,
@@ -442,6 +465,8 @@ def resolve_or_start_local_daemon(
     explicit_bin = str(binary_path) if binary_path is not None and str(binary_path).strip() else None
 
     with with_daemon_lock(rt_dir, timeout_s=lock_timeout_s):
+        running: ResolvedEndpoint | None = None
+        settings: object = None
         if locator_path.is_file() and key_path.is_file():
             try:
                 locator = json.loads(locator_path.read_text("utf-8"))
@@ -449,7 +474,8 @@ def resolve_or_start_local_daemon(
                 pid = int(locator.get("pid", 0))
                 url = str(locator.get("url", ""))
                 if url and api_key and is_process_alive(pid) and _is_daemon_healthy(url):
-                    return ResolvedEndpoint(
+                    settings = locator.get("settings")
+                    running = ResolvedEndpoint(
                         endpoint=url,
                         api_key=api_key,
                         is_local=True,
@@ -461,6 +487,9 @@ def resolve_or_start_local_daemon(
                     )
             except Exception:
                 pass
+        if running is not None:
+            _assert_followed(settings)
+            return running
 
         command = resolve_command(binary_path)
         api_key = f"belljar_local_{secrets.token_urlsafe(24)}"

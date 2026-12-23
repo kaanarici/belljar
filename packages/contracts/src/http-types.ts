@@ -262,6 +262,8 @@ export interface CreateReply {
   bootId?: string;
   acquired: Types.PendingLease;
   status: LeaseStatus;
+  /** Its browser is this server's own. Not said by a router, nor of a session with a process of its own. */
+  endsWithServer?: true;
 }
 
 export type CdpDiscoveryRoute = "version" | "list";

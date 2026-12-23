@@ -87,7 +87,7 @@ func main() {
 	for _, name := range []string{"Get CSV", "Get totals"} {
 		must(session.Act(ctx, map[string]any{"op": "click", "target": map[string]any{"name": name}}, nil))
 		file := must(session.WaitForDownload(ctx, 0))
-		saved := must(session.DownloadFile(ctx, file.SuggestedFilename, filepath.Join(os.Getenv("OUT"), file.SuggestedFilename)))
-		fmt.Println("downloaded:", file.SuggestedFilename, saved.Bytes)
+		saved := must(session.DownloadFile(ctx, file.Filename, filepath.Join(os.Getenv("OUT"), file.Filename)))
+		fmt.Println("downloaded:", file.Filename, saved.Bytes)
 	}
 }

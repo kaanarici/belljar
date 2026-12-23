@@ -5,6 +5,8 @@ import type * as Contracts from "@belljar/contracts";
 import {
   BelljarError,
   HTTP_V1_ROUTES,
+  isLoopbackHost,
+  isRefused,
   isUnsent,
   LeaseExpiredError,
   StaleGenerationError,
@@ -65,6 +67,7 @@ export interface Held {
 
 export class HeldSession implements Held {
   #at?: LeaseRef & { readonly handle: string };
+  #endsWithServer = false;
   #asking?: Promise<Contracts.CreateReply>;
   #ending?: Promise<Contracts.RetirementReceipt>;
 
@@ -93,6 +96,7 @@ export class HeldSession implements Held {
       (reply) => {
         const { leaseId, generation } = reply.status;
         this.#at = { handle: reply.handle, leaseId, generation };
+        this.#endsWithServer = reply.endsWithServer ?? false;
         return reply;
       },
       (error: unknown) => {
@@ -105,7 +109,13 @@ export class HeldSession implements Held {
     return this.#asking;
   }
 
-  /** Resolves once the server has it back. Fails when it is gone already, and when nobody can say. */
+  /** Whether `error` means that its server is gone, and its browser too. One elsewhere may be out of reach. */
+  isLostWith(error: unknown): boolean {
+    const { hostname } = new URL(this.server.origin);
+    return this.#endsWithServer && isRefused(error) && isLoopbackHost(hostname);
+  }
+
+  /** Resolves once the server has it back, or is gone with it. Fails when it is gone already, and when nobody can say. */
   close(reason: Contracts.RetirementReason): Promise<Contracts.RetirementReceipt> {
     this.#ending ??= this.#close(reason).then(
       (receipt) => {
@@ -113,6 +123,10 @@ export class HeldSession implements Held {
         return receipt;
       },
       (error: unknown) => {
+        if (this.isLostWith(error)) {
+          this.by.delete(this);
+          return this.#lost();
+        }
         this.#ending = undefined;
         if (isGone(error)) this.by.delete(this);
         throw error instanceof Unanswered ? error.cause : error;
@@ -121,6 +135,12 @@ export class HeldSession implements Held {
     return this.#ending;
   }
 
+  #lost(): Contracts.RetirementReceipt {
+    const { leaseId = "", generation = 0 } = this.#at ?? {};
+    const [revokedAtMs, reapedAtMs] = [Date.now(), Date.now()];
+    const how = { reason: "engine_crash", outcome: "lease_expired", idempotentReplay: false } as const;
+    return { leaseId, generation, ...how, revokedAtMs, reapedAtMs };
+  }
   async #close(reason: Contracts.RetirementReason): Promise<Contracts.RetirementReceipt> {
     // Only its key can say which one it is.
     if (!this.#at) await this.open();

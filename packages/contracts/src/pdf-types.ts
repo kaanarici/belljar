@@ -31,12 +31,10 @@ export interface PdfResult {
 
 /** One file in a lease's download directories. */
 export interface LeaseDownloadEntry {
-  /** On the disk, and unique. `downloadFile` takes it. */
+  /** What the site called it. A second file of that name is "name (1).ext". `downloadFile` takes it. */
   filename: string;
   bytes: number;
   sha256: string;
-  /** What the site called it. */
-  suggestedFilename: string;
   /** Where it came from, without what may be a credential. Empty when Chrome did not say. */
   url: string;
 }

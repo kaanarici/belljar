@@ -2,8 +2,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, linkSync, lstatSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { type FileHandle, open } from "node:fs/promises";
-import { dirname, join } from "node:path";
-import type { LeaseDownloadEntry } from "./pdf-types.ts";
+import { dirname, join, parse } from "node:path";
 import { ignored } from "./process.ts";
 
 /** Header naming a streamed upload when the `filename` query parameter is absent. */
@@ -15,10 +14,17 @@ export function isSafeBasename(name: string): boolean {
   return bytes > 0 && bytes <= 255 && name !== "." && !/[/\\\p{Cc}]|\.\./u.test(name);
 }
 
-/** What to call a saved download: as the page did, unless it gave no name or one that leads out of a folder. */
-export function downloadName(downloads: readonly LeaseDownloadEntry[], filename: string): string {
-  const { suggestedFilename = "" } = downloads.find((one) => one.filename === filename) ?? {};
-  return isSafeBasename(suggestedFilename) ? suggestedFilename : filename;
+/** `name`, or "name (1).ext" as a browser has it when that is taken, and still short enough for a name. */
+export function freeName(name: string, isTaken: (name: string) => boolean): string {
+  const { name: stem, ext } = parse(name);
+  let free = name;
+  for (let count = 1; isTaken(free); count += 1) {
+    const end = ` (${count})${ext}`;
+    let start = stem;
+    while (start && Buffer.byteLength(start + end) > 255) start = start.slice(0, -1);
+    free = start + end;
+  }
+  return free;
 }
 
 /** A streamed body passed `limit` bytes; the partial file is already gone. */

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Command-line options of the daemon and the router. Each also has an environment variable. Secrets are read
 // from a file or the environment only: `ps` shows arguments to everyone on the machine.
+import { createHash } from "node:crypto";
+import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { type ArtifactStore, localArtifacts, s3Artifacts } from "./artifacts.ts";
 import { readSecretFile } from "./http-security.ts";
@@ -32,6 +34,8 @@ export type OptionValues<T> = {
     : ValueOf<T[K]> | undefined;
 };
 
+type Env = Readonly<Record<string, string | undefined>>;
+
 export class OptionError extends Error {}
 
 const isOn = (raw: string | undefined): boolean | undefined =>
@@ -41,7 +45,7 @@ const isOn = (raw: string | undefined): boolean | undefined =>
 export function readOptions<const T extends Readonly<Record<string, ServerOption>>>(
   table: T,
   argv: readonly string[],
-  env: Readonly<Record<string, string | undefined>> = process.env,
+  env: Env = process.env,
 ): OptionValues<T> {
   const options: Record<string, { type: "string" | "boolean"; multiple?: boolean }> = {};
   for (const [name, { value, isSecret, isList }] of Object.entries(table)) {
@@ -163,10 +167,7 @@ export const STORAGE_OPTIONS = {
 
 type StorageValues = OptionValues<typeof STORAGE_OPTIONS>;
 
-export function openArtifacts(
-  options: StorageValues,
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): ArtifactStore | undefined {
+export function openArtifacts(options: StorageValues, env: Env = process.env): ArtifactStore | undefined {
   const dir = options["artifact-store-dir"];
   const bucket = options["artifact-store-s3-bucket"];
   if (dir && bucket)
@@ -198,4 +199,33 @@ export function encryptionKey(options: StorageValues): Buffer | undefined {
   if (key.byteLength !== 32)
     throw new OptionError("--control-encryption-key-file must hold 32 bytes, hex or base64");
   return key;
+}
+
+const digestOf = (value: string) => createHash("sha256").update(value).digest("hex");
+const isPath = (name: string) => /_(?:DIR|FILE|PATH|BUNDLE)$/.test(name);
+/**
+ * What a private server tells its clients of the variables it was started with, so that theirs are not ignored in
+ * silence: a digest of each, as some are secret. Those that `argv` settles are not in it, since they decide nothing.
+ */
+export function settingsOf(
+  options: Readonly<Record<string, ServerOption>>,
+  argv: readonly string[],
+  env: Env,
+): Record<string, string> {
+  const isGiven = (name: string) => argv.some((arg) => new RegExp(`^--${name}(?:-file)?(?:=|$)`).test(arg));
+  const names = Object.entries(options).flatMap(([name, { env: variable }]) =>
+    variable && !isGiven(name) ? variable : [],
+  );
+  const told = [...names, "BELLJAR_CHROME_PATH", "BELLJAR_PROFILE_KEY"].map((name) => {
+    const value = env[name]?.trim();
+    return [name, value ? digestOf(isPath(name) ? resolve(value) : value) : ""] as const;
+  });
+  return Object.fromEntries(told);
+}
+/** The variables of `env` that a server with these settings does not follow. Python and Go do the same. */
+export function ignoredSettings(settings: Readonly<Record<string, string>> = {}, env: Env): string[] {
+  return Object.entries(settings).flatMap(([name, digest]) => {
+    const value = env[name]?.trim();
+    return !value || digestOf(isPath(name) ? resolve(value) : value) === digest ? [] : name;
+  });
 }

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -160,6 +161,8 @@ type HTTPClient struct {
 	Origin     string
 	IsLoopback bool
 	client     *http.Client
+	// The server said so of a session. One that is not on this machine may only be out of reach.
+	sessionsEndWithIt atomic.Bool
 }
 
 func NewHTTPClient(endpoint string, allowInsecureLoopback bool) (*HTTPClient, error) {
@@ -247,7 +250,17 @@ func (c *HTTPClient) RequestBytes(ctx context.Context, method, path string, opts
 		}
 		message := ""
 		if !isSent.Load() && reqCtx.Err() == nil {
-			message = "The Belljar server at " + c.Origin + " does not answer"
+			message = "The Belljar server at " + c.Origin + " does not answer. Check that it runs there, then try again"
+			isOfSession := c.IsLoopback && c.sessionsEndWithIt.Load() && strings.HasPrefix(path, "/v1/leases/")
+			if isOfSession && errors.Is(err, syscall.ECONNREFUSED) {
+				return 0, nil, nil, &HTTPError{
+					Code:     "lease_lost",
+					Reason:   err.Error(),
+					Message:  "The Belljar server at " + c.Origin + " is gone, so this session ended. Open a new one",
+					Cause:    err,
+					isUnsent: true,
+				}
+			}
 		}
 		return 0, nil, nil, &HTTPError{
 			Status:    0,
@@ -481,8 +494,31 @@ type LocalDaemonOptions struct {
 }
 
 type daemonLocator struct {
-	URL string `json:"url"`
-	PID int    `json:"pid"`
+	URL      string            `json:"url"`
+	PID      int               `json:"pid"`
+	Settings map[string]string `json:"settings"`
+}
+
+// assertFollowed fails if a server with these settings ignores a variable that is set here. The shell and Python do
+// the same.
+func assertFollowed(settings map[string]string) error {
+	for name, digest := range settings {
+		value := strings.TrimSpace(os.Getenv(name))
+		if value == "" {
+			continue
+		}
+		for _, end := range []string{"_DIR", "_FILE", "_PATH", "_BUNDLE"} {
+			if absolute, err := filepath.Abs(value); err == nil && strings.HasSuffix(name, end) {
+				value = absolute
+			}
+		}
+		if sum := sha256.Sum256([]byte(value)); hex.EncodeToString(sum[:]) != digest {
+			return fmt.Errorf("your private Belljar server already runs, and was started without this %s, so it would ignore it. "+
+				"\"belljar daemon stop\" ends it and its sessions, and the next one follows it. "+
+				"To keep both, set BELLJAR_RUNTIME_DIR to another folder", name)
+		}
+	}
+	return nil
 }
 
 func killStartupChild(pid int, done <-chan error) {
@@ -526,6 +562,9 @@ func ResolveOrStartLocalDaemon(ctx context.Context, opts LocalDaemonOptions) (*R
 				if json.Unmarshal(locBytes, &loc) == nil {
 					apiKey := strings.TrimSpace(string(keyBytes))
 					if loc.URL != "" && apiKey != "" && IsProcessAlive(loc.PID) && isDaemonHealthy(ctx, loc.URL) {
+						if err := assertFollowed(loc.Settings); err != nil {
+							return err
+						}
 						resolved = &ResolvedEndpoint{
 							Endpoint:    loc.URL,
 							APIKey:      apiKey,

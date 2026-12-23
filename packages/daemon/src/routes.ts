@@ -235,7 +235,7 @@ const downloads = async (call: LeaseCall, name?: string): Promise<Response> => {
   const found = live.runtime.resolveDownload(name);
   if (!found.ok) {
     if (found.reason === "download_not_found") throw new HttpError(404, "not_found", found.reason);
-    throw new HttpError(found.reason === "download_ambiguous" ? 409 : 400, "bad_request", found.reason);
+    throw badRequest(found.reason);
   }
   const { principalId, leaseId } = live.managed;
   const meta = { bytes: found.bytes };
@@ -439,7 +439,7 @@ const saveProfile: Route = async (call) => {
     .captureProfileData(allowedOrigins)
     .then((captured) => profiles.saveAsync({ principalId, profileId, ...captured, expectedVersion }))
     .catch((error: unknown) => {
-      throw profileRefusal(error);
+      throw profileRefusal(error, profiles);
     });
   audit.record({ event: "profile.saved", principalId, leaseId, resourceId: profileId, outcome: "ok" });
   return jsonReply(200, saved, call.requestId);

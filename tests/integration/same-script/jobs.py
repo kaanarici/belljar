@@ -48,5 +48,5 @@ with create_browser() as browser:
         for name in ("Get CSV", "Get totals"):
             session.act({"op": "click", "target": {"name": name}})
             file = session.wait_for_download()
-            saved = session.download_file(file.suggested_filename, f"{os.environ['OUT']}/{file.suggested_filename}")
-            print("downloaded:", file.suggested_filename, saved.bytes)
+            saved = session.download_file(file.filename, f"{os.environ['OUT']}/{file.filename}")
+            print("downloaded:", file.filename, saved.bytes)

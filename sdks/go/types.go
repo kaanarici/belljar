@@ -113,13 +113,12 @@ type HandoffCancelResult struct {
 	State string `json:"state"`
 }
 
-// DownloadEntry is a finished download. Filename is unique; SuggestedFilename is what the site called it.
+// DownloadEntry is a finished download. Filename is what the site called it; a second one is "name (1).ext".
 type DownloadEntry struct {
-	Filename          string `json:"filename"`
-	Bytes             int64  `json:"bytes"`
-	SuggestedFilename string `json:"suggestedFilename"`
-	SHA256            string `json:"sha256"`
-	URL               string `json:"url"`
+	Filename string `json:"filename"`
+	Bytes    int64  `json:"bytes"`
+	SHA256   string `json:"sha256"`
+	URL      string `json:"url"`
 }
 
 // DownloadedFile is a download that was fetched: its content in Data, or in the file at Path.

@@ -43,6 +43,12 @@ export function isUnsent(error: unknown): boolean {
   );
 }
 
+/** Nothing listens at the address. */
+export function isRefused(error: unknown): boolean {
+  const { code, cause } = error as { code?: unknown; cause?: { code?: unknown } };
+  return /^(?:ECONNREFUSED|ConnectionRefused)$/.test(String(code ?? cause?.code));
+}
+
 /** Asks another server and answers as it does, streaming both ways. Rejects when it cannot be reached. */
 export async function relayRequest(
   req: Request,

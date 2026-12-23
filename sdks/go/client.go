@@ -176,7 +176,7 @@ func (s *BrowserSession) Close(ctx context.Context, reason string) error {
 	err := s.held.close(ctx, reason)
 	var lost *HTTPError
 	if errors.As(err, &lost) && lost.Status == 0 {
-		return fmt.Errorf("%w, so session %s may still be open on it", err, s.held.leaseID)
+		return fmt.Errorf("%w. Session %s may still be open on it", err, s.held.leaseID)
 	}
 	return err
 }
@@ -245,7 +245,8 @@ func (b *Belljar) DaemonPID() int {
 }
 
 func (b *Belljar) ensureEndpoint(ctx context.Context) (*ResolvedEndpoint, *HTTPClient, error) {
-	if b.resolved != nil && b.http != nil {
+	// A private server that somebody stopped is started again.
+	if b.resolved != nil && b.http != nil && (!b.resolved.IsLocal || IsProcessAlive(b.resolved.DaemonPID)) {
 		return b.resolved, b.http, nil
 	}
 	var resolved *ResolvedEndpoint

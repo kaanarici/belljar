@@ -363,10 +363,9 @@ func TestFilesUploadListDownloadBinaryAndErrors(t *testing.T) {
 			writeJSON(w, 200, map[string]any{
 				"downloads": []map[string]any{
 					{
-						"filename":          "report final.bin",
-						"bytes":             len(rawBlob),
-						"suggestedFilename": "report final.bin",
-						"sha256":            blobSHA,
+						"filename": "report final.bin",
+						"bytes":    len(rawBlob),
+						"sha256":   blobSHA,
 					},
 				},
 			})

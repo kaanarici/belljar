@@ -182,7 +182,8 @@ export class RemoteSession implements Backend.SessionBackend {
     const { value, meta, evidence } = await request.catch(async (error: unknown) => {
       const isAnswer =
         error instanceof BelljarError && (error as RemoteHttpError).code !== "owner_unreachable";
-      if (isUnsent(error)) throw new ServerUnreachableError(this.server.origin, error);
+      const hasEnded = this.#held.isLostWith(error);
+      if (isUnsent(error)) throw new ServerUnreachableError(this.server.origin, error, { hasEnded });
       if (isAnswer) throw error;
       // It was sent, so it may have happened, also when the caller no longer wants it.
       if (idempotencyKey && op !== "snapshot" && !(await this.#callOff(attempt)))

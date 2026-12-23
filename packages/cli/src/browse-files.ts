@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type * as Contracts from "@belljar/contracts";
-import { downloadName, MAX_TRACE_BYTES, saveAtomically, WIRE_LIMITS } from "@belljar/contracts";
+import { MAX_TRACE_BYTES, saveAtomically, WIRE_LIMITS } from "@belljar/contracts";
 import type { OpenSession, SessionVerb } from "./browse-session.ts";
 import { type Answer, badRequest, CliError, type Flags, flag, option } from "./command.ts";
 import { arriving } from "./downloads.ts";
@@ -91,10 +91,9 @@ export const FILE_VERBS: Readonly<Record<string, SessionVerb>> = {
     usage: "downloads",
     async run({ files }) {
       const downloads = await files.downloads();
-      const lines = downloads.map(({ filename, bytes, sha256, suggestedFilename }) => {
-        const suggested = suggestedFilename ? `  (${suggestedFilename})` : "";
-        return `${filename}  ${bytes}B  sha256=${sha256}${suggested}`;
-      });
+      const lines = downloads.map(
+        ({ filename, bytes, sha256 }) => `${filename}  ${bytes}B  sha256=${sha256}`,
+      );
       return { payload: { downloads }, text: noneOr(lines, "No downloads") };
     },
   },
@@ -107,7 +106,7 @@ export const FILE_VERBS: Readonly<Record<string, SessionVerb>> = {
       const list = () => files.downloads();
       const save = async () => {
         const isFolder = statSync(out, { throwIfNoEntry: false })?.isDirectory();
-        const path = isFolder ? join(out, basename(downloadName(await list(), filename))) : out;
+        const path = isFolder ? join(out, basename(filename)) : out;
         const exists = () => new CliError("file_exists", `${path} already exists; choose another --out`);
         if (existsSync(path)) throw exists();
         try {

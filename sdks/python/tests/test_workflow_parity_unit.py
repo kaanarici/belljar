@@ -373,7 +373,6 @@ class WorkflowParityUnitTest(unittest.TestCase):
                             {
                                 "filename": "report final.bin",
                                 "bytes": len(raw_blob),
-                                "suggestedFilename": "report final.bin",
                                 "sha256": blob_sha,
                                 "url": "https://example.com/report",
                             }
@@ -421,7 +420,6 @@ class WorkflowParityUnitTest(unittest.TestCase):
                     DownloadEntry(
                         filename="report final.bin",
                         bytes=len(raw_blob),
-                        suggested_filename="report final.bin",
                         sha256=blob_sha,
                         url="https://example.com/report",
                     )

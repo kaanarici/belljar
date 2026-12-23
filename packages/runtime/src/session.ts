@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 // A session: one browser, driven one action at a time, and everything it saw and saved.
-import { basename } from "node:path";
 import type * as Contracts from "@belljar/contracts";
 import {
   ActionRefusalError,
@@ -683,15 +682,8 @@ export class RuntimeSession {
     const done = this.control.use();
     try {
       await this.enableDownloads();
-      const { filePath, receivedBytes, sha256, suggestedFilename, url } =
-        await this.#traffic.downloads.next(timeoutMs);
-      return this.#shown({
-        filename: basename(filePath),
-        bytes: receivedBytes,
-        sha256,
-        suggestedFilename,
-        url,
-      });
+      const { filename, receivedBytes, sha256, url } = await this.#traffic.downloads.next(timeoutMs);
+      return this.#shown({ filename, bytes: receivedBytes, sha256, url });
     } finally {
       done();
     }
@@ -700,7 +692,7 @@ export class RuntimeSession {
   #shown(download: Contracts.LeaseDownloadEntry): Contracts.LeaseDownloadEntry {
     return { ...download, url: download.url && this.#redact(redactUrl(download.url)) };
   }
-  /** Every file in the download folder, with its SHA-256. Downloads of the same name stay apart. */
+  /** Every file in the download folder, with its SHA-256. */
   async listDownloads(): Promise<Contracts.LeaseDownloadEntry[]> {
     const downloads = await SessionFiles.listDownloads(this.#traffic.downloads);
     return downloads.map((download) => this.#shown(download));

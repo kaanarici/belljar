@@ -143,12 +143,12 @@ export function narrowEgressPolicy(parent: EgressPolicy, requested?: EgressPolic
 
 /** Whether a name led nowhere. Nobody refused anything then. */
 export const isDnsFailure = (reason = ""): boolean => /^dns_/.test(reason);
-/** A machine without a network does not know any name, so nobody is told that a site does not exist for sure. */
+/** DNS also says so on a machine without a network or with too much to do, so nobody is told that there is no such site. */
 export function noSiteAt(url: string, reason: string): string {
   const host = URL.parse(url)?.hostname ?? url;
   return reason === "dns_unavailable"
-    ? `no answer from DNS about ${host} (${reason}). Try again`
-    : `no site at ${host}, as DNS does not know that name (${reason}). Check the spelling, and that the machine with the browser is online`;
+    ? `no answer from DNS about ${host}, asked twice (${reason}). Try again`
+    : `DNS found no address for ${host}, asked twice (${reason}). Check the spelling, and that the machine with the browser is online. If both are right, try again`;
 }
 
 /** What happened, in no client's language. What to do about it is `adviceFor`. */

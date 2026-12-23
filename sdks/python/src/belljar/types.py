@@ -156,11 +156,10 @@ class HandoffCancelResult:
 
 @dataclass(frozen=True)
 class DownloadEntry:
-    """A finished download. ``filename`` is unique; ``suggested_filename`` is what the site called it."""
+    """A finished download. ``filename`` is what the site called it; a second one is ``name (1).ext``."""
 
     filename: str
     bytes: int
-    suggested_filename: str
     sha256: str
     url: str
 
@@ -169,7 +168,6 @@ class DownloadEntry:
         return cls(
             filename=str(raw["filename"]),
             bytes=int(raw["bytes"]),
-            suggested_filename=str(raw["suggestedFilename"]),
             sha256=str(raw["sha256"]),
             url=str(raw["url"]),
         )

@@ -146,8 +146,8 @@ const apiExport: Scenario = async ({ visit, sites }) => {
 const downloads: Scenario = async ({ visit }) => {
   const path = await visit("/download", async (session) => {
     await session.act({ op: "click", target: find(await session.snapshot(), (n) => n.role === "link").ref });
-    const { filename, suggestedFilename } = await session.waitForDownload(8_000);
-    assert.equal(suggestedFilename, "quarterly-report.csv");
+    const { filename } = await session.waitForDownload(8_000);
+    assert.equal(filename, "quarterly-report.csv");
     const { data = [] } = await session.downloadFile(filename);
     assert.equal(Buffer.from(data).toString(), DOWNLOAD_CSV);
     // Only this session's folder has a file of this name; other sessions on the machine have their own.

@@ -232,12 +232,7 @@ export async function serveLeaseArchive(
   const entries = listed.map(({ about }) => about as LeaseDownloadEntry & LeaseTraceSummary);
   if (name === undefined) return jsonReply(200, { [kind]: entries, archived: true }, requestId);
   const isTrace = kind === "traces";
-  let chosen = entries.find((entry) => (isTrace ? entry.traceId : entry.filename) === name);
-  if (!chosen && !isTrace) {
-    const [suggested, another] = entries.filter((entry) => entry.suggestedFilename === name);
-    if (another) throw new HttpError(409, "bad_request", "download_ambiguous");
-    chosen = suggested;
-  }
+  const chosen = entries.find((entry) => (isTrace ? entry.traceId : entry.filename) === name);
   const found =
     chosen && (await store.get(artifactKeys.in(prefix, isTrace ? chosen.traceId : chosen.filename)));
   if (!chosen || !found) throw notFound(isTrace ? "trace_not_found" : "download_not_found");

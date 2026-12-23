@@ -4,7 +4,7 @@
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { downloadName, MAX_TRACE_BYTES, moveToFree, saveAtomically, WIRE_LIMITS } from "@belljar/contracts";
+import { MAX_TRACE_BYTES, moveToFree, saveAtomically, WIRE_LIMITS } from "@belljar/contracts";
 import { compileTrace, parseAndVerifyTrace } from "@belljar/sdk";
 import { runCompiledWorkflow } from "@belljar/sdk/internal";
 
@@ -113,7 +113,7 @@ export const fileTools = (sessions: McpSessions, dir: OutputDir): Tool[] => [
       let about = {};
       const list = () => session.listDownloads();
       const save = async () =>
-        dir.save(outPath, outPath ?? downloadName(await list(), wanted), async (draft) => {
+        dir.save(outPath, outPath ?? wanted, async (draft) => {
           const { filename, bytes, sha256 } = await session.downloadFile(wanted, draft);
           about = { filename, bytes, sha256 };
         });

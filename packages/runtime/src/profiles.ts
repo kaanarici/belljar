@@ -326,6 +326,8 @@ export function unseal(
 type MasterKey = Uint8Array | (() => Uint8Array);
 
 export interface EncryptedProfileStoreOptions {
+  /** Whoever asks for a login also runs this machine, and may hear where its files are. */
+  isCallers?: boolean;
   /** 32 bytes, or what returns them each time they are needed. */
   masterKey?: MasterKey;
   keyId?: string;
@@ -340,6 +342,7 @@ export class EncryptedProfileStore {
   readonly #keys = new Map<string, MasterKey>();
   readonly #storage: ProfileStorage | AsyncProfileStorage;
   #activeKeyId = "";
+  readonly isCallers: boolean;
 
   constructor({
     masterKey,
@@ -347,7 +350,9 @@ export class EncryptedProfileStore {
     keys = {},
     activeKeyId,
     storage,
+    isCallers = false,
   }: EncryptedProfileStoreOptions) {
+    this.isCallers = isCallers;
     this.#storage = storage ?? new MemoryProfileStorage();
     for (const [id, key] of Object.entries(keys)) this.rotateKey(id, key);
     if (masterKey) this.rotateKey(keyId, masterKey);

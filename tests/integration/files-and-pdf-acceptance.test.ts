@@ -102,13 +102,13 @@ async function until<T>(read: () => Promise<T>, done: (v: T) => boolean, label: 
   }
 }
 
-/** Every listed download must carry the sha of a fixture body served under its suggested filename. */
+/** Every listed download must carry the sha of a fixture body served under its name. */
 function checkListing(downloads: readonly Contracts.LeaseDownloadEntry[]): void {
-  expect(downloads.map((d) => d.suggestedFilename).sort()).toEqual(["doc.pdf", "report.txt", "report.txt"]);
-  const reports = downloads.filter((d) => d.suggestedFilename === "report.txt").map((d) => d.sha256);
+  const siteName = ({ filename }: { filename: string }) => filename.replace(" (1)", "");
+  expect(downloads.map((d) => d.filename).sort()).toEqual(["doc.pdf", "report (1).txt", "report.txt"]);
+  const reports = downloads.filter((d) => siteName(d) === "report.txt").map((d) => d.sha256);
   expect(new Set(reports)).toEqual(EXPECTED.get("report.txt") as Set<string>);
-  expect(new Set(downloads.map((d) => d.filename)).size).toBe(3);
-  for (const d of downloads) expect(EXPECTED.get(d.suggestedFilename ?? "")?.has(d.sha256)).toBe(true);
+  for (const d of downloads) expect(EXPECTED.get(siteName(d))?.has(d.sha256)).toBe(true);
 }
 
 const isThreePagePdf = (bytes: Uint8Array) =>
@@ -185,8 +185,6 @@ describe("downloads, uploads and PDF across SDK, CLI and MCP (real daemon + Chro
           d.sha256,
         ]);
       }
-      const ambiguous = await session.downloadFile("report.txt").catch((e: { reason?: string }) => e);
-      expect((ambiguous as { reason?: string }).reason).toBe("download_ambiguous");
       const saved = await session.downloadFile("doc.pdf", join(workDir, "sdk-doc.pdf"));
       expect(sha(readFileSync(join(workDir, "sdk-doc.pdf")))).toBe(sha(FIXTURE_PDF));
       expect(saved.sha256).toBe(sha(FIXTURE_PDF));

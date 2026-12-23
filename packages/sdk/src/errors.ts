@@ -45,8 +45,11 @@ export class SessionClosedError extends BelljarError {
 /** Nobody listens at the address of the server. */
 export class ServerUnreachableError extends BelljarError {
   readonly code = "endpoint_unavailable";
-  constructor(server: string, cause: unknown) {
-    super(`The Belljar server at ${server} does not answer`, { retryable: true, cause });
+  constructor(server: string, cause: unknown, { hasEnded = false } = {}) {
+    const what = hasEnded
+      ? "is gone, so this session ended. Open a new one"
+      : "does not answer. Check that it runs there, then try again";
+    super(`The Belljar server at ${server} ${what}`, { retryable: !hasEnded, cause });
     this.name = "ServerUnreachableError";
   }
 }

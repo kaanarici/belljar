@@ -146,23 +146,74 @@ test("the shell and MCP open a page that never finishes loading", async () => {
   await Promise.all([inShell(), inMcp()]);
 }, 90_000);
 
-test.each(CLIENTS)(
-  "%s names the server that is gone, and the session that may be left on it",
-  async (_name, connect) => {
+describe.each(CLIENTS)("%s, when its server is gone", (_name, connect) => {
+  test("says that the session ended, and has nothing left to close", async () => {
     const doomed = start();
     const client = connect(doomed.origin, origin);
     expect(await client.tell("open")).toMatchObject({ ok: true });
-    const [lease] = [...doomed.manager.leases.values()];
     await doomed.close();
-    const gone = `The Belljar server at ${doomed.origin} does not answer`;
-    expect((await client.tell("act")).error).toBe(gone);
+    expect((await client.tell("act")).error).toBe(
+      `The Belljar server at ${doomed.origin} is gone, so this session ended. Open a new one`,
+    );
+    expect(await client.tell("end")).toMatchObject({ ok: true });
+    expect((await client.tell("open")).error).toBe(
+      `The Belljar server at ${doomed.origin} does not answer. Check that it runs there, then try again`,
+    );
+    expect(await client.tell("close")).toMatchObject({ ok: true });
+    await client.stop();
+  }, 90_000);
+
+  test("says what may be left where a session can outlive the server, as behind a router", async () => {
+    const hidden = start();
+    // A router says nothing of what ends with it.
+    const router = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      idleTimeout: 0,
+      async fetch(req) {
+        const { pathname, search } = new URL(req.url);
+        const body = req.method === "GET" ? undefined : await req.arrayBuffer();
+        const { method, headers } = req;
+        const reply = await fetch(`${hidden.origin}${pathname}${search}`, { method, headers, body });
+        const { endsWithServer: _, ...rest } = (await reply.json()) as Record<string, unknown>;
+        return Response.json(rest, { status: reply.status });
+      },
+    });
+    const at = router.url.origin;
+    const client = connect(at, origin);
+    expect(await client.tell("open")).toMatchObject({ ok: true });
+    const [lease] = [...hidden.manager.leases.values()];
+    await router.stop(true);
+    const silent = `The Belljar server at ${at} does not answer`;
+    expect((await client.tell("act")).error).toStartWith(silent);
     const { error } = await client.tell("end");
-    expect(error).toStartWith(gone);
+    expect(error).toStartWith(silent);
     expect(error).toContain(`${lease?.leaseId}`);
     await client.stop();
-  },
-  90_000,
-);
+    await hidden.close();
+  }, 90_000);
+});
+
+test("an agent over MCP hears that the server is gone, and what to call", async () => {
+  const doomed = start();
+  const mcp = createMcpHandler({
+    allowLoopbackEgress: true,
+    createBrowser: () => createBrowser({ endpoint: doomed.origin, apiKey: KEY }),
+  });
+  const call = async (name: string, args: object) => {
+    const params = { name, arguments: args };
+    const reply = await mcp.handle({ jsonrpc: "2.0", id: 1, method: "tools/call", params });
+    return JSON.parse((reply as { result: { content: { text: string }[] } }).result.content[0]?.text ?? "");
+  };
+  const { sessionId } = await call("browser_open", { url: origin, allow: [origin] });
+  await doomed.close();
+  expect((await call("browser_snapshot", { sessionId })).error).toMatchObject({
+    code: "session_lost",
+    message: `The Belljar server is gone, so session "${sessionId}" ended. Start a new one with browser_open`,
+  });
+  expect((await call("browser_snapshot", { sessionId })).error.message).toContain("browser_open starts one");
+  await mcp.close();
+}, 60_000);
 
 test.each(["SIGINT", "SIGTERM"] as const)(
   "%s leaves no folder and no browser behind",
