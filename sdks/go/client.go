@@ -69,9 +69,10 @@ func splitEgress(allow []string, egress map[string]any) map[string]any {
 }
 
 type BrowserSession struct {
-	http       *HTTPClient
-	held       *heldSession
-	LeaseID    string
+	http *HTTPClient
+	held *heldSession
+	// ID names this session to the shell and the audit log.
+	ID         string
 	Handle     string
 	Generation int
 	// Profile is the saved login of OpenOptions.Profile, or nil.
@@ -99,6 +100,9 @@ func (s *BrowserSession) Goto(ctx context.Context, rawURL string, options map[st
 	if errors.As(err, &refused) && strings.HasPrefix(refused.Reason, "action_refused:") {
 		reason := strings.TrimPrefix(refused.Reason, "action_refused:")
 		detail := rawURL + " was not opened (" + reason + ")"
+		if refused.Message == unreviewed {
+			detail = unreviewed
+		}
 		return nil, &ActionRefusalError{Reason: reason, Detail: detail, advice: adviceFor(reason, detail, nil, rawURL)}
 	}
 	if err != nil || !throws(options) {
@@ -394,7 +398,7 @@ func attach(ctx context.Context, resolved *ResolvedEndpoint, httpClient *HTTPCli
 	return &BrowserSession{
 		http:       httpClient,
 		held:       held,
-		LeaseID:    held.leaseID,
+		ID:         held.leaseID,
 		Handle:     handle,
 		Generation: grantGen,
 		Profile:    profile,

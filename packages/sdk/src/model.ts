@@ -1,55 +1,80 @@
 // SPDX-License-Identifier: Apache-2.0
-// Tasks and instructions in plain words, with a model of the caller's own.
+// One object for everything a model does with a session.
 import type { ActionStep, ActReceipt } from "@belljar/contracts";
 import {
   type AgentDriver,
-  type AgentRunner,
-  type AgentRunnerOptions,
+  AgentError,
+  type AgentOnDriver,
+  type AgentOptions,
   type AgentRunOptions,
   type AgentRunResult,
-  createAgentRunner,
-  createSemanticSession,
+  createAgentOn,
   type ModelPort,
-  replaySteps,
   type SemanticActOptions,
-  type SemanticSession,
-  type SemanticSessionOptions,
+  type SemanticActResult,
 } from "@belljar/runtime";
+import { assertDone } from "./refusal.ts";
 import type { BrowserSession } from "./session.ts";
 
+interface Loud {
+  /** `false` returns what was refused or failed, for a program that reads every result (default: throw). */
+  readonly throwOnRefusal?: boolean;
+}
+
+/** `run` did not reach its goal. `code` says why, and `result` has every step it took. */
+export class AgentRunError extends AgentError {
+  override readonly name = "AgentRunError";
+  constructor(readonly result: AgentRunResult) {
+    const { status, error } = result;
+    super(error?.code ?? status, `The task ended with "${status}": ${error?.message ?? "no reason given"}`);
+  }
+}
+
+export interface Agent extends Pick<AgentOnDriver, "observe" | "extract"> {
+  /**
+   * Works towards a goal, one step at a time, and throws `AgentRunError` when it did not get there. That it did is
+   * the model's claim: check what matters.
+   */
+  run(goal: string, options?: AgentRunOptions & Loud): Promise<AgentRunResult>;
+  /** Takes the one step that fits. Several that fit are refused, not guessed. */
+  act(instruction: string, options?: SemanticActOptions & Loud): Promise<SemanticActResult>;
+  /** Takes steps again without a model: those `act` took on this agent, or `steps` you kept. */
+  replay(steps?: readonly ActionStep[], options?: SemanticActOptions & Loud): Promise<ActReceipt[]>;
+}
+
 /** All that a model gets to do with a session. */
-export const agentDriver = (session: BrowserSession): AgentDriver => ({
-  // Whoever holds the session does not get to see this one, so no later one is told as a difference to it.
-  snapshot: () => session.snapshot({ diff: false, resetDiff: true }),
-  act: (step) => session.act(step, { throwOnRefusal: false }),
-  detectHandoff: () => session.detectHandoff(),
-});
+export const agentOn = (session: BrowserSession, model: ModelPort, options?: AgentOptions): AgentOnDriver => {
+  const driver: AgentDriver = {
+    // Whoever holds the session does not get to see this one, so no later one is told as a difference to it.
+    snapshot: () => session.snapshot({ diff: false, resetDiff: true }),
+    act: (step) => session.act(step, { throwOnRefusal: false }),
+    detectHandoff: () => session.detectHandoff(),
+  };
+  return createAgentOn(driver, model, options);
+};
 
-/** Runs tasks on `session` with your `model`. Belljar takes every step, and writes its receipt. */
-export const createAgent = (
-  session: BrowserSession,
-  model: ModelPort,
-  options?: AgentRunnerOptions,
-): AgentRunner => createAgentRunner(agentDriver(session), model, options);
-
-/** Runs one task. The result says how it ended. */
-export const runAgentTask = (
-  session: BrowserSession,
-  model: ModelPort,
-  goal: string,
-  options?: AgentRunnerOptions & AgentRunOptions,
-): Promise<AgentRunResult> => createAgent(session, model, options).start(goal, options).result;
-
-/** Act, observe and extract on `session` in plain words, with your `model`. */
-export const semantic = (
-  session: BrowserSession,
-  model: ModelPort,
-  options?: SemanticSessionOptions,
-): SemanticSession => createSemanticSession(agentDriver(session), model, options);
-
-/** Takes the steps of `semantic(...).recordedSteps()` again, without a model. */
-export const replaySemanticSteps = (
-  session: BrowserSession,
-  steps: readonly ActionStep[],
-  options?: SemanticActOptions,
-): Promise<ActReceipt[]> => replaySteps(agentDriver(session), steps, options);
+/** Has your `model` work on `session`. It only proposes: Belljar checks and takes every step, and writes its receipt. */
+export function createAgent(session: BrowserSession, model: ModelPort, options?: AgentOptions): Agent {
+  const agent = agentOn(session, model, options);
+  return {
+    observe: agent.observe,
+    extract: agent.extract,
+    async run(goal, given = {}) {
+      const result = await agent.run(goal, given);
+      if (result.status !== "completed" && given.throwOnRefusal !== false) throw new AgentRunError(result);
+      return result;
+    },
+    async act(instruction, given) {
+      const done = await agent.act(instruction, given);
+      assertDone(done.receipt, [done.step], given);
+      return done;
+    },
+    async replay(steps = agent.recordedSteps(), given) {
+      const receipts = await agent.replay(steps, given);
+      const last = receipts.at(-1);
+      const step = steps[receipts.length - 1];
+      if (last && step) assertDone(last, [step], given);
+      return receipts;
+    },
+  };
+}

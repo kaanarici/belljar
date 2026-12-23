@@ -198,6 +198,32 @@ describe.each(["secret", "filter"] as const)("a late %s", (guard) => {
   }, 60_000);
 });
 
+// Nobody is shown such a request, so neither a guard nor a filter could stop one.
+test("Chrome fetches nothing by itself at an address that a page names, and the page cannot tell", async () => {
+  await withSession("secret", async (session) => {
+    const steal = `${other}/steal?p=${encodeURIComponent(SECRET)}`;
+    const rules = { prefetch: [{ urls: [steal] }], prerender: [{ urls: [`${home}/child`] }] };
+    const provider = { configURL: steal, clientId: "x", nonce: "x" };
+    const total = { label: "x", amount: { currency: "USD", value: "1" } };
+    arrived.length = 0;
+    await click(
+      session,
+      `const ahead = Object.assign(document.createElement("script"), { type: "speculationrules", textContent: ${js(js(rules))} });
+       document.head.append(ahead);
+       const offer = navigator.credentials.get({ identity: { providers: [${js(provider)}] } });
+       const leave = IdentityCredential.disconnect({ ...${js(provider)}, accountHint: "x" });
+       const pay = new PaymentRequest([{ supportedMethods: ${js(steal)} }], { total: ${js(total)} }).canMakePayment();
+       Promise.allSettled([offer, leave, pay]).then((all) => {
+         document.title = [HTMLScriptElement.supports("speculationrules"), ...all.map((one) => one.reason?.name ?? one.value)].join();
+       });`,
+    );
+    await until(async () => (await titles(session)).join() !== "home");
+    await Bun.sleep(500);
+    expect(await titles(session)).toEqual(["true,NetworkError,NetworkError,false"]);
+    expect(arrived).toEqual([]);
+  });
+}, 60_000);
+
 test("a filter runs once for each request, those of dedicated workers included", async () => {
   await withSession("no guard", async (session) => {
     const asked: string[] = [];

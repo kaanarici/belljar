@@ -61,6 +61,7 @@ export const FLAGS: AdviceWords = {
   look: `"belljar browse snapshot" shows what is on the page`,
   allow: (origin) => `Allow it with --allow ${origin}`,
   takeBack: `If this pause is yours, end it with "belljar browse resume"; if a person is reviewing the page, wait for them`,
+  review: `Look at it with "belljar browse snapshot", then take control back with "belljar browse resume --reviewed"`,
   giveFile: `Give it one with "belljar browse upload <file>", and use the path that prints`,
 };
 
@@ -176,6 +177,9 @@ export function helpOf({ usage, summary, options }: Pick<Command, "usage" | "sum
   return [`belljar ${usage}`, "", summary, "", "Options:", ...lines].join("\n");
 }
 
+/** What a router calls a session may start with a dash, and is longer than any option. */
+const SESSION_ID = /^-[\w-]{63,}(?::[\w.-]+)?$/;
+
 /** Prints the help of a command, its answer, or why there is none, and returns the code to end with. */
 export async function runCommand(
   { usage, options = {}, takes: [min, max] = [0, 0], run }: Command,
@@ -192,7 +196,9 @@ export async function runCommand(
     let parsed: ReturnType<typeof parseArgs>;
     try {
       const config = options as ParseArgsOptionsConfig;
-      parsed = parseArgs({ args: [...argv], strict: true, allowPositionals: max > 0, options: config });
+      const ids = argv.filter((word) => SESSION_ID.test(word));
+      const args = [...argv.filter((word) => !ids.includes(word)), ...(ids.length ? ["--", ...ids] : [])];
+      parsed = parseArgs({ args, strict: true, allowPositionals: max > 0, options: config });
     } catch (error) {
       const [why] = messageOf(error).split(". ");
       const words = usage

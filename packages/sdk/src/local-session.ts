@@ -165,9 +165,9 @@ export class LocalSession extends RuntimeSession implements Backend.SessionBacke
         return gateway.isClosed;
       },
       async close() {
+        // As on a server: a driver that only looked gives control back, and what one did has to be looked at first.
+        writers.revoke(writerId);
         cut("endpoint_closed");
-        // Closing your own endpoint gives control back. A driver that just went away does not.
-        if (writers.interval?.writer.id === writerId) writers.takeBack({ reviewed: true });
       },
     };
   }

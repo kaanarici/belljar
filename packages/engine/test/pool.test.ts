@@ -283,7 +283,7 @@ exec sleep 60
     expect(defaultArgs).toContain("--disable-breakpad");
     const defaultDisableFeatures = defaultArgs.filter((arg) => arg.startsWith("--disable-features="));
     expect(defaultDisableFeatures).toEqual([
-      "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,HttpsUpgrades,HttpsFirstBalancedMode,WebUIOmniboxPopup,SpareRendererForSitePerProcess",
+      "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,HttpsUpgrades,HttpsFirstBalancedMode,WebUIOmniboxPopup,SpareRendererForSitePerProcess,WebPaymentsJustInTimePaymentApp",
     ]);
     expect(defaultArgs).toContain(
       "--screen-info={1440x900 workAreaLeft=0 workAreaTop=25 workAreaRight=0 workAreaBottom=0}",
@@ -304,7 +304,7 @@ exec sleep 60
     );
     const mergedDisableFeatures = mergedExtraArgs.filter((arg) => arg.startsWith("--disable-features="));
     expect(mergedDisableFeatures).toEqual([
-      "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,HttpsUpgrades,HttpsFirstBalancedMode,WebUIOmniboxPopup,SpareRendererForSitePerProcess,CustomFeature",
+      "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,HttpsUpgrades,HttpsFirstBalancedMode,WebUIOmniboxPopup,SpareRendererForSitePerProcess,WebPaymentsJustInTimePaymentApp,CustomFeature",
     ]);
     expect(mergedExtraArgs).toContain("--foo-flag");
 

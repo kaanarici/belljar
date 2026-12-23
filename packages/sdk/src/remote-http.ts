@@ -103,8 +103,9 @@ function sessionError(refusal: RemoteHttpError, { leaseId, generation }: LeaseRe
   const { code, reason = "" } = refusal;
   const [, refused] = /^action_refused:(.+)$/.exec(reason) ?? [];
   if (refused) {
-    const words = refused === "controller_busy" ? "Someone else holds control of this session" : undefined;
-    const detail = words ?? REFUSAL_WORDS[refused] ?? `refused: ${refused}`;
+    const isBusy = refused === "controller_busy";
+    const words = isBusy ? "Someone else holds control of this session" : REFUSAL_WORDS[refused];
+    const detail = refusal.said ?? words ?? `refused: ${refused}`;
     return new ActionRefusalError(refused as ActionRefusalReason, detail);
   }
   if (reason === "tab_not_found" || reason === "last_tab") return new TabError(reason);

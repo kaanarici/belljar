@@ -2,7 +2,13 @@
 // The one place a lease decides who may write: SDK automation, a raw CDP driver or a person in a live view.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { debuglog } from "node:util";
-import { ActionRefusalError, type IntervalSummary, PAUSED, type WriterKind } from "@belljar/contracts";
+import {
+  ActionRefusalError,
+  type IntervalSummary,
+  PAUSED,
+  UNREVIEWED,
+  type WriterKind,
+} from "@belljar/contracts";
 
 export type { IntervalSummary, WriterKind };
 export interface Writer {
@@ -81,6 +87,11 @@ export class WriterGate {
     return this.#stopped;
   }
 
+  /** A driver wrote and is gone, and the session has not taken control back yet. */
+  get isUnreviewed(): boolean {
+    return this.#interval?.writer.kind === "driver" && this.#interval.state === "held";
+  }
+
   get interval(): Readonly<WriteInterval> | null {
     return this.#interval;
   }
@@ -119,7 +130,8 @@ export class WriterGate {
         `Turn ${expectedTurn} is stale (current is ${this.#turn}); observe the page again`,
       );
     }
-    if (iv && !own) throw busy(`A ${iv.writer.kind} holds control (${iv.state})`);
+    if (iv && !own)
+      throw busy(this.isUnreviewed ? UNREVIEWED : `A ${iv.writer.kind} holds control (${iv.state})`);
     if (this.#op && this.#op.writer.id !== writer.id)
       throw busy(`A ${this.#op.writer.kind} write is in flight`);
     if (!iv) {

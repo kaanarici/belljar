@@ -194,6 +194,8 @@ const { wsEndpoint, headers, release } = await session.attach({ compatibility: "
 const pw = await chromium.connectOverCDP(wsEndpoint, { headers });
 // ...Playwright work...; goto/act/run on the session refuse with controller_busy until release()
 await release();
+// Playwright acted on the page: take control back once you have looked at it
+await session.handoff().resume(undefined, { reviewed: true });
 ```
 
 `compatibility: "playwright"` enables raw `Runtime.enable`, which pages can detect. Use it only when you need it; the default `quiet` mode keeps Belljar matching plain Chrome on the 55-signal self-check.

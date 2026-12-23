@@ -11,7 +11,8 @@ import {
   tooLong,
   WIRE_LIMITS,
 } from "@belljar/contracts";
-import { loadSecretManifest, RemoteHttpError, RemoteServer } from "@belljar/sdk";
+import { RemoteHttpError } from "@belljar/sdk";
+import { loadSecretManifest, RemoteServer } from "@belljar/sdk/internal";
 import { isOfUse, pageUrl, parseAllow, policyFor } from "./allow.ts";
 import {
   assertArrived,

@@ -4,7 +4,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { chmodSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { loadSecretManifest } from "@belljar/sdk";
+import { loadSecretManifest } from "@belljar/sdk/internal";
 import { Browse, run, SITE, scratch, spawned } from "./cli-harness.ts";
 import { type FakeControl, harness } from "./mcp-harness.ts";
 

@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Lending a session to someone else, a driver or a person, and getting it back.
 import type * as Contracts from "@belljar/contracts";
-import { ActionRefusalError, clockSays, ignored } from "@belljar/contracts";
+import { ActionRefusalError, clockSays, ignored, PAUSED } from "@belljar/contracts";
 import type * as Backend from "./backend.ts";
 import { SessionClosedError, type SessionClosedReason } from "./errors.ts";
+import { advised } from "./refusal.ts";
 import { UnsupportedRemoteOperationError } from "./remote-http.ts";
 
 const log = ignored("custody");
+/** What the client itself knows before it asks anybody. */
+export const ATTACHED = "An exclusive controller is attached; its release() gives control back";
 const busy = (detail: string) => new ActionRefusalError("controller_busy", detail);
 
 /** What a Playwright or Puppeteer client connects with, until `release()`. */
@@ -66,8 +69,9 @@ export class Custody {
   }
   assertAvailable(): void {
     this.assertOpen();
-    if (this.isHeld || this.on.handoff().state === "paused_for_human")
-      throw busy("Session control is held by another caller");
+    if (this.isHeld) throw busy(ATTACHED);
+    const { state, words = PAUSED } = this.on.handoff();
+    if (state === "paused_for_human") throw advised(busy(words));
   }
 
   #hold(): () => void {

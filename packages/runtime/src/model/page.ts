@@ -11,7 +11,7 @@ import {
 } from "@belljar/contracts";
 import { isQuery, refOf } from "../executor/place.ts";
 import { type ExtractSchema, validateExtracted } from "./extract-schema.ts";
-import { type ReplySchema, SemanticError } from "./port.ts";
+import { AgentError, type ReplySchema } from "./port.ts";
 
 /** The part of a snapshot that a model sees. Secrets in it are redacted already. */
 export type SemanticPage = Pick<PageSnapshot, "snapshotId" | "url" | "title" | "tree" | "nodes">;
@@ -123,7 +123,7 @@ export const FORMATS = {
 };
 
 export const refuseReply = (why: string) =>
-  new SemanticError("model_output_invalid", `model output refused: ${why}`);
+  new AgentError("model_output_invalid", `model output refused: ${why}`);
 
 /** An object with these fields and no others. */
 export function assertFields(reply: Record<string, unknown>, ...names: string[]): void {
@@ -146,9 +146,9 @@ export function readReply(reply: string): Record<string, unknown> {
   const refs = Array.isArray(read.refs) ? read.refs.filter((ref) => typeof ref === "string") : [];
   const reason = typeof read.reason === "string" ? `: ${read.reason}` : "";
   if (read.refusal === "ambiguous")
-    throw new SemanticError("ambiguous_target", `model found several matches${reason}`, refs);
+    throw new AgentError("ambiguous_target", `model found several matches${reason}`, refs);
   if (read.refusal === "not_found")
-    throw new SemanticError("target_not_found", `model found no match${reason}`, refs);
+    throw new AgentError("target_not_found", `model found no match${reason}`, refs);
   throw refuseReply(`unknown refusal ${JSON.stringify(read.refusal)}`);
 }
 
@@ -175,7 +175,7 @@ function targetOf(page: SemanticPage, ref: unknown): { ref: string; target: Acti
   const target = { role, name, exact: true };
   const alike = attachSnapshotHelpers({ ...page }).findAll(target);
   if (alike.length === 1) return { ref: node.ref, target };
-  throw new SemanticError(
+  throw new AgentError(
     "ambiguous_target",
     `${alike.length} ${role} elements are named ${JSON.stringify(name)}`,
     alike.map(({ ref }) => ref),
@@ -235,7 +235,7 @@ export function assertSecretAuthorized(
   if ((step.op !== "fill" && step.op !== "type") || step.secret === undefined) return;
   const { secret, target = "" } = step;
   const refuse = (why: string) =>
-    new SemanticError("secret_not_authorized", `secret ${JSON.stringify(secret)} is not authorized ${why}`);
+    new AgentError("secret_not_authorized", `secret ${JSON.stringify(secret)} is not authorized ${why}`);
   const given = Object.hasOwn(authorizeSecrets, secret) ? authorizeSecrets[secret] : undefined;
   const { origin, targetName, targetRole } = given ?? {};
   if (!origin?.trim() && !targetName?.trim()) throw refuse("for this call: name its origin or its field");

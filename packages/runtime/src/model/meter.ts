@@ -11,13 +11,13 @@ import {
   type SpendingCapLedger,
 } from "./budget.ts";
 import {
+  AgentError,
   type ModelCallOptions,
   type ModelCompletionResult,
   type ModelMessage,
   type ModelPort,
   type ModelUsage,
   ReplySchemaRejectedError,
-  SemanticError,
 } from "./port.ts";
 
 export interface SemanticBudgetOptions {
@@ -70,7 +70,7 @@ export class ModelMeter {
   ) {
     this.#pricing = budget?.pricing ?? pricing;
     if (budget?.ledger.snapshot().capMicroUsd !== undefined && !this.#pricing)
-      throw new SemanticError(
+      throw new AgentError(
         "pricing_required_for_cost_cap",
         "a micro-USD cost cap needs explicit model pricing",
       );
@@ -140,7 +140,7 @@ export class ModelMeter {
     try {
       answer = await model.complete(request, signal, { maxTokens: hold?.maxTokens, replySchema });
     } catch (error) {
-      const { code, billing } = error instanceof SemanticError ? error : {};
+      const { code, billing } = error instanceof AgentError ? error : {};
       if (code !== "model_unavailable" || billing) this.#settle(hold, billing?.usage, also);
       else if (hold) this.budget?.ledger.cancel(hold.key);
       if (error instanceof ReplySchemaRejectedError) return this.ask(model, request, { signal, also });

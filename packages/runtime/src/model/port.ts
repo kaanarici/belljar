@@ -2,9 +2,9 @@
 // The operator's own model. It only proposes: Belljar takes the steps and writes the receipts. None is implied,
 // and one that does not answer is an error, never a reason to ask another.
 import { readFileSync } from "node:fs";
-import { isLoopbackHost, messageOf } from "@belljar/contracts";
+import { BelljarError, isLoopbackHost, messageOf } from "@belljar/contracts";
 
-export type SemanticErrorCode =
+export type AgentErrorCode =
   | "model_not_configured"
   | "model_unavailable"
   | "model_output_invalid"
@@ -13,12 +13,14 @@ export type SemanticErrorCode =
   | "ambiguous_target"
   | "target_not_found"
   | "secret_not_authorized"
+  | "nothing_recorded"
   | "pricing_required_for_cost_cap";
 
-export class SemanticError extends Error {
-  override readonly name = "SemanticError";
+/** The model, what it answered or what it was asked was no good. `code` says which. */
+export class AgentError extends BelljarError {
+  override readonly name: string = "AgentError";
   constructor(
-    readonly code: SemanticErrorCode,
+    readonly code: AgentErrorCode | (string & {}),
     message: string,
     /** The elements that fit, where there were several. */
     readonly candidates: readonly string[] = [],
@@ -29,7 +31,7 @@ export class SemanticError extends Error {
   }
 }
 /** The server cannot hold its answers to a format. It is asked again in words only. */
-export class ReplySchemaRejectedError extends SemanticError {}
+export class ReplySchemaRejectedError extends AgentError {}
 
 export interface ModelMessage {
   readonly role: "system" | "user";
@@ -56,7 +58,7 @@ export interface ModelPort {
   /** What transcripts call it, e.g. `openai-compatible:qwen3@http://127.0.0.1:11434/v1`. */
   readonly id: string;
   /**
-   * The answer as it came, with what it used if that is known. Throws `SemanticError("model_unavailable")` without
+   * The answer as it came, with what it used if that is known. Throws `AgentError("model_unavailable")` without
    * `billing` only when the provider surely never took the request.
    */
   complete(
@@ -88,7 +90,7 @@ export function createOpenAICompatibleModel({
   timeoutMs = DEFAULT_TIMEOUT_MS,
   fetch: request = fetch,
 }: OpenAICompatibleModelOptions): ModelPort {
-  const misconfigured = (why: string) => new SemanticError("model_not_configured", why);
+  const misconfigured = (why: string) => new AgentError("model_not_configured", why);
   const base = URL.parse(baseUrl);
   if (!base || !/^https?:$/.test(base.protocol)) throw misconfigured(`model URL must be http(s): ${baseUrl}`);
   if (base.protocol === "http:" && !isLoopbackHost(base.hostname))
@@ -100,8 +102,8 @@ export function createOpenAICompatibleModel({
     ...(apiKey && { authorization: `Bearer ${apiKey}` }),
   };
   let canFormat = true;
-  const unavailable = (what: string, billing?: SemanticError["billing"]) =>
-    new SemanticError("model_unavailable", `model ${what}`, [], billing);
+  const unavailable = (what: string, billing?: AgentError["billing"]) =>
+    new AgentError("model_unavailable", `model ${what}`, [], billing);
 
   return {
     id: `openai-compatible:${model}@${base.origin}${base.pathname.replace(/\/$/, "")}`,
@@ -133,14 +135,14 @@ export function createOpenAICompatibleModel({
       }
       if (!res.ok) {
         const why = `model ${endpoint} answered ${res.status}: ${text.slice(0, 200)}`;
-        if (!schema || res.status !== 400) throw new SemanticError("model_unavailable", why);
+        if (!schema || res.status !== 400) throw new AgentError("model_unavailable", why);
         canFormat = false;
         throw new ReplySchemaRejectedError("model_unavailable", why);
       }
       const { content, usage } = readReply(text);
       if (content !== undefined) return { content, usage };
       const none = "model reply has no choices[0].message.content string";
-      throw new SemanticError("model_output_invalid", none, [], { usage });
+      throw new AgentError("model_output_invalid", none, [], { usage });
     },
   };
 }
@@ -177,11 +179,11 @@ export function modelFromEnv(
   if (!baseUrl) return null;
   const model = overrides.model ?? given("");
   if (!model)
-    throw new SemanticError("model_not_configured", "set BELLJAR_MODEL (or --model) with the model URL");
+    throw new AgentError("model_not_configured", "set BELLJAR_MODEL (or --model) with the model URL");
   const keyFile = given("_API_KEY_FILE");
   const apiKey = keyFile ? readFileSync(keyFile, "utf8").trim() : given("_API_KEY");
   const timeoutMs = Number(given("_TIMEOUT_MS") ?? DEFAULT_TIMEOUT_MS);
   if (!(Number.isSafeInteger(timeoutMs) && timeoutMs > 0))
-    throw new SemanticError("model_not_configured", "BELLJAR_MODEL_TIMEOUT_MS must be a positive integer");
+    throw new AgentError("model_not_configured", "BELLJAR_MODEL_TIMEOUT_MS must be a positive integer");
   return createOpenAICompatibleModel({ baseUrl, model, apiKey, timeoutMs });
 }

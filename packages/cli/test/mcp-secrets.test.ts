@@ -3,8 +3,9 @@ import { describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ActReceipt, BelljarBrowser, BrowserSession, PageSnapshot, SecretHandle } from "@belljar/sdk";
+import type { ActReceipt, BelljarBrowser, BrowserSession, PageSnapshot } from "@belljar/sdk";
 import { SecretVaultError } from "@belljar/sdk";
+import type { SecretHandle } from "@belljar/sdk/internal";
 import { createMcpHandler } from "../src/mcp-server.ts";
 import { run } from "./cli-harness.ts";
 
