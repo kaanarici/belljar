@@ -207,10 +207,9 @@ origin_not_allowed https://example.com is not in this session's allow list (orig
 
 ## Where it is weaker
 
-The first three are measured against Playwright on one machine, [with commands to repeat them](docs/BENCHMARKS.md):
+The first two are measured on one machine, [with commands to repeat them](docs/BENCHMARKS.md). In the same runs Belljar was faster than Playwright: 556 ms against 811 for a whole order in a new browser, and 228 against 537 when both are kept running.
 
-- **A new browser for every job is slower:** 945 ms for a whole order, Playwright 795. When it is kept running it is faster, 415 ms against 531.
-- **It needs more memory.** Each session has a browser of its own: 157 to 228 MB for each further one, against 77 for a Playwright that shares one.
+- **It needs more memory.** Each session has a browser of its own: 229 MB for each further one, against 77 for a Playwright that shares one.
 - **Long pages are cut** at 500 lines and controls, and say so. On a long Wikipedia article 13% of the words were missing until `maxNodes` was raised.
 - **It is Chrome only,** and Windows is untested.
 - **Sessions on one machine are no wall between customers** who don't trust each other. The [microVM sandbox](docs/SANDBOX.md) is meant for that, and still experimental.
