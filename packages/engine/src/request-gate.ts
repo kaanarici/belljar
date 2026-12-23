@@ -148,10 +148,8 @@ export class RequestGate {
       return ["Fetch.failRequest", { errorReason: how }];
     };
     // A service worker may answer for the page, and its sockets cannot be refused before it runs. Without its script
-    // it never does, and the page goes on without it.
-    const isWorker = ({ id, type, url }: Target) =>
-      id === paused.frameId && type === "service_worker" && url === request.url;
-    if (this.#isGuarding && this.targets.find(isWorker)) return refuse("service_worker_refused");
+    // it never does, and the page goes on without it. Chrome marks the request for one.
+    if (this.#isGuarding && request.headers?.["Service-Worker"]) return refuse("service_worker_refused");
     const exfil = await this.#findSecret(paused);
     if (exfil) {
       const isUnread = exfil.encoding === "unscannable";
