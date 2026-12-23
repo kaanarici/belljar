@@ -467,11 +467,11 @@ Runnable OpenAI, Anthropic and local-model examples live in [examples/llm/](exam
 
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md) compares Belljar with plain Playwright and a self-hosted Steel on one machine, says where Belljar loses, and gives the command for every number. GitHub's free runner measures it again every week.
 
-| What | Result |
-| --- | --- |
+| What                                                  | Result                                                                                                                                                                                                                                                                                                                     |
+| ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Real-Chrome self-check (`bun run oracle -- --strict`) | No difference on every push and pull request (without a GPU 50 of 55 signals are compared, on macOS all 55). It compares Belljar with the same headless Chrome started without automation, so it shows that Belljar adds nothing a page could notice. It does not show that a site's anti-bot system will let you through. |
-| Commands Chrome gets for one click | At most 7, enforced by [a test](packages/runtime/test/action-latency-budget.test.ts). |
-| Runtime npm dependencies | 0, enforced by `bun run check:boundaries`. |
+| Commands Chrome gets for one click                    | At most 7, enforced by [a test](packages/runtime/test/action-latency-budget.test.ts).                                                                                                                                                                                                                                      |
+| Runtime npm dependencies                              | 0, enforced by `bun run check:boundaries`.                                                                                                                                                                                                                                                                                 |
 
 ## Documentation
 

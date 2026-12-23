@@ -14,9 +14,10 @@ on:
 permissions:
   contents: read
 
+# A measurement that has begun is worth finishing.
 concurrency:
   group: bench-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   compare:
