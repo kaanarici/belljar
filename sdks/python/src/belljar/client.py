@@ -18,7 +18,7 @@ from typing import Any, BinaryIO, Literal
 from ._generated import CatalogClient
 from .errors import BelljarHttpError, SessionsLeftOpenError
 from .held import HeldSession
-from .refusals import ActionRefusalError, assert_arrived, assert_done
+from .refusals import UNREVIEWED, ActionRefusalError, assert_arrived, assert_done
 from .snapshot import Snapshot
 from .transport import (
     MAX_UPLOAD_BYTES,
@@ -112,7 +112,7 @@ class BrowserSession:
         *,
         http: HttpClient,
         held: HeldSession,
-        lease_id: str,
+        id: str,
         handle: str,
         generation: int,
         transport: HttpSessionTransport,
@@ -120,7 +120,8 @@ class BrowserSession:
     ) -> None:
         self._http = http
         self._held = held
-        self.lease_id = lease_id
+        # Names this session to the shell and the audit log.
+        self.id = id
         self.handle = handle
         self.generation = generation
         # The saved login of open(profile=...). Its is_new says that the session began empty.
@@ -157,7 +158,8 @@ class BrowserSession:
             kind, _, reason = (exc.reason or "").partition(":")
             if kind != "action_refused":
                 raise
-            raise ActionRefusalError(reason, f"{url} was not opened ({reason})", {}) from exc
+            detail = UNREVIEWED if exc.said == UNREVIEWED else f"{url} was not opened ({reason})"
+            raise ActionRefusalError(reason, detail, {}) from exc
         return assert_arrived(result, url) if _throws(options) else result
 
     def act(
@@ -697,7 +699,7 @@ class Belljar:
         return BrowserSession(
             http=http,
             held=held,
-            lease_id=held.lease_id or handle,
+            id=held.lease_id or handle,
             handle=handle,
             generation=grant_gen,
             transport=transport,

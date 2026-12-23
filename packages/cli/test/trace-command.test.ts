@@ -75,6 +75,8 @@ describe("belljar view of a trace that a server keeps", () => {
 
   test("shows the latest or the one that was named, unless it was changed", async () => {
     const [older, newer] = [await recorded("older"), await recorded("newer")];
+    // What a router calls a session is random letters, and can start as an option does.
+    const dashed = `--${"aB3_-x9Z".repeat(20)}`;
     let change = (ndjson: string) => ndjson;
     await using server = Bun.serve({
       port: 0,
@@ -83,7 +85,7 @@ describe("belljar view of a trace that a server keeps", () => {
         const { pathname } = new URL(req.url);
         if (req.headers.get("authorization") !== "Bearer test-api-key-123")
           return Response.json({ error: { code: "unauthorized" } }, { status: 401 });
-        if (pathname === "/v1/leases/lh-1/traces")
+        if (/^\/v1\/leases\/(lh-1|--(aB3_-x9Z){20})\/traces$/.test(pathname))
           return Response.json({
             traces: [
               { traceId: "newer", stoppedAtMs: 200 },
@@ -101,6 +103,12 @@ describe("belljar view of a trace that a server keeps", () => {
     expect(readFileSync(out, "utf8")).toContain("lh-1:newer.belljartrace");
     expect((await view("lh-1:older")).code).toBe(0);
     expect(readFileSync(out, "utf8")).toContain("lh-1:older.belljartrace");
+    for (const target of [dashed, `${dashed}:older`]) {
+      expect((await view(target)).code).toBe(0);
+      expect(readFileSync(out, "utf8")).toContain(`${dashed}:${target === dashed ? "newer" : "older"}`);
+    }
+    const typo = await run(["view", "lh-1", "--endpiont", server.url.origin]);
+    expect([typo.code, typo.out.includes("--endpiont")]).toEqual([1, true]);
     change = (ndjson) => ndjson.replace("widget", "gadget");
     const { code, out: said } = await view("lh-1:older");
     expect([code, said.includes("signature_invalid")]).toEqual([1, true]);

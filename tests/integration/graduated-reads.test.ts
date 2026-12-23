@@ -2,12 +2,8 @@
 // One plan, run by a local browser client, a daemon and a router: all three treat it the same.
 import { afterAll, describe, expect, test } from "bun:test";
 import { startRouter } from "@belljar/fleet";
-import {
-  type BelljarBrowser,
-  createBrowser,
-  type GraduatedReadPlan,
-  qualifyGraduatedRead,
-} from "@belljar/sdk";
+import { type BelljarBrowser, createBrowser, qualifyGraduatedRead } from "@belljar/sdk";
+import type { GraduatedReadPlan } from "@belljar/sdk/internal";
 import { Daemon, KEY } from "../../packages/daemon/test/harness.ts";
 
 let hasDrifted = false;

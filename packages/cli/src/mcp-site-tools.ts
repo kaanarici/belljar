@@ -2,14 +2,8 @@
 // Tools a site brings along: the JSON it was seen to load, and its forms. What they are called and what they say
 // comes from the page, so all of it is cleaned, cut short and marked as not to be trusted.
 import { hasFailed, ignored } from "@belljar/contracts";
-import {
-  type ActionStep,
-  type BrowserSession,
-  type EgressPolicy,
-  type ExportedApiEndpoint,
-  replayApiEndpoint,
-  type WebMcpToolDescriptor,
-} from "@belljar/sdk";
+import { type ActionStep, type BrowserSession, type EgressPolicy, replayApiEndpoint } from "@belljar/sdk";
+import type { ExportedApiEndpoint, WebMcpToolDescriptor } from "@belljar/sdk/internal";
 import { CliError } from "./command.ts";
 import { compactRun } from "./mcp-steps.ts";
 import {

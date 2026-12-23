@@ -3,7 +3,8 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import http from "node:http";
 import type net from "node:net";
-import { createBrowser, type ExfilAttemptEvent, parseAndVerifyTrace } from "../src/index.ts";
+import type { ExfilAttemptEvent } from "@belljar/contracts";
+import { createBrowser, parseAndVerifyTrace } from "../src/index.ts";
 
 let appServer!: http.Server;
 let attackerServer!: http.Server;

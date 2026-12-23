@@ -10,7 +10,8 @@ import https from "node:https";
 import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createBrowser, type ExfilAttemptEvent } from "../src/index.ts";
+import type { ExfilAttemptEvent } from "@belljar/contracts";
+import { createBrowser } from "../src/index.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "belljar-copies-"));
 const file = (name: string) => join(dir, name);

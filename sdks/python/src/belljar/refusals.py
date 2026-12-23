@@ -15,6 +15,12 @@ _LOOK = "session.snapshot() shows what is on the page"
 _WORDS = re.compile(r"(?:text=)?([^\W\d_][\w ,'!?&-]*)")
 
 
+# A driver, such as Playwright, acted on the page and is gone.
+UNREVIEWED = (
+    "A driver holds control (held): it acted on this page and is gone, and nobody has looked at the page since"
+)
+
+
 def _advice(reason: str | None, detail: str, target: Any, url: str) -> str | None:
     if reason == "target_not_found":
         words = _WORDS.fullmatch(target) if isinstance(target, str) else None
@@ -32,6 +38,8 @@ def _advice(reason: str | None, detail: str, target: Any, url: str) -> str | Non
     if reason == "upload_path_refused":
         return "Give it one with session.upload_file(path), and use the path that returns"
     if reason == "controller_busy":
+        if detail == UNREVIEWED:
+            return "Look at it with session.snapshot(), then take control back with session.resume_handoff(reviewed=True)"
         if detail != "Session is paused for handoff":
             return None
         return (

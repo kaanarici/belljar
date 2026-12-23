@@ -978,8 +978,9 @@ job("tasks with your model: run, judge, cache, budget", async ({ origin }) => {
   const s = x.session;
   try {
     const model = B.createOpenAICompatibleModel({ baseUrl: m.url, model: "fake" });
+    const agent = B.createAgent(s, model);
     await s.goto(`${origin}/`);
-    const r = await B.runAgentTask(s, model, "Open the about page", {
+    const r = await agent.run("Open the about page", {
       maxSteps: 5,
       schema: { type: "object", properties: { heading: { type: "string" } }, required: ["heading"] },
       judge: B.createModelJudge(model),
@@ -992,23 +993,22 @@ job("tasks with your model: run, judge, cache, budget", async ({ origin }) => {
     has((await s.snapshot()).url, "/about");
     const cache = new B.ActionCache();
     await s.goto(`${origin}/`);
-    await B.runAgentTask(s, model, "Go to about", { cache });
+    await agent.run("Go to about", { cache });
     await s.goto(`${origin}/`);
     const n = m.calls.length;
-    const c = await B.runAgentTask(s, model, "Go to about", { cache });
+    const c = await agent.run("Go to about", { cache });
     eq([c.status, c.cacheHits, m.calls.length - n], ["completed", 1, 0], "cached run calls no model");
     has((await s.snapshot()).url, "/about");
     await s.goto(`${origin}/`);
     const pricing = B.modelPricingFromUsd({ promptPerMillionUsd: 1, completionPerMillionUsd: 1 });
-    const b = await B.runAgentTask(s, model, "Open about", {
-      budget: { ledger: new B.SpendingCapLedger({ maxMicroUsd: 1 }), pricing },
-    });
+    const budget = { ledger: new B.SpendingCapLedger({ maxMicroUsd: 1 }), pricing };
+    const b = await B.createAgent(s, model, { budget }).run("Open about", { throwOnRefusal: false });
     eq(b.status, "budget_exceeded", `budget ${JSON.stringify(b.error)}`);
-    const blocked = await B.runAgentTask(
-      s,
-      { id: "x", complete: async () => JSON.stringify({ action: { op: "click", ref: "@e999" } }) } as Json,
-      "Bad model",
-    );
+    const confused = {
+      id: "x",
+      complete: async () => JSON.stringify({ action: { op: "click", ref: "@e999" } }),
+    } as Json;
+    const blocked = await B.createAgent(s, confused).run("Bad model", { throwOnRefusal: false });
     eq(blocked.status, "failed", "bad refs never act");
   } finally {
     m.close();
@@ -1019,15 +1019,15 @@ job("natural language act, observe, extract and model-free replay", async ({ ori
   await using x = await open(origin);
   const s = x.session;
   try {
-    const sem = B.semantic(s, B.createOpenAICompatibleModel({ baseUrl: m.url, model: "fake" }));
+    const agent = B.createAgent(s, B.createOpenAICompatibleModel({ baseUrl: m.url, model: "fake" }));
     await s.goto(`${origin}/`);
-    const c = await sem.observe("the button");
+    const c = await agent.observe("the button");
     eq((c[0]!.step as Json).op, "click", "observe");
-    const a = await sem.act("press the button");
+    const a = await agent.act("press the button");
     eq(a.receipt.effect, "confirmed", "act");
     has(await tree(s), "clicked 1");
     eq(
-      await sem.extract("heading", {
+      await agent.extract("heading", {
         type: "object",
         properties: { heading: { type: "string" } },
         required: ["heading"],
@@ -1035,12 +1035,10 @@ job("natural language act, observe, extract and model-free replay", async ({ ori
       { heading: "Home" },
       "extract",
     );
-    const steps = sem.recordedSteps();
     await s.goto(`${origin}/`);
     const n = m.calls.length;
-    const r = await B.replaySemanticSteps(s, steps);
+    const r = await agent.replay();
     eq([r[0]!.ok, m.calls.length - n], [true, 0], "replay");
-    ok(sem.metrics(), "metrics");
   } finally {
     m.close();
   }

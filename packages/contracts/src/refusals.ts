@@ -84,6 +84,8 @@ export interface AdviceWords {
   readonly allow: (origin: string) => string;
   /** How to end a pause of one's own. Nobody is told to end somebody else's. */
   readonly takeBack: string;
+  /** How to go on after a driver, once one has looked at the page. */
+  readonly review: string;
   /** How to give a session a file that a step may upload. */
   readonly giveFile: string;
 }
@@ -93,6 +95,9 @@ const WORDS = /^(?:text=)?(\p{L}[\p{L}\p{N} ,'!?&-]*)$/u;
 
 /** A pause, by the caller or for a person. Other reasons why someone else has control say more themselves. */
 export const PAUSED = "Session is paused for handoff";
+/** A driver, such as Playwright, clicked or typed, and was released or lost. What it did is for the caller to see. */
+export const UNREVIEWED =
+  "A driver holds control (held): it acted on this page and is gone, and nobody has looked at the page since";
 
 /** What to do next about a refusal, or undefined when nobody can say. */
 export function adviceFor(
@@ -119,6 +124,7 @@ export function adviceFor(
     case "upload_path_refused":
       return say.giveFile;
     case "controller_busy":
+      if (detail === UNREVIEWED) return say.review;
       return detail === PAUSED ? say.takeBack : undefined;
     case "origin_not_allowed":
     case "ssrf_private_ip_blocked":

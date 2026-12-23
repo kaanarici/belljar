@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Act, observe and extract in plain words: the model proposes on the page as it is, Belljar does it and says what came of it.
 import { type ActionStep, type ActReceipt, messageOf } from "@belljar/contracts";
-import type { ModelPricing } from "./budget.ts";
 import { checkExtractSchema, type ExtractSchema } from "./extract-schema.ts";
-import { ModelMeter, type SemanticBudgetOptions, type SemanticMetrics } from "./meter.ts";
+import type { ModelMeter } from "./meter.ts";
 import {
   assertExtracted,
   assertFields,
@@ -18,13 +17,7 @@ import {
   STEP_FORMAT,
   showPage,
 } from "./page.ts";
-import {
-  type ModelMessage,
-  type ModelPort,
-  type ModelUsage,
-  type ReplySchema,
-  SemanticError,
-} from "./port.ts";
+import { AgentError, type ModelMessage, type ModelPort, type ModelUsage, type ReplySchema } from "./port.ts";
 
 /** What is needed of a session. */
 export interface SemanticDriver {
@@ -35,12 +28,6 @@ export interface SemanticActOptions {
   /** By name. A secret that is not here is never filled in, whatever the model proposes. */
   readonly authorizeSecrets?: Readonly<Record<string, SecretAuthorization>>;
 }
-export interface SemanticSessionOptions {
-  readonly budget?: SemanticBudgetOptions;
-  /** To know what was spent where there is no budget. */
-  readonly pricing?: ModelPricing;
-}
-
 interface Found {
   /** The step Belljar took. It can be taken again without a model. */
   readonly step?: ActionStep;
@@ -66,16 +53,18 @@ export interface SemanticActResult {
   readonly step: ActionStep;
   readonly receipt: ActReceipt;
 }
-export interface SemanticSession {
+/** One thing at a time, in plain words. */
+export interface PlainWords {
   /** Takes one step. */
   act(instruction: string, options?: SemanticActOptions): Promise<SemanticActResult>;
   /** The steps that would fit. Takes none. */
   observe(instruction: string): Promise<PlannedStep[]>;
   /** Data of the page that fits `schema` to the letter, or an error. */
   extract<T = unknown>(instruction: string, schema: unknown): Promise<T>;
-  metrics(): SemanticMetrics;
+  /** Takes steps again without a model, up to the first that does not work: those of `act` that worked, or `steps`. */
+  replay(steps?: readonly ActionStep[], options?: SemanticActOptions): Promise<ActReceipt[]>;
   readonly transcript: readonly SemanticTranscriptEntry[];
-  /** The steps that worked, for `replaySteps`. */
+  /** The steps of `act` that worked. */
   recordedSteps(): ActionStep[];
 }
 
@@ -98,17 +87,19 @@ export function errorOf(error: unknown, otherwise: string) {
 export async function take(driver: SemanticDriver, step: ActionStep): Promise<ActReceipt> {
   const receipt = await driver.act(step);
   if (receipt.effect === "refused" && receipt.evidence.reason === "ambiguous_ref")
-    throw new SemanticError("ambiguous_target", receipt.error ?? "executor found several matches");
+    throw new AgentError("ambiguous_target", receipt.error ?? "executor found several matches");
   return receipt;
 }
 
-export function createSemanticSession(
+export function plainWords(
   driver: SemanticDriver,
   model: ModelPort,
-  { budget, pricing }: SemanticSessionOptions = {},
-): SemanticSession {
+  meter: ModelMeter,
+  defaults: SemanticActOptions,
+): PlainWords {
   const transcript: SemanticTranscriptEntry[] = [];
-  const meter = new ModelMeter(budget, pricing);
+  const recordedSteps = () =>
+    transcript.flatMap(({ kind, step, receipt }) => (kind === "act" && step && receipt?.ok ? step : []));
 
   async function ask<F extends Found>(
     kind: SemanticTranscriptEntry["kind"],
@@ -117,7 +108,7 @@ export function createSemanticSession(
     use: (reply: Record<string, unknown>, page: SemanticPage) => F | Promise<F>,
     schema?: ExtractSchema,
   ): Promise<F> {
-    if (!instruction.trim()) throw new SemanticError("invalid_instruction", "instruction is empty");
+    if (!instruction.trim()) throw new AgentError("invalid_instruction", "instruction is empty");
     const page = await driver.snapshot();
     const parts = [
       `Instruction: ${instruction}`,
@@ -146,10 +137,20 @@ export function createSemanticSession(
 
   return {
     transcript,
-    metrics: () => meter.metrics(),
-    recordedSteps: () =>
-      transcript.flatMap(({ kind, step, receipt }) => (kind === "act" && step && receipt?.ok ? step : [])),
-    async act(instruction, { authorizeSecrets } = {}) {
+    recordedSteps,
+    async replay(steps = recordedSteps(), { authorizeSecrets = defaults.authorizeSecrets } = {}) {
+      if (!steps.length) throw new AgentError("nothing_recorded", "act() has taken no step that worked yet");
+      const receipts: ActReceipt[] = [];
+      for (const step of steps) {
+        // Elements are looked up in the latest snapshot.
+        assertSecretAuthorized(step, await driver.snapshot(), authorizeSecrets);
+        const receipt = await driver.act(step);
+        receipts.push(receipt);
+        if (!receipt.ok) break;
+      }
+      return receipts;
+    },
+    async act(instruction, { authorizeSecrets = defaults.authorizeSecrets } = {}) {
       let ref = "";
       const { step, receipt } = await ask("act", instruction, FORMATS.act, async (reply, page) => {
         const planned = planStep(reply, page);
@@ -164,7 +165,7 @@ export function createSemanticSession(
         assertFields(reply, "candidates");
         if (!Array.isArray(reply.candidates)) throw refuseReply('expected {"candidates":[...]}');
         if (!reply.candidates.length)
-          throw new SemanticError("target_not_found", "model found no matching element");
+          throw new AgentError("target_not_found", "model found no matching element");
         return { candidates: reply.candidates.map((one) => planStep(one, page, true)) };
       });
       return candidates;
@@ -181,21 +182,4 @@ export function createSemanticSession(
       return (await ask("extract", instruction, format, use, schema)).data as T;
     },
   };
-}
-
-/** Takes recorded steps again without a model, up to the first that does not work. */
-export async function replaySteps(
-  driver: SemanticDriver,
-  steps: readonly ActionStep[],
-  { authorizeSecrets }: SemanticActOptions = {},
-): Promise<ActReceipt[]> {
-  const receipts: ActReceipt[] = [];
-  for (const step of steps) {
-    // Elements are looked up in the latest snapshot.
-    assertSecretAuthorized(step, await driver.snapshot(), authorizeSecrets);
-    const receipt = await driver.act(step);
-    receipts.push(receipt);
-    if (!receipt.ok) break;
-  }
-  return receipts;
 }

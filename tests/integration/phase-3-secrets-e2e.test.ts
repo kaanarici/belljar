@@ -17,7 +17,8 @@ import { isProcessAlive } from "@belljar/contracts";
 import { startDaemon } from "@belljar/daemon";
 
 import { startRouter } from "@belljar/fleet";
-import { createBrowser, loadSecretManifest } from "@belljar/sdk";
+import { createBrowser } from "@belljar/sdk";
+import { loadSecretManifest } from "@belljar/sdk/internal";
 
 interface SiteFixture {
   readonly server: http.Server;

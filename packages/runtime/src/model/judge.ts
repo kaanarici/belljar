@@ -2,7 +2,7 @@
 // A second opinion on whether a task is done, from what Belljar has seen and not from what the agent claims.
 import { type ActReceipt, decode, list, object, oneOf, text } from "@belljar/contracts";
 import { readReply, type SemanticPage, showPage } from "./page.ts";
-import { type ModelMessage, type ModelPort, SemanticError } from "./port.ts";
+import { AgentError, type ModelMessage, type ModelPort } from "./port.ts";
 
 export interface JudgeVerdict {
   readonly verdict: "pass" | "fail" | "needs_human";
@@ -39,7 +39,7 @@ const verdictOf = object<JudgeVerdict>(
 export function checkVerdict(raw: unknown): JudgeVerdict {
   const checked = decode(verdictOf, raw, "expected one JSON object");
   if (checked.ok) return checked.value;
-  throw new SemanticError("model_output_invalid", `judge verdict refused: ${checked.reason}`);
+  throw new AgentError("model_output_invalid", `judge verdict refused: ${checked.reason}`);
 }
 
 /** What was typed, unless it is a secret and redacted already, stays out of transcripts and requests. */
