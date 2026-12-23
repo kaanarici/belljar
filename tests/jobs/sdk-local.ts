@@ -65,7 +65,7 @@ job("what comes back shows no empty fields when printed", async ({ origin }) => 
   print(
     "run",
     await s.run([
-      { op: "extract", selector: "h1" },
+      { op: "extract", selector: "label" },
       { op: "goto", url: `${origin}/` },
     ]),
   );

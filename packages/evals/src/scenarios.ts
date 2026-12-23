@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { SnapshotNode } from "@belljar/contracts";
@@ -144,15 +144,20 @@ const apiExport: Scenario = async ({ visit, sites }) => {
 };
 
 const downloads: Scenario = async ({ visit }) => {
+  const folders = () => readdirSync(tmpdir()).filter((name) => name.startsWith("belljar-downloads-"));
+  const before = new Set(folders());
   const path = await visit("/download", async (session) => {
     await session.act({ op: "click", target: find(await session.snapshot(), (n) => n.role === "link").ref });
     const { filename } = await session.waitForDownload(8_000);
     assert.equal(filename, "quarterly-report.csv");
     const { data = [] } = await session.downloadFile(filename);
     assert.equal(Buffer.from(data).toString(), DOWNLOAD_CSV);
-    // Only this session's folder has a file of this name; other sessions on the machine have their own.
-    const places = readdirSync(tmpdir()).map((name) => join(tmpdir(), name, filename));
-    return places.find((place) => place.includes("belljar-downloads-") && existsSync(place));
+    // On the disk it has another name. Folders of other sessions on this machine were there before, or hold other files.
+    const ours = folders().filter((name) => !before.has(name));
+    const files = ours.flatMap((name) =>
+      readdirSync(join(tmpdir(), name)).map((file) => join(tmpdir(), name, file)),
+    );
+    return files.find((file) => statSync(file).isFile() && readFileSync(file, "utf8") === DOWNLOAD_CSV);
   });
   assert(path, "the session's folder is not where this check looks");
   assert(!existsSync(dirname(path)), "a download outlived its session");
