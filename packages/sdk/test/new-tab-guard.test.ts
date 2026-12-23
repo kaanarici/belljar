@@ -75,10 +75,7 @@ afterAll(() => {
 
 type Mode = "secret" | "read-only" | "filter" | "no guard";
 
-async function withSession(
-  mode: Mode,
-  use: (session: BrowserSession) => Promise<void>,
-): Promise<void> {
+async function withSession(mode: Mode, use: (session: BrowserSession) => Promise<void>): Promise<void> {
   const browser = createBrowser({ warmPoolSize: 0, caBundlePem: readFileSync(cert, "utf8") });
   try {
     const readOnly = mode === "read-only" ? { egressPolicy: { readOnly: true } } : {};
