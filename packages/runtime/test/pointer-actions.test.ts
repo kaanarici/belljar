@@ -14,7 +14,7 @@ beforeAll(async () => {
   const lease = provider.acquire({
     principalId: "pointer",
     renderProfile: { mode: "headless-new", viewport: { width: 1000, height: 700 } },
-    egressPolicy: { allowLoopbackOrigins: [site.origin] },
+    egressPolicy: { allowLoopbackOrigins: [site.origin, site.otherOrigin] },
     deadlineMs: Date.now() + 240_000,
   });
   session = new RuntimeSession((await lease.ready).control);
@@ -99,6 +99,22 @@ describe("drag", () => {
     expect((await on("/far", { op: "drag", target: "#a", to: "#far" })).effect).toBe("confirmed");
     expect(await page(`() => document.getElementById("far").children.length`)).toBe(1 as never);
     expect((await on("/frame", { op: "drag", target: "#a", to: "#done" })).effect).toBe("confirmed");
+  }, 30_000);
+
+  test("in a frame of another site: seen by a ref, and by a point nobody claims to know", async () => {
+    await session.goto(`${site.origin}/other-site`);
+    const page = await session.snapshot();
+    const ref = (name: string) => page.find({ role: "slider", name })?.ref ?? "";
+    const seen = await session.act({ op: "drag", target: ref("Volume"), to: ref("Brightness") });
+    expect(seen.effect).toBe("confirmed");
+    const { x, y } = await middleOf("iframe");
+    for (const step of [
+      { op: "drag", target: { x, y }, to: { x: x + 50, y } },
+      { op: "scroll", target: { x, y }, deltaY: 50 },
+    ] as const) {
+      const { effect, evidence } = await session.act(step);
+      expect([effect, evidence.reason]).toEqual(["unverifiable", "in_frame_of_another_site"]);
+    }
   }, 30_000);
 
   test("on a page that still loads, only the card itself counts", async () => {

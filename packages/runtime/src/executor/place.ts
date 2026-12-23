@@ -190,6 +190,8 @@ export interface Before {
   readonly domDigest: string;
   /** What was at the point. */
   readonly hit?: string;
+  /** It went into a frame of another site, where nobody sees from here what it does. */
+  readonly isOpaque?: boolean;
 }
 type Refusal = { readonly reason: ActionRefusalReason; readonly detail: string };
 

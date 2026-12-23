@@ -685,7 +685,10 @@ export class Settlement {
     const { step, sent } = this.on;
     const { op } = step;
     const { targetValue: value } = after;
-    const noop = (reason: string) => ({ effect: "suspected_noop", reason }) as const;
+    const noop = (reason: string) =>
+      sent.before.isOpaque
+        ? ({ effect: "unverifiable", reason: "in_frame_of_another_site" } as const)
+        : ({ effect: "suspected_noop", reason } as const);
     const isConfirmed = { effect: "confirmed" } as const;
     const hasChanged = isChanged || isTraffic;
     switch (op) {

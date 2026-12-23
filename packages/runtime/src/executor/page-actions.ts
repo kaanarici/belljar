@@ -533,6 +533,8 @@ const AT_POINT = `
       doc = inner;
     }
   };
+  // A frame of another site: what happens in it cannot be seen from here.
+  const isOpaque = (el) => /^I?FRAME$/.test(__pTag(el)) && !__pIframeDoc(el);
   // As a person would call it: the control it belongs to, or else what it is and says.
   const nameHit = (el) => {
     for (let cur = el, i = 0; cur && i < 6; cur = upFrom(cur), i++) {
@@ -937,7 +939,8 @@ export const ACTIONS: PageModule = {
   },
   // Starts watching for a step that names no element: at a point, where the focus is, or anywhere.
   observe: ({ at, isFocus, isPressed } = {}) => {
-    if (!at) return watch(isFocus ? __belljarActive() : null);
+    const focused = isFocus && !at ? __belljarActive() : null;
+    if (!at) return { ...watch(focused), isOpaque: Boolean(focused) && isOpaque(focused) };
     const hit = hitAt(at.x, at.y);
     if (!hit) {
       const window = innerWidth + "x" + innerHeight;
@@ -950,13 +953,13 @@ export const ACTIONS: PageModule = {
     for (let cur = el, i = 0; isPressed && cur && i < 6; cur = upFrom(cur), i++)
       if (cur.nodeType === 1 && __pDisabled(cur))
         return { refusal: { reason: "target_disabled", detail: name + " at " + at.x + "," + at.y + " is disabled" } };
-    return { ...watch(el), hit: name };
+    return { ...watch(el), hit: name, isOpaque: isOpaque(el) };
   },
   // Where a drag is to end. Found before it begins, since what is dragged will cover it.
   dropAt: ({ x, y }) => {
     const hit = hitAt(x, y);
     globalThis.__belljarDrop = hit;
-    return hit && nameHit(hit.el);
+    return hit && { hit: nameHit(hit.el), isOpaque: isOpaque(hit.el) };
   },
   dropBox: () => {
     const entry = globalThis.__belljarDrop;

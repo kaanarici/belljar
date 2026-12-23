@@ -318,6 +318,7 @@ export interface Drop {
   readonly node?: Contracts.SnapshotNode;
   /** What was at the point. */
   readonly hit?: string;
+  readonly isOpaque?: boolean;
 }
 
 export async function findDrop(
@@ -336,8 +337,8 @@ export async function findDrop(
     });
     return { aim, node };
   }
-  const hit = await place.call<string | null>("dropAt", point);
-  if (hit) return { aim, hit };
+  const found = await place.call<{ hit: string; isOpaque: boolean } | null>("dropAt", point);
+  if (found) return { aim, ...found };
   const { cssLayoutViewport: window } = await control.send<{
     cssLayoutViewport: { clientWidth: number; clientHeight: number };
   }>("Page.getLayoutMetrics");
@@ -385,7 +386,8 @@ async function drag(on: InputContext, hand: Hand, { before, rerenderSurvived }: 
   });
   const ends = [before.hit ?? aim.name ?? aim.target, drop?.hit ?? drop?.aim.name ?? drop?.aim.target];
   const hit = before.hit || drop?.hit ? ends.join(" -> ") : undefined;
-  return { before: { ...before, hit }, rerenderSurvived, endedAtMs: Date.now() };
+  const isOpaque = before.isOpaque || drop?.isOpaque || frameIndex !== aim.place.frameIndex;
+  return { before: { ...before, hit, isOpaque }, rerenderSurvived, endedAtMs: Date.now() };
 }
 
 async function upload(

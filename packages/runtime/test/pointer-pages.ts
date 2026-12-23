@@ -143,9 +143,10 @@ addEventListener("keydown", (e) => { $("keys").textContent += e.key + " "; });`,
 
 export function servePointerPages() {
   let [loads, posts] = [0, 0];
+  let otherOrigin = "";
   const html = { "content-type": "text/html; charset=utf-8" };
-  const server = Bun.serve({
-    hostname: "127.0.0.1",
+  const server: ReturnType<typeof Bun.serve> = Bun.serve({
+    // On every address, for `localhost` may be either of two.
     port: 0,
     async fetch(request) {
       const { pathname } = new URL(request.url);
@@ -161,9 +162,13 @@ export function servePointerPages() {
         const form = `<form method="post"><button>Pay</button></form><p id="paid">paid ${posts}</p>`;
         return new Response(page(form), { headers: html });
       }
-      const body = POINTER_PAGES[pathname];
+      const framed = `<iframe src="${otherOrigin}/slider" style="width:700px;height:300px;margin:30px"></iframe>`;
+      const body = pathname === "/other-site" ? page(framed) : POINTER_PAGES[pathname];
       return body ? new Response(body, { headers: html }) : new Response("", { status: 404 });
     },
   });
-  return { origin: `http://127.0.0.1:${server.port}`, posts: () => posts, stop: () => server.stop(true) };
+  // The same server by another name is another site.
+  otherOrigin = `http://localhost:${server.port}`;
+  const stop = () => server.stop(true);
+  return { origin: `http://127.0.0.1:${server.port}`, otherOrigin, posts: () => posts, stop };
 }
