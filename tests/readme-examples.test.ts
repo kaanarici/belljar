@@ -5,7 +5,6 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { createAgent } from "@belljar/sdk";
 import ts from "typescript";
 import { startShop } from "../examples/shop.ts";
 import { difference, type Sample, samplesIn } from "./samples.ts";
@@ -24,9 +23,6 @@ const GUIDES = [
 /** Lines that set a machine up, or start a program that is not ours. */
 const SETUP =
   /^(?:git clone|bun (?:install|add|run pack)|bunx |ollama |claude |codex |sha256sum|mkdir|pip |go get|\(cd |chmod )/;
-/** Part C of the API: one object for a model. Its samples are true once this is. */
-const hasAgentObject =
-  "extract" in createAgent({} as never, { id: "none", complete: async () => "" } as never);
 
 const shop = startShop();
 /** What the first command opens. Its page is written as the real one is. */
@@ -251,31 +247,25 @@ describe("every sample prints what its guide says", () => {
     const { name, language, code, prints } = sample;
     const isOnlySetup = code.split("\n").every((line) => !line || line.startsWith("#") || SETUP.test(line));
     if (language === "bash" && isOnlySetup) continue;
-    // It has to fail as long as the object is not there, so nobody can forget it.
-    const kind = code.includes("agent.") && !hasAgentObject ? test.failing : test;
-    kind(
-      name,
-      async () => {
-        expect(prints.length, `${name} says nothing about what it prints`).toBeGreaterThan(0);
-        const cwd = mkdtempSync(join(dir, `${language}-`));
-        for (const link of ["tsconfig.json", "go.mod"])
-          writeFileSync(join(cwd, link), readFileSync(join(dir, link), "utf8"));
-        const home = language === "bash" ? "shell" : `home-${name.replace(/\W/g, "-")}`;
-        await using store = code.includes("leaseId") ? await server(home) : undefined;
-        const { out, err, code: ended } = await run(commandOf(sample, cwd), home, cwd, store?.env);
-        expect(difference(prints.map(here), out), `${name}\n${err}`).toBeUndefined();
-        expect([ended, language === "bash" ? "" : err]).toEqual([0, ""]);
-      },
-      60_000,
-    );
+    test(name, async () => {
+      expect(prints.length, `${name} says nothing about what it prints`).toBeGreaterThan(0);
+      const cwd = mkdtempSync(join(dir, `${language}-`));
+      for (const link of ["tsconfig.json", "go.mod"])
+        writeFileSync(join(cwd, link), readFileSync(join(dir, link), "utf8"));
+      const home = language === "bash" ? "shell" : `home-${name.replace(/\W/g, "-")}`;
+      await using store = code.includes("leaseId") ? await server(home) : undefined;
+      const { out, err, code: ended } = await run(commandOf(sample, cwd), home, cwd, store?.env);
+      expect(difference(prints.map(here), out), `${name}\n${err}`).toBeUndefined();
+      expect([ended, language === "bash" ? "" : err]).toEqual([0, ""]);
+    }, 60_000);
   }
 });
 
 test("every TypeScript sample compiles", () => {
-  const more = ["skills/belljar/SKILL.md", "docs/STEALTH.md"].flatMap(read);
+  const more = ["skills/belljar/SKILL.md", "docs/STEALTH.md", "docs/API.md"].flatMap(read);
   const sources = new Map<string, string>();
   for (const { name, language, code } of [...samples, ...more]) {
-    if (language !== "ts" || (code.includes("agent.") && !hasAgentObject)) continue;
+    if (language !== "ts") continue;
     const isChecked = samples.some((sample) => sample.name === name);
     // Those of the skill go on from each other. Only one with its imports is whole.
     if (!isChecked && !code.includes('from "@belljar/sdk"')) continue;

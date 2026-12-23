@@ -3,14 +3,8 @@
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import { isValidTraceId, MAX_TRACE_BYTES } from "@belljar/contracts";
-import {
-  compileTrace,
-  createBrowser,
-  parseAndVerifyTrace,
-  RemoteFiles,
-  RemoteServer,
-  runCompiledWorkflow,
-} from "@belljar/sdk";
+import { compileTrace, createBrowser, parseAndVerifyTrace } from "@belljar/sdk";
+import { RemoteFiles, RemoteServer, runCompiledWorkflow } from "@belljar/sdk/internal";
 import { parseAllow, policyFor } from "./allow.ts";
 import { badRequest, type Command, type Flags, flag, option, repeated } from "./command.ts";
 import { namedServer } from "./local-daemon.ts";

@@ -1,11 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // What a model may cost, for `browse` and MCP.
-import {
-  type ModelPricing,
-  modelPricingFromUsd,
-  type SemanticSessionOptions,
-  SpendingCapLedger,
-} from "@belljar/sdk";
+import { type AgentOptions, modelPricingFromUsd, SpendingCapLedger } from "@belljar/sdk";
+import type { ModelPricing } from "@belljar/sdk/internal";
 import { badRequest, CliError } from "./command.ts";
 
 export type Env = Readonly<Record<string, string | undefined>>;
@@ -23,7 +19,7 @@ export function pricingFrom(env: Env): ModelPricing | undefined {
 export function costLimits(
   { maxTokens, maxCostUsd }: { maxTokens?: number; maxCostUsd?: string },
   env: Env,
-): SemanticSessionOptions {
+): Pick<AgentOptions, "budget" | "pricing"> {
   const pricing = pricingFrom(env);
   if (maxCostUsd !== undefined && !pricing)
     throw new CliError(

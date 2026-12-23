@@ -7,7 +7,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { isLoopbackHost, messageOf, type SessionCookieState } from "@belljar/contracts";
 import { createPipeTransport, inspectChromeBinary, QuietCdpClient } from "@belljar/engine";
 import { launchChrome } from "@belljar/engine/internal";
-import { LOCAL_PRINCIPAL, LoginFolder } from "@belljar/sdk";
+import { LOCAL_PRINCIPAL, LoginFolder } from "@belljar/sdk/internal";
 import { badRequest, CliError, type Command, type Flags, flag, option, repeated } from "./command.ts";
 
 const READ_MS = 15_000;

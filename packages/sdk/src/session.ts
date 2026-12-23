@@ -19,6 +19,7 @@ import {
 } from "@belljar/runtime";
 import type * as Backend from "./backend.ts";
 import {
+  ATTACHED,
   type AttachedCdpController,
   Custody,
   type HandoffEndpoint,
@@ -27,8 +28,9 @@ import {
 import { allOrNothing, type CapturedState, capture, hydrate } from "./fork-state.ts";
 import { isGone } from "./held-session.ts";
 import { HookBus, refusalHookReason, withTarget } from "./hooks.ts";
+import { assertKnown, SECRET_OPTIONS } from "./known-options.ts";
 import * as NetworkInspection from "./network-inspection.ts";
-import { assertArrived, assertDone } from "./refusal.ts";
+import { advised, assertArrived, assertDone } from "./refusal.ts";
 import type { DownloadedLeaseTrace, DownloadTraceOptions } from "./remote-files.ts";
 import { UnsupportedRemoteOperationError } from "./remote-http.ts";
 
@@ -97,6 +99,11 @@ export class BrowserSession {
       humanize: this.humanize,
       renderProfile: this.renderProfile,
     } = on);
+  }
+
+  /** Names this session to `browser.attachSession()`, `belljar view` and the audit log. */
+  get id(): string {
+    return this.lease.leaseId;
   }
 
   get #open(): Backend.SessionBackend {
@@ -191,6 +198,7 @@ export class BrowserSession {
     const detection = known ?? (await this.detectHandoff().catch(log));
     if (!detection?.needed) return known;
     this.#inGate = true;
+    let hasDriver = false;
     try {
       const gate = {
         detection,
@@ -199,11 +207,21 @@ export class BrowserSession {
         screenshot: () => this.screenshot(),
         snapshot: () => this.snapshot({ readOnly: true }),
         openLiveView: (options?: Backend.OpenLiveViewOptions) => this.openLiveView(options),
-        openCdpEndpoint: (options?: Backend.OpenCdpEndpointOptions) => this.openCdpEndpoint(options),
+        openCdpEndpoint: (options?: Backend.OpenCdpEndpointOptions) => {
+          hasDriver ||= options?.role !== "observer";
+          return this.openCdpEndpoint(options);
+        },
       };
       if (await this.#hooks.onGate(gate, audit)) {
         this.#custody.closedReason = "gate_ended";
         await this.close("client_ended");
+      } else if (hasDriver) {
+        // The hook drove the page itself and says to go on: nobody else has to look first.
+        await this.handoff()
+          .resume(undefined, { reviewed: true })
+          .catch((error: unknown) => {
+            if ((error as { reason?: string }).reason !== "not_paused") throw error;
+          });
       }
     } finally {
       this.#inGate = false;
@@ -220,7 +238,7 @@ export class BrowserSession {
     if (denied !== undefined) throw new ActionRefusalError("hook_denied", denied);
     if (step.op !== "goto")
       throw new ActionRefusalError("hook_denied", "beforeAction may only replace goto with another goto");
-    const result = await on.goto(step.url, options);
+    const result = await on.goto(step.url, options).catch((error: unknown) => Promise.reject(advised(error)));
     if (result.receipt.outcome !== "egress_refused") await this.#gate(undefined, undefined, audit);
     return assertArrived(step.url, result, options);
   }
@@ -229,12 +247,7 @@ export class BrowserSession {
   async act(step: Contracts.ActionStep, options?: Contracts.ActOptions): Promise<Contracts.ActReceipt> {
     const receipt = await this.#acting(async () =>
       this.#custody.isHeld
-        ? refusedActReceipt(
-            this.lease,
-            step,
-            "controller_busy",
-            "An exclusive controller is attached; its release() gives control back",
-          )
+        ? refusedActReceipt(this.lease, step, "controller_busy", ATTACHED)
         : this.#act(step, { ...options }),
     );
     return assertDone(receipt, [step], options);
@@ -297,11 +310,7 @@ export class BrowserSession {
   ): Promise<Contracts.BatchActionReceipt> {
     const receipt = await this.#acting(async () =>
       this.#custody.isHeld
-        ? refusedBatchReceipt(
-            this.lease,
-            "controller_busy",
-            "An exclusive controller is attached; its release() gives control back",
-          )
+        ? refusedBatchReceipt(this.lease, "controller_busy", ATTACHED)
         : this.#run(steps, { ...options }),
     );
     return assertDone(receipt, steps, options);
@@ -436,6 +445,7 @@ export class BrowserSession {
     value: string | undefined,
     options: Contracts.RegisterSecretOptions,
   ): Promise<Contracts.SecretHandle> {
+    assertKnown(`registerSecret(${JSON.stringify(name)})`, options, SECRET_OPTIONS);
     if (!value)
       throw new SecretVaultError("invalid_secret", `${name} is empty. Is its environment variable set?`);
     return this.#secrets.register(name, value, options);

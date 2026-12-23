@@ -24,7 +24,7 @@ import {
   LoginFolder,
   MAX_FETCH_MAX_BYTES,
   type NetworkRequestPart,
-} from "@belljar/sdk";
+} from "@belljar/sdk/internal";
 import { policyFor } from "./allow.ts";
 import {
   aboutNavigation,

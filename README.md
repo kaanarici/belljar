@@ -186,7 +186,7 @@ The script is the same, only its environment changes. `kill %1` stops the server
 
 ## When a step is refused
 
-`goto()` and `act()` throw when something surely didn't happen, and say what to do about it:
+`goto()` and `act()` throw when something surely didn't happen, and say what to do about it. `agent.run()` throws when its task isn't finished.
 
 ```ts
 await session.goto(`${shop}/order`);
@@ -217,6 +217,7 @@ The first three are measured against Playwright on one machine, [with commands t
 
 | You want to                                       | Read                                                                                                                 |
 | ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| Look up a name in the TypeScript package          | [API](docs/API.md)                                                                                                   |
 | Know every step, target and outcome               | [Steps](docs/STEPS.md)                                                                                               |
 | Keep, copy, limit or share a session              | [Sessions](docs/SESSIONS.md)                                                                                         |
 | Handle passwords, codes, logins and people        | [Logins](docs/LOGINS.md)                                                                                             |

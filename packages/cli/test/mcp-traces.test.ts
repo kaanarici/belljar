@@ -10,9 +10,8 @@ import {
   type BrowserSession,
   generateReceiptSigningKeyPair,
   type PageSnapshot,
-  type SessionTraceHandle,
-  type SignedTrace,
 } from "@belljar/sdk";
+import type { SessionTraceHandle, SignedTrace } from "@belljar/sdk/internal";
 import { handmade } from "../../runtime/test/trace-fixture.ts";
 import { createMcpHandler } from "../src/mcp-server.ts";
 

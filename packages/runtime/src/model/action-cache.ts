@@ -10,7 +10,7 @@ import {
   record,
   writeAtomicPrivateFile,
 } from "@belljar/contracts";
-import { SemanticError } from "./port.ts";
+import { AgentError } from "./port.ts";
 
 /** What to do when a step does not work any more: end the task, or ask the model again. */
 export type ActionCacheDriftPolicy = "fail" | "replan";
@@ -44,10 +44,10 @@ export class ActionCache {
   constructor(private readonly options: ActionCacheOptions = {}) {
     const { filePath, maxEntries = DEFAULT_MAX_ENTRIES } = options;
     if (!(Number.isSafeInteger(maxEntries) && maxEntries > 0))
-      throw new SemanticError("invalid_instruction", "ActionCache maxEntries must be a positive integer");
+      throw new AgentError("invalid_instruction", "ActionCache maxEntries must be a positive integer");
     if (!filePath || !existsSync(filePath)) return;
     const unusable = (why: string) =>
-      new SemanticError("invalid_schema", `unusable action cache file ${filePath}: ${why}`);
+      new AgentError("invalid_schema", `unusable action cache file ${filePath}: ${why}`);
     let kept: ReturnType<typeof saved>;
     try {
       kept = saved(JSON.parse(readFileSync(filePath, "utf8")));

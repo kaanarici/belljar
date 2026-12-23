@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // The part of JSON Schema that data from a model is held to. Nothing is converted, filled in or left out.
 import { bool, type Check, either, isPlainObject, list, num, oneOf, record, text } from "@belljar/contracts";
-import { SemanticError } from "./port.ts";
+import { AgentError } from "./port.ts";
 
 const FITS = {
   object: isPlainObject,
@@ -56,10 +56,14 @@ const KEYWORDS: Readonly<Record<keyof ExtractSchema, Check<unknown>>> = {
   format: oneOf("uri", "uri-reference"),
 };
 
-/** Refuses a schema that asks for more than is checked. */
-export function checkExtractSchema(raw: unknown, path = "$", depth = 0): ExtractSchema {
-  const bad = (why: string) => new SemanticError("invalid_schema", `schema ${path}: ${why}`);
-  if (!isPlainObject(raw)) throw bad("must be an object");
+/**
+ * Refuses a schema that asks for more than is checked. Schema libraries say on top which JSON Schema they write; what is
+ * used here means the same in all of them, and a model has no use for it.
+ */
+export function checkExtractSchema(given: unknown, path = "$", depth = 0): ExtractSchema {
+  const bad = (why: string) => new AgentError("invalid_schema", `schema ${path}: ${why}`);
+  if (!isPlainObject(given)) throw bad("must be an object");
+  const { $schema: _, ...raw } = given;
   if (depth > MAX_DEPTH) throw bad(`nested deeper than ${MAX_DEPTH}`);
   for (const key of new Set(["type", ...Object.keys(raw)])) {
     const check = Object.hasOwn(KEYWORDS, key) && KEYWORDS[key as keyof ExtractSchema];

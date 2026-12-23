@@ -2,23 +2,23 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { ActionStep, ActReceipt, SnapshotNode } from "@belljar/contracts";
 import {
+  AgentError,
   BudgetExceededError,
   BudgetLedgerError,
   calculateMicroUsd,
+  createAgentOn,
   createOpenAICompatibleModel,
-  createSemanticSession,
   type ModelMessage,
   type ModelPricing,
   modelPricingFromUsd,
-  replaySteps,
   type SemanticDriver,
-  SemanticError,
   type SemanticPage,
   SpendingCapLedger,
   usdToMicroUsd,
 } from "../src/index.ts";
 import { estimatePromptTokens, ModelMeter } from "../src/model/meter.ts";
 
+const NO_MODEL = { id: "none", complete: () => Promise.reject(new Error("asked")) };
 const node = (ref: string, role: string, name: string, extra: Partial<SnapshotNode> = {}): SnapshotNode => ({
   ref,
   role,
@@ -263,7 +263,7 @@ describe("SemanticSession metering and pre-call budget gate over local HTTP fixt
       node("@e2", "link", "Alpha", { href: "/alpha" }),
     ]);
     const { driver } = makeDriver([catalog]);
-    const nl = createSemanticSession(driver, model, {
+    const nl = createAgentOn(driver, model, {
       budget: { ledger, pricing, reserveMaxMicroUsd: 6_000 },
     });
 
@@ -271,8 +271,8 @@ describe("SemanticSession metering and pre-call budget gate over local HTTP fixt
     requestCount = 0;
     nextStatus = 500;
     const failErr = await nl.act("click Load").catch((e: unknown) => e);
-    expect(failErr).toBeInstanceOf(SemanticError);
-    expect((failErr as SemanticError).code).toBe("model_unavailable");
+    expect(failErr).toBeInstanceOf(AgentError);
+    expect((failErr as AgentError).code).toBe("model_unavailable");
     expect(requestCount).toBe(1);
     expect(nl.metrics()).toEqual({
       calls: 0,
@@ -347,12 +347,12 @@ describe("SemanticSession metering and pre-call budget gate over local HTTP fixt
     nextStatus = 200;
     nextReply = '{"op":"click","ref":"@e1"}';
     // Learn the prompt this act sends: under a token cap each call reserves its prompt estimate plus 100.
-    await createSemanticSession(makeDriver([page]).driver, model).act("click Go");
+    await createAgentOn(makeDriver([page]).driver, model).act("click Go");
     const est = estimatePromptTokens(lastMessages);
     const perCall = est + 100;
     const ledger = new SpendingCapLedger({ maxTokens: 3 * perCall });
     const { driver } = makeDriver([page]);
-    const nl = createSemanticSession(driver, model, {
+    const nl = createAgentOn(driver, model, {
       budget: { ledger, reserveMaxTokens: 100 },
     });
 
@@ -390,7 +390,7 @@ describe("SemanticSession metering and pre-call budget gate over local HTTP fixt
   });
 });
 
-describe("replaySteps secret authorization (R5B parity)", () => {
+describe("replay: secret authorization (R5B parity)", () => {
   const loginPage = makePage("https://vault.example/login", [
     node("@e1", "textbox", "API token"),
     node("@e2", "textbox", "Promo code"),
@@ -411,33 +411,43 @@ describe("replaySteps secret authorization (R5B parity)", () => {
     const { driver, acted } = makeDriver([loginPage]);
 
     // 1. Omitted authorizeSecrets (default) -> refused before driver.act!
-    const noAuthFill = await replaySteps(driver, [fillSecretStep]).catch((e: unknown) => e);
-    expect(noAuthFill).toBeInstanceOf(SemanticError);
-    expect((noAuthFill as SemanticError).code).toBe("secret_not_authorized");
+    const noAuthFill = await createAgentOn(driver, NO_MODEL)
+      .replay([fillSecretStep])
+      .catch((e: unknown) => e);
+    expect(noAuthFill).toBeInstanceOf(AgentError);
+    expect((noAuthFill as AgentError).code).toBe("secret_not_authorized");
 
-    const noAuthType = await replaySteps(driver, [typeSecretStep]).catch((e: unknown) => e);
-    expect(noAuthType).toBeInstanceOf(SemanticError);
-    expect((noAuthType as SemanticError).code).toBe("secret_not_authorized");
+    const noAuthType = await createAgentOn(driver, NO_MODEL)
+      .replay([typeSecretStep])
+      .catch((e: unknown) => e);
+    expect(noAuthType).toBeInstanceOf(AgentError);
+    expect((noAuthType as AgentError).code).toBe("secret_not_authorized");
 
     // 2. Wrong origin -> refused
-    const wrongOrigin = await replaySteps(driver, [fillSecretStep], {
-      authorizeSecrets: { api_tok: { origin: "https://other.example", targetName: "API token" } },
-    }).catch((e: unknown) => e);
-    expect((wrongOrigin as SemanticError).code).toBe("secret_not_authorized");
+    const wrongOrigin = await createAgentOn(driver, NO_MODEL)
+      .replay([fillSecretStep], {
+        authorizeSecrets: { api_tok: { origin: "https://other.example", targetName: "API token" } },
+      })
+      .catch((e: unknown) => e);
+    expect((wrongOrigin as AgentError).code).toBe("secret_not_authorized");
 
     // 3. Wrong targetName -> refused
-    const wrongTarget = await replaySteps(driver, [fillSecretStep], {
-      authorizeSecrets: { api_tok: { origin: "https://vault.example", targetName: "Promo code" } },
-    }).catch((e: unknown) => e);
-    expect((wrongTarget as SemanticError).code).toBe("secret_not_authorized");
+    const wrongTarget = await createAgentOn(driver, NO_MODEL)
+      .replay([fillSecretStep], {
+        authorizeSecrets: { api_tok: { origin: "https://vault.example", targetName: "Promo code" } },
+      })
+      .catch((e: unknown) => e);
+    expect((wrongTarget as AgentError).code).toBe("secret_not_authorized");
 
     // 4. Wrong targetRole -> refused
-    const wrongRole = await replaySteps(driver, [fillSecretStep], {
-      authorizeSecrets: {
-        api_tok: { origin: "https://vault.example", targetName: "API token", targetRole: "combobox" },
-      },
-    }).catch((e: unknown) => e);
-    expect((wrongRole as SemanticError).code).toBe("secret_not_authorized");
+    const wrongRole = await createAgentOn(driver, NO_MODEL)
+      .replay([fillSecretStep], {
+        authorizeSecrets: {
+          api_tok: { origin: "https://vault.example", targetName: "API token", targetRole: "combobox" },
+        },
+      })
+      .catch((e: unknown) => e);
+    expect((wrongRole as AgentError).code).toBe("secret_not_authorized");
 
     // 5. Tampered CSS selector, point target, or forged SnapshotNode name -> all refused!
     const tamperedSteps: ActionStep[] = [
@@ -451,13 +461,15 @@ describe("replaySteps secret authorization (R5B parity)", () => {
       },
     ];
     for (const tampered of tamperedSteps) {
-      const err = await replaySteps(driver, [tampered], {
-        authorizeSecrets: {
-          api_tok: { origin: "https://vault.example", targetName: "API token", targetRole: "textbox" },
-        },
-      }).catch((e: unknown) => e);
-      expect(err).toBeInstanceOf(SemanticError);
-      expect((err as SemanticError).code).toBe("secret_not_authorized");
+      const err = await createAgentOn(driver, NO_MODEL)
+        .replay([tampered], {
+          authorizeSecrets: {
+            api_tok: { origin: "https://vault.example", targetName: "API token", targetRole: "textbox" },
+          },
+        })
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(AgentError);
+      expect((err as AgentError).code).toBe("secret_not_authorized");
     }
 
     expect(acted).toEqual([]);
@@ -466,18 +478,18 @@ describe("replaySteps secret authorization (R5B parity)", () => {
   test("refuses secret replay if an earlier step navigates to an attacker origin, and allows matching binding", async () => {
     const attackerPage = makePage("https://evil.example/phish", [node("@e1", "textbox", "API token")], 2);
     const { driver: navDriver, acted: navActed } = makeDriver([loginPage, attackerPage]);
-    const crossOriginErr = await replaySteps(
-      navDriver,
-      [{ op: "click", target: { role: "button", name: "Continue", exact: true } }, fillSecretStep],
-      { authorizeSecrets: { api_tok: { origin: "https://vault.example", targetName: "API token" } } },
-    ).catch((e: unknown) => e);
-    expect(crossOriginErr).toBeInstanceOf(SemanticError);
-    expect((crossOriginErr as SemanticError).code).toBe("secret_not_authorized");
+    const crossOriginErr = await createAgentOn(navDriver, NO_MODEL)
+      .replay([{ op: "click", target: { role: "button", name: "Continue", exact: true } }, fillSecretStep], {
+        authorizeSecrets: { api_tok: { origin: "https://vault.example", targetName: "API token" } },
+      })
+      .catch((e: unknown) => e);
+    expect(crossOriginErr).toBeInstanceOf(AgentError);
+    expect((crossOriginErr as AgentError).code).toBe("secret_not_authorized");
     expect(navActed).toHaveLength(1); // Click ran, secret fill on evil.example was blocked!
 
     // Exact matching origin + targetName + targetRole succeeds.
     const { driver: okDriver, acted: okActed } = makeDriver([loginPage]);
-    const receipts = await replaySteps(okDriver, [fillSecretStep], {
+    const receipts = await createAgentOn(okDriver, NO_MODEL).replay([fillSecretStep], {
       authorizeSecrets: {
         api_tok: { origin: "https://vault.example", targetName: "API token", targetRole: "textbox" },
       },
@@ -533,7 +545,7 @@ describe("R6 P1-A spending cap probe (30,000 prompt + 500 completion, $2.50/M in
     maxTokensSeen = [];
   };
   const session = (ledger: SpendingCapLedger, pricing?: ModelPricing) =>
-    createSemanticSession(
+    createAgentOn(
       makeDriver([bigPage]).driver,
       createOpenAICompatibleModel({ baseUrl: `http://127.0.0.1:${server.port}/v1`, model: "probe" }),
       { budget: { ledger, ...(pricing ? { pricing } : {}) } },
@@ -549,8 +561,8 @@ describe("R6 P1-A spending cap probe (30,000 prompt + 500 completion, $2.50/M in
         return e;
       }
     })();
-    expect(err).toBeInstanceOf(SemanticError);
-    expect((err as SemanticError).code).toBe("pricing_required_for_cost_cap");
+    expect(err).toBeInstanceOf(AgentError);
+    expect((err as AgentError).code).toBe("pricing_required_for_cost_cap");
     expect(billedResponses).toBe(0);
   });
 
@@ -594,7 +606,7 @@ describe("R6 P1-A spending cap probe (30,000 prompt + 500 completion, $2.50/M in
       const ledger = new SpendingCapLedger({ maxMicroUsd: CAP });
       const nl = session(ledger, PRICING);
       const err = await nl.act("click Item 0").catch((e: unknown) => e);
-      expect((err as SemanticError).code).toBe("model_output_invalid");
+      expect((err as AgentError).code).toBe("model_output_invalid");
       expect(billedResponses).toBe(1);
       expect(ledger.snapshot().spentMicroUsd).toBe(BILLED_PER_CALL);
       expect(ledger.snapshot().reservedMicroUsd).toBe(0);
@@ -639,7 +651,7 @@ describe("interrupted calls and token reservations stay inside a hard cap", () =
     delayMs = 400;
     const ledger = new SpendingCapLedger({ maxMicroUsd: 1_000_000 });
     const meter = new ModelMeter({ ledger, pricing, reserveMaxMicroUsd: 50_000 });
-    const code = (e: unknown) => (e as SemanticError).code;
+    const code = (e: unknown) => (e as AgentError).code;
 
     expect(code(await meter.ask(model(100), request).catch((e: unknown) => e))).toBe("model_unavailable");
     expect(ledger.snapshot()).toMatchObject({ spentMicroUsd: 50_000, reservedMicroUsd: 0 });
