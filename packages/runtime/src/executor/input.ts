@@ -4,7 +4,13 @@ import { realpathSync, statSync } from "node:fs";
 import { isAbsolute, sep } from "node:path";
 import type * as Contracts from "@belljar/contracts";
 import { ActionRefusalError, ignored, SecretVaultError } from "@belljar/contracts";
-import { heldKeys, type QuietBrowserControl, readChord } from "@belljar/engine";
+import {
+  type HeldKey,
+  heldKeys,
+  type QuietBrowserControl,
+  readChord,
+  resolveKeyDescriptor,
+} from "@belljar/engine";
 import { placeOf } from "@belljar/engine/internal";
 import type { Scrolled } from "../page/scroll.ts";
 import { pause } from "../waiting.ts";
@@ -20,8 +26,9 @@ const FILE_CHECK_MS = 20;
 const FRAME_RETRY_MS = 20;
 const FRAME_DRAWN_MS = 1_000;
 const REACH_TIMES = 3;
+const MAX_KEYS = 200;
 /** What a drag needs of what it takes hold of. */
-const GRIP: Needs = { stays: true, presses: 1 };
+const GRIP: Needs = { stays: true, presses: 1, expected: { presses: 1, isDrag: true } };
 
 export type InputStep = Extract<
   Contracts.ActionStep,
@@ -64,7 +71,7 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
   );
 
   /** For a step that names no element. */
-  const watch = async (more?: { isFocus?: boolean; isPressed?: boolean }): Promise<Ready> => {
+  const watch = async (more?: Parameters<typeof observe>[1]): Promise<Ready> => {
     const before = await observe(aim, more);
     await on.guard();
     return { before, rerenderSurvived: false, box: aim.point ?? { x: 0, y: 0 } };
@@ -76,7 +83,7 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
     place.frameIndex === undefined &&
     !hand.isHumanPointing;
   const ready = async (needs: Needs = {}): Promise<Ready> => {
-    if (aim.point) return watch({ isPressed: needs.isEnabled !== false });
+    if (aim.point) return watch({ isPressed: needs.isEnabled !== false, expected: needs.expected });
     if (target === undefined)
       throw new ActionRefusalError("target_not_found", `${step.op} step missing valid target`);
     if (needs.also && isDirect) {
@@ -103,7 +110,7 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
 
   switch (step.op) {
     case "hover": {
-      const { box, ...found } = await ready({ isEnabled: false });
+      const { box, ...found } = await ready({ isEnabled: false, expected: {} });
       await on.begin();
       await hand.point(box);
       await hand.dwell();
@@ -111,7 +118,10 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
     }
     case "click": {
       const { button, count = 1, modifiers = [] } = step;
-      const { box, before, rerenderSurvived } = await ready({ presses: count });
+      const { box, before, rerenderSurvived } = await ready({
+        presses: count,
+        expected: { presses: count, keys: keysOf(heldKeys(modifiers)) },
+      });
       await hand.point(box);
       // Until Chrome has drawn a frame of another site for the first time, what is meant for it lands on the page around it.
       const isLate = async () => place.frameIndex !== undefined && !(await place.call("isPointedAt", pinned));
@@ -140,10 +150,11 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
     case "press": {
       // Refused before the page notices anything.
       const { held, key, command } = readChord(step.key);
+      const expected = { keys: [...keysOf(held), resolveKeyDescriptor(key).key, "Shift"] };
       const { before, rerenderSurvived, done } =
         target === undefined
-          ? await watch({ isFocus: true })
-          : await ready({ isUncovered: false, also: "focus" });
+          ? await watch({ isFocus: true, expected })
+          : await ready({ isUncovered: false, also: "focus", expected });
       if (target !== undefined && !done) await place.call("focus", pinned);
       if (!done) await on.begin();
       await hand.holding(held, () => hand.press(key, undefined, command));
@@ -163,9 +174,14 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
       // there a secret is written by our own code in the frame and never travels as keys.
       const isTyped = secret === undefined || place.frameIndex === undefined;
       const isClicked = isTyped && hand.isHumanPointing && !isFocus;
+      const expected = secret === undefined ? { presses: Number(isClicked), keys: keysFor(text) } : undefined;
       const { box, before, rerenderSurvived, done } = isFocus
-        ? await watch({ isFocus })
-        : await ready({ presses: Number(isClicked), also: step.op === "fill" ? "prepare" : undefined });
+        ? await watch({ isFocus, expected })
+        : await ready({
+            presses: Number(isClicked),
+            also: step.op === "fill" ? "prepare" : undefined,
+            expected,
+          });
       const sent = { before, rerenderSurvived, text };
       if (!done) await on.begin();
       if (isClicked) {
@@ -185,6 +201,15 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
           : await place.call("prepareFill", pinned)
         : undefined;
       if (field && !field.ok) throw gone();
+      if (field?.editor) {
+        const { held, key, command } = readChord("ControlOrMeta+a");
+        if (field.editor === "whole") await hand.holding(held, () => hand.press(key, undefined, command));
+        if (!(await place.call("selectAll", pinned))) throw gone();
+        if (!text) await hand.press("Backspace");
+        else if (hand.isHumanTyping) await hand.type(text);
+        else await hand.paste(text);
+        return { ...sent, isInEditor: true };
+      }
       if (field?.isTextControl) {
         // What was there is selected, so the first key replaces it.
         if (!text || (hand.isHumanTyping && field.hasValue)) await pause(await hand.press("Backspace"));
@@ -203,7 +228,7 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
       return { ...sent, rerenderSurvived: rerenderSurvived || set.rerenderSurvived };
     }
     case "select": {
-      const { box: _, ...found } = await ready();
+      const { box: _, ...found } = await ready({ expected: {} });
       await on.begin();
       const { ok, error, selected, text } = await place.call("select", { ...pinned, value: step.value });
       if (!ok) throw new ActionRefusalError("not_selected", error ?? `select failed for ${target}`);
@@ -216,6 +241,12 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
   }
 }
 
+const keysOf = (held: readonly HeldKey[]) => held.map(({ name }) => resolveKeyDescriptor(name).key);
+/** What may be pressed to write a text. A long one is mostly pasted. */
+const keysFor = (text: string) => [
+  ...[...new Set(text)].slice(0, MAX_KEYS).map((char) => resolveKeyDescriptor(char).key),
+  ...["Shift", "Control", "Meta", "a", "Backspace", "Enter"],
+];
 const sender =
   (control: QuietBrowserControl): Send =>
   (method, params) =>
@@ -271,7 +302,7 @@ async function scroll(
     if (reply.ok) return reply;
     throw new ActionRefusalError(reply.reason, reply.detail);
   };
-  const before = await observe(aim);
+  const before = await observe(aim, { expected: {} });
   const answer = ({
     rerenderSurvived,
     scrollChanged,
@@ -414,7 +445,7 @@ async function upload(
         detail ?? `upload target not found: ${target}`,
       );
   }
-  const before = await observe({ place });
+  const before = await observe({ place }, { expected: {} });
   await on.guard();
   await on.begin();
   const input = `${placeOf(ACTIONS.name)}.fileInput(${JSON.stringify(pinned)})`;

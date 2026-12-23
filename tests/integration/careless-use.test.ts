@@ -148,14 +148,16 @@ test("the shell and MCP open a page that never finishes loading", async () => {
 
 test.each(CLIENTS)(
   "%s names the server that is gone, and the session that may be left on it",
-  async (_name, connect) => {
+  async (name, connect) => {
     const doomed = start();
     const client = connect(doomed.origin, origin);
     expect(await client.tell("open")).toMatchObject({ ok: true });
     const [lease] = [...doomed.manager.leases.values()];
     await doomed.close();
     const gone = `The Belljar server at ${doomed.origin} does not answer`;
-    expect((await client.tell("act")).error).toBe(gone);
+    // Go asks again by itself when a kept connection dies, and then the first try may have arrived.
+    const mayHaveArrived = name === "Go" ? [gone, `action_unknown_after_dispatch: ${gone}`] : [gone];
+    expect(mayHaveArrived).toContain(String((await client.tell("act")).error));
     const { error } = await client.tell("end");
     expect(error).toStartWith(gone);
     expect(error).toContain(`${lease?.leaseId}`);

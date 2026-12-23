@@ -4,7 +4,8 @@ import { ownerDocOf, rootElementOf, rootOf } from "@belljar/engine/page";
 import { type ChangeLog, takeDown } from "./changes.ts";
 import type { Drag } from "./drag.ts";
 import { habits } from "./habits.ts";
-import { nextIds, ownTimeout, type Pending } from "./pending.ts";
+import { describeOther, type Other, type Ownership } from "./ownership.ts";
+import { endStir, ownTimeout, type Pending, pageIds } from "./pending.ts";
 import { PRESS_EVENTS, type Press } from "./press.ts";
 
 /** One step, from right before its input until the page has been looked at after it. */
@@ -19,17 +20,23 @@ export interface Watched extends ChangeLog, Pending {
   urlChangedInInputTurn: boolean;
   invalidEventFired: boolean;
   submitEventFired: boolean;
+  /** Tells our input from that of others. Without it all input is taken for ours. */
+  readonly owner?: Ownership;
+  /** What others did. A person's click has several events, and only the first says what it was. */
+  readonly others: Other[];
   /**
-   * When the page's handlers of each input event ran. A page does one thing at a time and a dialog stops it, so a
+   * When the page's handlers of each of our input events ran. A page does one thing at a time and a dialog stops it, so a
    * dialog within such a span was theirs.
    */
   readonly inputSpans: [from: number, to: number][];
+  /** Its text is to be replaced as a whole, so that is what gets looked at. */
+  isEditor?: boolean;
   /** What canvases showed before. */
   paint?: ReadonlyMap<HTMLCanvasElement, number | null>;
   drag?: Drag;
   stop: () => void;
 }
-export type Wanted = Partial<Pick<Watched, "target" | "expectedSnapshotId" | "press">>;
+export type Wanted = Partial<Pick<Watched, "target" | "expectedSnapshotId" | "press" | "owner">>;
 
 let watched: Watched | null = null;
 export const current = (): Watched | null => watched;
@@ -42,6 +49,8 @@ const TURN_EVENTS = [
   ...["pointerdown", "mousedown", "pointerup", "mouseup", "click", "dblclick", "auxclick", "contextmenu"],
   ...["dragstart", "drop", "keydown", "keyup", "input", "change", "submit", "invalid"],
 ];
+/** What an input sets in motion by a message to itself has begun by then. */
+const STIR_MS = 25;
 const EVERYTHING = {
   childList: true,
   subtree: true,
@@ -51,43 +60,68 @@ const EVERYTHING = {
   characterDataOldValue: true,
 };
 
+/** Finer than `Date.now()`, unless the clock was set since the page began. */
+function timeOfDay(): number {
+  const [fine, coarse] = [performance.timeOrigin + performance.now(), Date.now()];
+  return Math.abs(fine - coarse - 0.5) < 1 ? fine : coarse;
+}
+
 /** Follows the input through the page, until what this returns is called. */
 function followInput(state: Watched, observer: MutationObserver, docs: ReadonlySet<Document>) {
-  let turn = 0;
   let turnTimer: ReturnType<typeof setTimeout> | undefined;
+  let stirTimer: ReturnType<typeof setTimeout> | undefined;
   let urlBefore = location.href;
-  const inTurn = { is: false };
+  /** Whose turn it is. Undefined while the page is on its own. */
+  const turn: { isOwn?: boolean } = {};
   const endMarks: (() => void)[] = [];
   // Every node on the way of the event notes the end once the page's own listeners there are done, so that it counts
   // even if one of them stops the event.
-  const noteSpan = (event: Event) => {
-    const span: [number, number] = [Date.now(), Date.now()];
-    state.inputSpans.push(span);
+  const spanOf = (event: Event) => {
+    const span: [number, number] = [timeOfDay(), timeOfDay()];
     const mark = (seen: Event) => {
-      if (seen === event) span[1] = Date.now();
+      if (seen === event) span[1] = timeOfDay();
     };
     for (const node of event.composedPath()) {
       node.addEventListener(event.type, mark);
       endMarks.push(() => node.removeEventListener(event.type, mark));
     }
+    return span;
   };
   const endTurn = () => {
+    clearTimeout(turnTimer);
+    if (turn.isOwn === undefined) return;
     const records = observer.takeRecords();
-    if (records.length) takeDown(state, records, true);
-    if (location.href !== urlBefore) state.urlChangedInInputTurn = true;
-    inTurn.is = false;
+    if (records.length) takeDown(state, records, turn.isOwn);
+    if (turn.isOwn && location.href !== urlBefore) state.urlChangedInInputTurn = true;
+    turn.isOwn = undefined;
+  };
+  /** What our own input sets in motion, right away or by a message to itself. */
+  const noteStir = () => {
+    state.stirFrom ??= pageIds();
+    clearTimeout(stirTimer);
+    stirTimer = ownTimeout(() => endStir(state), STIR_MS);
   };
   const onInput = (event: Event) => {
     const { type, isTrusted } = event;
     if (type === "submit") state.submitEventFired = true;
     if (!isTrusted) return;
+    const isOwn = state.owner?.isOwn(event, turn.isOwn !== undefined) ?? true;
     if (type === "invalid") state.invalidEventFired = true;
-    noteSpan(event);
-    if (!inTurn.is) urlBefore = location.href;
-    inTurn.is = true;
-    const own = ++turn;
+    if (turn.isOwn !== isOwn) endTurn();
+    const span = spanOf(event);
+    if (isOwn) {
+      state.inputSpans.push(span);
+      noteStir();
+    } else {
+      const isOnTarget = state.targetEl !== null && event.composedPath().includes(state.targetEl);
+      const isPress = type === "pointerdown";
+      const isNew = isPress || type === "keydown";
+      state.others.push({ what: isNew ? describeOther(event) : "", span, isOnTarget, isPress });
+    }
+    if (turn.isOwn === undefined) urlBefore = location.href;
+    turn.isOwn = isOwn;
     clearTimeout(turnTimer);
-    turnTimer = ownTimeout(state, () => turn === own && endTurn(), 0);
+    turnTimer = ownTimeout(endTurn, 0);
   };
   const { press } = state;
   // On the window, before every listener the page has further in.
@@ -102,8 +136,9 @@ function followInput(state: Watched, observer: MutationObserver, docs: ReadonlyS
     for (const forget of endMarks.splice(0)) forget();
     listen("removeEventListener");
     clearTimeout(turnTimer);
+    clearTimeout(stirTimer);
   };
-  return { inTurn, stop };
+  return { turn, stop };
 }
 
 /** Starts watching. What was watched before is over. */
@@ -118,6 +153,8 @@ export function startWatching(el: Element | null, wanted: Wanted = {}): Watched 
     targetRoot: el ? rootOf(el) : document,
     targetDoc,
     press: wanted.press,
+    owner: wanted.owner,
+    others: [],
     mutTrack: new Map(),
     totalMutations: 0,
     causalMutations: 0,
@@ -126,12 +163,12 @@ export function startWatching(el: Element | null, wanted: Wanted = {}): Watched 
     invalidEventFired: false,
     submitEventFired: false,
     inputSpans: [],
-    ownTimers: 0,
-    ids: nextIds(),
+    ids: pageIds(),
+    hasStirred: false,
     timelineAt: document.timeline?.currentTime ?? 0,
     stop: () => {},
   };
-  const observer = new MutationObserver((records) => takeDown(state, records, input.inTurn.is));
+  const observer = new MutationObserver((records) => takeDown(state, records, input.turn.isOwn === true));
   const input = followInput(state, observer, new Set([document, targetDoc]));
   state.stop = () => {
     observer.disconnect();

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Runs in the page. How the page and the target are before an input, which starts the watch for what it does.
-import { attr, fieldValueOf, isChecked, roleOf, tagOf } from "@belljar/engine/page";
+import { attr, fieldValueOf, isChecked, roleOf, shownTextOf, tagOf } from "@belljar/engine/page";
 import { type Activation, activationOf } from "./activation.ts";
 import { paintOf } from "./drag.ts";
+import { isInEditor } from "./editors.ts";
 import { describeFocus, digest } from "./focus.ts";
 import { ambientPaths, habits } from "./habits.ts";
 import { startWatching, type Wanted } from "./watching.ts";
@@ -61,7 +62,7 @@ export function watch(el: Element | null, wanted?: Wanted): Before {
   return {
     ...page,
     ...activationOf(el),
-    targetValue: chosenIn(el),
+    targetValue: isInEditor(el) ? shownTextOf(el as HTMLElement) : chosenIn(el),
     targetChecked: isChecked(el),
     targetEditable:
       tag === "TEXTAREA" ||

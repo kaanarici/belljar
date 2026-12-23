@@ -15,6 +15,7 @@ import { beginDrag } from "./drag.ts";
 import { confirmField, type Pinned, type Written } from "./fields.ts";
 import { activeElement } from "./focus.ts";
 import { hitAt, isOpaque, nameHit, upFrom } from "./hits.ts";
+import { type Expected, Ownership } from "./ownership.ts";
 import { dropEntry, keepDrop, type Refusal, type WebkitScroll } from "./ready.ts";
 import { type Settled, settle } from "./settle.ts";
 import { current } from "./watching.ts";
@@ -24,6 +25,7 @@ export {
   isFocused,
   notAField,
   prepareField as prepareFill,
+  selectAll,
   selectOptions as select,
   takeFocus as focus,
   uploadCheck,
@@ -33,7 +35,7 @@ export { forgetHabits } from "./habits.ts";
 export { frameHit } from "./hits.ts";
 export { ready as target } from "./ready.ts";
 export { scroll } from "./scroll.ts";
-export { disconnect, isOver, rest, settle } from "./settle.ts";
+export { disconnect, doing, isOver, rest, settle } from "./settle.ts";
 export { waitPredicate } from "./waiting.ts";
 
 export interface Point {
@@ -54,14 +56,17 @@ export function observe({
   at,
   isFocus,
   isPressed,
+  expected,
 }: {
   readonly at?: Point;
   readonly isFocus?: boolean;
   readonly isPressed?: boolean;
+  readonly expected?: Expected;
 }): Before | { readonly refusal: Refusal } {
+  const owner = expected && new Ownership(expected, at && [at.x, at.y]);
   if (!at) {
     const focused = isFocus ? activeElement() : null;
-    return { ...watch(focused), isOpaque: focused !== null && isOpaque(focused) };
+    return { ...watch(focused, { owner }), isOpaque: focused !== null && isOpaque(focused) };
   }
   const { x, y } = at;
   const hit = hitAt(x, y);
@@ -76,7 +81,7 @@ export function observe({
   for (let i = 0; around && i < 6; around = upFrom(around), i++)
     if (around.nodeType === 1 && isDisabled(around))
       return { refusal: { reason: "target_disabled", detail: `${name} at ${x},${y} is disabled` } };
-  return { ...watch(el), hit: name, isOpaque: isOpaque(el) };
+  return { ...watch(el, { owner }), hit: name, isOpaque: isOpaque(el) };
 }
 export function isPointedAt({ target, snapshotId = null }: Pinned): boolean {
   const found = resolvePinned(target, snapshotId);
@@ -85,7 +90,9 @@ export function isPointedAt({ target, snapshotId = null }: Pinned): boolean {
 
 /** Where in the window of this page the press will land. */
 export function aimPress({ x, y }: Point): void {
-  current()?.press?.aim(x, y);
+  const { press, owner } = current() ?? {};
+  press?.aim(x, y);
+  owner?.aim(x, y);
 }
 
 /** Where a drag is to end. Found before it begins, since what is dragged will cover it. */
@@ -106,6 +113,7 @@ export function beforeDrag({ distance, at }: { readonly distance: number; readon
   const el = watched?.targetEl;
   if (!el) return { isCanvas: false };
   watched.press?.aim(at.x, at.y);
+  watched.owner?.aim(at.x, at.y);
   let under: Node | null = hitAt(at.x, at.y)?.el ?? null;
   while (under && under !== el) under = upFrom(under);
   if (!under) return null;

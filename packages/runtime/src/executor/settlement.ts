@@ -12,7 +12,7 @@ import {
 import { type QuietBrowserControl, redactUrl } from "@belljar/engine";
 import type { SnapshotRequest } from "@belljar/engine/internal";
 import type { Before } from "../page/before.ts";
-import type { Settled } from "../page/settle.ts";
+import type { Doing, Settled } from "../page/settle.ts";
 import type { Call, Traffic } from "../traffic.ts";
 import { pause, until } from "../waiting.ts";
 import { describeExpectation, findExpected, observed } from "./expectations.ts";
@@ -28,6 +28,9 @@ const NEW_TAB_MS = 1_000;
 const CALM_MS = 40;
 /** A request that starts this long after the input was not sent by its handler. */
 const SAME_TURN_MS = 25;
+/** So much may the clocks of the page and of Chrome be apart. */
+const CLOCK_MS = 1;
+const LATE_DOCUMENT_MS = 100;
 const ARRIVAL_MS = 2_500;
 /** Most pages have loaded so soon after their DOM is there that it is worth the wait. */
 const LOAD_GRACE_MS = 120;
@@ -48,6 +51,8 @@ export interface Sent {
   readonly value?: unknown;
   /** What the field should hold now, or after `type` end with. */
   readonly text?: string;
+  /** That field is a text editor of the page's own. */
+  readonly isInEditor?: boolean;
   readonly scrollChanged?: boolean;
   /** Nothing on the page listens for it, and the browser does nothing with it either. */
   readonly isUnheard?: boolean;
@@ -91,9 +96,13 @@ export class Departure {
   isReady = false;
   isLoaded = false;
   hasNewAddress = false;
+  /** Chrome's word for what in the page asked for another document. */
+  reason?: string;
   /** The tab the page opened, and where Chrome said it would go. */
   opened?: { readonly targetId: string };
   #openedUrl?: string;
+  #mayOpen = false;
+  #stray?: { readonly targetId: string };
   url = "";
   readonly #offs: (() => void)[];
   readonly #listeners = new Set<() => void>();
@@ -102,7 +111,7 @@ export class Departure {
     const changed = () => {
       for (const listener of this.#listeners) listener();
     };
-    const on = (event: string, handler: (params: { url?: string; frame?: Frame }) => void) =>
+    const on = (event: string, handler: (params: { url?: string; frame?: Frame; reason?: string }) => void) =>
       control.on(`Page.${event}`, (params) => {
         const { mainFrameId } = control.targets.active;
         const { frameId = mainFrameId, frame } = params as { frameId?: string; frame?: Frame };
@@ -120,10 +129,15 @@ export class Departure {
       }),
       control.targets.onOpen((tab) => {
         if (tab.openerId && tab.openerId !== control.targets.active.id) return;
-        this.opened = tab;
+        // One without an opener can be anybody's, unless the page or our own click asked for it.
+        if (tab.openerId || this.#openedUrl !== undefined || this.#mayOpen) this.opened = tab;
+        else this.#stray = tab;
         changed();
       }),
-      on("frameRequestedNavigation", leave),
+      on("frameRequestedNavigation", ({ reason, ...to }) => {
+        this.reason ??= reason;
+        leave(to);
+      }),
       on("frameStartedLoading", leave),
       // The answer was a download, or nothing.
       on("frameStoppedLoading", () => {
@@ -153,11 +167,18 @@ export class Departure {
     return () => this.#listeners.delete(listener);
   };
 
+  /** The browser itself opens a tab for the input, and says nothing about where it came from. */
+  expectTab(): void {
+    this.#mayOpen = true;
+    this.opened ??= this.#stray;
+  }
   /** What happened so far had nothing to do with the input. */
   reset(): void {
     this.isLeaving = this.isGone = this.isReady = this.isLoaded = this.hasNewAddress = false;
     this.url = "";
-    this.opened = this.#openedUrl = undefined;
+    this.reason = undefined;
+    this.opened = this.#openedUrl = this.#stray = undefined;
+    this.#mayOpen = false;
   }
 
   /** The page asked for a tab that is not there yet. */
@@ -270,6 +291,9 @@ export class Settlement {
   readonly #isPatient: boolean;
   readonly #signals: readonly ((listener: () => void) => () => void)[];
   #heldBack?: string;
+  /** Whose doing things on the page can be, as far as the page has said. */
+  #doing?: Doing;
+  #isStirred = false;
   /** Until then the page may still react to the input, whether somebody waits for it or not. */
   #noticedBy = 0;
 
@@ -278,6 +302,7 @@ export class Settlement {
     this.#deadline = Date.now() + this.#maxMs;
     this.#isPatient = on.run.settle !== false;
     this.#signals = [on.traffic.onChange, on.departure.onChange];
+    if (on.sent.opensTab) on.departure.expectTab();
   }
 
   async settle(): Promise<StepResult> {
@@ -300,6 +325,45 @@ export class Settlement {
 
   // Looking
 
+  /** Can it have come of our own input? If somebody else acted too, only what the page sent in our turn did. */
+  #isOurs({ request }: Call): boolean {
+    const { others } = this.#doing ?? {};
+    const [own, their] = this.#msFromTurns(request);
+    if (!others || own === undefined || their === undefined) return true;
+    if (own <= CLOCK_MS && own < their) return true;
+    if (their <= CLOCK_MS) return false;
+    // Chrome sends for a new document a little later than the page asks.
+    const isDocument = request.type === "document";
+    if (own <= (isDocument ? LATE_DOCUMENT_MS : SAME_TURN_MS) && own < their) return true;
+    return !others.length && (isDocument || this.#canFollow);
+  }
+  /** How far a request is from what our own input ran in the page, and from what that of others ran. */
+  #msFromTurns({ sentAtMs: at }: Call["request"]): readonly number[] {
+    const { spans, others } = this.#doing ?? {};
+    if (!spans || !others || at === undefined) return [];
+    const msFrom = ([from, to]: readonly [number, number]) => Math.max(0, from - at, at - to);
+    return [spans, others.map(({ span }) => span)].map((all) => Math.min(...all.map(msFrom)));
+  }
+  /** Our input has set something in motion, so that what comes later can be of it. */
+  get #canFollow(): boolean {
+    const { control, traffic } = this.on;
+    const isAsking = ({ request }: Call) =>
+      (this.#msFromTurns(request)[0] ?? Number.POSITIVE_INFINITY) <= SAME_TURN_MS;
+    return (
+      this.#isStirred || control.targets.hasCompany || traffic.hasTalked || traffic.caused.some(isAsking)
+    );
+  }
+  #learn(doing: Doing | null | undefined): void {
+    if (!doing) return;
+    this.#doing = doing;
+    this.#isStirred ||= doing.mayFollow;
+  }
+  /** What others did, if they did anything. */
+  get #meddling(): string | undefined {
+    const [first, ...more] = new Set(this.#doing?.others.flatMap(({ what }) => what || []));
+    return first && (more.length ? `${first}, and more` : first);
+  }
+
   /** The step's own requests: those of the tab, and of its origin's API that the page does not make by itself. */
   #look(): Sight {
     const { control, traffic, sent } = this.on;
@@ -310,6 +374,7 @@ export class Settlement {
     const sight: Sight = { open: [] };
     if (isUnheard) return sight;
     for (const call of traffic.caused) {
+      if (!this.#isOurs(call)) continue;
       const { request, isQuiet } = call;
       const { answer, end, method } = request;
       const isApi = isData(call) && call.origin === origin;
@@ -318,7 +383,10 @@ export class Settlement {
       if (!before.targetInSubframe && frameId && !isOurs) continue;
       const isLate = request.startedAtMs > endedAtMs + SAME_TURN_MS;
       const isKnown = before.ambientResourcePaths?.includes(call.origin + call.pathname);
-      if (isApi && (traffic.isHabit(call) || (isKnown && (isRead(method) || isLate)))) continue;
+      // What our input itself sent is no habit, even if the page sends the same by itself.
+      const [own = Number.POSITIVE_INFINITY, their = 0] = this.#msFromTurns(request);
+      const isInTurn = own <= CLOCK_MS && own < their;
+      if (isApi && !isInTurn && (traffic.isHabit(call) || (isKnown && (isRead(method) || isLate)))) continue;
       if (!end) sight.open.push(call);
       else if (end.error === READ_ONLY_EGRESS_BLOCKED) sight.isKept = true;
       else if (end.error && !end.isCanceled) sight.lost ??= call;
@@ -358,7 +426,10 @@ export class Settlement {
     if (slot) slot.isAsked = true;
     const kept = { keep, before: sent.before, focusCounts: this.#focusCounts };
     const lateMs = Math.max(0, this.#noticedBy - Date.now());
-    const read = place.call("settle", keep ? kept : { snapshot: slot?.wanted, lateMs });
+    const read = place.call(
+      "settle",
+      keep ? kept : { snapshot: slot?.wanted, lateMs, text: sent.isInEditor ? sent.text : undefined },
+    );
     read.catch(ignored("settlement: page"));
     const leaving = new AbortController();
     const gone = until(
@@ -371,6 +442,7 @@ export class Settlement {
       const after = await Promise.race([read, gone.then(() => undefined)]);
       if (after?.snapshot && slot) slot.taken = after.snapshot;
       this.#heldBack ??= after?.heldBack;
+      this.#learn(after?.doing);
       return after ?? (await this.#readNew());
     } catch (error) {
       if (departure.isGone) return this.#readNew();
@@ -436,6 +508,7 @@ export class Settlement {
   }
   /** The target itself is not what it was. */
   #isTargetChanged(after: After): boolean {
+    if (this.#doing?.others.some(({ isOnTarget }) => isOnTarget)) return false;
     const { checkedFlipped, focusChanged } = this.#evidence(after);
     return (
       checkedFlipped === true || this.#isValueChanged(after) || (focusChanged === true && this.#focusCounts)
@@ -454,13 +527,12 @@ export class Settlement {
    * The page answered the input with an `alert`. A `confirm` or a `prompt` only asks: the answer, above all the usual
    * no, does not show that anything was done, and neither does an alert that comes with one ("Cancelled").
    */
-  #hasAlerted({ inputSpans = [] }: After): boolean {
+  #hasAlerted({ doing }: After): boolean {
     const { control, tab } = this.on;
-    const raised = control.dialogs
-      .answeredOn(tab)
-      .filter(({ openedAtMs, timestampMs }) =>
-        inputSpans.some(([start, end]) => openedAtMs >= start && timestampMs < end),
-      );
+    const raised = control.dialogs.answeredOn(tab).filter(({ openedAtMs, timestampMs }) =>
+      // Of a dialog only the millisecond is known.
+      doing?.spans.some(([start, end]) => openedAtMs >= Math.floor(start) && timestampMs < Math.floor(end)),
+    );
     return raised.length > 0 && raised.every(({ type }) => type === "alert");
   }
 
@@ -556,14 +628,20 @@ export class Settlement {
   // Clicks and keys, which may do anything
 
   async #settleActivation(): Promise<StepResult> {
-    const { sent, step, departure } = this.on;
+    const { sent, step, departure, traffic } = this.on;
     const { targetIsCheckboxLike, targetEditable } = sent.before;
     if (sent.isUnheard || !this.#isPatient) return this.#conclude();
     this.#noticedBy = Date.now() + Math.min(this.#maxMs, sent.opensTab ? NEW_TAB_MS : NOTICE_MS);
     let isAsked = this.#maxMs <= CALM_MS;
     const showsItself = targetIsCheckboxLike || targetEditable || step.op === "press";
     let seen = 0;
+    let wasLeaving = false;
     for (;;) {
+      // The page can say it only as long as it is there.
+      const isNews = departure.isLeaving && !wasLeaving;
+      wasLeaving ||= departure.isLeaving;
+      const isUnclear = !this.#doing || traffic.caused.some((call) => !this.#isOurs(call));
+      if (isNews || (isUnclear && traffic.caused.length)) await this.#ask();
       const { open, lost, isKept, rejected, answered } = this.#look();
       const isBusy = open.length > 0 || departure.isLeaving;
       if (lost || isKept || rejected || departure.isGone || departure.opened) break;
@@ -609,12 +687,39 @@ export class Settlement {
     return isOver === true && isAlone();
   }
 
+  /** Asks the page whose doing things can be, before it is gone. */
+  async #ask(): Promise<void> {
+    const { departure, place } = this.on;
+    const asked = place.call("doing").catch(ignored("settlement: doing"));
+    const gone = until(() => (departure.isGone ? 0 : Number.POSITIVE_INFINITY), this.#deadline, [
+      departure.onChange,
+    ]);
+    this.#learn(await Promise.race([asked, gone.then(() => undefined)]));
+  }
+  /** Something that can only have come of our own input. */
+  #isShown(after: After, answered?: Call): boolean {
+    const isChanged = after.persistentDomChanged === true || after.urlChangedInInputTurn === true;
+    return answered !== undefined || isChanged || this.#isTargetChanged(after) || this.#hasAlerted(after);
+  }
+  get #isOfAnotherLink(): boolean {
+    const { targetIsAnchorLink, targetHasInlineHandler } = this.on.sent.before;
+    return this.on.departure.reason === "anchorClick" && !targetIsAnchorLink && !targetHasInlineHandler;
+  }
+  #meddled(after: After): StepResult {
+    const detail = `${this.#meddling} meanwhile, so nobody can tell whether the ${this.on.step.op} did anything`;
+    return this.#unknown("others_acted", detail, after);
+  }
+
   async #conclude(): Promise<StepResult> {
     const { sent, step, departure } = this.on;
     const after = await this.#read();
     // A field takes the focus without anybody listening.
     if (sent.isUnheard && this.#isTargetChanged(after)) return this.#result("confirmed", after, {});
     if (sent.isUnheard) return this.#nothing(after);
+    if (this.#doing?.isCutShort) {
+      const detail = `${this.#meddling} while the ${step.op} was going on, and the page got no click of ours`;
+      return this.#unknown("click_cut_short", detail, after);
+    }
     const { open, lost, isKept, rejected, answered } = this.#look();
     const refusal = this.#refusedPage();
     if (refusal) return refusal(after);
@@ -627,7 +732,15 @@ export class Settlement {
       return { ...kept, outcome: "egress_refused", failure };
     }
     if (rejected) return this.#refused(after, "server_rejected", rejected);
-    if (departure.isGone || this.#isFrameReplaced(after)) {
+    const page = this.#pageRequest;
+    const isReplaced = departure.isGone || this.#isFrameReplaced(after);
+    if (this.#meddling && (isReplaced ? !page || !this.#isOurs(page) : !this.#isShown(after, answered)))
+      return this.#meddled(after);
+    if (departure.isGone && !this.#doing && this.#isOfAnotherLink) {
+      const detail = `the page followed a link that the ${step.op} was not on, and was gone before it could say why`;
+      return this.#unknown("others_acted", detail, after);
+    }
+    if (isReplaced) {
       const isError = (this.#pageRequest?.request.answer?.status ?? 0) >= 400;
       return isError
         ? this.#result("suspected_noop", after, { domMutated: true, reason: "nav_server_rejected" })
@@ -679,6 +792,7 @@ export class Settlement {
 
   async #settleChange(): Promise<StepResult> {
     const { departure, traffic, sent, step } = this.on;
+    if (traffic.caused.length) await this.#ask();
     const { open, lost, rejected, answered } = await this.#when(
       (sight) => sight.lost || !sight.open.some(isData),
       this.#isPatient && step.op !== "eval",
@@ -692,6 +806,7 @@ export class Settlement {
       traffic.caused.some(
         (call) =>
           !call.isQuiet &&
+          this.#isOurs(call) &&
           isDone(call) &&
           (call.request.type === "document" || (step.op === "eval" && isData(call))),
       );
@@ -700,8 +815,11 @@ export class Settlement {
       after.domDigest !== "" && sent.before.domDigest !== "" && after.domDigest !== sent.before.domDigest;
     const domMutated =
       after.isArranged ??
-      (after.totalMutations > 0 || isRedrawn || (!after.observerPresent && (isMoved || isTraffic)));
+      (after.observerPresent ? after.causalMutations !== 0 : isRedrawn || isMoved || isTraffic);
     const { effect, reason, failure } = this.#judgeChange(after, isMoved || domMutated, isTraffic);
+    const isState = step.op === "fill" || step.op === "type" || step.op === "select" || sent.scrollChanged;
+    if (this.#meddling && effect === "confirmed" && !isState && !this.#isShown(after, answered))
+      return this.#meddled(after);
     if (failure)
       return this.#result(effect, after, { domMutated, reason }, { outcome: "action_failed", failure });
     if (!rejected) return this.#result(effect, after, { domMutated, reason });
@@ -780,9 +898,15 @@ export class Settlement {
     const { request, urlContains, textContains } = expect;
     let answered: Call | undefined;
     if (request) {
-      let match = findExpected(request, traffic.caused);
+      let match = findExpected(
+        request,
+        traffic.caused.filter((call) => this.#isOurs(call)),
+      );
       const msLeft = () => {
-        match = findExpected(request, traffic.caused);
+        match = findExpected(
+          request,
+          traffic.caused.filter((call) => this.#isOurs(call)),
+        );
         return match.lost || match.answered || match.rejected ? 0 : Number.POSITIVE_INFINITY;
       };
       await until(msLeft, this.#deadline, this.#signals);
