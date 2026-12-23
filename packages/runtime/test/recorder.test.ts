@@ -136,7 +136,7 @@ describe("recording MP4 export", () => {
         "-f",
         "lavfi",
         "-i",
-        `color=c=${color === "big" ? "yellow" : color}:s=${size}`,
+        `color=c=${color === "big" ? "yellow" : color}:s=${size},format=yuvj444p`,
         "-frames:v",
         "1",
         "-y",
@@ -281,7 +281,7 @@ describe("recording MP4 export", () => {
   test("a span past the export cap is refused as recording_too_long before ffmpeg runs", async () => {
     const err = await encodeRecordingVideo({
       frames: [sized(join(dir, "fake.jpg"), 0)],
-      endAtMs: 31 * 60 * 1000,
+      endAtMs: 24 * 60 * 60_000 + 1,
       outPath: join(dir, "long.mp4"),
       ffmpegPath: join(dir, "no-such-ffmpeg"),
     }).catch((e: unknown) => e);

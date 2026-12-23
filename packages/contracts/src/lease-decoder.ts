@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { type CreateLease, type CreateLeaseEgress, WIRE_LIMITS } from "./http-types.ts";
+import { tooLong } from "./refusals.ts";
 import { humanize, persona, renderProfile, stealth } from "./render-profile.ts";
 import {
   bool,
@@ -46,9 +47,14 @@ const labels: Check<Record<string, string>> = (raw) => {
   return raw as Record<string, string>;
 };
 
+const ttlMs: Check<number> = (raw) => {
+  const why = typeof raw === "number" ? tooLong(raw) : undefined;
+  return why ? refuse("invalid_ttlMs", why) : whole(WIRE_LIMITS.MIN_TTL_MS)(raw);
+};
+
 const createLease = object<CreateLease>(
   {
-    ttlMs: whole(WIRE_LIMITS.MIN_TTL_MS, WIRE_LIMITS.MAX_TTL_MS),
+    ttlMs,
     labels,
     engineDigest: text(256),
     renderProfile,

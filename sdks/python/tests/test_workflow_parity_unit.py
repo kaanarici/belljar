@@ -221,8 +221,9 @@ class WorkflowParityUnitTest(unittest.TestCase):
             nonlocal idx
             body = req._parsed_body  # type: ignore[attr-defined]
             self.assertEqual(body, {"op": "controlScreenshot", "args": {}})
-            _send_json(req, 200, replies[idx])
+            # Counted first: the client may ask again as soon as it has the answer.
             idx += 1
+            _send_json(req, 200, replies[idx - 1])
 
         srv = _StubServer(handle)
         try:

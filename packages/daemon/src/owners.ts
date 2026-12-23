@@ -30,6 +30,7 @@ import { readBody } from "./routes.ts";
 
 const START_MS = 20_000;
 const ANSWER_MS = 2_000;
+const SWEEP_MS = 5_000;
 const log = ignored("owners");
 
 interface Owner {
@@ -68,6 +69,7 @@ export class Owners {
 
   constructor(private readonly options: OwnersOptions) {
     privateDir(options.dir);
+    setInterval(() => void this.#sweep(), SWEEP_MS).unref();
   }
 
   get active(): number {
@@ -86,10 +88,16 @@ export class Owners {
     return ((await reply.json()) as ListLeasesReplyV1).leases;
   }
 
-  #forget({ slot, place }: Owner): void {
-    place.release();
-    this.#owners.delete(slot);
-    rmSync(this.#path(slot, "json"), { force: true });
+  /** Its session has ended. The process goes on its own. */
+  #release(owner: Owner): void {
+    owner.isOver = true;
+    owner.place.release();
+    rmSync(this.#path(owner.slot, "json"), { force: true });
+  }
+  #forget(owner: Owner): void {
+    owner.place.release();
+    this.#owners.delete(owner.slot);
+    rmSync(this.#path(owner.slot, "json"), { force: true });
   }
 
   /** When it did not answer: one that is only busy stays. */
@@ -191,6 +199,18 @@ export class Owners {
     });
   }
 
+  /** A session can end by its own clock, and an owner that an earlier daemon started goes without a word. */
+  async #sweep(): Promise<void> {
+    const looks = [...this.#owners.values()].map(async (owner) => {
+      // To ask one without a session would keep its process from going.
+      const isHeld = owner.leaseId && !owner.isOver;
+      const left = isHeld && (await this.#leasesOf(owner).catch(log));
+      if (left && !left.length) this.#release(owner);
+      else if (!left) this.#check(owner);
+    });
+    await Promise.all(looks);
+  }
+
   /** Every running session, whichever process it is in. */
   async list(search: string): Promise<LeaseSummaryV1[]> {
     const lists = [...this.#owners.values()].map((owner) =>
@@ -218,11 +238,8 @@ export class Owners {
     try {
       const to = { inside: owner.url, leaseId, outside: origin, handle: leaseId };
       const answer = await relayLease(req, url, server, to);
-      if (req.method === "DELETE" && answer?.ok && url.pathname === HTTP_V1_ROUTES.lease(leaseId)) {
-        owner.isOver = true;
-        owner.place.release();
-        rmSync(this.#path(owner.slot, "json"), { force: true });
-      }
+      if (req.method === "DELETE" && answer?.ok && url.pathname === HTTP_V1_ROUTES.lease(leaseId))
+        this.#release(owner);
       return answer;
     } catch (error) {
       if (req.signal.aborted || error instanceof HttpError) throw error;
@@ -239,8 +256,7 @@ export class Owners {
         method: "DELETE",
         headers: { ...this.#headers(), "if-match": formatGenerationEtag(generation) },
       });
-    owner.isOver = true;
-    owner.place.release();
+    this.#release(owner);
   }
 
   /** Ends every session. The processes go on their own once they have none. */

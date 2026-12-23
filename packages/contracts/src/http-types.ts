@@ -9,6 +9,9 @@ import type * as Runtime from "./runtime.ts";
 import type * as SessionState from "./session-state.ts";
 import type * as Types from "./types.ts";
 
+/** The longest a session may last, for every client and server. An API key's `maxTtlMs` can be less. */
+const MAX_TTL_MS = 24 * 60 * 60_000;
+
 export const WIRE_LIMITS = {
   MAX_JSON_INPUT_BYTES: 1024 * 1024,
   MAX_JSON_OUTPUT_BYTES: 8 * 1024 * 1024,
@@ -32,7 +35,9 @@ export const WIRE_LIMITS = {
   MAX_CREATE_WAIT_MS: 1_000,
   MAX_GET_WAIT_MS: 2_000,
   MIN_TTL_MS: 1_000,
-  MAX_TTL_MS: 30 * 60_000,
+  MAX_TTL_MS,
+  /** A session that nobody has used for this long ends, however much of its time is left. */
+  SESSION_IDLE_MS: 30 * 60_000,
   DEFAULT_DEDUP_HORIZON_MS: 24 * 60 * 60_000,
   /** One streamed `application/octet-stream` upload (daemon, FleetRouter, SDK, CLI and MCP). */
   MAX_UPLOAD_BYTES: 100 * 1024 * 1024,
@@ -141,6 +146,8 @@ export interface WireErrorBody {
   error: {
     code: WireErrorCode;
     reason?: string;
+    /** For people, where the reason alone says too little. */
+    message?: string;
     retryable?: boolean;
     retryAfterMs?: number;
     requestId: string;

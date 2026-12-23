@@ -177,6 +177,17 @@ export class OpenSession {
   }
 }
 
+/** Whether its server says that it is over. One that cannot be asked, or does not know it, has ended nothing. */
+export async function isOver(name: string, saved: SavedSessions, flags: Flags): Promise<boolean> {
+  try {
+    const session = await OpenSession.find(name, saved, flags);
+    const { state } = await session.request<Contracts.LeaseStatus>("");
+    return state === "revoked" || state === "reaped";
+  } catch (error) {
+    return error instanceof RemoteHttpError && error.status === 410;
+  }
+}
+
 /** Ends a session and forgets it. Undefined when it was over already. */
 export async function endSession(
   saved: SavedSessions,
