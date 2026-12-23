@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // The rooms of this computer. Each lives in a process of its own, so it outlasts whoever opened it, and is found again
 // by the file it writes about itself.
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { killChrome } from "./chrome.ts";
@@ -42,6 +42,8 @@ export function findRoom(home: string): RoomState | undefined {
 /** Opens a room in a new process and returns once it can be used. */
 export async function startRoom(options: RoomOptions): Promise<RoomState> {
   const { home, secrets = [] } = options;
+  // What a room that never opened left there.
+  rmSync(home, { recursive: true, force: true });
   mkdirSync(home, { recursive: true, mode: 0o700 });
   const log = Bun.file(join(home, "room.log"));
   const isSecret = (value = "") => secrets.some((secret) => secret.value === value);
@@ -53,8 +55,16 @@ export async function startRoom(options: RoomOptions): Promise<RoomState> {
     env: Object.fromEntries(Object.entries(process.env).filter(([, value]) => !isSecret(value))),
     detached: true,
   });
+  let hasEnded = false;
+  void child.exited.then(() => {
+    hasEnded = true;
+  });
   while (!existsSync(stateFile(home))) {
-    if (child.exitCode !== null) throw new Error(`The room did not open: ${(await log.text()).trim()}`);
+    if (hasEnded) {
+      const said = (await log.text()).trim();
+      rmSync(home, { recursive: true, force: true });
+      throw new Error(`The room did not open: ${said}`);
+    }
     await Bun.sleep(5);
   }
   child.unref();
@@ -70,10 +80,9 @@ export async function endRoom({ pid }: RoomState): Promise<void> {
 async function live(): Promise<void> {
   const options: RoomOptions = await Bun.stdin.json();
   const room = await openRoom(options);
-  const end = () => {
-    room.close();
-    process.exit(0);
-  };
+  const end = () => process.exit(0);
+  // Also when this process fails: a browser without its room is not looked after by anyone.
+  process.on("exit", room.close);
   for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.on(signal, end);
   void room.ended.then(end);
   const { chromePid, until, browser, page, shell } = room;

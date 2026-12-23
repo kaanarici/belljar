@@ -73,7 +73,7 @@ export async function buildWall(
     client.on("data", read);
   });
   const at = socketFile ? { path: socketFile } : { port: 0, host: "127.0.0.1" };
-  await new Promise<void>((ready) => server.listen(at, ready));
+  await new Promise<void>((ready, fail) => server.once("error", fail).listen(at, ready));
   const cut = () => {
     for (const socket of open) socket.destroy();
   };

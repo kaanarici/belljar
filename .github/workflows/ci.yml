@@ -33,6 +33,6 @@ jobs:
         run: |
           said=$(BELLJAR_HOME=/tmp/refused bun src/cli.ts open https://example.com 2>&1 || true)
           echo "$said"
-          echo "$said" | grep -A9 "allow it once:" | grep -E "^ +(printf|sudo) " > allow.sh
+          echo "$said" | grep -A9 "allow it once" | grep -E "^ +(printf|sudo) " > allow.sh
           bash -e allow.sh
       - run: bun test

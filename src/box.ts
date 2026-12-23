@@ -27,12 +27,17 @@ const link = (path: string) =>
   TOOLS.some((tools) => path.startsWith(`${tools}/`)) ? [] : ["--symlink", realpathSync(path), path];
 const isLink = (place: Place) => typeof place === "string" && lstatSync(place).isSymbolicLink();
 
-/** Ubuntu since 24.04 lets only programs it knows make boxes: Chrome is one, bubblewrap is not. */
+/** Ubuntu lets only programs it knows make boxes, and newer ones bubblewrap too, but no browser in its box. */
 export const isBoxRefused = (said: string) =>
-  /^bwrap: .*(?:RTM_NEWADDR|uid map|new namespace|Operation not permitted)/m.test(said);
-export const BOX_REFUSED = `This Linux does not let bubblewrap make a box. On Ubuntu, allow it once:
-  printf 'abi <abi/4.0>,\\ninclude <tunables/global>\\nprofile bwrap /usr/bin/bwrap flags=(unconfined) {\\n  userns,\\n}\\n' | sudo tee /etc/apparmor.d/bwrap
-  sudo apparmor_parser -r /etc/apparmor.d/bwrap`;
+  /^bwrap: .*(?:RTM_NEWADDR|uid map|new namespace|not permitted)|SUID sandbox helper|No usable sandbox/m.test(
+    said,
+  );
+const OWN = "belljar-box";
+const OWN_PATH = `/usr/local/bin/${OWN}`;
+export const BOX_REFUSED = `This Linux does not let a browser run in a box. On Ubuntu, allow it once, for Belljar's own copy of bubblewrap:
+  sudo install /usr/bin/bwrap ${OWN_PATH}
+  printf 'abi <abi/4.0>,\\ninclude <tunables/global>\\nprofile ${OWN} ${OWN_PATH} flags=(unconfined) {\\n  userns,\\n}\\n' | sudo tee /etc/apparmor.d/${OWN}
+  sudo apparmor_parser -r /etc/apparmor.d/${OWN}`;
 
 const outside = (place: Place) => (typeof place === "string" ? place : place[0]);
 const bind = (how: string, places: readonly Place[]) =>
@@ -40,7 +45,7 @@ const bind = (how: string, places: readonly Place[]) =>
 
 /** What to put before a command so that it runs in the box. */
 export function box({ reads, writes, keeps = [], carries, at }: Box): string[] {
-  const program = Bun.which("bwrap");
+  const program = Bun.which(OWN) ?? Bun.which("bwrap");
   if (!program) throw new Error("Rooms on Linux need bubblewrap: apt install bubblewrap");
   const all = [process.execPath, import.meta.dir, ...reads].filter((place) => existsSync(outside(place)));
   return [
