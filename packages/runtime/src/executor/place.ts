@@ -87,7 +87,7 @@ export const isQuery = (target: ActionTarget): target is ActionQueryTarget =>
 function others(nodes: readonly SnapshotNode[], role?: string): string {
   const alike = nodes.filter((node) => node.name && (!role || node.role === role.trim().toLowerCase()));
   if (!alike.length) return role ? `the page has no ${role}` : "the page has no controls with a name";
-  const names = [...new Set(alike.map(({ role, name }) => `${role} ${JSON.stringify(name)}`))];
+  const names = [...new Set(alike.map(({ role, name, label = name }) => `${role} ${JSON.stringify(label)}`))];
   return `there is ${names.slice(0, MAX_NAMED).join(", ")}${names.length > MAX_NAMED ? ", ..." : ""}`;
 }
 
@@ -110,12 +110,14 @@ async function lookUp(
       if (found) return found;
     } catch (error) {
       if (!alike.length) throw error;
-      const listed = alike.slice(0, MAX_NAMED).map(async ({ ref, role, name = "" }) => {
-        const { frameIndex, ref: inner = ref } = parseFrameRef(ref) ?? {};
-        const own = await new Place(control, frameIndex).call<string | null>("ownRef", { ref: inner });
-        const shown = frameIndex === undefined ? own : own?.replace("@e", `@f${frameIndex}e`);
-        return [role, JSON.stringify(name), shown].filter(Boolean).join(" ");
-      });
+      const listed = alike
+        .slice(0, MAX_NAMED)
+        .map(async ({ ref, role, name: words = "", label: name = words }) => {
+          const { frameIndex, ref: inner = ref } = parseFrameRef(ref) ?? {};
+          const own = await new Place(control, frameIndex).call<string | null>("ownRef", { ref: inner });
+          const shown = frameIndex === undefined ? own : own?.replace("@e", `@f${frameIndex}e`);
+          return [role, JSON.stringify(name), shown].filter(Boolean).join(" ");
+        });
       const more = alike.length > MAX_NAMED ? ", ..." : "";
       throw new ActionRefusalError(
         "ambiguous_ref",

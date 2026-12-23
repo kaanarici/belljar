@@ -213,6 +213,14 @@ export function scrubTraceUrl(raw: string, mode: "redact" | "strip" = "redact"):
 }
 
 const EMBEDDED_URL = /https?:\/\/[^\s"'<>]*[^\s"'<>).,;]/g;
+/** An address on the page's own site, as snapshots write it. */
+const EMBEDDED_PATH = /(?<=[\s"'(=])[/#][^\s"'<>\]]*=[^\s"'<>\])]*/g;
+const ANY_SITE = "http://site.invalid";
+function scrubPath(path: string): string {
+  const url = ANY_SITE + (path.startsWith("#") ? `/${path}` : path);
+  const scrubbed = scrubTraceUrl(url);
+  return scrubbed === url ? path : scrubbed.slice(ANY_SITE.length + Number(path.startsWith("#")));
+}
 
 /** Without credential headers, names in lower case. */
 const plainHeaders = (headers: Readonly<Record<string, string>>) =>
@@ -256,7 +264,10 @@ class Recording {
   }
 
   #write(line: object, maxBytes = Number.POSITIVE_INFINITY): boolean {
-    const scrub = (text: string) => this.redact(text).replace(EMBEDDED_URL, (url) => scrubTraceUrl(url));
+    const scrub = (text: string) =>
+      this.redact(text)
+        .replace(EMBEDDED_URL, (url) => scrubTraceUrl(url))
+        .replace(EMBEDDED_PATH, scrubPath);
     const text = JSON.stringify(mapStrings(line, scrub));
     const bytes = this.#bytes + Buffer.byteLength(text) + 1;
     if (bytes > maxBytes) return false;
@@ -405,7 +416,7 @@ export class SessionTracer {
       refusalReason: effect === "refused" ? evidence.reason : undefined,
       urlAfter: url,
       requestMatched: evidence.requestMatched,
-      targetDescriptor: node && { role: node.role, name: node.name || undefined },
+      targetDescriptor: node && { role: node.role, name: node.label ?? (node.name || undefined) },
     });
     if (step.op === "goto") this.#running.page = undefined;
   }

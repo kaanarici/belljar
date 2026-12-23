@@ -78,7 +78,16 @@ console.log((await session.snapshot()).tree);
 A step names its target as the page does: `{ role: "button", name: "Send" }`, or just `{ name: "Email" }`. A part of the name is enough, in any case. The page is looked at when the step runs, for up to 3 seconds if the control is not there yet, so no snapshot is needed first. When several fit, the step is refused and lists them; `exact: true` asks for the whole name. `snapshot().find({ role, name })` follows the same rule.
 
 - `allow` is the egress allow-list. Leave it out and `goto()` fails closed. `allow: ["*"]` opens the public web but still blocks private, loopback, link-local and cloud-metadata addresses.
-- `snapshot()` returns the page's accessibility tree. Each interactive node gets a ref such as `@e7`, which is what a model passes as `target`. CSS selectors work too.
+- `snapshot()` returns the page as text, in the order a person reads it. Links, buttons and fields stay in their sentences, each with a ref, which is what a model passes as `target`. CSS selectors work too.
+
+  ```text
+  text "The first web browser, called [WorldWideWeb @e99 /wiki/WorldWideWeb], was created in 1990."
+  button @e7 "Sign in"
+  ```
+
+  Addresses on the page's own site leave the site out. Text of the page can't pass for a ref: there, `@e7` is written `\@e7`.
+- An open dialog, menu, list, calendar or alert comes first. A long page is read from the screen on, up to 500 lines and controls. Whatever is cut, there or in a long text, says so and how to get it: `snapshot({ search: "refund" })` looks through up to 10,000, and `maxNodes` and `maxTextLength` raise the limits.
+- A second `snapshot()` tells only what changed since the one before, if the page is still the same document. `diff: false` always returns all of it.
 - To find controls on a long page, use `session.snapshot({ interactive: true, diff: false })`, `browse snapshot --interactive` or `interactive: true` on MCP `browser_open` and `browser_snapshot`. The view keeps the page header and each control's ancestors. Use a full snapshot to read status messages. Each view tracks its own diffs.
 - To use a daemon or router instead of local Chrome, pass `createBrowser({ endpoint, apiKey })`. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). When every browser is busy, `open()` throws `LeaseRefusedError`; `open({ waitMs: 60_000 })` waits for one instead.
 - A session ends by itself after 5 minutes (one minute from Python and Go). Ask for up to 24 hours with `ttlMs`, `--ttl-ms`, `ttl_ms` in Python or `TTLMs` in Go. It ends sooner when nobody has used it for 30 minutes, so a client that dies does not hold a browser all day. Calls, an attached driver, someone watching a live view and an open review link count as use. Asking for its status and a running recording do not. The next call then says that nobody used it, with the reason `idle_expired`.

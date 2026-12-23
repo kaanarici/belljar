@@ -62,10 +62,9 @@ export async function fetchTask(call: Call, task: Task, e: Evidence, fault?: Fau
 
 function verifyView(task: Task, text: string, e: Evidence, fault?: Fault) {
   if (task.kind === "frame") check(/^\s+(?:iframe\[|frame ")/m.test(text), "missing child frame");
-  if (task.kind === "shadow") check(/^\s+shadow\[/m.test(text), "missing shadow root");
   if (task.kind === "scroll")
     check(e.before !== undefined && e.after !== undefined && e.after > e.before, "missing list growth");
-  extract(task, text.replace(/\[href=[^\]]*\]/g, ""), fault);
+  extract(task, text.replace(/ (?:https?:|[/#])[^\s\]]+(?=\]|$)/gm, ""), fault);
 }
 
 function verifyFile(data: Uint8Array, sha: string | undefined, e: Evidence) {
@@ -132,7 +131,7 @@ async function scroll(
   const quotes = task.id === "scroll";
   const size = (text: string) =>
     quotes
-      ? (text.match(/text "by"/g)?.length ?? 0)
+      ? (text.match(/text "by\b/g)?.length ?? 0)
       : text.split("\n").filter((line) => line.includes('text "') && line.length > 100).length;
   let text = initial;
   for (let n = 0; n < 6 && size(text) < (quotes ? 10 : 1); n++) text = await snapshot();

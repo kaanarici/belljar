@@ -31,10 +31,10 @@ export function attachSnapshotHelpers<T extends Pick<PageSnapshot, "nodes"> & Pa
       if (!node || typeof node !== "object") return false;
       if (role !== undefined && norm(node.role) !== role) return false;
       if (tag !== undefined && norm(node.tag) !== tag) return false;
-      if (re) return re.test(norm(node.name, false));
+      const names = [node.name, node.label];
+      if (re) return names.some((name) => re.test(norm(name, false)));
       if (needle === undefined) return true;
-      const label = norm(node.name, ci);
-      return q.exact ? label === needle : label.includes(needle);
+      return names.some((name) => (q.exact ? norm(name, ci) === needle : norm(name, ci).includes(needle)));
     });
   };
   const find = (q: SnapshotNodeQuery): SnapshotNode | undefined => {
@@ -46,7 +46,7 @@ export function attachSnapshotHelpers<T extends Pick<PageSnapshot, "nodes"> & Pa
     if (!others.length) return found;
     const list = fitting
       .slice(0, 5)
-      .map(({ role, name, ref }) => `${role} ${JSON.stringify(name ?? "")} ${ref}`);
+      .map(({ role, name, label, ref }) => `${role} ${JSON.stringify(label ?? name ?? "")} ${ref}`);
     const more = fitting.length > list.length ? ", ..." : "";
     throw ambiguous(`${fitting.length} elements match: ${list.join(", ")}${more}`, fitting);
   };
