@@ -3,6 +3,7 @@
 
 import { formatEgressRefusedMessage } from "./egress-policy.ts";
 import { BelljarError } from "./errors.ts";
+import { WIRE_LIMITS } from "./http-types.ts";
 import { isLoopbackHost } from "./ip.ts";
 import { messageOf } from "./process.ts";
 import type { ActionRefusalReason, ActReceipt, BatchActionReceipt, StepReceipt } from "./runtime.ts";
@@ -145,6 +146,32 @@ export class LeaseRefusedError extends BelljarError {
   }
 }
 
+/** `86_460_000` is "24 hours and 1 minute". */
+export function durationText(ms: number): string {
+  const seconds = Math.round(ms / 1_000);
+  const parts = [
+    [Math.floor(seconds / 3_600), "hour"],
+    [Math.floor(seconds / 60) % 60, "minute"],
+    [seconds % 60, "second"],
+  ] as const;
+  const said = parts.filter(([n]) => n > 0).map(([n, unit]) => `${n} ${unit}${n === 1 ? "" : "s"}`);
+  return said.join(" and ");
+}
+
+/** Why no session can last `ttlMs`, or undefined when one can. */
+export function tooLong(ttlMs: number, maxTtlMs: number = WIRE_LIMITS.MAX_TTL_MS): string | undefined {
+  if (ttlMs <= maxTtlMs) return undefined;
+  return `A session can last at most ${durationText(maxTtlMs)} (ttlMs: ${maxTtlMs}), and ${ttlMs} was asked for`;
+}
+
+/** Why a session is over that nobody ended, or undefined when `reason` says something else. */
+export function clockSays(reason: string | undefined): string | undefined {
+  if (reason === "idle_expired")
+    return `This session ended because nobody used it for ${durationText(WIRE_LIMITS.SESSION_IDLE_MS)}. Open a new one`;
+  if (reason === "deadline_expired") return "This session has reached the end of its time. Open a new one";
+  return undefined;
+}
+
 /** The lease is over: its time is up, or somebody ended it. */
 export class LeaseExpiredError extends BelljarError {
   readonly code = "LEASE_EXPIRED";
@@ -154,7 +181,7 @@ export class LeaseExpiredError extends BelljarError {
     readonly reason?: string,
   ) {
     const how = Date.now() < deadlineMs ? "has ended" : `expired at ${deadlineMs}`;
-    super(`Lease ${leaseId} ${reason ? `was lost: ${reason}` : how}`);
+    super(clockSays(reason) ?? `Lease ${leaseId} ${reason ? `was lost: ${reason}` : how}`);
     this.name = "LeaseExpiredError";
   }
 }

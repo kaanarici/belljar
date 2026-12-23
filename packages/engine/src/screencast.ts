@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Pictures of the tab a session is on. All its live views and recordings share one CDP screencast, which runs
 // only while somebody watches.
-import { CatalogOpError, ignored } from "@belljar/contracts";
+import { setTimeout as delay } from "node:timers/promises";
+import { CatalogOpError, ignored, messageOf } from "@belljar/contracts";
 import type { CdpAddress, Targets } from "./targets.ts";
 
 const PICTURE = { format: "jpeg", quality: 65 } as const;
@@ -9,6 +10,9 @@ const FILM = { ...PICTURE, maxWidth: 1280, maxHeight: 720, everyNthFrame: 1 } as
 /** A page that has been still this long gets a sharp picture. */
 const SETTLED_MS = 150;
 const MAX_WATCHERS = 16;
+/** What Chrome says while a tab leaves one page for another. */
+const BETWEEN_PAGES = /Not attached to an active page/;
+const BETWEEN_PAGES_MS = 10_000;
 const ignore = ignored("screencast");
 
 export interface ScreencastFrame {
@@ -109,6 +113,19 @@ export class Screencast {
     return sessionId === this.browser.sessionId ? this.#deliver(data) : this.#capture();
   }
 
+  /** A tab that is just going to its first page has none to film for a moment. */
+  async #start(sessionId: string): Promise<void> {
+    for (const end = Date.now() + BETWEEN_PAGES_MS; ; await delay(20)) {
+      try {
+        await this.#send("Page.startScreencast", FILM, sessionId);
+        return;
+      } catch (error) {
+        const isWanted = this.#watchers.size > 0 && sessionId === this.browser.sessionId;
+        if (!isWanted || Date.now() > end || !BETWEEN_PAGES.test(messageOf(error))) throw error;
+      }
+    }
+  }
+
   /** Films the tab the session is on while somebody watches. A stop is over before the next start. */
   #follow(): Promise<void> {
     const follow = async () => {
@@ -122,7 +139,12 @@ export class Screencast {
       const { targets } = this.browser;
       await targets.context();
       this.#film = { sessionId, tabId: targets.get(sessionId)?.id };
-      await this.#send("Page.startScreencast", FILM, sessionId);
+      try {
+        await this.#start(sessionId);
+      } catch (error) {
+        this.#film = undefined;
+        throw error;
+      }
     };
     this.#tail = this.#tail.then(follow, follow);
     return this.#tail;

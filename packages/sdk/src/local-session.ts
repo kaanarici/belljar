@@ -87,6 +87,16 @@ export class LocalSession extends RuntimeSession implements Backend.SessionBacke
     };
   }
 
+  get endedBy(): Contracts.RetirementReason | undefined {
+    return this.own.browser.endedBy;
+  }
+  touch(): void {
+    this.control.use()();
+  }
+  async isOver(): Promise<boolean> {
+    return this.endedBy !== undefined;
+  }
+
   setRequestHook(handler: Contracts.RequestHookHandler | null): Promise<void> {
     return this.control.setRequestHook(handler);
   }

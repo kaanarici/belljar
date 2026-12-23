@@ -8,10 +8,12 @@ import {
   HTTP_V1_ROUTES,
   messageOf,
   sha256Hex,
+  tooLong,
+  WIRE_LIMITS,
 } from "@belljar/contracts";
 import { RemoteHttpError, RemoteServer } from "@belljar/sdk";
 import { parseAllow, policyFor } from "./allow.ts";
-import { assertArrived, closeSession, endSession, OpenSession, refusalOf } from "./browse-session.ts";
+import { assertArrived, closeSession, endSession, isOver, OpenSession, refusalOf } from "./browse-session.ts";
 import {
   type Answer,
   badRequest,
@@ -84,8 +86,11 @@ export async function openSession(
   const extensionIds = flags.list("extension-id");
   const readOnly = flags.on("read-only");
   const workspaceId = flags.text("workspace");
+  const ttlMs = flags.whole("ttl-ms", 1_000) ?? DEFAULT_TTL_MS;
+  const why = tooLong(ttlMs);
+  if (why) throw badRequest(`--ttl-ms: ${why}`);
   const body: Contracts.CreateLease = {
-    ttlMs: flags.whole("ttl-ms", 1_000) ?? DEFAULT_TTL_MS,
+    ttlMs,
     egress: { ...policyFor(allowedBy(flags, url)), readOnly: readOnly || undefined },
     ...looksFrom(flags),
     enablePdfViewer: flags.on("no-pdf-viewer") ? false : undefined,
@@ -93,7 +98,7 @@ export async function openSession(
     extensionIds: extensionIds.length ? extensionIds : undefined,
   };
   const { session: before, opening } = saved.read(name);
-  if (before && before.deadlineMs > Date.now()) {
+  if (before && before.deadlineMs > Date.now() && !(await isOver(name, saved, flags))) {
     if (!flags.on("replace"))
       throw new CliError(
         "session_already_open",
@@ -106,7 +111,9 @@ export async function openSession(
   const server = new RemoteServer({ endpoint, apiKey });
   const hash = sha256Hex(canonicalWireJson({ url, endpoint, body }));
   const isAgain = opening?.hash === hash && opening.deadlineMs > Date.now();
-  const asked = isAgain ? opening : { hash, key: randomUUID(), deadlineMs: Date.now() + body.ttlMs };
+  const asked = isAgain
+    ? opening
+    : { hash, key: randomUUID(), deadlineMs: Date.now() + Math.min(ttlMs, WIRE_LIMITS.SESSION_IDLE_MS) };
   saved.write(name, { opening: asked });
   let created: Contracts.CreateReply;
   try {
