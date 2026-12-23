@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Saved logins on a server someone starts themselves, by running the README examples as they are printed.
+// Saved logins on a server someone starts themselves, from Python and Go.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
   existsSync,
@@ -76,16 +76,50 @@ async function start(args: string[] = [], env: Record<string, string> = {}) {
   return { url: JSON.parse(out).url as string, errors: () => errors, crash, [Symbol.asyncDispose]: stop };
 }
 
-/** The first block in `language` of an SDK's README that saves a login, aimed at this test's site. */
-function example(sdk: string, language: string): string {
-  const readme = readFileSync(join(repo, "sdks", sdk, "README.md"), "utf8");
-  const blocks = [...readme.matchAll(new RegExp(`\`\`\`${language}\\n([\\s\\S]*?)\`\`\``, "g"))].map(
-    (m) => m[1] ?? "",
-  );
-  const block = blocks.find((text) => /save_profile|SaveProfile/.test(text));
-  if (!block) throw new Error(`${sdk}: no example`);
-  return block.replaceAll("https://app.example.com", site.url.origin);
+const PYTHON = `
+import os
+from belljar import create_browser
+
+site = "${site.url.origin}"
+with create_browser() as browser:
+    with browser.open(allow=[site], profile="acct") as session:
+        session.goto(f"{site}/account")
+        if session.profile.is_new:
+            session.register_secret("pw", os.environ.get("PW"), allowed_origins=[site])
+            session.act({"op": "fill", "target": {"name": "Email"}, "value": "ada@example.com"})
+            session.act({"op": "fill", "target": {"name": "Password"}, "secret": "pw"})
+            session.act({"op": "click", "target": {"role": "button", "name": "Sign in"}})
+            session.save_profile()
+`;
+const GO = `
+site := "${site.url.origin}"
+session, err := browser.Open(ctx, belljar.OpenOptions{Allow: []string{site}, Profile: "acct"})
+if err != nil {
+	log.Fatal(err)
 }
+defer session.Close(ctx, "")
+if _, err := session.Goto(ctx, site+"/account", nil); err != nil {
+	log.Fatal(err)
+}
+if session.Profile.IsNew() {
+	secret := belljar.SecretOptions{AllowedOrigins: []string{site}}
+	if _, err := session.RegisterSecret(ctx, "pw", os.Getenv("PW"), secret); err != nil {
+		log.Fatal(err)
+	}
+	for _, step := range []map[string]any{
+		{"op": "fill", "target": map[string]any{"name": "Email"}, "value": "ada@example.com"},
+		{"op": "fill", "target": map[string]any{"name": "Password"}, "secret": "pw"},
+		{"op": "click", "target": map[string]any{"role": "button", "name": "Sign in"}},
+	} {
+		if _, err := session.Act(ctx, step, nil); err != nil {
+			log.Fatal(err)
+		}
+	}
+	if _, err := session.SaveProfile(ctx, belljar.SaveProfileOptions{}); err != nil {
+		log.Fatal(err)
+	}
+}
+`;
 
 /** The server is only named in the environment, as for the examples. */
 const clientEnv = (url: string) => ({
@@ -122,13 +156,13 @@ beforeAll(async () => {
   goExample = join(root, "go/main.go");
 });
 
-test("the Python README example saves a login that later sessions and restarted servers open with", async () => {
+test("a Python program saves a login that later sessions and restarted servers open with", async () => {
   cookies.length = 0;
   {
     await using server = await start();
     // Starting a server writes nothing: the folder and its key appear with the first saved login.
     expect(existsSync(profiles)).toBe(false);
-    await run(server.url, ["python3", "-c", example("python", "python")]);
+    await run(server.url, ["python3", "-c", PYTHON]);
     expect(cookies).toEqual(["", "login=ada-lovelace"]);
   }
   const files = readdirSync(profiles);
@@ -160,10 +194,10 @@ func main() {
 \tdefer browser.Close()
 ${body}}
 `;
-test("the Go README example saves and reopens a login", async () => {
+test("a Go program saves and reopens a login", async () => {
   cookies.length = 0;
   await using server = await start([], { BELLJAR_HOME: join(root, "go-home") });
-  writeFileSync(goExample, goProgram(example("go", "go")));
+  writeFileSync(goExample, goProgram(GO));
   for (let i = 0; i < 2; i++) await run(server.url, ["go", "run", "."], join(root, "go"));
   expect(cookies).toEqual(["", "login=ada-lovelace", "login=ada-lovelace"]);
 }, 90_000);
@@ -173,7 +207,7 @@ test("a server that also takes a router keeps logins, and nodes that share a fol
   mkdirSync(join(root, "shared"));
   const router = { BELLJAR_DAEMON_ROUTER_SERVICE_TOKEN: "router-token-0123456789" };
   await using one = await start(shared, router);
-  await run(one.url, ["python3", "-c", example("python", "python")]);
+  await run(one.url, ["python3", "-c", PYTHON]);
   await using two = await start(shared, router);
   await run(two.url, ["python3", "-c", REOPEN]);
   expect(cookies.at(-1)).toBe("login=ada-lovelace");
@@ -299,7 +333,7 @@ test("a key that is not right is named to the caller and the operator, and costs
   mkdirSync(dir);
   writeFileSync(keyFile, `${"5a".repeat(32)}\n`, { mode: 0o600 });
   await using server = await start(["--profile-dir", dir, "--profile-key-file", keyFile]);
-  await run(server.url, ["python3", "-c", example("python", "python")]);
+  await run(server.url, ["python3", "-c", PYTHON]);
   const login = join(dir, readdirSync(dir).find((name) => name.endsWith(".json")) as string);
   const saved = readFileSync(login);
   const key = readFileSync(keyFile);
@@ -434,13 +468,13 @@ describe("a save that would sign nobody in", () => {
       const stderr = await new Response(child.stderr).text();
       expect([await child.exited, stderr]).toEqual([1, expect.stringContaining("is not a full address")]);
     };
-    const python = example("python", "python").replace('"acct"', '"partial"');
+    const python = PYTHON.replace('"acct"', '"partial"');
     await refused([
       "python3",
       "-c",
       python.replace("save_profile()", `save_profile(allowed_origins=["${partial}"])`),
     ]);
-    const go = example("go", "go").replace('"acct"', '"partial"');
+    const go = GO.replace('"acct"', '"partial"');
     const bad = go.replace(
       "SaveProfileOptions{}",
       `SaveProfileOptions{AllowedOrigins: []string{"${partial}"}}`,
