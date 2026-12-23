@@ -68,6 +68,10 @@ describe("silent catch ratchet", () => {
     );
     expect(checkEmptyCatchRatchet(files, { counts: {} })[0]?.detail).toContain("ratchet ceiling: 0");
     expect(checkEmptyCatchRatchet(files, { counts: { [file]: 3 } })[0]?.detail).toContain("Stale ceiling");
+    const gone = checkEmptyCatchRatchet(files, { counts: { [file]: 2, "packages/x/src/gone.ts": 1 } });
+    expect(gone[0]?.detail).toContain("no longer matches anything");
+    const zero = checkEmptyCatchRatchet(files, { counts: { [file]: 2, "packages/x/src/clean.ts": 0 } });
+    expect(zero[0]?.detail).toContain("Obsolete override");
   });
 });
 

@@ -207,7 +207,5 @@ export const artifactKeys = {
   extensions: (principalId: string) => `extensions/${tenant(principalId)}/`,
   archive: (principalId: string, leaseId: string, kind: LeaseArchive) =>
     `leases/${tenant(principalId)}/${part(leaseId)}/${kind}/`,
-  /** Versions of a profile, by the store's key for it: tenant, colon, name. */
-  profile: (key: string) => `profiles/${key.slice(0, 32)}/${part(key.slice(33))}/`,
   in: (prefix: string, name: string) => `${prefix}${part(name)}`,
 };

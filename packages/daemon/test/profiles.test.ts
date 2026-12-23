@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
-// Saved logins, wherever they are kept: in memory, in a folder, or in a server's artifact store.
+// Saved logins, wherever they are kept: in memory or in a folder.
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { localArtifacts, type ProfileBundleData } from "@belljar/contracts";
+import type { ProfileBundleData } from "@belljar/contracts";
 import {
-  type AsyncProfileStorage,
   EncryptedProfileStore,
   FileProfileStorage,
   generateProfileMasterKey,
   MemoryProfileStorage,
-  ProfileError,
+  ProfileRefusedError,
   type ProfileStorage,
+  ProfileStoreError,
 } from "@belljar/runtime";
-import { artifactProfiles, profileRefusal } from "../src/profiles.ts";
+import { profileRefusal } from "../src/profiles.ts";
 
 const root = mkdtempSync(join(tmpdir(), "belljar-profiles-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -43,7 +43,7 @@ async function keyOf(principalId: string): Promise<string> {
 }
 
 let runs = 0;
-const places: [string, () => () => ProfileStorage | AsyncProfileStorage][] = [
+const places: [string, () => () => ProfileStorage][] = [
   [
     "memory",
     () => {
@@ -56,13 +56,6 @@ const places: [string, () => () => ProfileStorage | AsyncProfileStorage][] = [
     () => {
       const folder = join(root, `${++runs}`);
       return () => new FileProfileStorage(folder);
-    },
-  ],
-  [
-    "artifacts",
-    () => {
-      const folder = join(root, `${++runs}`);
-      return () => artifactProfiles(localArtifacts(folder));
     },
   ],
 ];
@@ -133,6 +126,30 @@ describe.each(places)("profiles in %s", (_name, place) => {
     ).rejects.toMatchObject({ expectedVersion: 7, actualVersion: 2 });
   });
 
+  test("one that signs nobody in is refused, and does not take the place of one that does", async () => {
+    const { start } = setup();
+    await start().saveAsync({ ...alice, allowedOrigins, data: login("alice-secret") });
+    const [app = ""] = allowedOrigins;
+    const attempts: [string, Record<string, string>, string, string][] = [
+      ["work", { a: "1" }, app, "empty"],
+      ["nothing", {}, app, "empty"],
+      ["partial", { a: "1" }, "app.example.net:443", "invalid_origin"],
+    ];
+    for (const [profileId, localStorage, allowed, reason] of attempts) {
+      const data = { cookies: [], origins: [{ origin: app, localStorage }], savedAtMs: 1 };
+      await expect(
+        start().saveAsync({ ...alice, profileId, allowedOrigins: [allowed], data }),
+      ).rejects.toMatchObject({ code: "PROFILE_REFUSED", reason });
+    }
+    expect(await start().loadAsync({ ...alice, profileId: "nothing" })).toBeNull();
+    expect((await start().loadAsync(alice))?.data).toEqual(login("alice-secret"));
+    // Storage alone is enough where there was nothing.
+    const data = { cookies: [], origins: [{ origin: app, localStorage: { a: "1" } }], savedAtMs: 1 };
+    expect((await start().saveAsync({ ...alice, profileId: "stored", allowedOrigins, data })).version).toBe(
+      1,
+    );
+  });
+
   test("a login ends at its time, and a new key still opens old ones", async () => {
     const { start, masterKey, storage } = setup();
     await start().saveAsync({ ...alice, allowedOrigins, data: login("old"), nowMs: 1_000, ttlMs: 500 });
@@ -194,9 +211,11 @@ test("keys are 32 bytes", () => {
 });
 
 test("a caller hears what to do about a login, and never where the server keeps its key", () => {
-  const blank = profileRefusal(new ProfileError("no_page", "Open the site first"));
+  const blank = profileRefusal(new ProfileRefusedError("no_page", "Open the site first"));
   expect(blank).toMatchObject({ status: 409, reason: "profile_no_page", message: "Open the site first" });
-  const lost = profileRefusal(new ProfileError("key_missing", "There is no key file /srv/keys/master.key"));
+  const lost = profileRefusal(
+    new ProfileStoreError("key_missing", "There is no key file /srv/keys/master.key"),
+  );
   expect(lost).toMatchObject({ status: 500, reason: "profile_key_missing" });
   expect((lost as Error).message).not.toContain("/srv");
 });

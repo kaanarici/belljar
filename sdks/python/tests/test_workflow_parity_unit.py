@@ -13,6 +13,7 @@ import tempfile
 import threading
 import unittest
 import urllib.error
+import urllib.parse
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -339,8 +340,8 @@ class WorkflowParityUnitTest(unittest.TestCase):
         blob_sha = hashlib.sha256(raw_blob).hexdigest()
 
         def handle(req: http.server.BaseHTTPRequestHandler) -> None:
-            if req.command == "POST" and req.path.startswith("/v1/leases/lease-1/uploads?filename="):
-                filename = urllib.parse.unquote(req.path.split("=", 1)[1])
+            if req.command == "POST" and req.path.startswith("/v1/leases/lease-1/uploads?"):
+                filename = urllib.parse.parse_qs(urllib.parse.urlsplit(req.path).query)["filename"][0]
                 if filename == "../bad":
                     _send_json(req, 400, {"error": {"code": "bad_request", "reason": "invalid_filename"}})
                     return

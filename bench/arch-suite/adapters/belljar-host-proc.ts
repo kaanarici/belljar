@@ -1,7 +1,8 @@
 #!/usr/bin/env bun
+// SPDX-License-Identifier: Apache-2.0
 import { startDaemon } from "@belljar/daemon";
 import { LocalLeaseProvider } from "@belljar/engine";
-import { openProfileFolder } from "@belljar/runtime";
+import { EncryptedProfileStore, FileProfileStorage } from "@belljar/runtime";
 
 interface HostConfig {
   readonly nodeId: string;
@@ -37,7 +38,10 @@ if (!rawCfg) {
     routerServiceTokens: [{ token: cfg.routerServiceToken, ...allowed }],
     capacityReaderKeys: [cfg.capacityKey],
     journalDb: cfg.journalDbPath,
-    profiles: openProfileFolder({ dir: cfg.profileDir, key: cfg.profileMasterKeyHex }),
+    profiles: new EncryptedProfileStore({
+      masterKey: Buffer.from(cfg.profileMasterKeyHex, "hex"),
+      storage: new FileProfileStorage(cfg.profileDir),
+    }),
   });
 
   const adminServer = Bun.serve({

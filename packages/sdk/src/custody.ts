@@ -15,6 +15,7 @@ export type AttachedCdpController = Contracts.AttachedController &
 
 export interface OpenHandoffEndpointOptions {
   reason?: Contracts.HandoffReason;
+  /** How long the person has: 5 minutes unless given. The session stays alive for as long, up to 24 hours in all. */
   ttlMs?: number;
   fps?: number;
   /** Adds `viewerUrl`, a link that already holds the token. */

@@ -19,7 +19,7 @@ import {
   type FetchPageOptions,
   fetchPage,
   LOCAL_PRINCIPAL,
-  openProfileFolder,
+  LoginFolder,
   resolveSessionRender,
 } from "@belljar/runtime";
 import type { SessionBackend } from "./backend.ts";
@@ -147,7 +147,7 @@ export class BelljarBrowser {
       renderProfile:
         options.renderProfile ??
         (options.persona === undefined && !options.stealth ? this.#options.defaultRenderProfile : undefined),
-      loaded: isSaved ? (openProfileFolder().load({ principalId, profileId }) ?? undefined) : undefined,
+      loaded: isSaved ? (new LoginFolder().store.load({ principalId, profileId }) ?? undefined) : undefined,
     });
   }
 
@@ -295,7 +295,7 @@ export class BelljarBrowser {
     if (!this.#remote) {
       const { allowPublicInternet, profile: profileId, allowedOrigins = [], ...rest } = options;
       const profile = profileId
-        ? { store: openProfileFolder(), profileId, principalId: LOCAL_PRINCIPAL }
+        ? { store: new LoginFolder().store, profileId, principalId: LOCAL_PRINCIPAL }
         : undefined;
       const { upstreamProxy, caBundlePem } = this.#options;
       const origins = allowPublicInternet ? [...allowedOrigins, "*"] : allowedOrigins;

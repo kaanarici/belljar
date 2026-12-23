@@ -77,7 +77,7 @@ file = session.wait_for_download()  # each call returns the next one
 session.download_file(file.filename, "./report.csv")
 ```
 
-An `upload` step sends only files the session was given, and its own downloads.
+An `upload` step sends only files the session was given, and its own downloads. `upload_file(name, content)` takes bytes or an open file instead. Both stream, up to 100 MiB.
 
 ## People and drivers
 
@@ -94,7 +94,7 @@ session.resume_handoff(reviewed=True)
 
 Every method says what it does: `help(belljar.BrowserSession)`.
 
-A session lasts 5 minutes unless you pass `ttl_ms` (at most 24 hours; it ends sooner after 30 minutes without use).
+`goto()` waits up to 30 s for a page. A session lasts 5 minutes unless you pass `ttl_ms` (at most 24 hours; it ends sooner after 30 minutes without use). An interactive live view link keeps the session alive for its own `ttl_ms`.
 
 ## When the connection breaks
 

@@ -84,12 +84,23 @@ if err != nil {
 }
 defer session.Close(ctx, "")
 
+if _, err := session.Goto(ctx, site+"/account", nil); err != nil {
+	log.Fatal(err)
+}
 if session.Profile.IsNew() { // Nothing was saved under this name yet.
 	secret := belljar.SecretOptions{AllowedOrigins: []string{site}}
 	if _, err := session.RegisterSecret(ctx, "pw", os.Getenv("PW"), secret); err != nil {
 		log.Fatal(err) // "pw is empty" when PW is not set
 	}
-	// ...sign in with {"op": "fill", "target": ..., "secret": "pw"}, then:
+	for _, step := range []map[string]any{
+		{"op": "fill", "target": map[string]any{"name": "Email"}, "value": "ada@example.com"},
+		{"op": "fill", "target": map[string]any{"name": "Password"}, "secret": "pw"},
+		{"op": "click", "target": map[string]any{"role": "button", "name": "Sign in"}},
+	} {
+		if _, err := session.Act(ctx, step, nil); err != nil {
+			log.Fatal(err)
+		}
+	}
 	if _, err := session.SaveProfile(ctx, belljar.SaveProfileOptions{}); err != nil {
 		log.Fatal(err)
 	}
@@ -109,7 +120,7 @@ file, _ := session.WaitForDownload(ctx, 0) // each call returns the next one
 _, _ = session.DownloadFile(ctx, file.Filename, "./report.csv")
 ```
 
-An `upload` step sends only files the session was given, and its own downloads.
+An `upload` step sends only files the session was given, and its own downloads. `Upload` takes any `io.Reader`. Both stream, up to 100 MiB.
 
 ## People and drivers
 
@@ -122,7 +133,7 @@ _, _ = session.PauseHandoff(ctx, "manual")
 _, _ = session.ResumeHandoff(ctx, belljar.HandoffResumeOptions{Reviewed: true})
 ```
 
-A session lasts 5 minutes unless you set `TTLMs` (at most 24 hours; it ends sooner after 30 minutes without use).
+`Goto` waits up to 30 s for a page. A session lasts 5 minutes unless you set `TTLMs` (at most 24 hours; it ends sooner after 30 minutes without use). An interactive live view link keeps the session alive for its own `TTLMs`.
 
 ## When the connection breaks
 

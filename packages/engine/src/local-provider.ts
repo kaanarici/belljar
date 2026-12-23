@@ -16,8 +16,11 @@ import type { LeaseSpec } from "./lease.ts";
 import { LeaseProvider } from "./lease-provider.ts";
 
 export interface LocalLeaseProviderOptions extends ChromeMachineOptions {
-  /** Browsers of each kind to have ready, once one was asked for (default: 2). */
-  warmPoolSize?: number;
+  /**
+   * Browsers of each kind to have ready, once one was asked for (default: 2). With `demand` it is one or two, only while
+   * sessions keep coming and only where `admission` has room to spare.
+   */
+  warmPoolSize?: number | "demand";
   maxConcurrent?: number;
   defaultRenderProfile?: Contracts.RenderProfile;
   defaultSpkiPins?: readonly string[];

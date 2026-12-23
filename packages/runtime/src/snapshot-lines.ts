@@ -71,7 +71,9 @@ function onItsOwn(control: PageControl, nodes: Nodes): string {
   return [...parts, shownAddress(address)].filter(Boolean).join(" ");
 }
 
-export const CUT = "... (cut";
+const CUT = "... (cut";
+/** Where the page was cut is no text of it, but always worth saying. */
+export const isCut = (line: string): boolean => line.trimStart().startsWith(CUT);
 
 function cutHere({ headings, hasMore, words }: NonNullable<PageLine["cut"]>, maxNodes: number): string {
   const named = headings.map(quoted).join(", ");

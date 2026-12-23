@@ -3,9 +3,9 @@
 import { randomUUID } from "node:crypto";
 import { CdpGateway, serveCdp } from "@belljar/bridge";
 import type * as Contracts from "@belljar/contracts";
-import { CatalogOpError, ControlAuthError, defined, WS_CLOSE_CODES } from "@belljar/contracts";
+import { CatalogOpError, ControlAuthError, defined, WIRE_LIMITS, WS_CLOSE_CODES } from "@belljar/contracts";
 import type { LocalLeaseProvider, SecretVault } from "@belljar/engine";
-import { LiveServer, openProfileFolder, RuntimeSession, type SessionRender } from "@belljar/runtime";
+import { LiveServer, LoginFolder, RuntimeSession, type SessionRender } from "@belljar/runtime";
 import type * as Backend from "./backend.ts";
 import { type DownloadedLeaseTrace, type DownloadTraceOptions, openTraceFile } from "./remote-files.ts";
 
@@ -80,7 +80,7 @@ export class LocalSession extends RuntimeSession implements Backend.SessionBacke
   ): Promise<Contracts.EncryptedProfileMetadata> {
     const captured = await this.captureProfileData(allowedOrigins);
     const { principalId } = this.lease;
-    return openProfileFolder().save({ principalId, profileId, expectedVersion, ...captured });
+    return new LoginFolder().store.save({ principalId, profileId, expectedVersion, ...captured });
   }
 
   get endedBy(): Contracts.RetirementReason | undefined {
@@ -167,10 +167,12 @@ export class LocalSession extends RuntimeSession implements Backend.SessionBacke
 
   async openLiveView({
     mode = "watch",
-    ttlMs = DEFAULT_VIEW_MS,
+    ttlMs = mode === "watch" ? DEFAULT_VIEW_MS : WIRE_LIMITS.DEFAULT_REVIEW_MS,
     ...options
   }: Parameters<Backend.SessionBackend["openLiveView"]>[0]): Promise<Backend.LiveViewEndpoint> {
-    const expiresAtMs = Math.min(this.lease.deadlineMs, Date.now() + ttlMs);
+    const untilMs = Date.now() + ttlMs;
+    if (mode === "interactive") this.own.browser.extendForReview(untilMs);
+    const expiresAtMs = Math.min(this.lease.deadlineMs, untilMs);
     const { url, token, close } = await this.#live.open({ ...options, mode, expiresAtMs });
     let isClosed = false;
     return {

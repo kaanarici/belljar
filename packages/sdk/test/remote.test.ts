@@ -8,11 +8,11 @@ import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isProcessAlive } from "@belljar/contracts";
-import { EncryptedProfileStore } from "@belljar/runtime";
 import { Daemon } from "../../daemon/test/harness.ts";
 import {
   type BrowserSession,
   createBrowser,
+  EncryptedProfileStore,
   generateReceiptSigningKeyPair,
   verifyReceipt,
 } from "../src/index.ts";
@@ -245,11 +245,8 @@ describe("RemoteLeaseProvider SDK parity & 1-RTT budget", () => {
     await once(site.listen(0, "127.0.0.1"), "listening");
     const origin = `http://127.0.0.1:${(site.address() as net.AddressInfo).port}`;
     const local = { warmPoolSize: 0, maxConcurrent: 1 };
-    await using server = new Daemon({
-      backend: undefined,
-      local,
-      profiles: new EncryptedProfileStore({ masterKey: new Uint8Array(32).fill(7) }),
-    });
+    const profiles = new EncryptedProfileStore({ masterKey: new Uint8Array(32).fill(7) });
+    await using server = new Daemon({ backend: undefined, local, profiles });
     const { browser } = connect(server);
     try {
       const session = await browser.open({ allow: [origin], profile: "work" });

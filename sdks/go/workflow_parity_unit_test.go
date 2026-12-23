@@ -380,7 +380,7 @@ func TestFilesUploadListDownloadBinaryAndErrors(t *testing.T) {
 	ctx := context.Background()
 	sess := makeTestSession(t, srv.URL, "lease-1", 1, "sess_tok")
 
-	receipt, err := sess.UploadBytes(ctx, "payload.bin", rawBlob)
+	receipt, err := sess.Upload(ctx, "payload.bin", bytes.NewReader(rawBlob))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -411,7 +411,7 @@ func TestFilesUploadListDownloadBinaryAndErrors(t *testing.T) {
 		t.Fatalf("DownloadFile = %+v err=%v", saved, err)
 	}
 
-	_, err = sess.UploadBytes(ctx, "../bad", []byte("x"))
+	_, err = sess.Upload(ctx, "../bad", strings.NewReader("x"))
 	var httpErr *HTTPError
 	if !errors.As(err, &httpErr) || httpErr.Status != 400 || httpErr.Reason != "invalid_filename" {
 		t.Fatalf("expected 400 invalid_filename, got %v", err)
@@ -425,6 +425,12 @@ func TestFilesUploadListDownloadBinaryAndErrors(t *testing.T) {
 	got, err := sess.DownloadFile(ctx, "report final.bin", "")
 	if err != nil || !bytes.Equal(got.Data, rawBlob) || got.SHA256 != blobSHA {
 		t.Fatalf("DownloadFile mismatch len=%d err=%v", len(got.Data), err)
+	}
+
+	// A source of unknown length is counted as it is sent.
+	_, err = sess.Upload(ctx, "big.bin", io.MultiReader(bytes.NewReader(make([]byte, MaxUploadBytes+1))))
+	if !errors.As(err, &httpErr) || httpErr.Code != "payload_too_large" {
+		t.Fatalf("expected payload_too_large, got %v", err)
 	}
 
 	_, err = sess.DownloadFile(ctx, "a/b", "")
@@ -744,7 +750,7 @@ func TestClosedSessionRejectsNewMethods(t *testing.T) {
 		{"ListDownloads", func() error { _, e := sess.ListDownloads(ctx); return e }()},
 		{"WaitForDownload", func() error { _, e := sess.WaitForDownload(ctx, 0); return e }()},
 		{"DownloadFile", func() error { _, e := sess.DownloadFile(ctx, "a.bin", ""); return e }()},
-		{"UploadBytes", func() error { _, e := sess.UploadBytes(ctx, "a.bin", []byte("hi")); return e }()},
+		{"Upload", func() error { _, e := sess.Upload(ctx, "a.bin", strings.NewReader("hi")); return e }()},
 		{"RegisterSecret", func() error { _, e := sess.RegisterSecret(ctx, "pw", "longer", SecretOptions{}); return e }()},
 		{"CreateLiveViewGrant", func() error { _, e := sess.CreateLiveViewGrant(ctx, LiveViewGrantOptions{}); return e }()},
 		{"FetchLiveFrame", func() error { _, e := sess.FetchLiveFrame(ctx, "tok"); return e }()},

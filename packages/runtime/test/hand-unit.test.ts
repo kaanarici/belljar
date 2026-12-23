@@ -79,17 +79,13 @@ test("keys that are held come up again when the click fails", async () => {
 
 test("keys held together, as people write them", () => {
   const read = (chord: string) => {
-    const { held = [], key } = readChord(chord) ?? {};
-    return key === undefined ? undefined : [...held.map(({ name }) => name), key].join(" ");
+    const { held, key } = readChord(chord);
+    return [...held.map(({ name }) => name), key].join(" ");
   };
   expect(
     ["Control+a", "Control+A", "Shift+a", "Shift+1", "Shift+Tab", "Control++", "+", "é"].map(read),
   ).toEqual([...["Control a", "Control a", "Shift A", "Shift !", "Shift Tab", "Control +", "+", "é"]]);
   expect(read("ControlOrMeta+a")).toBe(process.platform === "darwin" ? "Meta a" : "Control a");
-  expect(["Ctrl+a", "a+b", "Entr", "Control+"].map(read)).toEqual([
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-  ]);
+  for (const wrong of ["Ctrl+a", "a+b", "Entr", "Control+", "Control+Entr"])
+    expect(() => read(wrong)).toThrow("written Control+a");
 });

@@ -189,7 +189,7 @@ export const PAGE_FACTS: PageModule = {
   source: `({
   handoffSignals: ${DETECT_HANDOFF_FN},
   storage: () => (() => {
-  // A blank page has no storage, and throws when asked.
+  // A page that is no website, as about:blank, throws when it is asked for any of these.
   const readStore = (name) => {
     const out = {};
     try {

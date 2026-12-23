@@ -341,4 +341,60 @@ describe("replayApiEndpoint egress", () => {
       await new Promise<void>((r) => srv.close(() => r()));
     }
   });
+
+  test("strips every caller header that may hold a credential on a cross-origin redirect only", async () => {
+    const seen: http.IncomingHttpHeaders[] = [];
+    const other = await listen((req, res) => {
+      seen.push(req.headers);
+      json(res, 200, { other: true });
+    });
+    const { srv, origin } = await listen((req, res) => {
+      if (req.url === "/cross") {
+        res.writeHead(302, { location: `${other.origin}/x` });
+        res.end();
+      } else if (req.url === "/same") {
+        res.writeHead(302, { location: "/final" });
+        res.end();
+      } else {
+        seen.push(req.headers);
+        json(res, 200, { final: true });
+      }
+    });
+    try {
+      const egressPolicy = { allowLoopbackOrigins: [origin, other.origin] };
+      const headers = {
+        Authorization: "Bearer secret",
+        Cookie: "sid=abc",
+        "Proxy-Authorization": "Basic x",
+        "X-Api-Key": "key",
+      };
+      await replayApiEndpoint(endpoint(`${origin}/same`), { egressPolicy, headers });
+      expect(seen.at(-1)).toMatchObject({
+        authorization: "Bearer secret",
+        cookie: "sid=abc",
+        "x-api-key": "key",
+      });
+      const crossed = await replayApiEndpoint<{ other: boolean }>(endpoint(`${origin}/cross`), {
+        egressPolicy,
+        headers,
+      });
+      expect(crossed.body.other).toBe(true);
+      const last = seen.at(-1) ?? {};
+      expect(last.authorization).toBeUndefined();
+      expect(last.cookie).toBeUndefined();
+      expect(last["proxy-authorization"]).toBeUndefined();
+      expect(last["x-api-key"]).toBeUndefined();
+      expect(last.accept).toBe("application/json");
+
+      const hits = seen.length;
+      const strict = { ...egressPolicy, followOffsiteRedirects: false };
+      const refused = await replayApiEndpoint(endpoint(`${origin}/cross`), { egressPolicy: strict }).catch(
+        (e: unknown) => e,
+      );
+      expect((refused as EgressRefusedError).reason).toBe("offsite_redirect_blocked");
+      expect(seen).toHaveLength(hits);
+    } finally {
+      for (const s of [srv, other.srv]) await new Promise<void>((r) => s.close(() => r()));
+    }
+  });
 });

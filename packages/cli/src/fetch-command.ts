@@ -2,13 +2,13 @@
 // `belljar fetch`: reads a URL without a browser.
 import { existsSync, readFileSync } from "node:fs";
 import { decodeUpstreamProxyConfig, parsePemCertificates } from "@belljar/contracts";
-import { type FetchPageOptions, fetchPage, LOCAL_PRINCIPAL, openProfileFolder } from "@belljar/sdk";
+import { type FetchPageOptions, fetchPage, LOCAL_PRINCIPAL, LoginFolder } from "@belljar/sdk";
 import { parseAllow, policyFor } from "./allow.ts";
 import { badRequest, type Command, type Flags, flag, option, repeated } from "./command.ts";
 
 /** A saved login of this user. */
 const profileFrom = (flags: Flags, profileId: string): FetchPageOptions["profile"] => ({
-  store: openProfileFolder({ dir: flags.text("profile-dir"), keyFile: flags.text("profile-key-file") }),
+  store: new LoginFolder({ dir: flags.text("profile-dir"), keyFile: flags.text("profile-key-file") }).store,
   profileId,
   principalId: flags.text("principal", "BELLJAR_DAEMON_PRINCIPAL") ?? LOCAL_PRINCIPAL,
 });

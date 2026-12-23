@@ -9,6 +9,7 @@ import {
   type HandoffReason,
   ignored,
   LeaseExpiredError,
+  type NavigateResult,
   normalizeSessionStealth,
   type RegisterLeaseSecretRequest,
   type RetirementReceipt,
@@ -41,7 +42,6 @@ import {
 
 export const DEFAULT_MAX_SESSIONS = 8;
 export const DEFAULT_TTL_MS = 5 * 60_000;
-const PAGE_LIMIT_MS = 30_000;
 /** How much of a page an answer brings that nobody asked for. */
 const UNASKED_CHARS = 2_000;
 
@@ -381,7 +381,7 @@ export class McpSessions {
     });
     try {
       for (const { name, value, ...scope } of secrets) await session.registerSecret(name, value, scope);
-      const { status } = await session.goto(url, { waitUntil: "load", timeoutMs: PAGE_LIMIT_MS });
+      const navigation = aboutNavigation(await session.goto(url));
       // Also when nobody wants to read it: it has the title, and later answers tell what changed since.
       const page = await session.snapshot({ diff: false, interactive });
       const policy = { ...policyFor(allow), ...egressPolicy };
@@ -391,9 +391,10 @@ export class McpSessions {
       const { url: arrived, title } = page;
       const about = {
         sessionId,
+        ok: navigation.outcome === "ok",
+        ...navigation,
         url: arrived,
         title,
-        status,
         readOnly,
         persona: id && { id, preset, geo },
         profile: session.profile && { name: session.profile.name, isNew: session.profile.isNew },
@@ -442,9 +443,16 @@ export function unknownSecret(name: string, known: readonly string[]): CliError 
   return new CliError("unknown_secret", `No secret ${JSON.stringify(name)} for this session. ${hint}`);
 }
 
-export const aboutPage = ({ url, title, snapshotId, nodes }: PageSnapshot) => ({
+export const aboutPage = ({ url, title, snapshotId, nodes, truncated }: PageSnapshot) => ({
   url,
   title,
   snapshotId,
   refCount: Object.keys(nodes).length,
+  truncated,
+});
+/** How it ended, and why when the page did not load. */
+export const aboutNavigation = ({ receipt: { outcome, detail }, status }: NavigateResult) => ({
+  outcome,
+  detail,
+  status,
 });

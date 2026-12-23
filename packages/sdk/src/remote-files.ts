@@ -63,13 +63,14 @@ async function fileOf(
   res: Response,
   requested: string,
   destPath: string | undefined,
+  how?: { readonly isNew?: boolean },
 ): Promise<Contracts.DownloadedFile> {
   const [, served] = /filename\*=UTF-8''([^;]+)/i.exec(res.headers.get("content-disposition") ?? "") ?? [];
   const filename = served ? decodeURIComponent(served) : requested;
   if (destPath)
     return {
       filename,
-      ...(await saveAtomically(destPath, res.body ?? new Uint8Array(), Number.POSITIVE_INFINITY)),
+      ...(await saveAtomically(destPath, res.body ?? new Uint8Array(), Number.POSITIVE_INFINITY, how)),
       path: destPath,
     };
   const data = await readCapped(res, WIRE_LIMITS.MAX_UPLOAD_BYTES);
@@ -118,9 +119,14 @@ export class RemoteFiles {
     return (await this.server.json<Reply>(this.#path("/downloads"), this.access)).downloads;
   }
 
-  async download(filename: string, destPath?: string): Promise<Contracts.DownloadedFile> {
+  /** With `isNew`, fails with `EEXIST` where a file is already. */
+  async download(
+    filename: string,
+    destPath?: string,
+    how?: { readonly isNew?: boolean },
+  ): Promise<Contracts.DownloadedFile> {
     const path = this.#path(`/downloads/${fileSegment(filename)}`);
-    return fileOf(await this.server.send(path, this.access), filename, destPath);
+    return fileOf(await this.server.send(path, this.access), filename, destPath, how);
   }
 
   async uploads(): Promise<StagedLeaseUpload[]> {

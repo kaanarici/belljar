@@ -4,7 +4,7 @@ import type * as Contracts from "@belljar/contracts";
 import { ignored, settlesWithin } from "@belljar/contracts";
 import type { QuietBrowserControl } from "@belljar/engine";
 import { PAGE_FACTS } from "@belljar/engine/internal";
-import { normalizeAllowedOrigins, ProfileError } from "./profiles.ts";
+import { normalizeAllowedOrigins, ProfileRefusedError } from "./profiles.ts";
 
 const COOKIES_MS = 5_000;
 const DATABASES_MS = 3_000;
@@ -141,8 +141,8 @@ export async function captureProfile(
   before?: Captured,
 ): Promise<Captured> {
   const { url, origin, localStorage, sessionStorage, indexedDb } = await exportState(control);
-  if (!url.startsWith("http"))
-    throw new ProfileError(
+  if (!/^https?:/.test(url))
+    throw new ProfileRefusedError(
       "no_page",
       "Nothing was saved: the session is on a blank page. Open the site and sign in first",
     );
@@ -156,15 +156,6 @@ export async function captureProfile(
   const origins = [{ origin, localStorage, sessionStorage, indexedDb }, ...others].filter((one) =>
     allowedOrigins.includes(one.origin),
   );
-  const isEmpty = (one: Contracts.ProfileOriginStorage) =>
-    [one.localStorage, one.sessionStorage ?? {}, one.indexedDb ?? []].every(
-      (kept) => !Object.keys(kept).length,
-    );
-  if (!cookies.length && origins.every(isEmpty))
-    throw new ProfileError(
-      "empty",
-      `Nothing was saved: ${allowedOrigins.join(", ")} set no cookies and stored nothing. Sign in first`,
-    );
   return { data: { cookies, origins, savedAtMs: Date.now() }, allowedOrigins };
 }
 

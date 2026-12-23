@@ -3,6 +3,7 @@
 package belljar
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -212,18 +213,19 @@ func (s *BrowserSession) WaitForDownload(ctx context.Context, timeout time.Durat
 	return entry, nil
 }
 
-// DownloadFile fetches a download by its own name or the site's: into Data, or to destPath, however large.
+// DownloadFile fetches a download by its own name or the site's: into Data, or to destPath, however large. It lasts as
+// long as ctx allows.
 func (s *BrowserSession) DownloadFile(ctx context.Context, filename, destPath string) (DownloadedFile, error) {
 	path := "/downloads/" + url.PathEscape(filename)
-	opts := RequestOptions{Timeout: 60 * time.Second}
+	opts := RequestOptions{Timeout: noTimeout}
 	digest := sha256.New()
 	if destPath == "" {
-		_, data, _, err := s.Transport.RequestLeaseBytes(ctx, http.MethodGet, path, opts)
-		if err != nil {
+		var data bytes.Buffer
+		opts.Out = io.MultiWriter(&data, digest)
+		if _, _, _, err := s.Transport.RequestLeaseBytes(ctx, http.MethodGet, path, opts); err != nil {
 			return DownloadedFile{}, err
 		}
-		digest.Write(data)
-		return DownloadedFile{Filename: filename, Bytes: int64(len(data)), SHA256: hex.EncodeToString(digest.Sum(nil)), Data: data}, nil
+		return DownloadedFile{Filename: filename, Bytes: int64(data.Len()), SHA256: hex.EncodeToString(digest.Sum(nil)), Data: data.Bytes()}, nil
 	}
 	draft, err := os.CreateTemp(filepath.Dir(destPath), "."+filepath.Base(destPath)+".*")
 	if err != nil {
@@ -231,7 +233,7 @@ func (s *BrowserSession) DownloadFile(ctx context.Context, filename, destPath st
 	}
 	defer os.Remove(draft.Name())
 	defer draft.Close()
-	opts.Into = io.MultiWriter(draft, digest)
+	opts.Out = io.MultiWriter(draft, digest)
 	if _, _, _, err := s.Transport.RequestLeaseBytes(ctx, http.MethodGet, path, opts); err != nil {
 		return DownloadedFile{}, err
 	}
@@ -248,21 +250,71 @@ func (s *BrowserSession) DownloadFile(ctx context.Context, filename, destPath st
 	return DownloadedFile{Filename: filename, Bytes: info.Size(), SHA256: hex.EncodeToString(digest.Sum(nil)), Path: destPath}, nil
 }
 
-// UploadFile gives the session a file of yours. An "upload" step takes the Path this returns, and no other file.
+// UploadFile gives the session a file of yours, up to 100 MiB. An "upload" step takes the Path this returns, and no
+// other file.
 func (s *BrowserSession) UploadFile(ctx context.Context, path string) (UploadReceipt, error) {
-	content, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if err != nil {
 		return UploadReceipt{}, err
 	}
-	return s.UploadBytes(ctx, filepath.Base(path), content)
+	defer file.Close()
+	return s.Upload(ctx, filepath.Base(path), file)
 }
 
-// UploadBytes is UploadFile for what is not in a file.
-func (s *BrowserSession) UploadBytes(ctx context.Context, filename string, content []byte) (UploadReceipt, error) {
-	path := "/uploads?filename=" + url.QueryEscape(filename)
+type uploadLimit struct {
+	io.Reader
+	filename string
+	sent     int64
+}
+
+func (u *uploadLimit) Read(p []byte) (int, error) {
+	n, err := u.Reader.Read(p)
+	u.sent += int64(n)
+	if u.sent > MaxUploadBytes {
+		return 0, uploadTooLarge(u.filename, "more than 100 MiB")
+	}
+	return n, err
+}
+
+func uploadTooLarge(filename, size string) error {
+	return &HTTPError{
+		Status: http.StatusRequestEntityTooLarge,
+		Code:   "payload_too_large",
+		Reason: fmt.Sprintf("%s is %s (limit %d)", filename, size, MaxUploadBytes),
+	}
+}
+
+// Upload is UploadFile for what is not in a file, such as bytes.NewReader(data). It lasts as long as ctx allows.
+func (s *BrowserSession) Upload(ctx context.Context, filename string, content io.Reader) (UploadReceipt, error) {
+	size := int64(-1)
+	if seeker, ok := content.(io.Seeker); ok {
+		if start, err := seeker.Seek(0, io.SeekCurrent); err == nil {
+			end, err := seeker.Seek(0, io.SeekEnd)
+			if err != nil {
+				return UploadReceipt{}, err
+			}
+			if _, err := seeker.Seek(start, io.SeekStart); err != nil {
+				return UploadReceipt{}, err
+			}
+			size = end - start
+		}
+	}
+	if size > MaxUploadBytes {
+		return UploadReceipt{}, uploadTooLarge(filename, fmt.Sprintf("%d bytes", size))
+	}
+	_, respData, _, err := s.Transport.RequestLeaseJSON(ctx, http.MethodPost, "/uploads?filename="+url.QueryEscape(filename), RequestOptions{
+		Stream:     &uploadLimit{Reader: content, filename: filename},
+		StreamSize: size,
+		Timeout:    noTimeout,
+	}, false)
+	if err != nil {
+		return UploadReceipt{}, err
+	}
 	var receipt UploadReceipt
-	err := s.requestInto(ctx, http.MethodPost, path, content, &receipt)
-	return receipt, err
+	if err := decodeWireValue(respData, &receipt); err != nil {
+		return UploadReceipt{}, fmt.Errorf("decode upload receipt: %w", err)
+	}
+	return receipt, nil
 }
 
 // RegisterSecret gives this session a secret for steps such as {"op": "fill", "target": ..., "secret": name}. It is
@@ -307,6 +359,7 @@ func (s *BrowserSession) SaveProfile(ctx context.Context, opts SaveProfileOption
 	}
 	body := map[string]any{"profileId": s.Profile.Name}
 	if len(opts.AllowedOrigins) > 0 {
+
 		body["allowedOrigins"] = opts.AllowedOrigins
 	}
 	if opts.ExpectedVersion != nil {

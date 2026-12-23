@@ -171,7 +171,8 @@ export async function liveInput({ req, requestId, open }: LiveCall, isReturn: bo
     return jsonReply(200, { ok: true, ...done }, requestId);
   } catch (error) {
     if (!(error instanceof ActionRefusalError)) throw error;
-    throw new HttpError(409, "bad_request", `action_refused:${error.reason}`);
+    const status = error.reason === "unknown_key" ? 400 : 409;
+    throw new HttpError(status, "bad_request", `action_refused:${error.reason}`);
   }
 }
 

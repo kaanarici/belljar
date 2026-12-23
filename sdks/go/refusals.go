@@ -27,6 +27,16 @@ func (e *ActionRefusalError) Error() string {
 	return e.Detail + ". " + e.advice
 }
 
+// EgressRefusedError is an ActionRefusalError for a site that the session may not reach.
+type EgressRefusedError struct {
+	ActionRefusalError
+	URL string
+}
+
+func (e *EgressRefusedError) Unwrap() error {
+	return &e.ActionRefusalError
+}
+
 const look = "Snapshot shows what is on the page"
 
 var words = regexp.MustCompile(`^(?:text=)?(\p{L}[\p{L}\p{N} ,'!?&-]*)$`)
@@ -88,12 +98,17 @@ func checkDone(receipt, step map[string]any) error {
 	evidence, _ := receipt["evidence"].(map[string]any)
 	reason := textOf(evidence["reason"], outcome)
 	detail := textOf(receipt["error"], "the step failed ("+outcome+")")
-	return &ActionRefusalError{
+	site := textOf(step["url"], receipt["url"])
+	refused := ActionRefusalError{
 		Reason:  reason,
 		Detail:  detail,
 		Receipt: receipt,
-		advice:  adviceFor(reason, detail, step["target"], textOf(step["url"], receipt["url"])),
+		advice:  adviceFor(reason, detail, step["target"], site),
 	}
+	if outcome == "egress_refused" {
+		return &EgressRefusedError{refused, site}
+	}
+	return &refused
 }
 
 // checkArrived is the same for Goto. A page that says 404 or 403 is a page.
@@ -103,7 +118,8 @@ func checkArrived(result map[string]any, rawURL string) error {
 	detail := textOf(receipt["detail"])
 	if outcome == "egress_refused" {
 		reason := textOf(receipt["refusalReason"], "origin_not_allowed")
-		return &ActionRefusalError{Reason: reason, Detail: detail, Receipt: receipt, advice: adviceFor(reason, detail, nil, rawURL)}
+		refused := ActionRefusalError{Reason: reason, Detail: detail, Receipt: receipt, advice: adviceFor(reason, detail, nil, rawURL)}
+		return &EgressRefusedError{refused, rawURL}
 	}
 	// The proxy writes a page of its own when it finds no server, and says why. When the answer is a file to
 	// download, Chrome gives up on the page.

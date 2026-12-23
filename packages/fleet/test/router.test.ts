@@ -498,6 +498,19 @@ describe("a session behind a router", () => {
     expect((await fleet.ask(`/v1/leases/${leaseId}`)).body.retirement.leaseId).toBe(leaseId);
   });
 
+  test("keeps its handle when a review gives it more time", async () => {
+    await using fleet = await Fleet.start(1);
+    const { at, handle, headers, token } = await fleet.open();
+    const listed = async () => (await fleet.ask("/v1/leases")).body.leases[0];
+    const before = await listed();
+    const review = { op: "issue", scope: "live_view", mode: "interactive", ttlMs: 120_000 };
+    expect((await fleet.ask(`${at}/control`, "POST", { token, headers, body: review })).status).toBe(201);
+    const after = await listed();
+    expect(after.expiresAtMs).toBeGreaterThan(before.expiresAtMs + 60_000);
+    expect([before.handle, after.handle]).toEqual([handle, handle]);
+    expect((await fleet.ask(at)).body.deadlineMs).toBe(after.expiresAtMs);
+  });
+
   test("does not take durable actions, whose records stay on one daemon", async () => {
     await using fleet = await Fleet.start(1);
     const session = await fleet.open();
@@ -735,6 +748,7 @@ describe("options", () => {
       { principalId: "t3", keyId: "k3", key: "y" },
     ]);
     expect(() => parseApiKeys("nonsense")).toThrow("expected tenantId:keyId:key");
+    expect(() => parseApiKeys("t1:k1:x,local-user:k2:y")).toThrow("cannot be named");
     expect(() => parseRouterOptions(["--route-secret", "x"], {})).toThrow("visible via ps");
     expect(parseRouterOptions([], { BELLJAR_FLEET_MAX_INTENTS: "0" })["max-intents"]).toBe(0);
   });

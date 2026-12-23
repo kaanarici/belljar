@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -80,13 +81,20 @@ type BrowserSession struct {
 	closed    atomic.Bool
 }
 
-// Goto goes to a page. The error is an *ActionRefusalError when it did not load, or when the session may not reach it.
+// replyTimeout outlasts the server's own limit, so its answer arrives instead of a client timeout.
+func replyTimeout(options map[string]any) time.Duration {
+	ms, _ := strconv.ParseFloat(fmt.Sprint(options["timeoutMs"]), 64)
+	return max(35*time.Second, time.Duration(ms)*time.Millisecond+15*time.Second)
+}
+
+// Goto goes to a page and waits up to 30 s for it; options["timeoutMs"] changes that. The error is an
+// *ActionRefusalError when it did not load, and an *EgressRefusedError when the session may not reach it.
 func (s *BrowserSession) Goto(ctx context.Context, rawURL string, options map[string]any) (map[string]any, error) {
 	args := map[string]any{"url": rawURL}
 	if len(options) > 0 {
 		args["options"] = options
 	}
-	result, err := s.Transport.CallOp(ctx, "goto", args, &CallOpOptions{IdempotencyKey: newUUID()})
+	result, err := s.Transport.CallOp(ctx, "goto", args, &CallOpOptions{IdempotencyKey: newUUID(), Timeout: replyTimeout(options)})
 	var refused *HTTPError
 	if errors.As(err, &refused) && strings.HasPrefix(refused.Reason, "action_refused:") {
 		reason := strings.TrimPrefix(refused.Reason, "action_refused:")
@@ -107,7 +115,7 @@ func (s *BrowserSession) Act(ctx context.Context, step, options map[string]any) 
 	if len(options) > 0 {
 		args["options"] = options
 	}
-	receipt, err := s.Transport.CallOp(ctx, "act", args, &CallOpOptions{IdempotencyKey: newUUID()})
+	receipt, err := s.Transport.CallOp(ctx, "act", args, &CallOpOptions{IdempotencyKey: newUUID(), Timeout: replyTimeout(step)})
 	if err != nil || !throws(options) {
 		return receipt, err
 	}
@@ -291,7 +299,7 @@ func (b *Belljar) Open(ctx context.Context, opts OpenOptions) (*BrowserSession, 
 	}
 	ttlMs := opts.TTLMs
 	if ttlMs <= 0 {
-		ttlMs = 300_000
+		ttlMs = 5 * 60_000
 	}
 	capability := opts.Capability
 	if capability == "" {

@@ -4,7 +4,6 @@ import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
-  type ArtifactStore,
   encryptionKey,
   HostAdmission,
   OptionError,
@@ -13,12 +12,11 @@ import {
   selfCommand,
   writeAtomicPrivateFile,
 } from "@belljar/contracts";
-import { EncryptedProfileStore, openProfileFolder, ProfileError, parseProfileKey } from "@belljar/runtime";
+import { LoginFolder, type LoginPlace } from "@belljar/runtime";
 import type { FirecrackerLeaseProviderOptions, SignedCohortManifest } from "@belljar/sandbox";
 import { type DaemonOptions, startDaemon } from "./factory.ts";
 import { type DaemonConfig, daemonUsage, parseDaemonOptions } from "./options.ts";
 import { Owners } from "./owners.ts";
-import { artifactProfiles } from "./profiles.ts";
 
 function firecrackerOptions(config: DaemonConfig): FirecrackerLeaseProviderOptions {
   const { "fc-manifest": manifestPath, "fc-manifest-key": key } = config;
@@ -33,7 +31,7 @@ function firecrackerOptions(config: DaemonConfig): FirecrackerLeaseProviderOptio
   ] as const)
     if (config[name] && config[name] !== signed)
       throw new OptionError(`--${name} (${config[name]}) does not match the signed manifest (${signed})`);
-  const warmVmPoolSize = config["fc-warm-pool"] ?? config["warm-pool"];
+  const warmVmPoolSize = config["fc-warm-pool"] ?? config["warm-pool"] ?? 0;
   return {
     manifest,
     manifestPublicKeyPem: key.includes("BEGIN PUBLIC KEY") ? key : readFileSync(key, "utf8"),
@@ -81,30 +79,15 @@ function readCaBundle(path: string | undefined): string | undefined {
 const admissionFor = ({ "max-memory-mib": maxMemoryMiB }: DaemonConfig) =>
   maxMemoryMiB === 0 ? (false as const) : { maxMemoryMiB };
 
-/** A bucket is shared by every node, so its logins need a key they share too. */
-function profilesFor(config: DaemonConfig, artifacts: ArtifactStore | undefined): EncryptedProfileStore {
-  const { "profile-dir": dir, "profile-key": key } = config;
-  if (!artifacts || !config["artifact-store-s3-bucket"]) return openProfileFolder({ dir, key });
-  const masterKey = () => {
-    if (key) return parseProfileKey(key, "BELLJAR_PROFILE_KEY");
-    throw new ProfileError(
-      "key_missing",
-      "Logins in a bucket need BELLJAR_PROFILE_KEY, the same on every node",
-    );
-  };
-  return new EncryptedProfileStore({ masterKey, storage: artifactProfiles(artifacts) });
-}
-
-function daemonOptions(config: DaemonConfig): DaemonOptions {
+function daemonOptions(config: DaemonConfig, logins: LoginFolder): DaemonOptions {
   const { "router-service-token": routerToken, "admin-token": adminToken } = config;
-  const artifacts = openArtifacts(config);
   return {
     nodeId: config["node-id"],
     hostname: config.host,
     port: config.port,
     local: {
       maxConcurrent: config["max-concurrent"],
-      warmPoolSize: config["warm-pool"],
+      warmPoolSize: config["warm-pool"] ?? "demand",
       executablePath: config["chrome-path"],
       extraChromeArgs: config["chrome-arg"],
     },
@@ -128,14 +111,14 @@ function daemonOptions(config: DaemonConfig): DaemonOptions {
     journalDb: config["journal-db"],
     auditDb: config["audit-db"],
     controlDb: config["control-db"],
+    profiles: logins.store,
     encryptionKey: encryptionKey(config),
-    artifacts,
-    profiles: profilesFor(config, artifacts),
+    artifacts: openArtifacts(config),
   };
 }
 
 /** Sessions in processes of their own, each a daemon with this one's options and room for one session. */
-async function startOwners(config: DaemonConfig, options: DaemonOptions) {
+async function startOwners(config: DaemonConfig, options: DaemonOptions, logins: LoginPlace) {
   const dir = config["owner-dir"];
   const apiKey = options.apiKeys[0]?.key;
   if (!dir || !apiKey) return {};
@@ -170,6 +153,7 @@ async function startOwners(config: DaemonConfig, options: DaemonOptions) {
     env: { ...process.env, BELLJAR_API_KEY: apiKey },
     admission: new HostAdmission(admissionFor(config), config["max-concurrent"]),
     apiKey,
+    logins,
   });
   await owners.adopt();
   return { ...shared, owners };
@@ -184,8 +168,11 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
   try {
     const config = parseDaemonOptions(argv);
     const { "idle-shutdown-ms": idleShutdownMs, "locator-file": locator } = config;
-    const options = daemonOptions(config);
-    const owned = await startOwners(config, options);
+    const folder = new LoginFolder({ dir: config["profile-dir"], keyFile: config["profile-key-file"] });
+    const { dir, keyFile } = folder;
+    const logins = { dir, keyFile, principalId: config.principal };
+    const options = daemonOptions(config, folder);
+    const owned = await startOwners(config, options, logins);
     const daemon = startDaemon({ ...options, ...owned, idleShutdownMs, onIdleShutdown: done.resolve });
     await daemon.ready;
     for (const signal of ["SIGTERM", "SIGINT"] as const)
@@ -194,7 +181,7 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
     const where = { url, pid: process.pid, nodeId, bootId };
     const { backend, "async-reap": asyncReap = false } = config;
     if (locator)
-      writeAtomicPrivateFile(locator, `${JSON.stringify({ ...where, startedAtMs: Date.now() })}\n`);
+      writeAtomicPrivateFile(locator, `${JSON.stringify({ ...where, logins, startedAtMs: Date.now() })}\n`);
     else console.log(JSON.stringify({ event: "daemon_listening", ...where, backend, asyncReap }));
   } catch (error) {
     console.error(error instanceof OptionError ? error.message : `belljar-daemon: ${error}`);

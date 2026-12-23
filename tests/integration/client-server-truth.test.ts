@@ -23,7 +23,7 @@ const site = Bun.serve({
     if (pathname === "/clicked") clicks += 1;
     if (pathname !== "/") return new Response("ok");
     const page = `<button id="go" onclick="fetch('/clicked')">Go</button>`;
-    return new Response(page, { headers: { "content-type": "text/html" } });
+    return new Response(page, { headers: { "content-type": "text/html", "set-cookie": "theme=dark" } });
   },
 });
 const { origin } = site.url;

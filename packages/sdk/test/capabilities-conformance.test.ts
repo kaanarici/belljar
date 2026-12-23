@@ -185,7 +185,7 @@ describe("session capabilities match real behavior (real Chrome)", () => {
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
     origin = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
-    process.env.BELLJAR_PROFILE_DIR = join(workDir, "logins");
+    process.env.BELLJAR_PROFILE_DIR = mkdtempSync(join(workDir, "logins-"));
     daemon = await spawnTestDaemon(apiKey, workDir);
   });
 

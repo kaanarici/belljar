@@ -31,6 +31,30 @@ describe("a session's vault", () => {
     expect(lease.allowsWebSocket("wss://other.example.com/ws")).toBe(false);
   });
 
+  test("a secret counts from when it is registered until it is deleted", () => {
+    const lease = filled();
+    const caught = () => lease.inspectOutbound({ url: `${EVIL}?a=lease-later-66` })?.secretName;
+    expect(caught()).toBeUndefined();
+    lease.register("L2", "lease-later-66", { allowedOrigins: [API] });
+    expect(caught()).toBe("L2");
+    lease.delete("L2");
+    expect(caught()).toBeUndefined();
+    expect(lease.redact("lease-later-66")).toBe("lease-later-66");
+  });
+
+  test("an event about one secret does not show another", () => {
+    const lease = new SecretVault();
+    lease.register("one", "correcthorse", { allowedOrigins: [API] });
+    lease.register("two", "batterystaple", { allowedOrigins: [API] });
+    const url = "https://correcthorse.evil.test/?p=batterystaple";
+    const body = lease.bodyScanner(url)?.push(Buffer.from("batterystaple")).exfil;
+    for (const event of [lease.inspectOutbound({ url }), lease.unscannableBody(url), body])
+      expect([event?.url, event?.targetOrigin]).toEqual([
+        "https://[REDACTED:one].evil.test/?p=[REDACTED:two]",
+        "https://[REDACTED:one].evil.test",
+      ]);
+  });
+
   test("listeners hear registrations and stop once told", () => {
     const lease = filled();
     let calls = 0;

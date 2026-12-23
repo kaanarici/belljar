@@ -29,6 +29,8 @@ export class Lease {
   readonly principalId: string;
   readonly keyId: string;
   readonly capability: Contracts.ControlCapability;
+  /** The longest it may last, whatever reviews need. */
+  readonly maxTtlMs?: number;
   /** Set from the moment its browser is ready until it is cut off. */
   running?: RunningLease;
   /** Why it never became ready. */
@@ -81,6 +83,7 @@ export class Lease {
     this.principalId = actor.principalId;
     this.keyId = actor.keyId;
     this.capability = actor.capability;
+    this.maxTtlMs = actor.maxTtlMs;
   }
 
   get isOver(): boolean {

@@ -58,7 +58,7 @@ export interface DaemonOptions
   readonly auditDb?: string;
   readonly controlDb?: string;
   readonly artifacts?: ArtifactStore;
-  /** Saved logins. Without it, none can be saved or opened. */
+  /** Where tenants keep saved logins. Without it they cannot. */
   readonly profiles?: EncryptedProfileStore;
   /** 32 bytes. Seals webhook secrets. */
   readonly encryptionKey?: Uint8Array;
@@ -94,7 +94,6 @@ export function startDaemon(options: DaemonOptions): DaemonServer & { readonly r
     firecracker,
     local,
     artifacts,
-    encryptionKey,
     profiles,
     admission = {},
   } = options;
@@ -104,7 +103,12 @@ export function startDaemon(options: DaemonOptions): DaemonServer & { readonly r
     options.backend ??
     (firecracker
       ? firecrackerProvider(firecracker, admission)
-      : new LocalLeaseProvider({ caBundlePem: options.caBundlePem, admission, warmPoolSize: 0, ...local }));
+      : new LocalLeaseProvider({
+          caBundlePem: options.caBundlePem,
+          admission,
+          warmPoolSize: "demand",
+          ...local,
+        }));
 
   const databases: Promise<Db>[] = [];
   const open = (location = ":memory:", tables: readonly string[] = []) => {
@@ -119,7 +123,7 @@ export function startDaemon(options: DaemonOptions): DaemonServer & { readonly r
   const webhooks = new Webhooks(control, {
     allowLoopback: options.allowLoopbackWebhooks,
     timeoutMs: options.webhookTimeoutMs,
-    encryptionKey,
+    encryptionKey: options.encryptionKey,
     audit,
   });
   const upstreamProxy = (firecracker ?? local)?.upstreamProxy;

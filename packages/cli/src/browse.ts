@@ -347,7 +347,7 @@ const PAGE_VERBS: Readonly<Record<string, SessionVerb>> = {
     snapshotInput,
     async (session, { diffOnly = false, diff = diffOnly, ...args }) => {
       const { value: snapshot } = await session.call("snapshot", { ...args, diff });
-      return { payload: { snapshot }, text: snapshot.searchMatch?.matchText ?? snapshot.tree };
+      return { payload: { snapshot }, text: snapshot.tree };
     },
   ),
   watch: reading("watch", watchInput, async (session, args) => {

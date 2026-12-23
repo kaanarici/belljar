@@ -4,14 +4,16 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import io
 import os
+import re
 import time
 import urllib.parse
 import uuid
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, BinaryIO, Literal
 
 from ._generated import CatalogClient
 from .errors import BelljarHttpError, SessionsLeftOpenError
@@ -19,7 +21,7 @@ from .held import HeldSession
 from .refusals import ActionRefusalError, assert_arrived, assert_done
 from .snapshot import Snapshot
 from .transport import (
-    DEFAULT_MAX_DOWNLOAD_BYTES,
+    MAX_UPLOAD_BYTES,
     HttpClient,
     HttpSessionTransport,
     ResolvedEndpoint,
@@ -89,6 +91,11 @@ def _ws_origin_from_http(http_origin: str) -> str:
     return f"{ws_scheme}://{parsed.netloc}"
 
 
+def _reply_timeout(options: dict[str, Any] | None) -> float:
+    """Outlast the server's own limit, so its answer arrives instead of a client timeout."""
+    return max(35.0, float((options or {}).get("timeoutMs", 0)) / 1000 + 15.0)
+
+
 def _throws(options: dict[str, Any] | None) -> bool:
     return (options or {}).get("throwOnRefusal", True) is not False
 
@@ -129,12 +136,21 @@ class BrowserSession:
         self.close()
 
     def goto(
-        self, url: str, *, options: dict[str, Any] | None = None, timeout: float = 35.0
+        self,
+        url: str,
+        *,
+        options: dict[str, Any] | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
-        """Goes to a page. Raises when it did not load, or when the session may not reach it."""
+        """Goes to a page and waits up to 30 s for it (``options={"timeoutMs": ...}`` changes that).
+
+        Raises ``ActionRefusalError`` when it did not load, and its subclass ``EgressRefusedError`` when the session
+        may not reach it.
+        """
         args: dict[str, Any] = {"url": url}
         if options:
             args["options"] = options
+        timeout = _reply_timeout(options) if timeout is None else timeout
         try:
             result = self.transport.call_op("goto", args, idempotency_key=str(uuid.uuid4()), timeout=timeout)
         except BelljarHttpError as exc:
@@ -145,7 +161,7 @@ class BrowserSession:
         return assert_arrived(result, url) if _throws(options) else result
 
     def act(
-        self, step: dict[str, Any], *, options: dict[str, Any] | None = None, timeout: float = 35.0
+        self, step: dict[str, Any], *, options: dict[str, Any] | None = None, timeout: float | None = None
     ) -> dict[str, Any]:
         """Takes one step, such as ``{"op": "click", "target": {"role": "button", "name": "Send"}}``.
 
@@ -158,6 +174,7 @@ class BrowserSession:
         args: dict[str, Any] = {"step": step}
         if options:
             args["options"] = options
+        timeout = _reply_timeout(step) if timeout is None else timeout
         receipt = self.transport.call_op("act", args, idempotency_key=str(uuid.uuid4()), timeout=timeout)
         if isinstance(receipt.get("snapshot"), dict):
             receipt["snapshot"] = Snapshot(receipt["snapshot"])
@@ -329,16 +346,18 @@ class BrowserSession:
         """Fetches a download by its own name or the site's: into ``data``, or to ``dest_path``, however large."""
         path = f"/downloads/{urllib.parse.quote(filename, safe='')}"
         if dest_path is None:
-            _, data, _ = self.transport.request_lease_bytes("GET", path)
+            held = io.BytesIO()
+            self.transport.stream_lease_download(path, held)
+            data = held.getvalue()
             return DownloadedFile(filename, len(data), hashlib.sha256(data).hexdigest(), data=data)
         dest = Path(dest_path)
         draft = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}")
+        digest = hashlib.sha256()
         try:
             with open(draft, "w+b") as file:
-                self.transport.request_lease_bytes("GET", path, into=file)
+                self.transport.stream_lease_download(path, file)
                 size = file.tell()
                 file.seek(0)
-                digest = hashlib.sha256()
                 while chunk := file.read(1 << 20):
                     digest.update(chunk)
             os.replace(draft, dest)
@@ -346,18 +365,28 @@ class BrowserSession:
             draft.unlink(missing_ok=True)
         return DownloadedFile(filename, size, digest.hexdigest(), path=str(dest))
 
-    def upload_file(self, path: str | os.PathLike[str], content: bytes | None = None) -> UploadReceipt:
-        """Gives the session a file of yours, or ``content`` under that name.
+    def upload_file(self, path: str | os.PathLike[str], content: bytes | BinaryIO | None = None) -> UploadReceipt:
+        """Gives the session a file of yours, or ``content`` under that name, up to 100 MiB.
 
         An ``upload`` step takes the ``path`` this returns, and no other file:
         ``session.act({"op": "upload", "target": "input[type=file]", "files": [receipt.path]})``.
         """
-        source = Path(path)
-        _, data, _ = self.transport.request_lease_json(
-            "POST",
-            f"/uploads?filename={urllib.parse.quote(source.name, safe='')}",
-            body=source.read_bytes() if content is None else bytes(content),
-            timeout=60.0,
+        name = Path(path).name
+        if content is None:
+            with open(path, "rb") as file:
+                return self.upload_file(name, file)
+        source = io.BytesIO(content) if isinstance(content, bytes) else content
+        start = source.tell()
+        size = source.seek(0, os.SEEK_END) - start
+        source.seek(start)
+        if size > MAX_UPLOAD_BYTES:
+            raise BelljarHttpError(
+                status=413,
+                code="payload_too_large",
+                reason=f"{name} is {size} bytes (limit {MAX_UPLOAD_BYTES})",
+            )
+        data = self.transport.stream_lease_upload(
+            f"/uploads?filename={urllib.parse.quote(name, safe='')}", source, size
         )
         return UploadReceipt.from_wire(data)
 

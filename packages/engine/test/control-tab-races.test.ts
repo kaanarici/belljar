@@ -66,7 +66,7 @@ describe("tabs that change while something is going on", () => {
     expect(control.documentStatus).toBeUndefined();
 
     document("sess-A", 503);
-    chrome.say("Page.frameNavigated", { frame: { id: "late-frame-A" } }, "sess-A");
+    chrome.say("Page.frameNavigated", { frame: { id: "late-frame-A", url: URL_A } }, "sess-A");
     expect(control.documentStatus).toBeUndefined();
     document("sess-B", 201);
     expect(control.documentStatus).toBe(201);

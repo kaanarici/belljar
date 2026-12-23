@@ -444,13 +444,12 @@ const saveProfile: Route = async (call) => {
   const { managed, runtime } = Live.openFiles(call, true);
   if (!profiles) throw badRequest("profile_store_unavailable");
   const { principalId, leaseId } = managed;
-  const save = async () => {
-    const captured = await runtime.captureProfileData(allowedOrigins);
-    return profiles.saveAsync({ principalId, profileId, ...captured, expectedVersion });
-  };
-  const saved = await save().catch((error: unknown) => {
-    throw profileRefusal(error);
-  });
+  const saved = await runtime
+    .captureProfileData(allowedOrigins)
+    .then((captured) => profiles.saveAsync({ principalId, profileId, ...captured, expectedVersion }))
+    .catch((error: unknown) => {
+      throw profileRefusal(error);
+    });
   audit.record({ event: "profile.saved", principalId, leaseId, resourceId: profileId, outcome: "ok" });
   return jsonReply(200, saved, call.requestId);
 };

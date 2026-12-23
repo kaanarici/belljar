@@ -54,6 +54,7 @@ function fileBrowser(race: { path?: string }): () => BelljarBrowser {
             evidence: {},
           }),
           tabs: async () => [],
+          listDownloads: async () => [],
           downloadFile: async (filename: string, dest: string) => {
             writeFileSync(dest, `bytes of ${filename}`);
             if (race.path) writeFileSync(race.path, "raced");

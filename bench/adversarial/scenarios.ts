@@ -21,7 +21,6 @@ import {
   generateProfileMasterKey,
   type PageSnapshot,
 } from "@belljar/sdk";
-import { artifactProfiles } from "../../packages/daemon/src/profiles.ts";
 import { type Fixtures, fixtures } from "./fixtures.ts";
 import { agent, video } from "./media-agent.ts";
 
@@ -38,8 +37,7 @@ function environment(f: Fixtures) {
   }));
   const masterKey = generateProfileMasterKey();
   const artifacts = localArtifacts(join(tmpdir(), "artifacts"));
-  // The daemon finds in its artifact store what the same key sealed elsewhere.
-  const store = new EncryptedProfileStore({ masterKey, storage: artifactProfiles(artifacts) });
+  const store = new EncryptedProfileStore({ masterKey });
   const daemon = startDaemon({
     apiKeys,
     artifacts,
@@ -294,7 +292,10 @@ export async function execute(name: Scenario, metrics: Metrics) {
       if (name === "auth_fetch") return await auth(env, f, metrics);
       if (name === "webhooks") return await webhooks(env, f, metrics);
       if (name === "directory") return await directory(env, f, metrics);
-      const session = await env.client().open({ allow: name === "spa" ? [f.a, f.partner] : [f.a] });
+      const session = await env.client().open({
+        allow: name === "spa" ? [f.a, f.partner] : [f.a],
+        egressPolicy: { followOffsiteRedirects: false },
+      });
       await { spa, video, agent }[name](session, f, metrics);
     } finally {
       f.release();
