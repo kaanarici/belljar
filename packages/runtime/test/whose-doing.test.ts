@@ -216,9 +216,12 @@ test("a tab that came from elsewhere is not ours", async () => {
   const meanwhile = () =>
     control.cdp.send("Target.createTarget", { url: `${origin}/elsewhere`, browserContextId });
   const receipt = await during(click("#idle"), { after: RELEASED, pauseMs: 20, meanwhile });
-  expect((await session.tabs()).length).toBe(2);
+  const stray = (await session.tabs()).filter(({ active }) => !active);
+  expect(stray).toHaveLength(1);
   expect(receipt.openedTab).toBeUndefined();
   expect(receipt.effect).not.toBe("confirmed");
+  // Chrome slows down the timers of a tab that is behind another.
+  await session.closeTab(stray[0]?.targetId ?? "");
 }, 30_000);
 
 test("a link to a site that is not allowed is refused, every single time", async () => {
