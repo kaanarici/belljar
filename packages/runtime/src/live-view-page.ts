@@ -16,7 +16,10 @@ history.replaceState(null, "", location.pathname + location.search);
 const base = location.pathname.replace(/\\/$/, ""), img = document.getElementById("v"), st = document.getElementById("s");
 const auth = { authorization: "Bearer " + token };
 let mode = "watch", w = 1, h = 1;
-const post = (path, body) => fetch(base + path, { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(15000) }).catch(() => undefined);
+// The number tells the server when a browser sent a request a second time, as it does when its connection breaks.
+const visit = crypto.getRandomValues(new Uint32Array(2)).join("-");
+let sent = 0;
+const post = (path, body) => fetch(base + path, { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify({ ...body, once: visit + " " + ++sent }), signal: AbortSignal.timeout(15000) }).catch(() => undefined);
 // One request at a time: sent side by side, a letter could overtake the one before it, and Return the last one.
 const queue = [], cap = (d) => Math.max(-10000, Math.min(10000, d));
 // Something they did may not have arrived. It stays said, and the next press of Return only asks them to look.
@@ -49,8 +52,8 @@ document.getElementById("rt").addEventListener("click", async () => {
   await sending;
   if (lost === "unseen") { lost = "seen"; returning = false; st.textContent += ", then press again"; return; }
   const res = await post("/return", {});
-  await res?.text();
-  if (!res?.ok) { returning = false; st.textContent = "Could not return control"; return; }
+  const said = await res?.text();
+  if (!res?.ok) { returning = false; st.textContent = said?.includes("last_input_in_flight") ? "Your last input is still on its way to the page. Press again in a moment" : "Could not return control"; return; }
   done = true; mode = "watch"; document.body.dataset.mode = "watch"; document.body.dataset.controls = "off"; document.getElementById("stage").replaceChildren(st);
   st.textContent = "Control returned. You can close this page.";
 });
