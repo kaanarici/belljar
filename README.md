@@ -328,7 +328,7 @@ The value is redacted from receipts, snapshots and traces, and covered in screen
 
 ### Forks and speculative branches
 
-`fork()` opens fresh isolated browsers (local Chrome or new microVMs) and replays the parent's cookies, storage and open tabs into each one. Page memory is not carried over, so every clone loads its pages again.
+`fork()` opens fresh isolated browsers (local Chrome or new microVMs) and replays the parent's cookies, storage and open tabs into each one. A copy guards what the original guards: the same secrets, `onRequest` filter and egress policy are in place before its first page. On a server it runs beside the original, because secrets do not travel. Page memory is not carried over, so every clone loads its pages again.
 
 ```ts
 import { createBrowser, raceSession } from "@belljar/sdk";

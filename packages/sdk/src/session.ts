@@ -24,6 +24,7 @@ import {
   type HandoffEndpoint,
   type OpenHandoffEndpointOptions,
 } from "./custody.ts";
+import { allOrNothing, type CapturedState, capture, hydrate } from "./fork-state.ts";
 import { isGone } from "./held-session.ts";
 import { HookBus, refusalHookReason, withTarget } from "./hooks.ts";
 import * as NetworkInspection from "./network-inspection.ts";
@@ -56,11 +57,11 @@ export interface SnapshotSearchMatch extends Contracts.SnapshotSearchMatchWire {
 export interface SessionOrigin {
   readonly egressPolicy: Contracts.EgressPolicy;
   readonly forkMetadata?: Contracts.ForkSessionMetadata;
-  fork(
+  /** Opens one empty browser at each call, which guards what `parent` guards. */
+  copies(
     parent: BrowserSession,
-    count: number,
     options: Contracts.ForkSessionOptions,
-  ): Promise<BrowserSession[]>;
+  ): Promise<() => Promise<BrowserSession>>;
   onClosed(session: BrowserSession): void;
 }
 
@@ -583,22 +584,28 @@ export class BrowserSession {
   }
 
   /**
-   * Fresh browsers with this session's cookies, storage and open tabs, its hooks, and an egress policy that
-   * can only be narrower.
+   * Fresh browsers with this session's cookies, storage and open tabs, its secrets and hooks, and an egress policy
+   * that can only be narrower.
    */
   async fork(count = 1, options: Contracts.ForkSessionOptions = {}): Promise<BrowserSession[]> {
     const wanted = options.count ?? count;
     if (!Number.isInteger(wanted) || wanted < 1 || wanted > MAX_FORK_COUNT)
       throw new RangeError(`fork count must be an integer in 1..${MAX_FORK_COUNT}`);
     await this.#ready();
-    const clones = await this.#origin.fork(this, wanted, options);
+    const state = await capture(this.#on);
+    // Asked for after that, so that it covers whatever the state may hold.
+    const open = await this.#origin.copies(this, options);
+    return allOrNothing(Array.from({ length: wanted }, async () => (await open()).#become(this, state)));
+  }
+  /** Its hooks are there before its first page. They are not asked about the steps that only make the copy. */
+  async #become(original: BrowserSession, state: CapturedState): Promise<this> {
     try {
-      const { registrations } = this.#hooks;
-      for (const clone of clones) for (const { hooks, options } of registrations) clone.use(hooks, options);
-      await Promise.all(clones.map((clone) => clone.#armed()));
-      return clones;
+      for (const { hooks, options } of original.#hooks.registrations) this.use(hooks, options);
+      await this.#armed();
+      await hydrate(this.#on, state);
+      return this;
     } catch (error) {
-      await Promise.allSettled(clones.map((clone) => clone.close("client_ended")));
+      await this.close("engine_crash").catch(log);
       throw error;
     }
   }

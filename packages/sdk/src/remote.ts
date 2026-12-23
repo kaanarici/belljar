@@ -150,6 +150,7 @@ export class RemoteBrowsers {
       renderProfile,
       enablePdfViewer,
       profileId: spec.profile,
+      secretsOf: spec.secretsOf,
       persona: spec.persona,
       stealth: spec.stealth,
       humanize: spec.humanize,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import type * as Contracts from "@belljar/contracts";
 import { isLoopbackHost, tooLong } from "@belljar/contracts";
-import { type LocalLeaseProviderOptions, parseTargetUrl } from "@belljar/engine";
+import { type LocalLeaseProviderOptions, parseTargetUrl, type StoredSecret } from "@belljar/engine";
 import type { LoadedProfile, SessionRender } from "@belljar/runtime";
 import { UnsupportedRemoteOperationError } from "./remote-http.ts";
 
@@ -80,6 +80,10 @@ export interface SessionSpec extends Omit<OpenSessionOptions, "allow"> {
   loaded?: LoadedProfile;
   /** How the parent's browser looked. */
   render?: SessionRender;
+  /** The parent's secrets here. */
+  secrets?: readonly StoredSecret[];
+  /** The parent on a server, which copies them itself: they are not told to anyone, also not to us. */
+  secretsOf?: string;
 }
 
 export interface CreateBrowserOptions extends LocalLeaseProviderOptions {

@@ -2,6 +2,7 @@
 // What a session can do, whether its browser runs in this process or on a daemon.
 import type * as Contracts from "@belljar/contracts";
 import type { HandoffController, RuntimeSession } from "@belljar/runtime";
+import type { SessionSpec } from "./open-options.ts";
 import type { DownloadedLeaseTrace, DownloadTraceOptions } from "./remote-files.ts";
 
 export interface OpenCdpEndpointOptions {
@@ -132,6 +133,8 @@ export interface SessionBackend
   saveProfile(profileId: string, options: SaveProfileOptions): Promise<Contracts.EncryptedProfileMetadata>;
   /** Undefined when nothing here would catch a secret on its way out. */
   readonly secrets?: SessionSecrets;
+  /** What a copy has to be opened with to guard what this session guards. */
+  guards(): Promise<Pick<SessionSpec, "secrets" | "secretsOf">>;
   dialogs(): Contracts.JavaScriptDialogEvent[] | Promise<Contracts.JavaScriptDialogEvent[]>;
   /** Forgets an "accept the next dialog" that the next action did not use up. */
   dropOneShotDialog(): Promise<void>;

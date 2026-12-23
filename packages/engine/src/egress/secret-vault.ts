@@ -15,7 +15,8 @@ const TOTP_GUARDED_WINDOWS = 2;
 const TOTP_CODES_REMEMBERED = 16;
 const EMPTY = Buffer.alloc(0);
 
-interface StoredSecret {
+/** One session's secret, with its value. It never leaves the process that has the session. */
+export interface StoredSecret {
   readonly handle: Contracts.SecretHandle;
   readonly value: string;
   /** What must not leave: of a TOTP seed also what it is without spaces. */
@@ -138,9 +139,28 @@ export class SecretVault implements Contracts.SecretResolver {
     });
     const guarded = totpKey ? [value, value.replace(/[\s=-]/g, "").toUpperCase()] : [value];
     this.#secrets.set(name, { handle, value, guarded, totpKey, issued: [] });
+    this.#hasMore();
+    return handle;
+  }
+  #hasMore(): void {
     this.#changes += 1;
     for (const listener of this.#listeners) listener();
-    return handle;
+  }
+
+  /** For `copyFrom` of a copy of this session. */
+  contents(): readonly StoredSecret[] {
+    return this.#all();
+  }
+  /**
+   * Guards and fills what the session it is a copy of does, also the codes handed out there. For a session that has
+   * had no page yet.
+   */
+  async copyFrom(secrets: readonly StoredSecret[], arm: () => Promise<unknown>): Promise<void> {
+    if (!secrets.length) return;
+    for (const secret of secrets)
+      this.#secrets.set(secret.handle.name, { ...secret, issued: [...secret.issued] });
+    this.#hasMore();
+    await arm();
   }
 
   /** Registers, then waits for `arm`; if that fails, `name` means again whatever it meant before. */

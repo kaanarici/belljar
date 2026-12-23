@@ -66,6 +66,7 @@ const createLease = object<CreateLease>(
     humanize,
     egress,
     profileId: profileName,
+    secretsOf: text(2_048),
     workspaceId: (raw) => (isValidId(raw) ? raw : undefined),
     extensionIds: map(
       list((raw) => (isValidId(raw) ? raw : undefined), 8),

@@ -179,6 +179,11 @@ export interface CreateLease extends Render.SessionStealthOptions {
   egress?: CreateLeaseEgress;
   /** A saved login: its cookies and storage are there before the first page. The first time, it is empty. */
   profileId?: string;
+  /**
+   * A copy of this session of yours, by handle: it guards and may fill the same secrets before its first page.
+   * Refused when that session is over. It runs on the same server, because secrets do not travel.
+   */
+  secretsOf?: string;
   /** Persistent cross-run workspace to mount (`[a-z0-9][a-z0-9._-]{0,63}`). */
   workspaceId?: string;
   /** Uploaded confined MV3 extension IDs to load for this session (max 8). */

@@ -74,6 +74,13 @@ export class LocalSession extends RuntimeSession implements Backend.SessionBacke
     };
   }
 
+  async guards() {
+    const { browser } = this.own;
+    // Once it is over it has forgotten them.
+    browser.assertActive();
+    return { secrets: browser.vault?.contents() };
+  }
+
   async saveProfile(
     profileId: string,
     { allowedOrigins, expectedVersion }: Backend.SaveProfileOptions,

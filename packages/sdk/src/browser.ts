@@ -24,7 +24,6 @@ import {
 } from "@belljar/runtime";
 import type { SessionBackend } from "./backend.ts";
 import { SessionClosedError, SessionsLeftOpenError } from "./errors.ts";
-import { allOrNothing, capture, hydrate } from "./fork-state.ts";
 import {
   type ExecuteGraduatedReadCallOptions,
   type GraduatedReadsClient,
@@ -226,6 +225,7 @@ export class BelljarBrowser {
         render,
         profile: profile === undefined ? undefined : { name: profile, version },
       });
+      await browser.vault?.copyFrom(spec.secrets ?? [], () => ready.control.guarded());
       if (capability !== "read") await session.enableDownloads();
       if (loaded) await session.restoreProfileData(loaded.data, loaded.metadata.allowedOrigins);
       return session;
@@ -244,7 +244,7 @@ export class BelljarBrowser {
     const session = new BrowserSession(on, {
       egressPolicy: spec.egressPolicy,
       forkMetadata,
-      fork: (parent, count, options) => this.#fork(parent, spec, count, options),
+      copies: async (parent, options) => this.#copies(parent, { ...spec, ...(await on.guards()) }, options),
       onClosed: (closed) => void this.#held.delete(closed),
     });
     this.#held.add(session);
@@ -254,12 +254,12 @@ export class BelljarBrowser {
     return session;
   }
 
-  async #fork(
+  /** Opens empty browsers under the rules of `parent`: what may leave it may leave them, and nothing else. */
+  #copies(
     parent: BrowserSession,
     { profile: _, loaded: _login, requestId: _once, waitMs: _wait, ...spec }: SessionSpec,
-    count: number,
     { egressPolicy, ttlMs }: Contracts.ForkSessionOptions,
-  ): Promise<BrowserSession[]> {
+  ): () => Promise<BrowserSession> {
     const { renderProfile, persona, humanize } = parent;
     const forked: SessionSpec = {
       ...spec,
@@ -268,17 +268,16 @@ export class BelljarBrowser {
       deadlineMs: endsAt(ttlMs),
       render: renderProfile && { renderProfile, persona, humanize },
     };
-    const captured = await capture(parent);
     const metadata = { parentLeaseId: parent.lease.leaseId, forkedAtMs: Date.now() };
-    const launch = async () => hydrate(await this.#launch(forked, metadata), captured);
-    return allOrNothing(Array.from({ length: count }, launch));
+    return () => this.#launch(forked, metadata);
   }
 
   /** A session that is already open on the server, by lease id or handle. */
   async attachSession(leaseIdOrHandle: string): Promise<BrowserSession> {
     const session = await this.#server.attach(leaseIdOrHandle);
-    const { principalId, deadlineMs } = session.lease;
-    return this.#adopt(session, { principalId, deadlineMs, egressPolicy: session.egressPolicy ?? {} });
+    const { capability, lease, egressPolicy = {} } = session;
+    const { principalId, deadlineMs } = lease;
+    return this.#adopt(session, { principalId, deadlineMs, egressPolicy, capability });
   }
   async listSessions(filter?: {
     labels?: Record<string, string>;

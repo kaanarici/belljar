@@ -216,6 +216,11 @@ export class RemoteSession implements Backend.SessionBackend {
     };
   }
 
+  async guards() {
+    const held = (await this.secrets?.list()) ?? [];
+    return { secretsOf: held.length ? this.handle : undefined };
+  }
+
   // The page
 
   goto = (url: string, options?: Contracts.NavigateOptions): Promise<Contracts.NavigateResult> =>

@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { createMcpHandler } from "@belljar/cli";
 import { startDaemon } from "@belljar/daemon";
 import { type BrowserSession, createBrowser } from "@belljar/sdk";
+import { openReviewLink } from "./review-link.ts";
 
 const apiKey = "belljar_sk_review_decision_0123456789abcdef";
 let submissions: string[] = [];
@@ -65,25 +66,6 @@ async function agentTriesToSend(session: BrowserSession): Promise<string[]> {
   await attempt(() => session.goto(`${site.url.origin}/?again`));
   await Bun.sleep(300);
   return reasons;
-}
-
-/** Someone with the review link open: a live connection, and input sent the way the page sends it. */
-async function openReviewLink(link: string) {
-  const url = new URL(link);
-  const base = `${url.origin}${url.pathname.replace(/\/$/, "")}`;
-  const authorization = `Bearer ${new URLSearchParams(url.hash.slice(1)).get("token")}`;
-  const leave = new AbortController();
-  const stream = await fetch(`${base}/stream`, { headers: { authorization }, signal: leave.signal });
-  expect(stream.status).toBe(200);
-  const send = async (event: object) =>
-    (
-      await fetch(`${base}/input`, {
-        method: "POST",
-        headers: { authorization, "content-type": "application/json" },
-        body: JSON.stringify(event),
-      })
-    ).status;
-  return { send, leave: () => leave.abort() };
 }
 
 /** What the page's Return control button sends. Belljar's own browser cannot play the person: it hides `x-belljar-*` headers. */
