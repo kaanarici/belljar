@@ -473,6 +473,46 @@ describe("operations", () => {
     });
   });
 
+  test("what waits is left undone when its caller is gone, unless someone else waits for it too", async () => {
+    await using daemon = new Daemon();
+    const { op, ask, leaseId, token, etag } = await daemon.open();
+    const ran: string[] = [];
+    const gate = hold();
+    daemon.browsers.before.evaluate = async (expression) => {
+      ran.push(expression);
+      if (expression === "first") await gate.promise;
+      return expression;
+    };
+    const first = op("controlEvaluateIsolated", { expression: "first" }, { "x-belljar-attempt": "a" });
+    await until(() => ran.length === 1);
+    const leave = (expression: string, key: string, signal: AbortSignal) =>
+      fetch(`http://127.0.0.1:${daemon.server.port}/v1/leases/${leaseId}/ops`, {
+        method: "POST",
+        headers: {
+          ...etag,
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+          "idempotency-key": key,
+        },
+        body: JSON.stringify({ op: "controlEvaluateIsolated", args: { expression } }),
+        signal,
+      }).catch(() => "left");
+    const signal = AbortSignal.timeout(100);
+    const left = [leave("nobody", "k1", signal), leave("shared", "k2", signal)];
+    await Bun.sleep(30);
+    const shared = op("controlEvaluateIsolated", { expression: "shared" }, { "idempotency-key": "k2" });
+    expect(await Promise.all(left)).toEqual(["left", "left"]);
+    const callOff = async (attempt: string) => (await ask(`/ops/${attempt}`, "DELETE")).body.begun;
+    expect([await callOff("a"), await callOff("late")]).toEqual([true, false]);
+    gate.resolve();
+    expect((await first).body.value).toBe("first");
+    expect((await shared).body.value).toBe("shared");
+    // Called off before it arrived.
+    const late = await op("controlEvaluateIsolated", { expression: "late" }, { "x-belljar-attempt": "late" });
+    expect(refusal(late)).toEqual([409, "action_cancelled", "cancelled_before_it_began"]);
+    expect(ran).toEqual(["first", "shared"]);
+  });
+
   test("bad arguments and unknown operations are refused by name", async () => {
     await using daemon = new Daemon();
     const { op } = await daemon.open();

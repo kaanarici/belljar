@@ -51,6 +51,8 @@ export const WS_CLOSE_CODES = {
   LEASE_ENDED: 4410,
 } as const;
 
+/** Names one request for an operation, so that its caller can call it off: `DELETE /v1/leases/:id/ops/:attempt`. */
+export const ATTEMPT_HEADER = "x-belljar-attempt";
 /** Names the run whose log an action is written to. */
 export const EFFECT_RUN_HEADER = "x-belljar-effect-run";
 
@@ -123,6 +125,7 @@ export type WireErrorCode =
   | "owner_unreachable"
   | "placement_unknown"
   | "action_unknown_after_dispatch"
+  | "action_cancelled"
   | "unsupported_remote_operation"
   | "egress_refused"
   | "internal_error"
@@ -237,6 +240,10 @@ export interface LeaseStatus {
     humanize?: boolean | Render.HumanizeOptions;
   };
   owner?: GrantWire;
+  /** What the session may reach. */
+  egress?: EgressPolicy;
+  /** Of the saved profile it was opened with. */
+  profileVersion?: number;
   retirement?: Types.RetirementReceipt;
   failureCode?: string;
   /** While its browser waits for its turn to start: how long that may take. */
@@ -424,6 +431,11 @@ export interface OpReply<K extends OpName = OpName> {
   value: OpMap[K]["result"];
   meta: SessionMetaDelta;
   evidence?: SessionEvidence;
+}
+
+/** What calling off an operation found: one that had not begun never will. */
+export interface CallOffReply {
+  begun: boolean;
 }
 
 /** What `POST /v1/lease-ends` says of a session that is over. */

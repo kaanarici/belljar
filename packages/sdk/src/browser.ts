@@ -260,7 +260,7 @@ export class BelljarBrowser {
     const session = new BrowserSession(on, {
       egressPolicy: spec.egressPolicy,
       forkMetadata,
-      profileVersion: spec.profile?.metadata.version,
+      profileVersion: spec.profile?.metadata.version ?? on.profileVersion,
       fork: (parent, count, options) => this.#fork(parent, spec, count, options),
       onClosed: (closed) => void this.#held.delete(closed),
     });
@@ -295,7 +295,7 @@ export class BelljarBrowser {
   async attachSession(leaseIdOrHandle: string): Promise<BrowserSession> {
     const session = await this.#server.attach(leaseIdOrHandle);
     const { principalId, deadlineMs } = session.lease;
-    return this.#adopt(session, { principalId, deadlineMs, egressPolicy: {} });
+    return this.#adopt(session, { principalId, deadlineMs, egressPolicy: session.egressPolicy ?? {} });
   }
   async listSessions(filter?: {
     labels?: Record<string, string>;

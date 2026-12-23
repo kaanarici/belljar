@@ -28,6 +28,11 @@ import type { Grant } from "./grants.ts";
 
 const log = ignored("ops");
 
+/** Not begun, and it never will be. */
+const calledOff = () =>
+  new HttpError(409, "action_cancelled", "cancelled_before_it_began", undefined, { retryable: true });
+const isCalledOff = (error: unknown) => error instanceof HttpError && error.code === "action_cancelled";
+
 export const leaseOver = () => new HttpError(410, "lease_expired", "lease_ended");
 
 /** The HTTP answer to what a session threw. Its words may hold page contents, so only known reasons are sent. */
@@ -170,10 +175,17 @@ export interface OpCall {
   readonly durable?: () => Promise<unknown>;
   /** Throws once the caller may no longer use the session. */
   readonly recheck: () => void;
+  /** Over once nobody waits for the answer. */
+  readonly signal?: AbortSignal;
+  /** The caller's name for this request, to call it off by. */
+  readonly attempt?: string;
 }
+/** A request is called off right after it was sent, if at all, so older ones may be forgotten. */
+const MAX_ATTEMPTS = 4_096;
 
 export class OpLane {
   readonly #kept = new Map<string, { args: string; answer: Promise<OpAnswer>; bytes: number }>();
+  readonly #attempts = new Map<string, "begun" | "called off">();
   #waiting = 0;
   #tail: Promise<unknown> = Promise.resolve();
   #seq = 0;
@@ -182,6 +194,23 @@ export class OpLane {
   close(): void {
     this.#isClosed = true;
     this.#kept.clear();
+  }
+
+  #note(attempt: string, state: "begun" | "called off"): void {
+    this.#attempts.set(attempt, state);
+    const [oldest = ""] = this.#attempts.keys();
+    if (this.#attempts.size > MAX_ATTEMPTS) this.#attempts.delete(oldest);
+  }
+  /** Whether a request had begun. One that had not never will, also when it is still on its way here. */
+  callOff(attempt: string): boolean {
+    const isBegun = this.#attempts.get(attempt) === "begun";
+    if (!isBegun) this.#note(attempt, "called off");
+    return isBegun;
+  }
+  /** The last moment at which it can still be left undone. */
+  #begin({ attempt, signal }: OpCall): void {
+    if (signal?.aborted || (attempt && this.#attempts.get(attempt) === "called off")) throw calledOff();
+    if (attempt) this.#note(attempt, "begun");
   }
 
   meta(runtime: RuntimeSession): Contracts.SessionMetaDelta {
@@ -216,8 +245,10 @@ export class OpLane {
     }
   }
 
-  async #answer({ runtime, request, idempotencyKey, durable, recheck }: OpCall): Promise<OpAnswer> {
+  async #answer(call: OpCall): Promise<OpAnswer> {
+    const { runtime, request, idempotencyKey, durable, recheck } = call;
     recheck();
+    this.#begin(call);
     let value: unknown;
     try {
       const run = OPS[request.op] as Ops[Contracts.OpName];
@@ -268,7 +299,12 @@ export class OpLane {
     const known = this.#kept.get(key);
     if (known) {
       if (known.args !== args) throw new HttpError(409, "idempotency_conflict", "op_args_mismatch");
-      const answer = await known.answer;
+      if (call.attempt) this.#note(call.attempt, "begun");
+      const answer = await known.answer.catch((error: unknown) => {
+        // Whoever came first no longer wants it. This caller does.
+        if (isCalledOff(error) && !call.signal?.aborted) return this.dispatch(call);
+        throw error;
+      });
       call.recheck();
       return answer;
     }

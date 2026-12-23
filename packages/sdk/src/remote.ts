@@ -221,7 +221,7 @@ export class RemoteBrowsers {
     );
     const lease = { leaseId, generation: ready.lease.generation };
     held ??= HeldSession.at(this.server, handle, lease);
-    return new RemoteSession(this.server, { handle, ready, attached, held, renderProfile });
+    return new RemoteSession(this.server, { handle, ready, status, attached, held, renderProfile });
   }
 
   async list({

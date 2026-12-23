@@ -213,7 +213,7 @@ export class LeaseManager {
         deadlineMs: Date.now() + ttlMs,
         stagedExtensionDirs: extensions.map(({ dir }) => dir),
       });
-      const lease = new Lease(actor, browser, asked, render, extensions);
+      const lease = new Lease(actor, browser, asked, render, extensions, profile?.metadata.version);
       const { leaseId, keyId, acquired } = lease;
       this.leases.set(leaseId, lease);
       this.#keys.set(lease, key);
@@ -337,6 +337,8 @@ export class LeaseManager {
       },
       owner: grant && this.grants.toWire(grant),
       attachedCapability: grant && session?.capability,
+      egress: browser.spec.egressPolicy,
+      profileVersion: lease.profileVersion,
       retirement,
       failureCode: lease.failureCode ?? (lease.hasFailedToEnd ? "reap_failed" : undefined),
     };
