@@ -95,6 +95,7 @@ export class QuietBrowserControl {
       options,
       () => this.#gate.rules(),
       () => this.assertOpen(),
+      (target) => this.#gate.noteClosed(target),
     );
     this.log = new RequestLog(cdp, this.targets, options);
     this.#gate = new RequestGate(cdp, this.targets, this.log, options);
@@ -114,8 +115,7 @@ export class QuietBrowserControl {
     });
     for (const off of [...cleanups, offVault]) if (off) control.#cleanups.add(off);
     await Promise.all([
-      targets.prepareTab(targets.active),
-      targets.holdShared(),
+      targets.start(),
       control.worlds.mainFrame(targets.active).catch(ignored("control: main frame")),
     ]);
     return control;

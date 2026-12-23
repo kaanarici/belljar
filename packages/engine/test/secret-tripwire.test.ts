@@ -423,7 +423,7 @@ async function pausing(vault: SecretVault, answers = {}) {
   /** What becomes of a request that Chrome holds back. */
   const verdict = async (requestId: string, request: object, networkId?: string) => {
     const paused = { requestId, networkId, resourceType: "Fetch", request: { method: "POST", ...request } };
-    chrome.say("Fetch.requestPaused", paused, "sess-A");
+    chrome.say("Fetch.requestPaused", paused);
     const answers = () => chrome.asked.filter(({ params }) => params.requestId === requestId);
     const isAnswer = ({ method }: { method: string }) => method.startsWith("Fetch.");
     await until(() => answers().some(isAnswer), `an answer to ${requestId}`);

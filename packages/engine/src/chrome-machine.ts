@@ -11,7 +11,7 @@ import { applyIdentity, buildCoherentIdentity, extractFullBrowserVersion } from 
 import type { Bound, BrowserLease, Machine } from "./lease.ts";
 import type { Kind } from "./lease-provider.ts";
 import { tracePipe } from "./pipe-trace.ts";
-import { type Attached, HOLD_EXTENSIONS } from "./targets.ts";
+import { type Attached, HOLD_EXTENSIONS, NO_REQUESTS } from "./targets.ts";
 
 const STARTUP_TIMEOUT_MS = 15_000;
 const STDERR_SHOWN = 600;
@@ -181,6 +181,7 @@ export class ChromeMachine implements Machine {
     const off = cdp.on("Target.attachedToTarget", (attached, parentId) => {
       if (parentId === undefined) early.push(attached as unknown as Attached);
     });
+    await cdp.send("Fetch.enable", { patterns: NO_REQUESTS }, limits());
     await cdp.send("Target.setAutoAttach", HOLD_EXTENSIONS, limits());
     await loadConfinedExtensions(cdp, dirs, limits());
     const takeEarlyTargets = () => {

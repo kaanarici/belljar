@@ -99,7 +99,7 @@ async function go(
   if (!checked.allowed) return unsent(url, checked.reason);
   if (browser.isClosed) return failed("control_closed_before_dispatch");
 
-  tab.status = tab.refusedRedirect = tab.loadingFrom = tab.address = undefined;
+  tab.status = tab.loadingFrom = tab.address = undefined;
   const cursor = log.receipts.total;
   const left = Math.min(timeoutMs ?? NAVIGATION_TIMEOUT_MS, Math.max(1, deadlineMs - Date.now()));
   if (timeoutMs !== undefined) broker.waitForSites(left + SITE_GRACE_MS);
@@ -124,14 +124,12 @@ async function go(
     hasStarted = true;
     if (frameId) tab.mainFrameId = frameId;
     if (errorText) {
-      if (tab.refusedRedirect) return refused(tab.refusedRedirect);
       const { items } = log.receipts.since(cursor);
       const origins = { at: tab.loadingFrom ?? asked.origin, asked: asked.origin };
       return whyNot(errorText, origins, items, broker.hasUpstreamProxy);
     }
     // Without a loader it went to another place of the same page, and nothing loads.
     if (isReload || loaderId) await isDone;
-    if (tab.refusedRedirect) return refused(tab.refusedRedirect);
     const finalUrl = tab.address ?? (await worlds.evaluate<string>(tab, "location.href"));
     const reached = parseTargetUrl(finalUrl) ?? asked;
     const { origin } = reached;
@@ -155,7 +153,6 @@ async function go(
     const outcome = isBlocked ? "source_blocked" : "ok";
     return { finalUrl, httpStatus, outcome, detail: blockedReason };
   } catch (error) {
-    if (tab.refusedRedirect) return refused(tab.refusedRedirect);
     if (signal?.aborted) {
       const address = { sessionId: tab.sessionId, timeoutMs: STOP_TIMEOUT_MS };
       await cdp.send("Page.stopLoading", undefined, address).catch(ignored("navigation: stop"));
