@@ -34,6 +34,15 @@ const NOT_PASSED_BACK = [
   "x-belljar-principal",
 ];
 
+/** Whether it never got as far as the server: no connection, no trust in it, or sent elsewhere. */
+export function isUnsent(error: unknown): boolean {
+  // Node wraps the reason, Bun does not.
+  const { code, cause } = error as { code?: unknown; cause?: { code?: unknown; message?: unknown } };
+  return /^(?:ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ConnectionRefused|FailedToOpenSocket)$|CERT|TLS|VERIFY|unexpected ?redirect/i.test(
+    String(code ?? cause?.code ?? cause?.message),
+  );
+}
+
 /** Asks another server and answers as it does, streaming both ways. Rejects when it cannot be reached. */
 export async function relayRequest(
   req: Request,

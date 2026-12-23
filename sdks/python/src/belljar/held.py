@@ -24,7 +24,7 @@ def _is_unclear(error: BelljarHttpError, asked_again: bool) -> bool:
     """Whether it settles nothing. A gateway's 502 and 504 say that it asked and was not answered."""
     if error.status == 0:
         return asked_again or is_unanswered(error)
-    return error.code == "placement_unknown" or (error.status >= 500 if asked_again else error.status in (502, 504))
+    return error.code in ("placement_unknown", "owner_unreachable") or (error.status >= 500 if asked_again else error.status in (502, 504))
 
 
 class _Unanswered(Exception):

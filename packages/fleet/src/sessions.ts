@@ -7,10 +7,13 @@ import { askStore } from "./intents.ts";
 
 export const SESSION_TABLES = [
   `CREATE TABLE IF NOT EXISTS belljar_sessions (lease_id TEXT PRIMARY KEY, principal_id TEXT NOT NULL,
-    node_id TEXT NOT NULL, boot_id TEXT NOT NULL, deadline_ms DOUBLE PRECISION NOT NULL,
+    node_id TEXT NOT NULL, boot_id TEXT NOT NULL, created_at_ms DOUBLE PRECISION NOT NULL,
+    deadline_ms DOUBLE PRECISION NOT NULL,
     ask_after_ms DOUBLE PRECISION NOT NULL)`,
   "CREATE INDEX IF NOT EXISTS belljar_sessions_running ON belljar_sessions (node_id, ask_after_ms)",
   "CREATE INDEX IF NOT EXISTS belljar_sessions_deadline ON belljar_sessions (deadline_ms)",
+  // Fails here, before a router listens, when a table of this name has another shape.
+  "SELECT created_at_ms, ask_after_ms FROM belljar_sessions LIMIT 0",
 ];
 /** A router that died while it told of an end has not told of it: another one does after this long. */
 const CLAIM_MS = 30_000;
@@ -35,12 +38,13 @@ export class Sessions {
   constructor(private readonly db: Promise<Db>) {}
 
   /** Before anyone is told of it. */
-  add({ leaseId, principalId, nodeId, bootId, deadlineMs }: Route): Promise<void> {
+  add({ leaseId, principalId, nodeId, bootId, deadlineMs }: Route, createdAtMs: number): Promise<void> {
     const row = {
       lease_id: leaseId,
       principal_id: principalId,
       node_id: nodeId,
       boot_id: bootId,
+      created_at_ms: createdAtMs,
       deadline_ms: deadlineMs,
       ask_after_ms: 0,
     };
@@ -71,15 +75,16 @@ export class Sessions {
   }
 
   /** Has one router tell of a session's end, however many hear of it. Nobody asks again once `tell` is done. */
-  async over(leaseId: string, tell: () => Promise<unknown>): Promise<void> {
+  async over(leaseId: string, tell: (createdAtMs: number) => Promise<unknown>): Promise<void> {
     const now = Date.now();
     const claimed = await askStore(
       this.db,
       (db) => db`UPDATE belljar_sessions SET ask_after_ms = ${now + CLAIM_MS}
-        WHERE lease_id = ${leaseId} AND ask_after_ms <= ${now} RETURNING lease_id`,
+        WHERE lease_id = ${leaseId} AND ask_after_ms <= ${now} RETURNING created_at_ms`,
     );
-    if (!claimed.length) return;
-    await tell();
+    const [session] = claimed;
+    if (!session) return;
+    await tell(session.created_at_ms);
     await askStore(
       this.db,
       (db) => db`UPDATE belljar_sessions SET ask_after_ms = ${NEVER} WHERE lease_id = ${leaseId}`,
