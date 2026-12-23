@@ -54,6 +54,7 @@ export type CompiledStep =
       readonly step: ActionStep;
       /** The target is found by this role and exact name on a fresh snapshot, never by the recorded ref. */
       readonly targetDescriptor?: TraceTargetDescriptor;
+      readonly toDescriptor?: TraceTargetDescriptor;
       readonly expectedUrlAfter?: string;
       readonly expectedRequest?: ExpectedActionRequest;
     }
@@ -260,7 +261,7 @@ function replayableUrl(url: string, seq: number): string {
 }
 
 function compileAction(entry: TraceActionEntry): CompiledStep {
-  const { seq, targetDescriptor, requestMatched: matched } = entry;
+  const { seq, targetDescriptor, toDescriptor, requestMatched: matched } = entry;
   const { snapshotId: _, ...step } = entry.step as Record<string, unknown> & { op: string };
   const fail = (code: TraceCompileErrorCode, detail: string) =>
     new TraceCompileError(code, `seq ${seq} (${step.op}): ${detail}`);
@@ -279,16 +280,21 @@ function compileAction(entry: TraceActionEntry): CompiledStep {
     const [, pathPattern, pathFlags] = pattern;
     step.expect = { ...(expect as object), request: { ...wanted, path: undefined, pathPattern, pathFlags } };
   }
-  if (REDACTED.test(JSON.stringify([step, targetDescriptor])))
+  if (REDACTED.test(JSON.stringify([step, targetDescriptor, toDescriptor])))
     throw fail("redacted_value", "a recorded value was redacted; record it as a `secret` step");
-  if (!targetDescriptor && POSITIONAL_REF.test(String(step.target)))
-    throw fail("ungrounded_ref", `${step.target} was never seen in a snapshot; record one first`);
+  for (const [target, descriptor] of [
+    [step.target, targetDescriptor],
+    [step.to, toDescriptor],
+  ])
+    if (!descriptor && POSITIONAL_REF.test(String(target)))
+      throw fail("ungrounded_ref", `${target} was never seen in a snapshot; record one first`);
   const asked = matched && new URL(matched.url);
   return {
     kind: "browser_action",
     seq,
     step: step as unknown as ActionStep,
     targetDescriptor,
+    toDescriptor,
     expectedUrlAfter: replayableUrl(entry.urlAfter, seq),
     expectedRequest: asked && {
       method: matched.method,
@@ -453,20 +459,29 @@ async function replayHttp(
 const UNSEEN = { diff: false, resetDiff: true };
 
 async function replayAction(
-  { seq, step, targetDescriptor, expectedUrlAfter, expectedRequest: expected }: StepOf<"browser_action">,
+  {
+    seq,
+    step,
+    targetDescriptor,
+    toDescriptor,
+    expectedUrlAfter,
+    expectedRequest: expected,
+  }: StepOf<"browser_action">,
   session: CompiledWorkflowSession,
   signal: AbortSignal | undefined,
   fail: Fail,
 ): Promise<CompiledStepResult> {
   let action = step;
-  if (targetDescriptor) {
-    const page = await session.snapshot(UNSEEN);
-    const { role, name = "" } = targetDescriptor;
+  const named = Object.entries({ target: targetDescriptor, to: toDescriptor });
+  const page = named.some(([, descriptor]) => descriptor) ? await session.snapshot(UNSEEN) : undefined;
+  for (const [field, descriptor] of named) {
+    if (!page || !descriptor) continue;
+    const { role, name = "" } = descriptor;
     // "Delete" must not find "Delete all".
     const [hit, ...others] = page.findAll({ role, name, exact: true, caseSensitive: true });
     const matches = hit ? 1 + others.length : 0;
-    if (!hit || others.length) throw fail({ kind: "target_drift", descriptor: targetDescriptor, matches });
-    action = { ...step, target: hit.ref, snapshotId: page.snapshotId } as ActionStep;
+    if (!hit || others.length) throw fail({ kind: "target_drift", descriptor, matches });
+    action = { ...action, [field]: hit.ref, snapshotId: page.snapshotId } as ActionStep;
   }
   const receipt = await session
     .act(action, { signal, throwOnRefusal: false })

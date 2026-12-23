@@ -4,6 +4,32 @@
 /** Chrome's bit for Shift among the modifiers. */
 export const CDP_MODIFIER_SHIFT = 8;
 
+/** Chrome's bits for the keys that are held down with others. */
+const MODIFIERS: ReadonlyMap<string, number> = new Map([
+  ["Alt", 1],
+  ["Control", 2],
+  ["Meta", 4],
+  ["Shift", CDP_MODIFIER_SHIFT],
+]);
+/** Chrome on a Mac leaves these to the system, which never hears of keys that a program sends. */
+const MAC_COMMANDS: Readonly<Record<string, string>> = {
+  "Meta+a": "selectAll",
+  "Meta+c": "copy",
+  "Meta+x": "cut",
+  "Meta+v": "paste",
+  "Meta+z": "undo",
+  "Meta+Shift+z": "redo",
+  "Meta+ArrowLeft": "moveToLeftEndOfLine",
+  "Meta+ArrowRight": "moveToRightEndOfLine",
+  "Meta+ArrowUp": "moveToBeginningOfDocument",
+  "Meta+ArrowDown": "moveToEndOfDocument",
+  "Meta+Shift+ArrowLeft": "moveToLeftEndOfLineAndModifySelection",
+  "Meta+Shift+ArrowRight": "moveToRightEndOfLineAndModifySelection",
+  "Meta+Shift+ArrowUp": "moveToBeginningOfDocumentAndModifySelection",
+  "Meta+Shift+ArrowDown": "moveToEndOfDocumentAndModifySelection",
+  "Meta+Backspace": "deleteToBeginningOfLine",
+};
+
 export interface KeyDescriptor {
   key: string;
   code: string;
@@ -85,4 +111,33 @@ export function resolveKeyDescriptor(name: string): KeyDescriptor {
   const isCharacter = [...name].length === 1;
   const unknown = { key: name, code: isCharacter ? "" : name, keyCode: 0, shift: false };
   return isCharacter ? { ...unknown, text: name, insertTextOnly: true } : unknown;
+}
+
+export interface HeldKey {
+  readonly name: string;
+  readonly bit: number;
+}
+export const heldKeys = (names: readonly string[]): HeldKey[] => {
+  const own = names.map((name) =>
+    name !== "ControlOrMeta" ? name : process.platform === "darwin" ? "Meta" : "Control",
+  );
+  return [...MODIFIERS].flatMap(([name, bit]) => (own.includes(name) ? [{ name, bit }] : []));
+};
+
+/** Takes `Control+Shift+a` apart. Undefined when there is no such key. */
+export function readChord(chord: string): { held: HeldKey[]; key: string; command?: string } | undefined {
+  // The last plus may be the key itself.
+  const [, before = "", last = chord] = /^(.+)\+(.+)$/su.exec(chord) ?? [];
+  const names = before ? before.split("+") : [];
+  if (!names.every((name) => name === "ControlOrMeta" || MODIFIERS.has(name))) return undefined;
+  const held = heldKeys(names);
+  const isShifted = held.some(({ name }) => name === "Shift");
+  // `Control+A` is how people write it. Nobody means Shift.
+  const plain = held.length && /^[A-Z]$/.test(last) ? last.toLowerCase() : last;
+  const { code, insertTextOnly } = resolveKeyDescriptor(plain);
+  if (!KEYS.has(plain) && !insertTextOnly) return undefined;
+  const shifted = [...KEYS.values()].find((one) => one.shift && one.code === code && one.text);
+  const key = isShifted && shifted ? shifted.key : plain;
+  const command = MAC_COMMANDS[[...held.map(({ name }) => name), plain].join("+")];
+  return { held, key, command: process.platform === "darwin" ? command : undefined };
 }

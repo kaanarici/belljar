@@ -157,6 +157,7 @@ export class RequestLog {
     if (request) request.answer = response;
     if (this.#isOfTab({ type: type.toLowerCase(), ...request, frameId: frameId ?? request?.frameId, tab })) {
       tab.status = response.status;
+      tab.method = request?.method;
       tab.headers = this.#clean(response.headers);
     }
     return request;

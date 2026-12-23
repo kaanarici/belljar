@@ -9,7 +9,7 @@ type Ask = <T extends Record<string, unknown>>(...step: Step) => Promise<T>;
 
 const mouse = (params: Record<string, unknown>): Step => ["Input.dispatchMouseEvent", params];
 const insert = (text: string): Step => ["Input.insertText", { text }];
-const BUTTONS = { left: 1, right: 2, middle: 4 } as const;
+export const BUTTONS = { left: 1, right: 2, middle: 4 } as const;
 
 async function stepsOf(
   event: HandoffInputEvent,
