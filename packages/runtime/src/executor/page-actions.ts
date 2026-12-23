@@ -847,12 +847,18 @@ export const ACTIONS: PageModule = {
   isOver: async ({ calmMs }) => {
     const obsState = globalThis.__belljarActionObs;
     if (!obsState || hasPending(obsState)) return false;
-    // Nothing shows that a page waits for its database, so one that has any may. A late answer counts as a yes.
-    let hasDatabase = true;
-    const isKnown = (list) => { hasDatabase = list.length > 0; };
-    try { indexedDB.databases().then(isKnown, () => isKnown([])); } catch { isKnown([]); }
-    await new Promise((resolve) => ownTimeout(obsState, resolve, calmMs));
-    if (hasDatabase || globalThis.__belljarActionObs !== obsState || hasPending(obsState)) return false;
+    // Nothing shows that a page waits for its database, so one that has any may. The first answer can come while one
+    // is still being made, but then it is slow, and the next answer waits for that.
+    const pause = () => new Promise((resolve) => ownTimeout(obsState, () => resolve(true), calmMs / 2));
+    const hasDatabase = async () => {
+      try { return (await indexedDB.databases()).length > 0; } catch { return false; }
+    };
+    const half = pause();
+    if (await Promise.race([hasDatabase(), half])) return false;
+    await half;
+    await pause();
+    if (await Promise.race([hasDatabase(), pause()])) return false;
+    if (globalThis.__belljarActionObs !== obsState || hasPending(obsState)) return false;
     return performance.now() - obsState.changedAt >= calmMs / 2 && hasPersistentCausalDomChange(obsState);
   },
   disconnect: () => {
