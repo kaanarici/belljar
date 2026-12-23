@@ -44,7 +44,10 @@ const readKey = (keyFile: string): Uint8Array | undefined => onDisk(keyFile, () 
 function waitForKey(keyFile: string): Uint8Array | undefined {
   for (;;) {
     if (!existsSync(keyFile)) {
-      if (!lstatSync(keyFile, { throwIfNoEntry: false })) return undefined;
+      const entry = lstatSync(keyFile, { throwIfNoEntry: false });
+      if (!entry) return undefined;
+      // Somebody has made it in the meantime.
+      if (!entry.isSymbolicLink()) continue;
       throw new ProfileStoreError("key_missing", `${keyFile} is a link to a file that is not there`);
     }
     const key = parseKey(readFileSync(keyFile));
