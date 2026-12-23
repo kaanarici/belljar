@@ -2,7 +2,7 @@
 // `browse do`, `observe`, `extract` and `task`: a model picks the steps, and the daemon takes them.
 import { appendFileSync, readFileSync } from "node:fs";
 import type * as Contracts from "@belljar/contracts";
-import { isValidSecretName, messageOf } from "@belljar/contracts";
+import { hasFailed, isValidSecretName, messageOf } from "@belljar/contracts";
 import { ActionCache, createModelJudge, type ModelPort } from "@belljar/sdk";
 import {
   type AgentDriver,
@@ -164,8 +164,9 @@ export const MODEL_VERBS: Readonly<Record<string, SessionVerb>> = {
   do: asking('do "<instruction>"', SECRET_OPTIONS, async (agent, instruction, session, flags) => {
     const authorizeSecrets = await authorized(session, flags);
     const { ref, step, receipt } = await agent.act(instruction, { authorizeSecrets });
-    const { ok, effect, evidence, url } = receipt;
-    if (!ok) throw new CliError(evidence.reason ?? "action_failed", `${step.op} ${ref} failed (${effect})`);
+    const { effect, evidence, url } = receipt;
+    if (hasFailed(receipt))
+      throw new CliError(evidence.reason ?? "action_failed", `${step.op} ${ref} failed (${effect})`);
     return { payload: { ref, step, receipt }, text: `${step.op} ${ref} (effect=${effect}, url=${url})` };
   }),
   observe: asking('observe "<instruction>"', {}, async (agent, instruction) => {

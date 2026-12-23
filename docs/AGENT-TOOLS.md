@@ -27,7 +27,7 @@ Closed session "default"
 - `belljar browse --help` lists the commands, and each has its own `--help`. `--json` prints everything there is to know.
 - A session reaches the site it was opened on. To let it reach others, list all of them: `--allow https://a.example --allow https://b.example`.
 - `--session <name>` keeps several apart. It belongs to a private server that ends a minute after the last session.
-- A step that was refused or failed exits with 1. The other codes are in `belljar browse --help`.
+- A step that was refused or failed exits with 1. One that was sent exits with 0, also when a question it raised was answered no: its `effect` says whether it worked. The other codes are in `belljar browse --help`.
 
 ## Over MCP
 

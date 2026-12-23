@@ -5,7 +5,7 @@ name: Sandbox on KVM
 on:
   workflow_dispatch:
   push:
-    branches: [experiment/half]
+    branches: [main]
     paths: &paths
       - "packages/sandbox/**"
       # What machines are made of besides, and what starts them.

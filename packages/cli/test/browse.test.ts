@@ -162,13 +162,54 @@ describe("a session between commands", () => {
     await browse.open();
     const answers = browse.relay.instead;
     browse.relay.instead = (request) => (request.body.op === "act" ? "lost" : answers(request));
-    expect(await browse.json(["click", "@e1"])).toMatchObject({ exit: 1, code: "op_failed" });
+    const unknown = { exit: 4, code: "action_unknown_after_dispatch" };
+    expect(await browse.json(["click", "@e1"])).toMatchObject(unknown);
     browse.relay.instead = answers;
     expect(await browse.json(["click", "@e1"])).toMatchObject({ exit: 0, receipt: { ok: true } });
     expect((await browse.json(["click", "@e1"])).exit).toBe(0);
     const [lost, again, next] = browse.relay.op("act").map(({ headers }) => headers["idempotency-key"]);
     expect(again).toBe(lost);
     expect(next).not.toBe(lost);
+  });
+
+  test("ends each command with the code that the help gives it", async () => {
+    await using browse = await Browse.start();
+    const help = (await browse.text(["--help"])).out.replaceAll("\n", " ");
+    const step = { ok: false, op: "click", url: SITE, evidence: {} };
+    const dialogs = [{ type: "confirm", message: "Sure?", handledAction: "dismissed" }];
+    const asked = { ...step, effect: "unverifiable", outcome: "action_unknown_after_dispatch", dialogs };
+    const refused = { ...step, effect: "refused", outcome: "action_failed" };
+    const refusal = (status: number, code: string) => () => Response.json({ error: { code } }, { status });
+    const lost = () => "lost" as const;
+    const lostAnswer = "4 nobody can say whether it was done: no answer came";
+    const keyed = ["click", "@e1", "--key", "order-1", "--expect-text", "Received"];
+    for (const [says, instead, command = ["click", "@e1"]] of [
+      ["0 done", page()],
+      [
+        "0, also when nothing shows that it worked, or when a question it raised was answered no",
+        page({ act: asked }),
+      ],
+      ["1 failed or refused", page({ act: refused })],
+      ["2 there is no session or it is over", refusal(410, "lease_expired")],
+      ["3 the server refused", refusal(403, "unauthorized")],
+      [lostAnswer, lost],
+      [lostAnswer, () => new Response("bad gateway", { status: 502 })],
+      [
+        `${lostAnswer}, or a step with --key did not show what it was to show`,
+        refusal(409, "action_unknown_after_dispatch"),
+        keyed,
+      ],
+      // Only what may have changed something is unknown. A read has failed.
+      ["1 failed", lost, ["snapshot"]],
+    ] as const) {
+      browse.relay.instead = page();
+      await browse.open("--replace");
+      browse.relay.instead = instead;
+      const { exit } = await browse.json(command);
+      expect({ says, exit, isInHelp: help.includes(says) }).toEqual({
+        ...{ says, exit: Number(says[0]), isInHelp: true },
+      });
+    }
   });
 
   test("an action says what page it was meant for, so that one somebody else has changed is left alone", async () => {

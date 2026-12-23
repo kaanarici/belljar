@@ -155,6 +155,22 @@ describe("a task", () => {
   });
 });
 
+test("a step that a model picked ends like any other", async () => {
+  await using browse = await shop();
+  const answers = browse.relay.instead;
+  const endsWith = async (answer: () => Response | "lost") => {
+    replies.push({ op: "click", ref: "@e2" });
+    browse.relay.instead = (request) => (request.body.op === "act" ? answer() : answers(request));
+    return (await browse.json(["do", "search", ...MODEL], FREE)).exit;
+  };
+  const taken = (effect: string, outcome: string) => () =>
+    Response.json({ value: { ok: false, op: "click", effect, outcome, url: SHOP, evidence: {} }, meta: {} });
+  expect(await endsWith(taken("unverifiable", "action_unknown_after_dispatch"))).toBe(0);
+  expect(await endsWith(taken("refused", "action_failed"))).toBe(1);
+  expect(await endsWith(() => "lost")).toBe(4);
+  expect(browse.relay.op("act")).toHaveLength(3);
+});
+
 test("a model may fill a secret only by a name the user gave, and only on the site that is open", async () => {
   await using browse = await shop();
   const fill = { op: "fill", ref: "@e1", value: "{{secret:shop_password}}" };
