@@ -33,12 +33,12 @@ test("a driver keeps everyone out until the server has cut it off", async () => 
   const { session, failing, ops, act } = await setup();
   const controller = await session.attach();
   failing.add("revoke");
-  await expect(controller.release()).rejects.toThrow();
+  await expect(controller.close()).rejects.toThrow();
   expect(controller.released).toBe(false);
   expect(await act()).toBe("controller_busy");
   await expect(session.handoff().pause()).rejects.toMatchObject(busy);
   failing.clear();
-  await Promise.all([controller.release(), controller.release()]);
+  await Promise.all([controller.close(), controller.close()]);
   expect(controller.released).toBe(true);
   await session.handoff().pause();
   expect([ops()[0], ops().at(-1)]).toEqual(["issue", "handoffPause"]);

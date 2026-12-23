@@ -173,7 +173,7 @@ export function handleControl(
   request: Contracts.ControlRequest,
   idempotencyKey: string | undefined,
   outside: Outside,
-): Reply {
+): Reply | Promise<Reply> {
   const { leaseId, principalId, grantId: credentialId } = by;
   const { managed: lease, runtime } = manager.running(leaseId, by);
   if (generation !== lease.browser.generation) throw staleGeneration();
@@ -201,10 +201,14 @@ export function handleControl(
     if (issued.reply) record("auth.grant_issued", issued.reply.grant);
     return issued;
   }
-  const { grantId } = request;
-  if (!manager.grants.revoke(leaseId, grantId)) throw new HttpError(404, "not_found", "grant_not_found");
+  const { grantId, takeBack = false } = request;
+  const isBack = takeBack && runtime.writers.handBack(grantId);
+  // Its time may have run out before whoever lent control asked for it.
+  const wasLive = manager.grants.revoke(leaseId, grantId);
+  if (!wasLive && !takeBack) throw new HttpError(404, "not_found", "grant_not_found");
   runtime.writers.revoke(grantId);
-  record("auth.grant_revoked", { grantId });
+  if (wasLive) record("auth.grant_revoked", { grantId });
+  if (isBack) return runtime.takeBack().then(() => ({ status: 204 }));
   return { status: 204 };
 }
 

@@ -132,7 +132,7 @@ const control: Route = async (call) => {
   verify();
   const generation = ifMatch(req);
   const request = await readBody(req, decodeControlRequest);
-  const answer = handleControl(manager, verify(), generation, request, idempotencyKeyOf(req), call);
+  const answer = await handleControl(manager, verify(), generation, request, idempotencyKeyOf(req), call);
   if (answer.status !== 204) return jsonReply(answer.status, answer.reply, requestId);
   return new Response(null, {
     status: 204,

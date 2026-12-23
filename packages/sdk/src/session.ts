@@ -208,7 +208,6 @@ export class BrowserSession {
     const detection = known ?? (await this.detectHandoff().catch(log));
     if (!detection?.needed) return known;
     this.#inGate = true;
-    let hasDriver = false;
     try {
       const gate = {
         detection,
@@ -217,21 +216,11 @@ export class BrowserSession {
         screenshot: () => this.screenshot(),
         snapshot: () => this.snapshot({ readOnly: true }),
         openLiveView: (options?: Backend.OpenLiveViewOptions) => this.openLiveView(options),
-        openCdpEndpoint: (options?: Backend.OpenCdpEndpointOptions) => {
-          hasDriver ||= options?.role !== "observer";
-          return this.openCdpEndpoint(options);
-        },
+        openCdpEndpoint: (options?: Backend.OpenCdpEndpointOptions) => this.openCdpEndpoint(options),
       };
       if (await this.#hooks.onGate(gate, audit)) {
         this.#custody.closedReason = "gate_ended";
         await this.close("client_ended");
-      } else if (hasDriver) {
-        // The hook drove the page itself and says to go on: nobody else has to look first.
-        await this.handoff()
-          .resume(undefined, { reviewed: true })
-          .catch((error: unknown) => {
-            if ((error as { reason?: string }).reason !== "not_paused") throw error;
-          });
       }
     } finally {
       this.#inGate = false;

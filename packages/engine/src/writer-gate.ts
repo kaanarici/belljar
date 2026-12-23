@@ -89,7 +89,7 @@ export class WriterGate {
 
   /** A driver wrote and is gone, and the session has not taken control back yet. */
   get isUnreviewed(): boolean {
-    return this.#interval?.writer.kind === "driver" && this.#interval.state === "held";
+    return this.#interval?.writer.kind === "driver" && this.#interval.state !== "open";
   }
 
   get interval(): Readonly<WriteInterval> | null {
@@ -322,6 +322,23 @@ export class WriterGate {
   revoke(writerId: string): void {
     this.fence(writerId);
     this.#closeChannels(writerId);
+  }
+
+  /**
+   * Whoever lent control to this driver takes it back, to look at what it did: the next `takeBack` needs no other
+   * review. Nothing a person holds, or another driver, is taken this way. False when this one has nothing to give.
+   */
+  handBack(writerId: string): boolean {
+    const iv = this.#interval;
+    const isIts =
+      iv?.writer.id === writerId && iv.writer.kind === "driver" && iv.writes > 0 && !this.#stopped;
+    if (isIts) {
+      iv.state = "returned";
+      // What it still waits for may be answered or not: nothing more of it is sent.
+      if (this.#op?.writer.id === writerId) this.#op = null;
+    }
+    this.revoke(writerId);
+    return isIts;
   }
 
   /** The synchronous half of `revoke`: from here on nothing of `writerId` passes the gate. */
