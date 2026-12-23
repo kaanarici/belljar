@@ -152,6 +152,8 @@ export class Targets {
   readonly #openListeners = new Set<(tab: { targetId: string; openerId?: string }) => void>();
   /** Targets that are being told the rules. */
   readonly #admissions = new Set<Promise<unknown>>();
+  /** Sessions nobody has looked at yet. One that ends meanwhile is not taken on. */
+  readonly #arriving = new Set<string>();
   /** Tabs that are still opening, by target id. */
   readonly #opening = new Map<string, Promise<unknown>>();
   /** What the browser was last told to pause. Undefined while it leaves requests alone. */
@@ -217,12 +219,12 @@ export class Targets {
   get(sessionId = ""): Target | undefined {
     return this.#all.get(sessionId);
   }
-  find(isWanted: (target: Target) => boolean): Target | undefined {
-    return [...this.#all.values()].find(isWanted);
-  }
   tab(sessionId = ""): Target | undefined {
     const target = this.#all.get(sessionId);
     return target?.parent || target?.type !== "page" ? undefined : target;
+  }
+  #tabWith(targetId = ""): Target | undefined {
+    return [...this.#all.values()].find(({ id, parent }) => id === targetId && !parent);
   }
   /** Calls back when another tab comes to the front. */
   onSwitch(listener: () => void): () => void {
@@ -241,6 +243,7 @@ export class Targets {
   }
 
   #forget(sessionId: string): void {
+    this.#arriving.delete(sessionId);
     if (sessionId === this.active.sessionId) {
       this.active.isGone = true;
       return;
@@ -404,11 +407,13 @@ export class Targets {
 
   async #admitShared(target: Target, info: TargetInfo, isNew: boolean): Promise<void> {
     const { hasExtensions } = this.options;
+    this.#arriving.add(target.sessionId);
     const contextId = await this.context().catch(ignored("targets: context"));
+    if (!this.#arriving.delete(target.sessionId)) return;
     if (!contextId) return this.rules().areVital ? undefined : this.#resume(target);
     const isOurs = info.browserContextId === contextId;
     if (target.type === "page" && isOurs && !info.url.startsWith("chrome-extension://")) {
-      if (!this.find(({ id, parent }) => id === target.id && !parent)) return this.#adopt(target, info);
+      if (!this.#tabWith(target.id)) return this.#adopt(target, info);
       // Another session of a tab that we have: a driver asked for it, unless Chrome made it when we started.
       return isNew ? undefined : this.#detach(target);
     }
@@ -547,7 +552,7 @@ export class Targets {
     const order = ++this.#switches;
     const info = await this.info(targetId);
     await this.#opening.get(targetId);
-    let tab = this.find(({ id, parent }) => id === targetId && !parent);
+    let tab = this.#tabWith(targetId);
     if (!tab) {
       const params = { targetId, flatten: true };
       const { sessionId } = await this.cdp.send<{ sessionId: string }>("Target.attachToTarget", params);
