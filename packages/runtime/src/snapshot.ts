@@ -257,7 +257,7 @@ export async function captureSnapshot(
   const scope: RefScope = isReadOnly ? { refs: "read_only" } : { refs: "owner", snapshotId };
   const write = (raw: RawSnapshotResult, maxNodes = options.maxNodes ?? MAX_NODES): ReadPage => {
     const page = redact(raw);
-    return { ...page, lines: page.lines.map((line) => writeLine(line, maxNodes)) };
+    return { ...page, lines: page.lines.map((line) => writeLine(line, page.nodes, maxNodes)) };
   };
   const top = write(taken?.raw ?? (await control.walk(options, scope)));
   const raw = await withFrames(control, top, options, scope, write);

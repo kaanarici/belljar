@@ -1,22 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // The lines of a snapshot as the page has them, and the order they are read in.
 
-/** A link, button or field. `words` is what a person reads on it, `label` what the page calls it when that differs. */
+/** A link, button or field in a line. The rest of it is in the `nodes` of the snapshot. */
 export interface PageControl {
-  readonly role: string;
   readonly ref: string;
-  readonly words: string;
-  readonly label: string;
-  readonly value?: string;
-  readonly states: readonly string[];
-  /** Whole, but without the site when it is the one of the page. */
-  readonly address: string;
+  /** What a person reads on it, unless that is its name. */
+  readonly words?: string;
+  /** Its name, when that says something else than its words. */
+  readonly label?: string;
+  /** Its `href` as a whole address, but without the site of the page. Left out when it is the same. */
+  readonly address?: string;
 }
 
 /** Page text is as the page has it: whoever writes the line keeps it from looking like anything else. */
 export interface PageLine {
   readonly depth: number;
-  /** `text`, `h2`, `form`, `popup dialog`: what the line is. Never page text. */
+  /** `h2`, `form`, `popup dialog`: what the line is, when it is not just text. Never page text. */
   readonly head?: string;
   readonly name?: string;
   /** Of the page, or of the frame, that this is the first line of. */
@@ -86,7 +85,7 @@ export const LINES = String.raw`  const CELL = {};
     if (!INCLUDE_TEXT || (controls.length === 1 && !hasText && head === "text")) {
       for (const control of controls) lines.push({ depth: runDepth, control });
     } else if ((controls.length || hasText) && take()) {
-      lines.push({ depth: runDepth, head, parts: parts.filter(Boolean), ...(unread ? { unread } : {}) });
+      lines.push({ depth: runDepth, ...(head === "text" ? {} : { head }), parts: parts.filter(Boolean), ...(unread ? { unread } : {}) });
     }
   };
   /** A line for an element, and what is inside of it below. A single line of text goes on the same one. */
@@ -96,7 +95,7 @@ export const LINES = String.raw`  const CELL = {};
     readInside();
     endLine();
     const [first, second] = lines.slice(at, at + 2);
-    if (second || first?.head !== "text" || first.parts.length !== 1 || typeof first.parts[0] !== "string") return Boolean(first);
+    if (second || !first?.parts || first.head || first.parts.length !== 1 || typeof first.parts[0] !== "string") return Boolean(first);
     lines.length = at;
     if (line.control) line.control.words = first.parts[0];
     else line.parts = first.parts;
@@ -145,8 +144,7 @@ export const LINES = String.raw`  const CELL = {};
 `;
 
 /** What is open on top of the page is what a person looks at first, wherever it is in the document. */
-export const OPEN_POPUPS = String.raw`  const POPUPS = 'dialog[open],[popover],[aria-modal="true"],[aria-expanded="true"]' +
-    ["dialog", "alertdialog", "alert", "status", "menu", "listbox", "grid", "tree", "tooltip"].map((role) => ',[role="' + role + '"]').join("");
+export const OPEN_POPUPS = String.raw`  const POPUP_ROLES = /^(?:dialog|alertdialog|alert|status|menu|listbox|grid|tree|tooltip)$/;
   /** Each open popup, and whether it is being read right now. */
   const popups = new Map();
   let onTop = [];
@@ -174,11 +172,10 @@ export const OPEN_POPUPS = String.raw`  const POPUPS = 'dialog[open],[popover],[
   };
   const findPopups = (root) => {
     const found = [];
-    for (const el of root.querySelectorAll(POPUPS)) {
-      if (__pAttr(el, "aria-expanded") !== "true") {
-        found.push(el);
-        continue;
-      }
+    for (const el of root.querySelectorAll("[role],dialog,[popover],[aria-modal],[aria-expanded=true]")) {
+      const isPopup = POPUP_ROLES.test(__pAttr(el, "role") || "") || __pTag(el) === "DIALOG" || __pHasAttr(el, "popover") || __pAttr(el, "aria-modal") === "true";
+      if (isPopup) found.push(el);
+      if (__pAttr(el, "aria-expanded") !== "true") continue;
       const ids = (__pAttr(el, "aria-controls") || __pAttr(el, "aria-owns") || "").split(/\s+/).filter(Boolean);
       const opened = ids.length ? ids.map((id) => root.getElementById(id)) : [el.nextElementSibling];
       found.push(...opened.filter((one) => one && isLifted(one)));

@@ -261,12 +261,16 @@ describe("the snapshot", () => {
       ["div", {}, "gone", { display: "none" }],
     ]);
     const { snapshot } = run(DOM.source) as {
-      snapshot: (wanted: object) => { lines: PageLine[]; interactiveCount: number };
+      snapshot: (wanted: object) => {
+        lines: PageLine[];
+        nodes: Record<string, { name: string }>;
+        interactiveCount: number;
+      };
     };
     const scope = { refs: "owner", snapshotId: 4 };
-    const { lines, interactiveCount } = snapshot({ options: { maxNodes: 50 }, scope });
+    const { lines, nodes, interactiveCount } = snapshot({ options: { maxNodes: 50 }, scope });
     // "Ghost" is there to read, but nobody who asks for controls is offered it.
-    expect(lines.map(({ control, parts }) => control?.words ?? parts?.[0])).toEqual([
+    expect(lines.map(({ control, parts }) => nodes[control?.ref ?? ""]?.name ?? parts?.[0])).toEqual([
       undefined,
       "Title",
       "Go",
@@ -274,7 +278,7 @@ describe("the snapshot", () => {
       "Link",
       "Search",
     ]);
-    expect(lines.flatMap(({ control }) => control?.words ?? [])).toEqual(["Go", "Link", "Search"]);
+    expect(Object.values(nodes).map(({ name }) => name)).toEqual(["Go", "Link", "Search"]);
     expect(interactiveCount).toBe(3);
   });
 });

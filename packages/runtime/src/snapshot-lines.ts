@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Writes the lines of a snapshot. A ref, the kind of a line and the address of a page are only ever written here:
 // page text that looks like one is changed until it does not.
-import { MAX_SNAPSHOT_NODES } from "@belljar/contracts";
+import { MAX_SNAPSHOT_NODES, type PageSnapshot } from "@belljar/contracts";
 import type { PageControl, PageLine } from "@belljar/engine/internal";
 
 /** `@eN`, or `@fKeN` in frame `K`. In page text it has a backslash before it. */
@@ -14,15 +14,14 @@ const REF_LIKE = /(?<![\w.%+-])@(?=(?:f\d+)?[ew]\d)/gi;
 const INVISIBLE = /[\u00ad\u200b\u2060\ufeff\u202a-\u202e\u2066-\u2069\u{e0000}-\u{e007f}]/gu;
 const BREAKS = /[\s\p{Cc}]+/gu;
 
-const shown = (text: string): string =>
-  /[^ -?A-~]| {2}/.test(text)
-    ? text
-        .replace(INVISIBLE, "")
-        .replace(BREAKS, " ")
-        .replace(REF_LIKE, "\\@")
-        .replaceAll("\ue000", "\\n")
-        .replaceAll("\ue001", " ")
-    : text;
+/** Most text goes through as it is. */
+const IS_ODD =
+  /[@\p{Cc}\ue000\ue001\u00a0\u00ad\u1680\u2000-\u200b\u2028-\u202f\u205f-\u2069\u3000\ufeff\u{e0000}-\u{e007f}]| {2}/u;
+function shown(text: string): string {
+  if (!IS_ODD.test(text)) return text;
+  const line = text.replace(INVISIBLE, "").replace(BREAKS, " ").replace(REF_LIKE, "\\@");
+  return line.replaceAll("\ue000", "\\n").replaceAll("\ue001", " ");
+}
 /** For text with something of ours after it. */
 const quoted = (text: string): string => `"${shown(text).trim().replaceAll('"', '\\"')}"`;
 /** In brackets of ours, those of the page come in pairs. */
@@ -38,7 +37,15 @@ const shownAddress = (address: string): string =>
   address.replace(REF_LIKE, "%40").replaceAll("[", "%5B").replaceAll("]", "%5D").replace(/\s/g, "%20");
 const nameOf = (name?: string): string => (name ? `[${paired(shown(name))}]` : "");
 
-function inLine({ role, ref, words, label, value, states, address }: PageControl): string {
+type Nodes = PageSnapshot["nodes"];
+function told({ ref, words, label, address }: PageControl, nodes: Nodes) {
+  const { role = "", name = "", href = "", value, checked, disabled } = nodes[ref] ?? {};
+  const states = [checked !== undefined && `checked=${checked}`, disabled && "disabled"];
+  return { role, ref, words: words ?? name, label, value, states, address: address ?? href };
+}
+
+function inLine(control: PageControl, nodes: Nodes): string {
+  const { role, ref, words, label, value, states, address } = told(control, nodes);
   const read = [
     role !== "link" && role,
     shown(words).trim(),
@@ -49,7 +56,8 @@ function inLine({ role, ref, words, label, value, states, address }: PageControl
   return `[${paired(read.filter(Boolean).join(" "))} ${written.filter(Boolean).join(" ")}]`;
 }
 
-function onItsOwn({ role, ref, words, label, value, states, address }: PageControl): string {
+function onItsOwn(control: PageControl, nodes: Nodes): string {
+  const { role, ref, words, label, value, states, address } = told(control, nodes);
   const more = [value && `val=${quoted(value)}`, ...states].filter(Boolean).join(" ");
   const parts = [role, ref, words && quoted(words), label && `(${quoted(label)})`, more && `[${more}]`];
   return [...parts, shownAddress(address)].filter(Boolean).join(" ");
@@ -66,20 +74,14 @@ function cutHere({ headings, hasMore, words }: NonNullable<PageLine["cut"]>, max
   return `${CUT} at ${maxNodes} nodes. ${what}. To read it, search for text in it${more})`;
 }
 
-export function writeLine(line: PageLine, maxNodes: number): string {
+export function writeLine(line: PageLine, nodes: Nodes, maxNodes: number): string {
   const { depth, head = "text", name, url, parts, control, unread, cut } = line;
   const pad = "  ".repeat(Math.min(depth, 10));
   if (cut) return pad + cutHere(cut, maxNodes);
-  if (control) return pad + onItsOwn(control);
+  if (control) return pad + onItsOwn(control, nodes);
   if (url !== undefined) return `${pad}${head} ${quoted(name ?? "")} (${shownAddress(url)})`;
   if (!parts) return pad + head + nameOf(name);
-  const isControl = (part?: string | PageControl) => typeof part === "object";
-  const text = parts
-    .map((part, i) => {
-      if (typeof part === "string") return shown(part);
-      return (isControl(parts[i - 1]) ? " " : "") + inLine(part);
-    })
-    .join("");
+  const text = parts.map((part) => (typeof part === "string" ? shown(part) : inLine(part, nodes))).join("");
   return `${pad}${head}${nameOf(name)} "${text}"${unread ? ` [+${unread} characters]` : ""}`;
 }
 
@@ -144,6 +146,8 @@ export interface Lengths {
   readonly text: number;
   readonly address: number;
 }
+/** Nothing shorter can be an address that has to be cut. */
+const LONG_WORD = /\S{200}/;
 const left = (count: number) => ` [+${count} characters]`;
 const ADDRESS = /(?<= )(?:[a-z][\w+.-]*:|[/#])\S*?(?=\]?$)/;
 const shortenAddress = (control: string, max: number): string =>
@@ -156,7 +160,7 @@ const shortenAddress = (control: string, max: number): string =>
  * `around`, a place in the line, it is the text there that stays.
  */
 export function shorten(line: string, { text: max, address }: Lengths, around?: number): string {
-  if (line.length <= Math.min(max, address)) return line;
+  if (line.length <= address || (line.length <= max && !LONG_WORD.test(line))) return line;
   const { head, parts, tail } = pieces(line);
   if (!parts.some(({ isControl }) => isControl)) {
     const { text = "" } = parts[0] ?? {};

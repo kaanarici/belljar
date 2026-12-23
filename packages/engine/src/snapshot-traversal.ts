@@ -268,18 +268,11 @@ export const INTERACTIVE_REF = `      const isField = __P_LABEL_CONTROLS.has(tag
         }
         nodes[ref] = node;
 
-        const states = [];
-        if (node.checked !== undefined) states.push("checked=" + node.checked);
-        if (node.disabled) states.push("disabled");
-        const control = {
-          role,
-          ref,
-          words: isWord ? words : node.name || words,
-          label: isWord && given && given !== __pClean(words, MAX_TEXT) ? given : "",
-          ...(node.value ? { value: node.value } : {}),
-          states,
-          address: node.href ? addressOf(el) : "",
-        };
+        const control = { ref };
+        if (words && words !== node.name && (isWord || !node.name)) control.words = words;
+        if (isWord && given && given !== __pClean(words, MAX_TEXT)) control.label = given;
+        const address = node.href ? addressOf(el) : "";
+        if (address !== (node.href || "")) control.address = address;
         const isLeaf =
           __BELLJAR_INTERACTIVE_TAGS.has(tagUpper) ||
           (role !== "listbox" && role !== "combobox" && __BELLJAR_INTERACTIVE_ROLES.has(role));
@@ -289,9 +282,9 @@ export const INTERACTIVE_REF = `      const isField = __P_LABEL_CONTROLS.has(tag
           if (!isInLine && !solid) endLine();
         } else {
           // What it says is below, with the controls in it.
-          const { words: said } = control;
+          const said = control.words;
           if (INCLUDE_TEXT) control.words = given;
-          control.label = "";
+          delete control.label;
           const hasMore = around({ depth, control }, () => walk(el, depth + 1, place, hidden, style));
           if (!hasMore) control.words = said;
         }
