@@ -243,6 +243,11 @@ export class SecretVault implements Contracts.SecretResolver {
     return this.parent?.redact(out) ?? out;
   }
 
+  /** Every form of every secret that `redact` takes out, the parent's included. */
+  spellings(): string[] {
+    return [...this.#redactions.map(([needle]) => needle), ...(this.parent?.spellings() ?? [])];
+  }
+
   /** A snapshot shows a long value as `<start of value>…`, which no whole needle matches. */
   #redactCut(beforeEllipsis: string): string {
     for (const { value, handle } of this.#secrets.values()) {

@@ -188,7 +188,7 @@ await session.act({ op: "fill", target: "@e7", secret: "db_pw" }); // @e7: the p
 
 On a daemon or router, register it on the session: `await session.registerSecret("db_pw", value, { allowedOrigins })`. The value is held in the daemon's memory until the lease ends.
 
-The value is redacted from receipts, snapshots and traces. Requests that carry it to another origin are blocked and reported, including URL-encoded and base64 copies. Other transformations (encryption, splitting, compression) are not detected, so keep the allow-list tight.
+The value is redacted from receipts, snapshots and traces, and covered in screenshots ([limits](SECURITY.md#secrets-in-pictures)). Requests that carry it to another origin are blocked and reported, including URL-encoded and base64 copies. Other transformations (encryption, splitting, compression) are not detected, so keep the allow-list tight.
 
 ### Forks and speculative branches
 
