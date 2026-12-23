@@ -120,7 +120,8 @@ const resume = await session.uploadFile("resume.txt");
 await session.act({ op: "upload", target: { name: "Resume" }, files: [resume.path] });
 await session.act({ op: "click", target: { name: "Get CSV" } });
 const file = await session.waitForDownload();
-console.log(file.filename, (await session.downloadFile(file.filename, "./report.csv")).bytes); // report.csv 17
+const { bytes } = await session.downloadFile(file.filename, "./report.csv", { replace: true });
+console.log(file.filename, bytes); // report.csv 17
 ```
 
 A step can send only files your program gave to `uploadFile`, so a model that writes the steps can't send another one.

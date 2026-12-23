@@ -344,7 +344,7 @@ describe("routes", () => {
     const archive = artifactKeys.archive("a", "lease", "downloads");
     for (const filename of ["1.pdf", "2.pdf"])
       await store.put(artifactKeys.in(archive, filename), bytes(filename), {
-        about: { filename, bytes: 5 },
+        about: { id: filename, filename, bytes: 5 },
       });
     const get = (principalId: string, name?: string) =>
       serveLeaseArchive({ store, principalId, requestId: "r", audit }, "lease", "downloads", name);

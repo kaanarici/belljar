@@ -92,7 +92,7 @@ resume := must(session.UploadFile(ctx, "resume.txt"))
 must(session.Act(ctx, map[string]any{"op": "upload", "target": map[string]any{"name": "Resume"}, "files": []string{resume.Path}}, nil))
 must(session.Act(ctx, map[string]any{"op": "click", "target": map[string]any{"name": "Get CSV"}}, nil))
 file := must(session.WaitForDownload(ctx, 0)) // each call returns the next one
-fmt.Println(file.Filename, must(session.DownloadFile(ctx, file.Filename, "./report.csv")).Bytes) // report.csv 17
+fmt.Println(file.Filename, must(session.DownloadFile(ctx, file.Filename, "./report.csv", belljar.SaveOptions{Replace: true})).Bytes) // report.csv 17
 ```
 
 `Upload` takes any `io.Reader`. Both directions stream, up to 100 MiB.

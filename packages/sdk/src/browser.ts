@@ -348,8 +348,13 @@ export class BelljarBrowser {
   async listLeaseDownloads(lease: string): Promise<Contracts.LeaseDownloadEntry[]> {
     return this.#server.files(lease).downloads();
   }
-  async downloadLeaseArtifact(lease: string, filename: string, destPath?: string) {
-    return this.#server.files(lease).download(filename, destPath);
+  async downloadLeaseArtifact(
+    lease: string,
+    filename: string,
+    destPath?: string,
+    options?: Contracts.SaveOptions,
+  ) {
+    return this.#server.files(lease).download(filename, destPath, options);
   }
   async listLeaseUploads(lease: string) {
     return this.#server.files(lease).uploads();

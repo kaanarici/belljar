@@ -5,7 +5,7 @@ import { join } from "node:path";
 import {
   CatalogOpError,
   type DownloadReceipt,
-  freeName,
+  FreeNames,
   isSafeBasename,
   settlesWithin,
 } from "@belljar/contracts";
@@ -31,6 +31,8 @@ export class Downloads {
   dir: string | null = null;
   readonly #started = new Map<string, Started>();
   readonly #done: DownloadReceipt[] = [];
+  readonly #names = new FreeNames();
+  readonly #doneGuids = new Set<string>();
   /** How many of them somebody waited for. */
   #taken = 0;
   #ready?: Promise<string>;
@@ -76,7 +78,7 @@ export class Downloads {
   }
 
   readonly onBegin = (started: Omit<Started, "startedAtMs">): void => {
-    if (!this.#done.some(({ guid }) => guid === started.guid))
+    if (!this.#doneGuids.has(started.guid))
       this.#started.set(started.guid, { startedAtMs: Date.now(), ...started });
   };
 
@@ -85,10 +87,10 @@ export class Downloads {
     if (!started || (state !== "completed" && state !== "canceled")) return;
     this.#started.delete(guid);
     const { url = "", suggestedFilename = "", startedAtMs } = started;
-    const wanted = isSafeBasename(suggestedFilename) ? suggestedFilename : guid;
-    const filename = freeName(wanted, (name) =>
-      this.#done.some((one) => one.state === "completed" && one.filename === name),
-    );
+    // Half a character cannot be sent, nor be asked for.
+    const called = suggestedFilename.toWellFormed();
+    const wanted = isSafeBasename(called) ? called : guid;
+    const filename = state === "completed" ? this.#names.take(wanted) : wanted;
     // A driver may have asked Chrome to use the names of the files.
     const paths = this.dir ? [join(this.dir, guid), join(this.dir, wanted)] : [""];
     const filePath = paths.find(existsSync) ?? paths[0] ?? "";
@@ -106,6 +108,7 @@ export class Downloads {
       durationMs: Math.max(1, Date.now() - startedAtMs),
     };
     this.#done.push(receipt);
+    this.#doneGuids.add(guid);
     this.#next.resolve();
     this.#next = Promise.withResolvers();
   };

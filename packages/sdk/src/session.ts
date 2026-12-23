@@ -510,8 +510,12 @@ export class BrowserSession {
     return this.#open.listDownloads();
   }
   /** By its name on disk or the site's own; into memory, or to `destPath`. */
-  async downloadFile(filename: string, destPath?: string): Promise<Contracts.DownloadedFile> {
-    return this.#open.downloadFile(filename, destPath);
+  async downloadFile(
+    filename: string,
+    destPath?: string,
+    options?: Contracts.SaveOptions,
+  ): Promise<Contracts.DownloadedFile> {
+    return this.#open.downloadFile(filename, destPath, options);
   }
   /**
    * Gives the session a file of yours, or `content` under that name. An `upload` step takes the `path` this returns,
