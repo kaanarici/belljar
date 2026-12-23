@@ -548,7 +548,7 @@ describe("packages/runtime pure primitives", () => {
         const snap = await session.snapshot();
         const btn = Object.values(snap.nodes).find((n) => n.role === "button");
         expect(btn).toBeDefined();
-        expect(btn!.name).toBe("Real Secure Action");
+        expect(btn).toMatchObject({ name: "Real Button", label: "Real Secure Action" });
         expect(btn!.name).not.toContain("POISONED");
         expect(btn!.rect!.width).toBeGreaterThan(0);
         expect(btn!.rect!.height).toBeGreaterThan(0);
