@@ -82,21 +82,23 @@ export class Custody {
     };
   }
 
-  #lend<T extends { close(): Promise<void> }>(endpoint: T): T {
+  /** `how` it ends when its caller ends it. When the session does, nobody needs control back. */
+  #lend<How, T extends { close(how?: How): Promise<void> }>(endpoint: T, how?: How): T {
     const end = endpoint.close;
-    const close = async () => {
-      await end();
-      this.#lent.delete(close);
+    const endBy = (how?: How) => async () => {
+      await end(how);
+      this.#lent.delete(withSession);
     };
-    this.#lent.add(close);
-    return Object.defineProperty(endpoint, "close", { value: close });
+    const withSession = endBy();
+    this.#lent.add(withSession);
+    return Object.defineProperty(endpoint, "close", { value: endBy(how) });
   }
 
   async openCdpEndpoint(options: Backend.OpenCdpEndpointOptions = {}): Promise<Backend.CdpBridgeEndpoint> {
     this.assertOpen();
     if (options.compatibility === "playwright" && options.role === "observer")
       throw new TypeError('compatibility: "playwright" needs an owner endpoint (attach mode "exclusive")');
-    return this.#lend(await this.on.openCdpEndpoint(options));
+    return this.#lend(await this.on.openCdpEndpoint(options), { takeBack: options.role !== "observer" });
   }
 
   async openLiveView(options: Backend.OpenLiveViewOptions = {}): Promise<Backend.LiveViewEndpoint> {
@@ -106,7 +108,10 @@ export class Custody {
     return this.#lend(await this.on.openLiveView(options));
   }
 
-  /** Lends raw CDP. `exclusive` (default) keeps everyone else from acting until it is released or expires. */
+  /**
+   * Lends raw CDP. `exclusive` (default) keeps everyone else from acting until `release()`, which takes control back
+   * and shows the page as the driver left it. After one that went away without it, somebody has to look first.
+   */
   async attach({
     mode = "exclusive",
     ttlMs,
@@ -124,18 +129,21 @@ export class Custody {
       giveBack();
       throw error;
     }
-    let isReleased = false;
-    const release = async () => {
-      if (isReleased) return;
-      await endpoint.close();
-      isReleased = true;
+    let isOver = false;
+    const end = () => {
+      isOver = true;
       clearTimeout(expiry);
       giveBack();
     };
-    const expiry = setTimeout(
-      () => release().catch(log),
-      Math.max(0, endpoint.expiresAtMs - Date.now()),
-    ).unref();
+    const expiry = setTimeout(end, Math.max(0, endpoint.expiresAtMs - Date.now())).unref();
+    const close = async () => {
+      await endpoint.close();
+      end();
+    };
+    const release = async () => {
+      await close();
+      return this.on.snapshot({ diff: false });
+    };
     const {
       role,
       compatibility: granted,
@@ -157,11 +165,11 @@ export class Custody {
       token,
       expiresAtMs,
       get released() {
-        return isReleased;
+        return isOver;
       },
       release,
-      close: release,
-      [Symbol.asyncDispose]: release,
+      close,
+      [Symbol.asyncDispose]: close,
     };
   }
 
