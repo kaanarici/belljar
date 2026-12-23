@@ -124,16 +124,27 @@ export const heldKeys = (names: readonly string[]): HeldKey[] => {
   return [...MODIFIERS].flatMap(([name, bit]) => (own.includes(name) ? [{ name, bit }] : []));
 };
 
+const byAnyCase = new Map<string, string>();
+for (const name of [...KEYS.keys(), "ControlOrMeta"])
+  if (name.length > 1) byAnyCase.set(name.toLowerCase(), name);
+byAnyCase.set("return", "Enter").set("esc", "Escape");
+/** A key by its name, however that is capitalized. A letter is what it is. */
+const nameOfKey = (name: string) => (name.length > 1 ? byAnyCase.get(name.toLowerCase()) : undefined) ?? name;
+/** For somebody who has named one that there is not. */
+export const KEY_NAMES: readonly string[] = [...KEYS.keys()].filter(
+  (name) => name.length > 1 && !/(?:Left|Right)$/.test(name.replace(/^Arrow.*/, "")) && !MODIFIERS.has(name),
+);
+
 /** Takes `Control+Shift+a` apart. Undefined when there is no such key. */
 export function readChord(chord: string): { held: HeldKey[]; key: string; command?: string } | undefined {
   // The last plus may be the key itself.
   const [, before = "", last = chord] = /^(.+)\+(.+)$/su.exec(chord) ?? [];
-  const names = before ? before.split("+") : [];
+  const names = before ? before.split("+").map(nameOfKey) : [];
   if (!names.every((name) => name === "ControlOrMeta" || MODIFIERS.has(name))) return undefined;
   const held = heldKeys(names);
   const isShifted = held.some(({ name }) => name === "Shift");
   // `Control+A` is how people write it. Nobody means Shift.
-  const plain = held.length && /^[A-Z]$/.test(last) ? last.toLowerCase() : last;
+  const plain = held.length && /^[A-Z]$/.test(last) ? last.toLowerCase() : nameOfKey(last);
   const { code, insertTextOnly } = resolveKeyDescriptor(plain);
   if (!KEYS.has(plain) && !insertTextOnly) return undefined;
   const shifted = [...KEYS.values()].find((one) => one.shift && one.code === code && one.text);

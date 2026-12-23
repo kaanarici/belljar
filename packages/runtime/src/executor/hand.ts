@@ -3,7 +3,14 @@
 
 import type { HumanizeOptions, KeyModifier } from "@belljar/contracts";
 import { ActionRefusalError, ignored } from "@belljar/contracts";
-import { CDP_MODIFIER_SHIFT, type HeldKey, heldKeys, readChord, resolveKeyDescriptor } from "@belljar/engine";
+import {
+  CDP_MODIFIER_SHIFT,
+  type HeldKey,
+  heldKeys,
+  KEY_NAMES,
+  readChord,
+  resolveKeyDescriptor,
+} from "@belljar/engine";
 import { BUTTONS } from "@belljar/engine/internal";
 
 import { pause } from "../waiting.ts";
@@ -364,7 +371,7 @@ export class Hand {
     if (!read)
       throw new ActionRefusalError(
         "unknown_key",
-        `there is no key ${JSON.stringify(chord)}; keys are such as Enter, ArrowDown or a, and with Alt, Control, ControlOrMeta, Meta or Shift held, Control+a`,
+        `There is no key ${JSON.stringify(chord)}. There are single characters, ${KEY_NAMES.join(", ")}, and Alt, Control, ControlOrMeta, Meta or Shift held with one, as in Control+a`,
       );
     await this.holding(read.held, () => this.press(read.key, undefined, read.command));
   }

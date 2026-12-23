@@ -16,9 +16,28 @@ export function attachSnapshotHelpers<T extends Pick<PageSnapshot, "nodes"> & Pa
     return base as T & Pick<PageSnapshot, "find" | "findAll">;
   const norm = (v: unknown, ci = true): string => {
     const s = String(v ?? "")
+      .normalize("NFC")
       .trim()
       .replace(/\s+/g, " ");
-    return ci ? s.toLowerCase() : s;
+    // Turkish has an i with a dot and one without, and each has a capital of its own.
+    return ci ? s.replaceAll("İ", "i").toLowerCase().replaceAll("ı", "i") : s;
+  };
+  // Of letters that make up words. Chinese, Japanese or Thai put no space between theirs.
+  const isGlued = (a = "", b = "") => {
+    const isOfWord = (c: string) =>
+      /^[\p{L}\p{N}\p{M}]$/u.test(c) &&
+      !/^[\p{scx=Han}\p{scx=Hira}\p{scx=Kana}\p{scx=Thai}\p{scx=Lao}\p{scx=Khmr}\p{scx=Mymr}]$/u.test(c);
+    return isOfWord(a) && isOfWord(b);
+  };
+  /** Whether `part` is in `whole` as whole words: "OK" is not in "Book now". */
+  const hasWords = (whole: string, part: string): boolean => {
+    const letters = [...part];
+    for (let at = whole.indexOf(part); at >= 0; at = whole.indexOf(part, at + 1)) {
+      const before = [...whole.slice(0, at)].at(-1);
+      const [after] = whole.slice(at + part.length);
+      if (!isGlued(before, letters[0]) && !isGlued(letters.at(-1), after)) return true;
+    }
+    return false;
   };
   const findAll = (q: SnapshotNodeQuery): SnapshotNode[] => {
     const ci = !q?.caseSensitive;
@@ -34,7 +53,7 @@ export function attachSnapshotHelpers<T extends Pick<PageSnapshot, "nodes"> & Pa
       const names = [node.name, node.label];
       if (re) return names.some((name) => re.test(norm(name, false)));
       if (needle === undefined) return true;
-      return names.some((name) => (q.exact ? norm(name, ci) === needle : norm(name, ci).includes(needle)));
+      return names.some((name) => (q.exact ? norm(name, ci) === needle : hasWords(norm(name, ci), needle)));
     });
   };
   const find = (q: SnapshotNodeQuery): SnapshotNode | undefined => {

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // `belljar open`: one page in a browser that is gone afterwards.
+
 import { createBrowser, EgressRefusedError } from "@belljar/sdk";
 import { pageUrl, parseAllow } from "./allow.ts";
+import { stillLoading } from "./browse-session.ts";
 import { CliError, type Command, EXIT_ERROR, endOf, flag, option, repeated } from "./command.ts";
 import { looksFrom, STEALTH_OPTIONS } from "./looks.ts";
 
@@ -30,10 +32,14 @@ export const OPEN: Command = {
       await using browser = createBrowser({ warmPoolSize: 0, maxConcurrent: 1 });
       const ttlMs = Math.max(30_000, timeoutMs * 2);
       await using session = await browser.open({ allow, ...looks, ttlMs });
-      const { url, status, navMs, receipt } = await session.goto(target, { waitUntil: "load", timeoutMs });
+      const { url, status, navMs, receipt, isLoading } = await session.goto(target, {
+        waitUntil: "load",
+        timeoutMs,
+      });
       const snapshot = await session.snapshot({ diff: false });
-      const about = { url, status, navMs, persona: session.persona, snapshot };
-      if (receipt.outcome === "ok") return { payload: { ok: true, ...about }, text: snapshot.tree };
+      const about = { url, status, navMs, isLoading, persona: session.persona, snapshot };
+      if (receipt.outcome === "ok")
+        return { payload: { ok: true, ...about }, text: snapshot.tree + stillLoading({ isLoading }) };
       const why = receipt.detail ?? `Navigation failed (${receipt.outcome}, status=${status ?? "n/a"})`;
       throw new CliError("navigation_failed", why, EXIT_ERROR, about);
     } catch (error) {

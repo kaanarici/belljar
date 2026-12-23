@@ -15,6 +15,7 @@ import {
 
 import { parseDisableFeaturesSwitch } from "./chrome-args-policy.ts";
 import { seedChromeNssDb, writeCaBundleFile } from "./chrome-ca.ts";
+import { mourn } from "./last-rites.ts";
 import { buildPersonaUserAgent, buildScreenInfoArg } from "./persona.ts";
 import { signalProcessGroup } from "./process-group.ts";
 import { createSessionDir, sweepOrphanedSessionDirsOnce } from "./session-dirs.ts";
@@ -221,6 +222,7 @@ export function launchChrome(options: ChromeOptions): LaunchedChrome {
     removeProfile();
     throw new Error(`Chrome did not start: ${options.executablePath}`);
   }
+  const forget = mourn(pid);
   let tail = "";
   stderr?.on("data", (chunk) => {
     tail = `${tail}${chunk}`.slice(-STDERR_TAIL);
@@ -234,6 +236,7 @@ export function launchChrome(options: ChromeOptions): LaunchedChrome {
       for (const stream of [writePipe, readPipe, stderr]) stream?.destroy();
       signalProcessGroup(pid);
       if (!(await settlesWithin(exited, EXIT_LIMIT_MS)) && isProcessAlive(pid)) return false;
+      forget();
       try {
         removeProfile();
       } catch (error) {

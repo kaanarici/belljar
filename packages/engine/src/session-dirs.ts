@@ -22,6 +22,10 @@ function processSpace(): string {
 const HOST = createHash("sha256").update(`${hostname()}\0${processSpace()}`).digest("hex").slice(0, 8);
 const OWNED = new RegExp(`^belljar-(?:${KINDS.join("|")})-${HOST}-(\\d+)-[A-Za-z0-9]{6}$`);
 
+/** Of this process, and of no use without it. A microVM's is not: whoever takes the VM down needs it. */
+export const isOwnSessionDir = (name: string): boolean =>
+  Number(name.match(OWNED)?.[1]) === process.pid && !name.startsWith("belljar-vm-");
+
 /** A new private (0700) directory owned by this process. */
 export function createSessionDir(kind: SessionDirKind, root = tmpdir()): string {
   return mkdtempSync(join(root, `belljar-${kind}-${HOST}-${process.pid}-`));

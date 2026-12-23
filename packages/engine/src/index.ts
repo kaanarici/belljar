@@ -6,6 +6,7 @@ export {
   type CdpTransport,
   createPipeTransport,
   QuietCdpClient,
+  withPatience,
 } from "./cdp.ts";
 export { assertSafeChromeExtraArgs, ChromeArgRejectedError } from "./chrome-args-policy.ts";
 export {
@@ -44,7 +45,14 @@ export {
   extractFullBrowserVersion,
   generateChromeBrandList,
 } from "./identity.ts";
-export { CDP_MODIFIER_SHIFT, type HeldKey, heldKeys, readChord, resolveKeyDescriptor } from "./keyboard.ts";
+export {
+  CDP_MODIFIER_SHIFT,
+  type HeldKey,
+  heldKeys,
+  KEY_NAMES,
+  readChord,
+  resolveKeyDescriptor,
+} from "./keyboard.ts";
 export { BrowserLease, type LeaseSpec } from "./lease.ts";
 export { LocalLeaseProvider, type LocalLeaseProviderOptions } from "./local-provider.ts";
 export {

@@ -86,7 +86,7 @@ export interface ControlOptions {
 }
 
 /** Where a command goes: to the tab in front, unless it names another session or the browser. */
-export interface CdpAddress extends Pick<CdpSendOptions, "sessionId" | "allowRawRuntimeEnable"> {
+export interface CdpAddress extends Pick<CdpSendOptions, "sessionId" | "allowRawRuntimeEnable" | "isRaw"> {
   readonly isForBrowser?: boolean;
   /** A picture for a person who watches: secrets stay in it. */
   readonly isForPerson?: boolean;

@@ -29,6 +29,7 @@ import {
   refusalOf,
   type SessionVerb,
   savedSession,
+  stillLoading,
 } from "./browse-session.ts";
 import {
   type Answer,
@@ -335,10 +336,10 @@ const PAGE_VERBS: Readonly<Record<string, SessionVerb>> = {
         { isChange: true },
       );
       assertArrived(url, nav);
-      const { finalUrl, status, navMs } = nav;
+      const { finalUrl, status, navMs, isLoading } = nav;
       return {
-        payload: { url: finalUrl, status, navMs },
-        text: `Navigated to ${finalUrl} (status=${status ?? "n/a"})`,
+        payload: { url: finalUrl, status, navMs, isLoading },
+        text: `Navigated to ${finalUrl} (status=${status ?? "n/a"})${stillLoading(nav)}`,
       };
     },
   },

@@ -1201,6 +1201,23 @@ export const ACTIONS: PageModule = {
     }
     return true;
   },
+  // Undefined when text can be written into it. Otherwise what it is, and what to do with it instead.
+  notAField: (a) => {
+    const res = __belljarResolvePinned(a.target, a.snapshotId ?? null);
+    if (!res.ok) return undefined;
+    const { el } = res.entry;
+    const tag = __pTag(el);
+    const type = (__pAttr(el, "type") || "text").toLowerCase();
+    const role = __pInferRole(el);
+    const what = /^[a-z]+$/.test(role) ? role : tag.toLowerCase();
+    const an = (/^[aeiou]/.test(what) ? "an " : "a ") + what;
+    if (tag === "TEXTAREA" || el.isContentEditable) return undefined;
+    if (tag === "SELECT") return "That is a list of choices, not a text field; use select";
+    if (tag !== "INPUT") return "That is " + an + ", not a text field";
+    if (/^(checkbox|radio)$/.test(type)) return "That is " + an + ", not a text field; use click";
+    if (type === "file") return "That takes files, not text; use upload";
+    return /^(button|submit|reset|image|hidden)$/.test(type) ? "That is " + an + ", not a text field" : undefined;
+  },
   // prepare: focuses and selects. sync: confirms what the keyboard wrote. set: writes through the setter.
   fill: (a) => {
     const res = __belljarResolvePinned(a.target, a.snapshotId ?? null);

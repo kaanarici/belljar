@@ -105,7 +105,11 @@ export class Worlds {
       { expression, contextId, awaitPromise: true, returnByValue: !objectGroup, objectGroup },
       target.sessionId,
     );
-    if (failure) throw new Error(failure.exception?.description ?? failure.text ?? "code in the page failed");
+    if (failure) {
+      const { exception, text = "code in the page failed" } = failure;
+      // The lines after the first are places in our code.
+      throw new Error((exception?.description ?? text).split(/\n\s+at /)[0]);
+    }
     return result;
   }
 

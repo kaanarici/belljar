@@ -135,6 +135,7 @@ export function compactRun(receipt: BatchActionReceipt): Record<string, unknown>
     outcome: rest.outcome === "ok" ? undefined : rest.outcome,
     target: rest.ok ? undefined : target,
     hit: rest.evidence?.hit,
+    isLoading: rest.evidence?.reason === "still_loading" || undefined,
     refusalReason: refusalOf(rest),
     error,
     hint: hintFor({ ...rest, error }, target, op === "goto" ? target : rest.url),

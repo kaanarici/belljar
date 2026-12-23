@@ -56,7 +56,7 @@ import {
 } from "./mcp-tool.ts";
 
 const HUMANIZE = loose("", "boolean", "object");
-const NAVIGATION = { waitUntil: "load", timeoutMs: 30_000 } as const;
+const NAVIGATION = { waitUntil: "load", timeoutMs: 15_000 } as const;
 
 function decoded<T>(name: string, decode: (raw: unknown) => DecodeResult<T>, raw: unknown): T | undefined {
   if (raw === undefined) return undefined;
@@ -161,8 +161,8 @@ const actTool = (sessions: McpSessions, allowEval: boolean): Tool =>
         if (!steps.length && gotoUrl === undefined) throw invalid("Provide steps and/or gotoUrl");
         const how = decoded("humanize", decodeHumanizeInput, humanize);
         const went = gotoUrl === undefined ? undefined : await session.goto(gotoUrl, NAVIGATION);
-        const { url, status, receipt } = went ?? {};
-        const navigation = receipt && { url, outcome: receipt.outcome, status };
+        const { url, status, receipt, isLoading } = went ?? {};
+        const navigation = receipt && { url, outcome: receipt.outcome, status, isLoading };
         const returnSnapshot = LOOKS[`${wish}`];
         const run = steps.length
           ? await session.run(steps, { returnSnapshot, throwOnRefusal: false, humanize: how })

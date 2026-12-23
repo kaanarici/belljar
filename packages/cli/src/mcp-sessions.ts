@@ -41,7 +41,7 @@ import {
 
 export const DEFAULT_MAX_SESSIONS = 8;
 export const DEFAULT_TTL_MS = 5 * 60_000;
-const PAGE_LIMIT_MS = 30_000;
+const PAGE_LIMIT_MS = 15_000;
 /** How much of a page an answer brings that nobody asked for. */
 const UNASKED_CHARS = 2_000;
 
@@ -379,7 +379,7 @@ export class McpSessions {
     });
     try {
       for (const { name, value, ...scope } of secrets) await session.registerSecret(name, value, scope);
-      const { status } = await session.goto(url, { waitUntil: "load", timeoutMs: PAGE_LIMIT_MS });
+      const { status, isLoading } = await session.goto(url, { waitUntil: "load", timeoutMs: PAGE_LIMIT_MS });
       // Also when nobody wants to read it: it has the title, and later answers tell what changed since.
       const page = await session.snapshot({ diff: false, interactive });
       const policy = { ...policyFor(allow), ...egressPolicy };
@@ -392,6 +392,7 @@ export class McpSessions {
         url: arrived,
         title,
         status,
+        isLoading,
         readOnly,
         persona: id && { id, preset, geo },
         secrets: secrets.length ? secrets.map(({ name }) => name) : undefined,

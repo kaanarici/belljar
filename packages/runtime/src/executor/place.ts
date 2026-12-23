@@ -19,6 +19,8 @@ const RETRY_MS = 20;
 const COVERED_RETRY_MS = 40;
 const STILL_MS = 32;
 const LOOK_AGAIN_MS = 50;
+/** For the control whose whole name it is, before one that only has it in its name is taken. */
+const WHOLE_NAME_MS = 1_200;
 const MAX_NAMED = 5;
 export const DEFAULT_TIMEOUT_MS = 3_000;
 
@@ -96,12 +98,21 @@ function others(nodes: readonly SnapshotNode[], role?: string): string {
   return `there is ${names.slice(0, MAX_NAMED).join(", ")}${names.length > MAX_NAMED ? ", ..." : ""}`;
 }
 
+/** What the caller's own snapshot calls an element that was looked up. */
+async function ownRefOf(control: QuietBrowserControl, ref: string): Promise<string | undefined> {
+  const { frameIndex, ref: inner = ref } = parseFrameRef(ref) ?? {};
+  const own = await new Place(control, frameIndex).call<string | null>("ownRef", { ref: inner });
+  return (frameIndex === undefined ? own : own?.replace("@e", `@f${frameIndex}e`)) ?? undefined;
+}
+
 /** The one control with this role and name. A page may still be making it, so it gets some time. */
 async function lookUp(
   control: QuietBrowserControl,
   query: ActionQueryTarget,
   timeoutMs: number,
+  number?: () => Promise<void>,
 ): Promise<SnapshotNode> {
+  const wholeUntil = Date.now() + Math.min(timeoutMs, WHOLE_NAME_MS);
   for (const deadline = Date.now() + timeoutMs; ; ) {
     const from = performance.now();
     const nodes = await lookUpControls(control);
@@ -111,16 +122,24 @@ async function lookUp(
         alike = fitting;
         return new Error(message);
       });
-      const found = page.find(query);
+      const isPart =
+        query.name !== undefined && !query.exact && !page.findAll({ ...query, exact: true }).length;
+      // The one that is meant may still be on its way.
+      const isEarly = isPart && Date.now() < wholeUntil;
+      const found = isEarly ? undefined : page.find(query);
       if (found) return found;
     } catch (error) {
       if (!alike.length) throw error;
+      // Without a snapshot of the caller nothing has a ref yet.
+      const isNumbered = async ({ ref }: SnapshotNode) => (await ownRefOf(control, ref)) !== undefined;
+      if (number && !(await Promise.all(alike.slice(0, MAX_NAMED).map(isNumbered))).every(Boolean)) {
+        await number();
+        return lookUp(control, query, 0);
+      }
       const listed = alike
         .slice(0, MAX_NAMED)
         .map(async ({ ref, role, name: words = "", label: name = words }) => {
-          const { frameIndex, ref: inner = ref } = parseFrameRef(ref) ?? {};
-          const own = await new Place(control, frameIndex).call<string | null>("ownRef", { ref: inner });
-          const shown = frameIndex === undefined ? own : own?.replace("@e", `@f${frameIndex}e`);
+          const shown = await ownRefOf(control, ref);
           return [role, JSON.stringify(name), shown].filter(Boolean).join(" ");
         });
       const more = alike.length > MAX_NAMED ? ", ..." : "";
@@ -144,6 +163,8 @@ export async function aimAt(
   control: QuietBrowserControl,
   { target: wanted, timeoutMs = DEFAULT_TIMEOUT_MS }: Aimed,
   pinned: number | undefined,
+  /** Gives what is on the page refs that the caller can use. */
+  number?: () => Promise<void>,
 ): Promise<Aim> {
   const top = new Place(control);
   if (wanted === undefined) return { place: top, snapshotId: pinned };
@@ -156,7 +177,7 @@ export async function aimAt(
       );
     return { place: top, point: { x, y } };
   }
-  const node = isQuery(wanted) ? await lookUp(control, wanted, timeoutMs) : undefined;
+  const node = isQuery(wanted) ? await lookUp(control, wanted, timeoutMs, number) : undefined;
   const found = node?.ref ?? refOf(wanted as ActionTarget) ?? "";
   const inFrame = parseFrameRef(found);
   const place = inFrame ? await Place.inFrame(control, inFrame.frameIndex) : top;

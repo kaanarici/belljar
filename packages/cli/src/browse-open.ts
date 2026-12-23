@@ -13,7 +13,15 @@ import {
 } from "@belljar/contracts";
 import { loadSecretManifest, RemoteHttpError, RemoteServer } from "@belljar/sdk";
 import { isOfUse, pageUrl, parseAllow, policyFor } from "./allow.ts";
-import { assertArrived, closeSession, endSession, isOver, OpenSession, refusalOf } from "./browse-session.ts";
+import {
+  assertArrived,
+  closeSession,
+  endSession,
+  isOver,
+  OpenSession,
+  refusalOf,
+  stillLoading,
+} from "./browse-session.ts";
 import {
   type Answer,
   badRequest,
@@ -166,13 +174,13 @@ export async function openSession(
     const { leaseId, generation } = lease;
     const { persona, humanize } = ready;
     const names = secrets.length ? secrets.map(({ name }) => name) : undefined;
-    const { finalUrl, status: httpStatus, navMs } = nav;
-    const about = { leaseId, generation, url: finalUrl, status: httpStatus, navMs, readOnly };
+    const { finalUrl, status: httpStatus, navMs, isLoading } = nav;
+    const about = { leaseId, generation, url: finalUrl, status: httpStatus, navMs, isLoading, readOnly };
     // Where `upload` steps find them.
     const workspaceFiles = workspaceId && (await session.files.uploads());
     return {
       payload: { ...about, persona, humanize, secrets: names, ...(workspaceFiles && { workspaceFiles }) },
-      text: `Opened ${finalUrl} (session=${name}, status=${httpStatus ?? "n/a"}${names ? `, secrets=${names.join(",")}` : ""})`,
+      text: `Opened ${finalUrl} (session=${name}, status=${httpStatus ?? "n/a"}${names ? `, secrets=${names.join(",")}` : ""})${stillLoading(nav)}`,
     };
   } catch (error) {
     const lease = { handle, generation: status.generation };

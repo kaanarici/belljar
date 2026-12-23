@@ -10,6 +10,7 @@ import {
   isLoopbackHost,
   isProcessAlive,
   messageOf,
+  REFUSAL_WORDS,
   sha256Hex,
 } from "@belljar/contracts";
 
@@ -52,8 +53,12 @@ export interface Durable {
 }
 
 /** What the server refused, under its general code. The reason is in the message. */
-export const refusalOf = (error: RemoteHttpError) =>
-  new CliError(error.code, error.message, endOf(error, error.code).exitCode);
+export function refusalOf(error: RemoteHttpError): CliError {
+  const [, refused = ""] = /^action_refused:(.+)$/.exec(error.reason ?? "") ?? [];
+  const detail = REFUSAL_WORDS[refused];
+  if (detail) return refusal({ reason: refused, detail }, IN_BROWSE);
+  return new CliError(error.code, error.message, endOf(error, error.code).exitCode);
+}
 
 /** A session that is open keeps its allow list, so another site needs another session. */
 export const IN_BROWSE: AdviceWords = {
@@ -73,6 +78,10 @@ export function assertArrived(url: string, { receipt }: Contracts.NavigateResult
       IN_BROWSE,
     );
 }
+
+/** For a page that can be used, but was not all there when the time was up. */
+export const stillLoading = ({ isLoading }: Pick<Contracts.NavigateResult, "isLoading">) =>
+  isLoading ? "\nThe page can be used, but it has not finished loading" : "";
 
 export function savedSession(name: string, saved: SavedSessions): SavedSession {
   const { session, isLost } = saved.read(name);

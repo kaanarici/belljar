@@ -144,8 +144,8 @@ export interface ActionPointTarget {
 
 /**
  * The one control on the page, as it is now, that has this role and name: `{ role: "button", name: "Send" }`.
- * A part of the name is enough, in any case, unless `exact` is set. One whose whole name it is wins over others
- * that only contain it. Several are refused (`ambiguous_ref`), and none is once `timeoutMs` is over
+ * Some whole words of the name are enough, in any case, unless `exact` is set: "Delete" finds "Delete account",
+ * "OK" does not find "Book now". One whose whole name it is wins, and is waited for briefly before a part counts. Several are refused (`ambiguous_ref`), and none is once `timeoutMs` is over
  * (`target_not_found`).
  */
 export interface ActionQueryTarget {

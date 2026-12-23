@@ -354,11 +354,14 @@ export class QuietBrowserControl {
     if (url === undefined) return tab;
     const { receipt } = await this.navigate(url);
     const { outcome, refusalReason: reason, detail } = receipt;
-    if (outcome === "egress_refused" || isDnsFailure(reason)) {
+    if (outcome === "egress_refused" || reason === "invalid_url" || isDnsFailure(reason)) {
       await this.targets.close(tab.targetId, before);
       throw outcome === "egress_refused"
         ? new EgressRefusedError(url, reason ?? "origin_not_allowed", detail)
-        : new ActionRefusalError(`${reason}`, `${url} did not load: ${detail}`);
+        : new ActionRefusalError(
+            `${reason}`,
+            isDnsFailure(reason) ? `${url} did not load: ${detail}` : `${detail}`,
+          );
     }
     return this.targets.info(tab.targetId);
   }

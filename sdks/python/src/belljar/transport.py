@@ -209,6 +209,7 @@ class HttpClient:
                 code="network_error",
                 retryable=True,
                 reason=str(getattr(exc, "reason", None) or exc),
+                message=None if _may_be_sent(exc) else f"The Belljar server at {self.origin} does not answer",
             ) from exc
 
     def request_json(
@@ -239,13 +240,16 @@ class HttpClient:
             raise BelljarHttpError(status=0, code="network_error", retryable=True, reason=str(exc)) from exc
 
 
+def _may_be_sent(error: BaseException | None) -> bool:
+    return not isinstance(getattr(error, "reason", None), (ConnectionRefusedError, socket.gaierror, ssl.SSLError))
+
+
 def is_unanswered(error: BelljarHttpError) -> bool:
     """Whether the server may have done what it was asked: it was sent, and nothing came back."""
-    unsent = (ConnectionRefusedError, socket.gaierror, ssl.SSLError)
     if error.status:
         # A router's word for it: its daemon did not answer.
         return error.code == "owner_unreachable"
-    return not isinstance(getattr(error.__cause__, "reason", None), unsent)
+    return _may_be_sent(error.__cause__)
 
 
 def _write_private_file(path: Path, content: str) -> None:
