@@ -188,7 +188,9 @@ export abstract class LeaseProvider<K extends Kind, M extends Machine> {
       const worth = isOver || last - before > KEEP_COMING_MS ? 0 : isRush ? 2 : 1;
       const count = Math.min(worth, left);
       left -= count;
-      if (count) void this.fill(kind, count).catch(ignored("provider: ahead of demand"));
+      // Starting one takes the time of the session that has just come. Its job may be over in a moment.
+      const isJustIn = !isRush && this.#leases.size > 0 && Date.now() - last < LOOK_MS;
+      if (count && !isJustIn) void this.fill(kind, count).catch(ignored("provider: ahead of demand"));
       for (const running of this.#ready(kind).slice(count)) void this.#giveUp(running);
       if (isOver) this.#demand?.delete(key);
     }

@@ -347,12 +347,31 @@ describe("browsers ahead of demand", () => {
     expect(await use(browsers)).toBe("cold_spawn");
     await until(() => waiting(browsers) === 1, "one that waits");
     expect(await use(browsers)).toBe("warm_pool");
+    await until(() => waiting(browsers) === 1, "the next one");
     expect(await use(browsers)).toBe("warm_pool");
     await until(() => waiting(browsers) === 2, "two in a rush");
     later(20_000);
     await until(() => waiting(browsers) === 1, "one again");
     later(61_000);
     await until(() => browsers.machines.length === 0, "none that nobody will need");
+  });
+
+  test("the next one starts when a session is over or has settled in, not while it has just come", async () => {
+    await using browsers = onDemand();
+    await use(browsers);
+    later(20_000);
+    const quick = browsers.acquire(spec());
+    await quick.ready;
+    await Bun.sleep(20);
+    expect(browsers.calls.start).toBe(2);
+    await quick.end("completed");
+    await until(() => waiting(browsers) === 1, "one after it");
+    later(20_000);
+    await browsers.acquire(spec()).ready;
+    await Bun.sleep(20);
+    expect([waiting(browsers), browsers.calls.start]).toEqual([0, 3]);
+    later(1_000);
+    await until(() => waiting(browsers) === 1, "one beside it");
   });
 
   test("sessions that come minutes apart cost no browser that nobody uses", async () => {
