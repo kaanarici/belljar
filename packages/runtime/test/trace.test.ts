@@ -36,7 +36,7 @@ async function shopping() {
     },
   );
   trace.asked(`${SHOP}/api/items`, {
-    requestHeaders: { Authorization: "Bearer s3cret", Cookie: "sid=abc", "X-Api-Key": "k9", Accept: "*/*" },
+    requestHeaders: { Authorization: "Bearer s3cret", Cookie: "sid=abc", "X-Api-Key": "key-9f3c", Accept: "*/*" },
     responseHeaders: { "Set-Cookie": "sid=def", "content-type": "application/json" },
     responseBody: { items: [{ sku: "A1" }] },
   });
@@ -46,7 +46,7 @@ async function shopping() {
 describe("the file", () => {
   test("says what happened, in order, without credentials", async () => {
     const { ndjson, entryCount, sha256 } = await shopping();
-    expect(ndjson).not.toMatch(/s3cret|sid=|k9|authorization|cookie|x-api-key/i);
+    expect(ndjson).not.toMatch(/s3cret|sid=|key-9f3c|authorization|cookie|x-api-key/i);
     const trace = parseAndVerifyTrace(ndjson, keys.publicKeyPem);
     expect(trace).toMatchObject({ keyPinned: true, sha256, header: { traceId: "t-1", principalId: "p1" } });
     expect(trace.entries.map(({ kind, seq }) => [seq, kind])).toEqual([
