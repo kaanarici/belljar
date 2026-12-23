@@ -7,7 +7,7 @@ import http from "node:http";
 import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { EncryptedProfileStore, FileProfileStorage, generateProfileMasterKey } from "@belljar/sdk";
+import { EncryptedProfileStore, FileProfileStorage, generateProfileMasterKey } from "@belljar/sdk/internal";
 
 const CLI_ENTRY = resolve(import.meta.dir, "../src/cli.ts");
 

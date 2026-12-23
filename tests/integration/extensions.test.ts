@@ -10,7 +10,8 @@ import { join } from "node:path";
 import { localArtifacts } from "@belljar/contracts";
 import { startDaemon } from "@belljar/daemon";
 import { type RouterServer, startRouter } from "@belljar/fleet";
-import { type BrowserSession, createBrowser, ExtensionValidationError } from "@belljar/sdk";
+import { type BrowserSession, createBrowser } from "@belljar/sdk";
+import { ExtensionValidationError } from "@belljar/sdk/internal";
 
 function makeExtensionDir(
   root: string,

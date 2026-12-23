@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, test } from "bun:test";
 import {
+  AgentError,
   BudgetExceededError,
   createOpenAICompatibleModel,
   type ModelMessage,
   type ModelPricing,
-  SemanticError,
   SpendingCapLedger,
 } from "../src/index.ts";
 import { estimatePromptTokens, ModelMeter } from "../src/model/meter.ts";
@@ -92,8 +92,8 @@ test("an abort after dispatch whose reason carries a connect code still settles 
   await received.promise;
   ac.abort(connectError());
   const error = await call;
-  expect(error).toBeInstanceOf(SemanticError);
-  expect((error as SemanticError).billing).toEqual({});
+  expect(error).toBeInstanceOf(AgentError);
+  expect((error as AgentError).billing).toEqual({});
   expect(ledger.snapshot()).toMatchObject({ spentMicroUsd: 50_000, reservedMicroUsd: 0 });
 });
 
@@ -109,7 +109,7 @@ test("a true connect refusal without any abort is still unbilled", async () => {
   const ledger = new SpendingCapLedger({ maxMicroUsd: 1_000_000 });
   const meter = new ModelMeter({ ledger, pricing, reserveMaxMicroUsd: 50_000 });
   const error = await meter.ask(model, request).catch((e: unknown) => e);
-  expect((error as SemanticError).code).toBe("model_unavailable");
-  expect((error as SemanticError).billing).toBeUndefined();
+  expect((error as AgentError).code).toBe("model_unavailable");
+  expect((error as AgentError).billing).toBeUndefined();
   expect(ledger.snapshot()).toMatchObject({ spentMicroUsd: 0, reservedMicroUsd: 0 });
 });

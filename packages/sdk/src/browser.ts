@@ -30,6 +30,7 @@ import {
   localGraduatedReads,
 } from "./graduated-reads.ts";
 import type { Held } from "./held-session.ts";
+import { assertKnown, BROWSER_OPTIONS, EGRESS_OPTIONS, SESSION_OPTIONS } from "./known-options.ts";
 import { LocalSession } from "./local-session.ts";
 import {
   assertRemoteSession,
@@ -83,6 +84,7 @@ export class BelljarBrowser {
   #hasWarned = false;
 
   constructor(options: CreateBrowserOptions = {}) {
+    assertKnown("createBrowser()", options, BROWSER_OPTIONS);
     this.#options = options;
     const server = serverOf(options);
     if (server) this.#remote = new RemoteBrowsers(server);
@@ -116,6 +118,8 @@ export class BelljarBrowser {
 
   async open(options: OpenSessionOptions = {}): Promise<BrowserSession> {
     this.#assertOpen();
+    assertKnown("open()", options, SESSION_OPTIONS);
+    assertKnown("open({ egressPolicy })", options.egressPolicy, EGRESS_OPTIONS);
     const { allow, egressPolicy, ttlMs, ...rest } = options;
     const deadlineMs = endsAt(ttlMs, options.deadlineMs);
     if (this.#remote) assertRemoteSession(options);

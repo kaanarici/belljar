@@ -7,7 +7,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { isProcessAlive } from "@belljar/contracts";
 
-import { createBrowser, resolvePersona } from "../src/index.ts";
+import { resolvePersona } from "@belljar/engine";
+import { createBrowser } from "../src/index.ts";
 
 describe("SDK stealth, persona, and humanize surface (real Chrome)", () => {
   let server: ReturnType<typeof Bun.serve>;

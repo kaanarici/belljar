@@ -7,14 +7,14 @@ import type { ActionStep, ActReceipt, SnapshotNode } from "@belljar/contracts";
 import {
   ActionCache,
   type AgentDriver,
+  AgentError,
   cacheKeyFromUrl,
-  createAgentRunner,
+  createAgentOn,
   createModelJudge,
   createOpenAICompatibleModel,
   type JudgeFn,
   type ModelMessage,
   type ModelPricing,
-  SemanticError,
   type SemanticPage,
   SpendingCapLedger,
 } from "../src/index.ts";
@@ -351,10 +351,10 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
       },
     );
 
-    const runner = createAgentRunner(app.driver, model, {
+    const runner = createAgentOn(app.driver, model, {
       budget: { ledger, pricing, reserveMaxMicroUsd: 6_000 },
     });
-    const res = await runner.start("Search widgets and list matching items", { schema: ITEMS_SCHEMA }).result;
+    const res = await runner.run("Search widgets and list matching items", { schema: ITEMS_SCHEMA });
 
     expect(res.status).toBe("completed");
     expect(res.summary).toBe("Found 2 widgets");
@@ -397,7 +397,7 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
     const app = createShopApp();
     app.goToResults();
     const model = createOpenAICompatibleModel({ baseUrl: fixture.baseUrl, model: "agent-fixture" });
-    const runner = createAgentRunner(app.driver, model);
+    const runner = createAgentOn(app.driver, model);
 
     // Bad href (decoded space instead of exact %20), extra key, wrong type, missing output.
     const invalidReplies = [
@@ -415,7 +415,7 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
     for (const reply of invalidReplies) {
       // Asked again twice, and still never coerced.
       fixture.enqueue({ content: reply }, { content: reply }, { content: reply });
-      const res = await runner.start("Extract items", { schema: ITEMS_SCHEMA }).result;
+      const res = await runner.run("Extract items", { schema: ITEMS_SCHEMA });
       expect(res.status).toBe("failed");
       expect(res.error?.code).toBe("model_output_invalid");
       expect(res.output).toBeUndefined();
@@ -423,15 +423,15 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
 
     // Unsupported JSON Schema keyword rejected immediately with 0 HTTP calls.
     const before = fixture.requests.length;
-    expect(() =>
-      runner.start("Extract items", { schema: { type: "object", patternProperties: {} } }),
-    ).toThrow(SemanticError);
+    await expect(
+      runner.run("Extract items", { schema: { type: "object", patternProperties: {} } }),
+    ).rejects.toThrow(AgentError);
     expect(fixture.requests.length).toBe(before);
 
     // Ambiguous lookalike target refused before driver.act.
     const twinApp = createShopApp({ ambiguousButtons: true });
     fixture.enqueue({ content: '{"action":{"op":"click","ref":"@e2"}}' });
-    const twinRes = await createAgentRunner(twinApp.driver, model).start("Click Search").result;
+    const twinRes = await createAgentOn(twinApp.driver, model).run("Click Search");
     expect(twinRes.status).toBe("failed");
     expect(twinRes.error?.code).toBe("ambiguous_target");
     expect(twinApp.acted).toHaveLength(0);
@@ -448,8 +448,7 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
       { content: '{"action":{"op":"fill","ref":"@e1","value":"b"}}' },
       { content: '{"done":true,"summary":"should never be fetched"}' },
     );
-    const maxStepRes = await createAgentRunner(app.driver, model, { maxSteps: 2 }).start("Loop forever")
-      .result;
+    const maxStepRes = await createAgentOn(app.driver, model, { maxSteps: 2 }).run("Loop forever");
     expect(maxStepRes.status).toBe("max_steps_exceeded");
     expect(maxStepRes.steps).toHaveLength(2);
     expect(fixture.requests).toHaveLength(2);
@@ -467,10 +466,10 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
       { content: '{"action":{"op":"fill","ref":"@e1","value":"b"}}', usage },
       { content: '{"done":true,"summary":"must not call HTTP"}' },
     );
-    const budgetRes = await createAgentRunner(app.driver, model, {
+    const budgetRes = await createAgentOn(app.driver, model, {
       maxSteps: 10,
       budget: { ledger, pricing, reserveMaxMicroUsd: 6_000 },
-    }).start("Spend until cap").result;
+    }).run("Spend until cap");
 
     expect(budgetRes.status).toBe("budget_exceeded");
     expect(budgetRes.error?.code).toBe("budget_exceeded");
@@ -504,10 +503,10 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
         usage: { prompt_tokens: 80, completion_tokens: 20, total_tokens: 100 },
       },
     );
-    const runner = createAgentRunner(app.driver, model, { budget: { ledger, reserveMaxTokens: 150 } });
-    const handle = runner.start("Search widgets");
-    setTimeout(() => handle.stop("caller_stopped"), 40);
-    const stoppedRes = await handle.result;
+    const runner = createAgentOn(app.driver, model, { budget: { ledger, reserveMaxTokens: 150 } });
+    const stopping = new AbortController();
+    setTimeout(() => stopping.abort("caller_stopped"), 40);
+    const stoppedRes = await runner.run("Search widgets", { signal: stopping.signal });
 
     expect(stoppedRes.status).toBe("stopped");
     expect(stoppedRes.error).toEqual({ code: "stopped", message: "caller_stopped" });
@@ -524,9 +523,9 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
     const ac = new AbortController();
     ac.abort("already_aborted");
     const abortedApp = createShopApp();
-    const abortedRes = await createAgentRunner(abortedApp.driver, model).start("Do nothing", {
+    const abortedRes = await createAgentOn(abortedApp.driver, model).run("Do nothing", {
       signal: ac.signal,
-    }).result;
+    });
     expect(abortedRes.status).toBe("stopped");
     expect(abortedRes.error?.message).toBe("already_aborted");
     expect(fixture.requests).toHaveLength(0);
@@ -563,9 +562,9 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
         receiptHref: { type: "string", format: "uri-reference" },
       },
     };
-    const handle = createAgentRunner(app.driver, model).start("Search widgets and add Alpha to cart");
-    handle.enqueueFollowUp("Submit order and return confirmation details", { schema: confirmSchema });
-    const res = await handle.result;
+    const res = await createAgentOn(app.driver, model).run("Search widgets and add Alpha to cart", {
+      followUps: [{ goal: "Submit order and return confirmation details", schema: confirmSchema }],
+    });
 
     expect(res.status).toBe("completed");
     expect(res.turns).toHaveLength(2);
@@ -581,8 +580,6 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
     const turn1Prompt = fixture.requests[4]?.messages[1]?.content ?? "";
     expect(turn1Prompt).toContain("Prior completed turns");
     expect(turn1Prompt).toContain("Cart count: 1");
-    // Enqueuing after finish is refused.
-    expect(() => handle.enqueueFollowUp("too late")).toThrow(SemanticError);
   });
 
   test("6. independent judge catches lying agent, passes real completion, charges budget, and refuses malformed verdicts", async () => {
@@ -617,11 +614,11 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
         usage: { prompt_tokens: 800, completion_tokens: 200, total_tokens: 1_000 }, // 1,000 microUsd
       },
     );
-    const runner = createAgentRunner(app.driver, model, {
+    const runner = createAgentOn(app.driver, model, {
       judge,
       budget: { ledger, pricing, reserveMaxMicroUsd: 2_000 },
     });
-    const lied = await runner.start("Click Submit Order and confirm submission").result;
+    const lied = await runner.run("Click Submit Order and confirm submission");
     expect(lied.status).toBe("judge_rejected");
     expect(lied.output).toBeUndefined();
     expect(lied.judge).toEqual({
@@ -649,7 +646,7 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
         }),
       },
     );
-    const passed = await runner.start("Click Submit Order and confirm submission").result;
+    const passed = await runner.run("Click Submit Order and confirm submission");
     expect(passed.status).toBe("completed");
     expect(passed.output).toEqual({ submitted: true, orderId: "42" });
     expect(passed.judge?.verdict).toBe("pass");
@@ -659,7 +656,7 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
     fixture.reset();
     app.goToResults();
     fixture.enqueue({ content: '{"done":true}' }, { content: '{"verdict":"maybe","reason":"unsure"}' });
-    const badJudge = await runner.start("Check status").result;
+    const badJudge = await runner.run("Check status");
     expect(badJudge.status).toBe("failed");
     expect(badJudge.error?.code).toBe("model_output_invalid");
 
@@ -670,10 +667,10 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
       { content: '{"done":true,"output":{"ok":true}}' },
       { content: '{"verdict":"pass","reason":"should never run"}' },
     );
-    const cappedJudge = await createAgentRunner(app.driver, model, {
+    const cappedJudge = await createAgentOn(app.driver, model, {
       judge,
       budget: { ledger: tightLedger },
-    }).start("Check status").result;
+    }).run("Check status");
     expect(cappedJudge.status).toBe("budget_exceeded");
     expect(fixture.requests).toHaveLength(1);
 
@@ -681,7 +678,7 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
     fixture.reset();
     const customJudge: JudgeFn = () => ({ verdict: "needs_human", reason: "2FA required" });
     fixture.enqueue({ content: '{"done":true}' });
-    const humanRes = await createAgentRunner(app.driver, model, { judge: customJudge }).start("Check").result;
+    const humanRes = await createAgentOn(app.driver, model, { judge: customJudge }).run("Check");
     expect(humanRes.status).toBe("blocked_handoff");
     expect(humanRes.judge?.verdict).toBe("needs_human");
   });
@@ -692,7 +689,7 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
 
     // A) Pre-existing challenge stops before any model HTTP call.
     const blockedApp = createShopApp({ handoffNeeded: true });
-    const preBlocked = await createAgentRunner(blockedApp.driver, model).start("Search widgets").result;
+    const preBlocked = await createAgentOn(blockedApp.driver, model).run("Search widgets");
     expect(preBlocked.status).toBe("blocked_handoff");
     expect(preBlocked.error?.message).toBe("interactive_challenge");
     expect(fixture.requests).toHaveLength(0);
@@ -705,7 +702,7 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
       { content: '{"action":{"op":"fill","ref":"@e1","value":"widgets"}}' },
       { content: '{"action":{"op":"click","ref":"@e2"}}' },
     );
-    const midRes = await createAgentRunner(midApp.driver, model).start("Search widgets").result;
+    const midRes = await createAgentOn(midApp.driver, model).run("Search widgets");
     expect(midRes.status).toBe("blocked_handoff");
     expect(midRes.steps).toHaveLength(1);
     expect(fixture.requests).toHaveLength(1);
@@ -714,7 +711,7 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
     fixture.reset();
     const app = createShopApp();
     fixture.enqueue({ content: '{"blocked":true,"reason":"Sign-in wall requires MFA"}' });
-    const modelBlocked = await createAgentRunner(app.driver, model).start("Open account").result;
+    const modelBlocked = await createAgentOn(app.driver, model).run("Open account");
     expect(modelBlocked.status).toBe("blocked_handoff");
     expect(modelBlocked.error?.message).toBe("Sign-in wall requires MFA");
   });
@@ -733,7 +730,7 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
       { content: '{"action":{"op":"click","ref":"@e2"}}' },
       { content: '{"done":true,"summary":"Searched widgets"}' },
     );
-    const run1 = await createAgentRunner(app.driver, model, { cache }).start("Search for widgets").result;
+    const run1 = await createAgentOn(app.driver, model, { cache }).run("Search for widgets");
     expect(run1.status).toBe("completed");
     expect(run1.cacheHits).toBe(0);
     expect(fixture.requests).toHaveLength(3);
@@ -743,9 +740,9 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
     const reloadedCache = new ActionCache({ filePath: cacheFile, onDrift: "fail", allowLiteralValues: true });
     app.resetToSearch();
     const beforeRun2 = fixture.requests.length;
-    const run2 = await createAgentRunner(app.driver, model, { cache: reloadedCache }).start(
+    const run2 = await createAgentOn(app.driver, model, { cache: reloadedCache }).run(
       "   SEARCH   for   WIDGETS  ",
-    ).result;
+    );
     expect(run2.status).toBe("completed");
     expect(run2.cacheHits).toBe(1);
     expect(run2.metrics.calls).toBe(0);
@@ -757,9 +754,9 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
     app.resetToSearch();
     app.setDrifted(true);
     const beforeFailDrift = fixture.requests.length;
-    const driftFail = await createAgentRunner(app.driver, model, { cache: reloadedCache }).start(
+    const driftFail = await createAgentOn(app.driver, model, { cache: reloadedCache }).run(
       "Search for widgets",
-    ).result;
+    );
     expect(driftFail.status).toBe("drift_detected");
     expect(driftFail.error?.code).toBe("drift_detected");
     expect(fixture.requests.length).toBe(beforeFailDrift); // ZERO model HTTP calls!
@@ -779,17 +776,17 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
       { content: '{"action":{"op":"click","ref":"@e2"}}' }, // @e2 is now "Find Now"
       { content: '{"done":true,"summary":"Replanned on drifted page"}' },
     );
-    const replanned = await createAgentRunner(app.driver, model, { cache: replanCache }).start(
+    const replanned = await createAgentOn(app.driver, model, { cache: replanCache }).run(
       "Search for widgets",
-    ).result;
+    );
     expect(replanned.status).toBe("completed");
     expect(replanned.summary).toBe("Replanned on drifted page");
     // Re-running on drifted page now hits the updated cache with 0 model calls!
     app.resetToSearch();
     const beforeUpdatedHit = fixture.requests.length;
-    const updatedHit = await createAgentRunner(app.driver, model, { cache: replanCache }).start(
+    const updatedHit = await createAgentOn(app.driver, model, { cache: replanCache }).run(
       "Search for widgets",
-    ).result;
+    );
     expect(updatedHit.status).toBe("completed");
     expect(updatedHit.cacheHits).toBe(1);
     expect(fixture.requests.length).toBe(beforeUpdatedHit);
@@ -802,9 +799,9 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
 
     // Unauthorized model secret fill -> refused BEFORE driver.act!
     fixture.enqueue({ content: '{"action":{"op":"fill","ref":"@e3","value":"{{secret:api_tok}}"}}' });
-    const unauthAgent = await createAgentRunner(secApp.driver, model, { cache: secretCache }).start(
+    const unauthAgent = await createAgentOn(secApp.driver, model, { cache: secretCache }).run(
       "Enter API token",
-    ).result;
+    );
     expect(unauthAgent.status).toBe("failed");
     expect(unauthAgent.error?.code).toBe("secret_not_authorized");
     expect(secApp.acted).toHaveLength(0);
@@ -817,10 +814,10 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
     const authBinding = {
       api_tok: { origin: "https://shop.example", targetName: "API token", targetRole: "textbox" },
     };
-    const authAgent = await createAgentRunner(secApp.driver, model, {
+    const authAgent = await createAgentOn(secApp.driver, model, {
       cache: secretCache,
       authorizeSecrets: authBinding,
-    }).start("Enter API token").result;
+    }).run("Enter API token");
     expect(authAgent.status).toBe("completed");
     expect(secApp.acted).toHaveLength(1);
     const persistedRaw = readFileSync(secretCacheFile, "utf8");
@@ -830,19 +827,19 @@ describe("Bounded Agent Task Runner (Chrome-free loopback HTTP fixture)", () => 
     // Cached secret replay WITHOUT authorizeSecrets -> refused with secret_not_authorized, 0 driver.act, 0 model HTTP calls!
     secApp.resetToSearch();
     const beforeSecReplay = fixture.requests.length;
-    const unauthCacheHit = await createAgentRunner(secApp.driver, model, { cache: secretCache }).start(
+    const unauthCacheHit = await createAgentOn(secApp.driver, model, { cache: secretCache }).run(
       "Enter API token",
-    ).result;
+    );
     expect(unauthCacheHit.status).toBe("failed");
     expect(unauthCacheHit.error?.code).toBe("secret_not_authorized");
     expect(secApp.acted).toHaveLength(1); // No new act call!
     expect(fixture.requests.length).toBe(beforeSecReplay);
 
     // Cached secret replay WITH matching authorizeSecrets -> succeeds with 0 model HTTP calls!
-    const authCacheHit = await createAgentRunner(secApp.driver, model, {
+    const authCacheHit = await createAgentOn(secApp.driver, model, {
       cache: secretCache,
       authorizeSecrets: authBinding,
-    }).start("Enter API token").result;
+    }).run("Enter API token");
     expect(authCacheHit.status).toBe("completed");
     expect(authCacheHit.cacheHits).toBe(1);
     expect(secApp.acted).toHaveLength(2);
@@ -955,21 +952,21 @@ describe("R6 P1-A agent spending cap probe (30,000 prompt + 500 completion, $2.5
     reset("ok");
     let err: unknown;
     try {
-      createAgentRunner(driver, model(), { budget: { ledger: new SpendingCapLedger({ maxMicroUsd: CAP }) } });
+      createAgentOn(driver, model(), { budget: { ledger: new SpendingCapLedger({ maxMicroUsd: CAP }) } });
     } catch (e) {
       err = e;
     }
-    expect((err as SemanticError).code).toBe("pricing_required_for_cost_cap");
+    expect((err as AgentError).code).toBe("pricing_required_for_cost_cap");
     expect(billed).toBe(0);
   });
 
   test("sequential steps and ten concurrent runs on one ledger stay within 100% of the cap", async () => {
     reset("ok");
     const seqLedger = new SpendingCapLedger({ maxMicroUsd: CAP });
-    const seq = await createAgentRunner(driver, model(), {
+    const seq = await createAgentOn(driver, model(), {
       maxSteps: 20,
       budget: { ledger: seqLedger, pricing: PRICING },
-    }).start("click forever").result;
+    }).run("click forever");
     expect(seq.status).toBe("budget_exceeded");
     expect(billed).toBe(1);
     expect(seqLedger.snapshot().spentMicroUsd).toBe(BILLED);
@@ -977,12 +974,8 @@ describe("R6 P1-A agent spending cap probe (30,000 prompt + 500 completion, $2.5
     reset("ok");
     const ledger = new SpendingCapLedger({ maxMicroUsd: CAP });
     const runs = await Promise.all(
-      Array.from(
-        { length: 10 },
-        () =>
-          createAgentRunner(driver, model(), { maxSteps: 20, budget: { ledger, pricing: PRICING } }).start(
-            "click",
-          ).result,
+      Array.from({ length: 10 }, () =>
+        createAgentOn(driver, model(), { maxSteps: 20, budget: { ledger, pricing: PRICING } }).run("click"),
       ),
     );
     expect(billed * BILLED).toBeLessThanOrEqual(CAP);
@@ -994,19 +987,19 @@ describe("R6 P1-A agent spending cap probe (30,000 prompt + 500 completion, $2.5
   test("missing usage settles the full reservation and invalid 200 replies still settle usage", async () => {
     reset("noUsage");
     const ledger = new SpendingCapLedger({ maxMicroUsd: CAP });
-    const res = await createAgentRunner(driver, model(), {
+    const res = await createAgentOn(driver, model(), {
       maxSteps: 1,
       budget: { ledger, pricing: PRICING },
-    }).start("click").result;
+    }).run("click");
     expect(billed).toBe(1);
     expect(res.metrics.spentMicroUsd).toBeGreaterThanOrEqual(BILLED);
     expect(ledger.snapshot().spentMicroUsd).toBe(res.metrics.spentMicroUsd);
 
     reset("badReply");
     const bad = new SpendingCapLedger({ maxMicroUsd: CAP });
-    const failed = await createAgentRunner(driver, model(), {
+    const failed = await createAgentOn(driver, model(), {
       budget: { ledger: bad, pricing: PRICING },
-    }).start("click").result;
+    }).run("click");
     // The refused reply was billed, which leaves too little to ask again.
     expect(failed.status).toBe("budget_exceeded");
     expect(failed.transcript[0]?.error?.code).toBe("model_output_invalid");

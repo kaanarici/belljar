@@ -155,18 +155,19 @@ bun run belljar browse task "Open the comments of the top story" --model-url htt
 bun run belljar browse close
 ```
 
-From the SDK, the same bounded loop takes any model. Each step is validated and run by Belljar, and the result says how it ended:
+From the SDK, the same bounded loop takes any model. Each step is validated and run by Belljar. A task that did not reach its goal throws `AgentRunError`, with every step it took:
 
 ```ts
-import { createBrowser, createOpenAICompatibleModel, runAgentTask } from "@belljar/sdk";
+import { createAgent, createBrowser, createOpenAICompatibleModel } from "@belljar/sdk";
 
 const model = createOpenAICompatibleModel({ baseUrl: "http://localhost:11434/v1", model: "qwen2.5:7b" });
 await using browser = createBrowser();
 await using session = await browser.open({ allow: ["https://news.ycombinator.com"] });
 await session.goto("https://news.ycombinator.com");
 
-const result = await runAgentTask(session, model, "Open the comments of the top story", { maxSteps: 5 });
-console.log(result.status);
+const agent = createAgent(session, model);
+const result = await agent.run("Open the comments of the top story", { maxSteps: 5 });
+console.log(result.summary);
 ```
 
 `qwen2.5:7b` finished every trial of a click and a three-step form on a 4-core server without a GPU, in 15 to 42 s each. A 3B model managed single clicks only. A finished run is the model's claim, not proof. Check the destination yourself when the outcome matters.
@@ -188,17 +189,17 @@ bun run belljar browse close
 From the SDK, save this as `plain.ts` inside the clone and run `bun plain.ts`:
 
 ```ts
-import { createBrowser, createOpenAICompatibleModel, semantic } from "@belljar/sdk";
+import { createAgent, createBrowser, createOpenAICompatibleModel } from "@belljar/sdk";
 
 const model = createOpenAICompatibleModel({ baseUrl: "http://localhost:11434/v1", model: "qwen2.5:7b" });
 await using browser = createBrowser();
 await using session = await browser.open({ allow: ["https://news.ycombinator.com"] });
 await session.goto("https://news.ycombinator.com");
 
-const page = semantic(session, model);
-const { receipt } = await page.act("open the next page");
+const agent = createAgent(session, model);
+const { receipt } = await agent.act("open the next page");
 console.log(receipt.effect);
-const { titles } = await page.extract<{ titles: string[] }>("the titles of the first three stories", {
+const { titles } = await agent.extract<{ titles: string[] }>("the titles of the first three stories", {
   type: "object",
   properties: { titles: { type: "array", items: { type: "string" } } },
   required: ["titles"],
@@ -497,6 +498,7 @@ Runnable OpenAI, Anthropic and local-model examples live in [examples/llm/](exam
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): glossary, topology, package graph, session lifecycle, data lifetime, threat model
 - [docs/STEALTH.md](docs/STEALTH.md): coherent geo-matched personas, human input physics, quiet-CDP invariants, engine-level gap map, `BELLJAR_CHROME_PATH`
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md): local, single router and HA (Postgres) setups; daemon, router, MCP and `BELLJAR_*` reference; systemd and Docker
+- [docs/API.md](docs/API.md): every name in the TypeScript package
 - [docs/SANDBOX.md](docs/SANDBOX.md): Firecracker setup, `vsock_connect` vs `netns_tap`, warm pool, rootfs builder
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md): Belljar, Playwright and Steel at the same work, and how to rerun it
 - [SECURITY.md](SECURITY.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [THIRD_PARTY.md](THIRD_PARTY.md)
