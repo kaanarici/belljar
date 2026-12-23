@@ -46,7 +46,7 @@ belljar open https://shop.example --secret SHOP_PASSWORD@https://shop.example/lo
 - **A one-time code** works the same way. Give the variable the `otpauth://` address from the site's QR code: the room has a number, and the code of that moment is put in as it leaves.
 - **`--login shop`** starts from the saved login of that name, if there is one, and saves it when the room ends. Whoever can read `~/.belljar/logins` is signed in, so keep it as you keep a browser's profile.
 - **Session cookies** stay in the browser. The ones a site marks HttpOnly are sent as always, but no program in the room can read their value.
-- **What only a person can do**, such as a passkey or a CAPTCHA: `belljar show` prints an address where they see the browser live, take it over while programs wait, and hand it back.
+- **What only a person can do**, such as a CAPTCHA or a code sent to their phone: `belljar show` prints an address where they see the browser live, take it over while programs wait, and hand it back.
 
 A page that checks or hashes the password itself, before it sends it, gets the stand-in and fails. There a person signs in once with `belljar show`, and `--login` keeps it.
 
