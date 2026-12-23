@@ -37,8 +37,19 @@ export class ProfileAuthError extends BelljarError {
   }
 }
 
-export class ProfileVersionConflictError extends BelljarError {
-  readonly code = "PROFILE_VERSION_CONFLICT";
+/** Nothing was saved. The message is for whoever asked. */
+export class ProfileRefusedError extends BelljarError {
+  readonly code = "PROFILE_REFUSED";
+  constructor(
+    readonly reason: "invalid_origin" | "no_page" | "empty" | "version_conflict",
+    detail: string,
+  ) {
+    super(detail);
+    this.name = "ProfileRefusedError";
+  }
+}
+
+export class ProfileVersionConflictError extends ProfileRefusedError {
   constructor(
     readonly principalId: string,
     readonly profileId: string,
@@ -46,21 +57,10 @@ export class ProfileVersionConflictError extends BelljarError {
     readonly actualVersion: number,
   ) {
     super(
-      `Profile version conflict for ${principalId}/${profileId}: expected version ${expectedVersion}, actual version ${actualVersion}`,
+      "version_conflict",
+      `Nothing was saved: "${profileId}" is at version ${actualVersion}, not ${expectedVersion}. Somebody saved it meanwhile`,
     );
     this.name = "ProfileVersionConflictError";
-  }
-}
-
-/** It would sign nobody in. The message is for whoever asked. */
-export class ProfileRefusedError extends BelljarError {
-  readonly code = "PROFILE_REFUSED";
-  constructor(
-    readonly reason: "invalid_origin" | "no_page" | "empty",
-    detail: string,
-  ) {
-    super(detail);
-    this.name = "ProfileRefusedError";
   }
 }
 
@@ -277,6 +277,9 @@ export class FileProfileStorage implements ProfileStorage {
     });
   }
 }
+
+/** Whose saved logins these are when nobody says: the user of this machine. A daemon's API key has the same name. */
+export const LOCAL_PRINCIPAL = "local-user";
 
 export const generateProfileMasterKey = (): Uint8Array => new Uint8Array(randomBytes(32));
 

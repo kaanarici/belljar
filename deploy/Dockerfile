@@ -53,12 +53,12 @@ COPY --from=builder --chown=belljar:belljar /app/skills ./skills
 USER belljar
 
 # Authentication & runtime configuration:
-#   - Set BELLJAR_DAEMON_API_KEY (or mount a 0600 key file and set BELLJAR_DAEMON_API_KEY_FILE) so clients
+#   - Set BELLJAR_API_KEY (or mount a 0600 key file and set BELLJAR_API_KEY_FILE) so clients
 #     can authenticate with `Authorization: Bearer <key>`. Without a key the daemon exits at startup
 #     (containers have no TTY); pass `--ephemeral-dev-key` for a throwaway key printed to stderr.
 #   - Example (pass --shm-size=1g for /dev/shm and --cap-add=SYS_ADMIN or a Chrome seccomp profile for the Chromium namespace sandbox):
 #       docker run --rm --init --shm-size=1g --cap-add=SYS_ADMIN -p 8790:8790 \
-#         -e BELLJAR_DAEMON_API_KEY="belljar_sk_replace_me" belljar
+#         -e BELLJAR_API_KEY="belljar_sk_replace_me" belljar
 #   - Override BELLJAR_DAEMON_PORT to change both the daemon bind port (read by packages/daemon/src/main.ts)
 #     and the container HEALTHCHECK target.
 #   - To run the fleet router instead, override CMD with `packages/fleet/src/main.ts` and configure

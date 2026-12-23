@@ -26,7 +26,7 @@ const OPTIONS = {
     help: "Run each session in a process of its own that outlives this one; a daemon started on the same directory finds them again",
   },
   "api-key": {
-    env: "BELLJAR_DAEMON_API_KEY",
+    env: "BELLJAR_API_KEY",
     value: "key",
     isSecret: true,
     help: "API key of direct callers",
@@ -99,7 +99,7 @@ const OPTIONS = {
   "profile-key-file": {
     env: "BELLJAR_PROFILE_KEY_FILE",
     value: "path",
-    help: "32-byte key for saved logins; must exist (default: <profile-dir>/master.key, created by the first save in a folder that holds none)",
+    help: "32-byte key for saved logins; must exist (default: the key in BELLJAR_PROFILE_KEY, or <profile-dir>/master.key, created by the first save in a folder that holds none)",
   },
   "chrome-path": { value: "path", help: "Chrome or Chromium executable (env: BELLJAR_CHROME_PATH)" },
   "chrome-arg": {

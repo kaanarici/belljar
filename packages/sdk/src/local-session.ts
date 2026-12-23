@@ -3,16 +3,9 @@
 import { randomUUID } from "node:crypto";
 import { CdpGateway, serveCdp } from "@belljar/bridge";
 import type * as Contracts from "@belljar/contracts";
-import {
-  CatalogOpError,
-  ControlAuthError,
-  defined,
-  SecretVaultError,
-  WIRE_LIMITS,
-  WS_CLOSE_CODES,
-} from "@belljar/contracts";
+import { CatalogOpError, ControlAuthError, defined, WIRE_LIMITS, WS_CLOSE_CODES } from "@belljar/contracts";
 import type { LocalLeaseProvider, SecretVault } from "@belljar/engine";
-import { LiveServer, RuntimeSession, type SessionRender } from "@belljar/runtime";
+import { LiveServer, LoginFolder, RuntimeSession, type SessionRender } from "@belljar/runtime";
 import type * as Backend from "./backend.ts";
 import { type DownloadedLeaseTrace, type DownloadTraceOptions, openTraceFile } from "./remote-files.ts";
 
@@ -23,15 +16,14 @@ type LocalBrowser = ReturnType<LocalLeaseProvider["acquire"]>;
 export interface LocalSessionOptions {
   readonly browser: LocalBrowser;
   readonly ready: Awaited<LocalBrowser["ready"]>;
-  /** Secrets registered for every session of the browser. */
-  readonly browserVault: SecretVault;
   readonly render: SessionRender;
-  readonly uploadRoots?: readonly string[];
+  readonly profile?: Contracts.OpenedProfile;
 }
 
 export class LocalSession extends RuntimeSession implements Backend.SessionBackend {
   readonly isRemote = false;
   readonly lease: Contracts.ReadyLease;
+  readonly profile?: Contracts.OpenedProfile;
   readonly readiness: Contracts.ReadinessReceipt;
   readonly persona?: Contracts.ResolvedPersona;
   readonly renderProfile: Contracts.RenderProfile;
@@ -40,15 +32,15 @@ export class LocalSession extends RuntimeSession implements Backend.SessionBacke
   readonly #live = new LiveServer(this, "Resume");
 
   constructor(private readonly own: LocalSessionOptions) {
-    const { browser, ready, render, uploadRoots } = own;
+    const { browser, ready, render } = own;
     const { control, lease, receipt } = ready;
     super(control, {
       secretVault: browser.vault,
       principalId: lease.principalId,
-      uploadRoots,
       humanize: render.humanize,
     });
     this.lease = lease;
+    this.profile = own.profile;
     this.readiness = receipt;
     this.persona = render.persona;
     this.renderProfile = render.renderProfile;
@@ -57,7 +49,7 @@ export class LocalSession extends RuntimeSession implements Backend.SessionBacke
   }
 
   #secrets(): Backend.SessionSecrets {
-    const { browser, browserVault, ready } = this.own;
+    const { browser, ready } = this.own;
     const { control } = ready;
     const { leaseId, principalId } = this.lease;
     const vault = () => {
@@ -74,18 +66,28 @@ export class LocalSession extends RuntimeSession implements Backend.SessionBacke
         // Nothing may use it before every page is watched for it.
         return vault().registerArmed(name, value, { ...options, principalId }, () => control.guarded());
       },
-      list: async () =>
-        vault()
-          .list()
-          .filter((secret) => secret.principalId === undefined || secret.principalId === principalId),
+      list: async () => vault().list(),
       async delete(name) {
         assertMayChange();
-        if (vault().delete(name)) return true;
-        if (!browserVault.getHandle(name, principalId)) return false;
-        const call = `browser.deleteSecret(${JSON.stringify(name)})`;
-        throw new SecretVaultError("invalid_secret", `${name} belongs to the browser: call ${call} instead`);
+        return vault().delete(name);
       },
     };
+  }
+
+  async guards() {
+    const { browser } = this.own;
+    // Once it is over it has forgotten them.
+    browser.assertActive();
+    return { secrets: browser.vault?.contents() };
+  }
+
+  async saveProfile(
+    profileId: string,
+    { allowedOrigins, expectedVersion }: Backend.SaveProfileOptions,
+  ): Promise<Contracts.EncryptedProfileMetadata> {
+    const captured = await this.captureProfileData(allowedOrigins);
+    const { principalId } = this.lease;
+    return new LoginFolder().store.save({ principalId, profileId, expectedVersion, ...captured });
   }
 
   get endedBy(): Contracts.RetirementReason | undefined {

@@ -9,6 +9,7 @@ export * from "./fetch.ts";
 export * from "./graduated-read.ts";
 export * from "./handoff.ts";
 export * from "./live-view.ts";
+export { isSamePlace, LoginFolder, type LoginPlace } from "./login-folder.ts";
 export * from "./model/index.ts";
 export * from "./profiles.ts";
 export * from "./receipts.ts";

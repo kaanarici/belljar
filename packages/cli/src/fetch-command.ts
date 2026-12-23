@@ -2,23 +2,16 @@
 // `belljar fetch`: reads a URL without a browser.
 import { existsSync, readFileSync } from "node:fs";
 import { decodeUpstreamProxyConfig, parsePemCertificates } from "@belljar/contracts";
-import { type FetchPageOptions, fetchPage } from "@belljar/sdk";
+import { type FetchPageOptions, fetchPage, LOCAL_PRINCIPAL, LoginFolder } from "@belljar/sdk";
 import { parseAllow, policyFor } from "./allow.ts";
 import { badRequest, type Command, type Flags, flag, option, repeated } from "./command.ts";
 
-/** A login that a server on this machine saved. */
-async function profileFrom(flags: Flags, profileId: string): Promise<FetchPageOptions["profile"]> {
-  const { LoginFolder } = await import("@belljar/daemon");
-  const { store } = new LoginFolder({
-    dir: flags.text("profile-dir", "BELLJAR_PROFILE_DIR"),
-    keyFile: flags.text("profile-key-file", "BELLJAR_PROFILE_KEY_FILE"),
-  });
-  return {
-    store,
-    profileId,
-    principalId: flags.text("principal", "BELLJAR_DAEMON_PRINCIPAL") ?? "local-user",
-  };
-}
+/** A saved login of this user. */
+const profileFrom = (flags: Flags, profileId: string): FetchPageOptions["profile"] => ({
+  store: new LoginFolder({ dir: flags.text("profile-dir"), keyFile: flags.text("profile-key-file") }).store,
+  profileId,
+  principalId: flags.text("principal", "BELLJAR_DAEMON_PRINCIPAL") ?? LOCAL_PRINCIPAL,
+});
 
 function proxyFrom(url: string) {
   const proxy = decodeUpstreamProxyConfig({ url });
@@ -69,7 +62,7 @@ export const FETCH: Command = {
       allowLoopbackOrigins,
       readOnly: flags.on("read-only"),
       method: flags.text("method"),
-      profile: profileId ? await profileFrom(flags, profileId) : undefined,
+      profile: profileId ? profileFrom(flags, profileId) : undefined,
       upstreamProxy: proxy ? proxyFrom(proxy) : undefined,
       caBundlePem: caBundle ? caBundleFrom(caBundle) : undefined,
       maxBytes: flags.whole("max-bytes"),

@@ -116,6 +116,7 @@ export const FIELDS_OF_TOOLS: AdviceWords = {
   takeBack: `browser_yield with "action": "resume" works once the person has returned control`,
   review:
     "The program that lent this session to the driver can take it back. Otherwise go on in a new one with browser_open",
+  giveFile: "browser_upload gives it one, and returns the path to use",
 };
 
 /** An answer about steps. It is an error when one was refused or failed, and not when nobody can say. */

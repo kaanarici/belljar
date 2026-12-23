@@ -31,6 +31,7 @@ export {
   redactHeaders,
   redactUrl,
   SecretVault,
+  type StoredSecret,
 } from "./egress.ts";
 export {
   packExtensionDir,

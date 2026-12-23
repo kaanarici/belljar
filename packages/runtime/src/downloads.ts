@@ -2,7 +2,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { type DownloadReceipt, settlesWithin } from "@belljar/contracts";
+import { CatalogOpError, type DownloadReceipt, settlesWithin } from "@belljar/contracts";
 import type { QuietBrowserControl } from "@belljar/engine";
 import { createSessionDir } from "@belljar/engine/internal";
 
@@ -21,12 +21,14 @@ interface Progress {
 
 /** What Chrome saves for the session: what it is still writing, what is done, and who waits for a file. */
 export class Downloads {
-  /** Where the files go. Null until somebody asks for downloads. */
+  /** Where the files go. Null until Chrome was told. */
   dir: string | null = null;
   readonly #started = new Map<string, Started>();
   readonly #done: DownloadReceipt[] = [];
+  /** How many of them somebody waited for. */
+  #taken = 0;
   #ready?: Promise<string>;
-  #next = Promise.withResolvers<DownloadReceipt | undefined>();
+  #next = Promise.withResolvers<void>();
   #isClosed = false;
 
   /** Downloads that ever began. */
@@ -94,23 +96,30 @@ export class Downloads {
       durationMs: Math.max(1, Date.now() - startedAtMs),
     };
     this.#done.push(receipt);
-    this.#next.resolve(receipt);
+    this.#next.resolve();
     this.#next = Promise.withResolvers();
   };
 
-  /** The first download, or the next one if there was none yet. */
-  async wait(timeoutMs: number): Promise<DownloadReceipt> {
-    const { promise } = this.#next;
-    const isIn = this.#done[0] || this.#isClosed || (await settlesWithin(promise, timeoutMs));
-    if (!isIn) throw new Error(`Timed out after ${timeoutMs}ms waiting for file download`);
-    const receipt = this.#done[0] ?? (this.#isClosed ? undefined : await promise);
-    if (!receipt) throw new Error("the session closed while waiting for a download");
-    return receipt;
+  /** The next finished download that nobody waited for yet. */
+  async next(timeoutMs: number): Promise<DownloadReceipt> {
+    for (const deadline = Date.now() + timeoutMs; ; ) {
+      const receipt = this.#done[this.#taken];
+      if (receipt) {
+        this.#taken += 1;
+        if (receipt.state === "completed") return receipt;
+        const why = `The download of ${receipt.suggestedFilename} was canceled`;
+        throw new CatalogOpError("not_found", "download_canceled", why);
+      }
+      if (this.#isClosed) throw new Error("the session closed while waiting for a download");
+      if (await settlesWithin(this.#next.promise, deadline - Date.now())) continue;
+      const why = this.isBusy ? "A download is still under way" : "The page started no new download";
+      throw new CatalogOpError("not_found", "no_download", `${why} after ${timeoutMs} ms`);
+    }
   }
 
   close(): void {
     this.#isClosed = true;
-    this.#next.resolve(undefined);
+    this.#next.resolve();
     if (this.dir) rmSync(this.dir, { recursive: true, force: true });
   }
 }

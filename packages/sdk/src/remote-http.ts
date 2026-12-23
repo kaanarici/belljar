@@ -23,7 +23,7 @@ import {
   type WireErrorCode,
   wireJsonReplacer,
 } from "@belljar/contracts";
-import { RECORDING_EXPORT_ERROR_CODES, RecordingExportError } from "@belljar/runtime";
+import { ProfileRefusedError, RECORDING_EXPORT_ERROR_CODES, RecordingExportError } from "@belljar/runtime";
 
 export interface RemoteRefusal {
   readonly status: number;
@@ -109,6 +109,12 @@ function sessionError(refusal: RemoteHttpError, { leaseId, generation }: LeaseRe
     return new ActionRefusalError(refused as ActionRefusalReason, detail);
   }
   if (reason === "tab_not_found" || reason === "last_tab") return new TabError(reason);
+  const [, profileReason] = /^profile_(no_page|empty|invalid_origin|version_conflict)$/.exec(reason) ?? [];
+  if (profileReason)
+    return new ProfileRefusedError(
+      profileReason as ProfileRefusedError["reason"],
+      refusal.said ?? refusal.message,
+    );
   if (isTraceRefusal(reason)) return new TraceRefusedError(reason, { cause: refusal });
   if (code !== "egress_refused" && SECRET_REASONS.includes(reason))
     return new SecretVaultError(reason as SecretVaultErrorCode, reason);

@@ -35,6 +35,8 @@ def _advice(reason: str | None, detail: str, target: Any, url: str) -> str | Non
         return "Go to a page again to get away from it"
     if reason == "expect_unmet":
         return f"The step was sent, so look before you repeat it. {_LOOK}"
+    if reason == "upload_path_refused":
+        return "Give it one with session.upload_file(path), and use the path that returns"
     if reason == "controller_busy":
         if detail == UNREVIEWED:
             return "Look at it with session.snapshot(), then take control back with session.resume_handoff(reviewed=True)"

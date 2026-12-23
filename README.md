@@ -121,8 +121,8 @@ await session.act({ op: "reload" });
 - A second `snapshot()` tells only what changed since the one before, if the page is still the same document. `diff: false` always returns all of it.
 - To find controls on a long page, use `session.snapshot({ interactive: true, diff: false })`, `browse snapshot --interactive` or `interactive: true` on MCP `browser_snapshot`. The view keeps the page header and each control's ancestors. Use a full snapshot to read status messages. Each view tracks its own diffs.
 - `goto()` waits up to 30 s for a page on every client; `timeoutMs` changes that. When the time is up and the page can be used, it returns with `isLoading: true`: one image that never comes stops nobody. When nothing came it throws, with "navigation timed out after 30 s". A site the session may not reach throws too.
-- To use a daemon or router instead of local Chrome, pass `createBrowser({ endpoint, apiKey })`. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). When every browser is busy, `open()` throws `LeaseRefusedError`; `open({ waitMs: 60_000 })` waits for one instead.
-- A session closes itself after 5 minutes. Ask for up to 24 hours with `ttlMs`, `--ttl-ms`, `ttl_ms` in Python or `TTLMs` in Go. It ends sooner when nobody has used it for 30 minutes, so a client that dies does not hold a browser all day. Calls, an attached driver, someone watching a live view and an open review link count as use. Asking for its status and a running recording do not. The next call then says that nobody used it, with the reason `idle_expired`.
+- The same script runs on a server when `BELLJAR_ENDPOINT` and `BELLJAR_API_KEY` are set, in every client. `createBrowser({ endpoint, apiKey })` says the same in code. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). When every browser is busy, `open()` throws `LeaseRefusedError`; `open({ waitMs: 60_000 })` waits for one instead.
+- A session ends by itself after 5 minutes. Ask for up to 24 hours with `ttlMs`, `--ttl-ms`, `ttl_ms` in Python or `TTLMs` in Go. It ends sooner when nobody has used it for 30 minutes, so a client that dies does not hold a browser all day. Calls, an attached driver, someone watching a live view and an open review link count as use. Asking for its status and a running recording do not. The next call then says that nobody used it, with the reason `idle_expired`.
 - A session on a server is yours until the server says it is gone. If a connection breaks while one is made or ended, the client asks again under the same key. If nobody answers, `browser.close()` throws `SessionsLeftOpenError` with the ids that may still be open, and calling it again tries again. If an action was sent and not answered, or cancelled with its `signal`, the client asks the server whether it had begun. If not, it never will: a cancelled one throws an error with `code: "aborted"`. If it had begun, or nobody can say, it throws `ActionUnknownAfterDispatchError`: look at the page before you repeat it.
 - On Node 24+, install the SDK tarball, or run `bun run build` and import `packages/sdk/dist/index.js` (self-contained ESM with `.d.ts`).
 
@@ -210,42 +210,41 @@ The model only proposes a step or data. Belljar checks it against the page and t
 
 ### Stay signed in
 
-A profile keeps a site's cookies and storage, encrypted with your key, so the next session starts signed in. Save this as `signed-in.ts` inside the clone and run `bun signed-in.ts` twice. The first run prints a link where you sign in; the second needs nothing:
+A profile is a name for a saved login. Save this as `signed-in.ts` inside the clone and run `bun signed-in.ts` twice. The first run prints a link where you sign in; the second needs nothing:
 
 ```ts
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import {
-  createBrowser,
-  EncryptedProfileStore,
-  FileProfileStorage,
-  generateProfileMasterKey,
-} from "@belljar/sdk";
+import { createBrowser } from "@belljar/sdk";
 
 const site = "https://news.ycombinator.com";
-const keyFile = "belljar-profile.key"; // whoever has this file can open the saved login
-if (!existsSync(keyFile)) writeFileSync(keyFile, generateProfileMasterKey(), { mode: 0o600 });
-const store = new EncryptedProfileStore({
-  masterKey: readFileSync(keyFile),
-  storage: new FileProfileStorage("belljar-profiles"),
-});
-const profile = { store, profileId: "me", allowedOrigins: [site] };
-
 await using browser = createBrowser();
-await using session = await browser.open({ allow: [site], principalId: "me", profile });
-if (session.profileVersion === undefined) {
+await using session = await browser.open({ allow: [site], profile: "acct" });
+if (session.profile?.isNew) {
+  // Nothing was saved under this name yet, so the session began empty.
   await session.goto(`${site}/login`);
   await session.withHumanControl(async ({ url }) => {
     console.log(`Sign in at ${url} then press Enter here`);
     for await (const _ of console) break;
     return "resume";
   });
-  await session.saveProfile(store, profile);
+  await session.saveProfile();
 }
 await session.goto(site);
 console.log((await session.snapshot()).tree);
 ```
 
-Cookies and storage are saved only for `allowedOrigins`, and a profile opens only for the `principalId` that saved it. When the site signs you out, delete `belljar-profiles` and run it again.
+The next session with `profile: "acct"` starts with the same cookies and storage. `saveProfile()` keeps those of every site in `allow` or, with `"*"`, of the site the session is on; `allowedOrigins` names others. What the login already had of other sites stays. It refuses when there is nothing to save, such as on a blank page. A site can sign you out at any time, so check the page rather than `isNew` when it matters.
+
+The name works the same everywhere. A login saved from the shell is there for an agent and for your code:
+
+```bash
+belljar browse open https://app.example.com/login --profile acct   # sign in, then:
+belljar browse save-profile
+belljar open https://app.example.com/account --profile acct        # read one page with it
+```
+
+Over MCP, `browser_open` takes `"profile": "acct"` and `browser_save_profile` saves it.
+
+Logins are encrypted. Without a server they are in `~/.belljar/profiles`, with their key beside them in `master.key`, both readable only by your user. **That protects a login someone copies, not a stolen laptop:** whoever has both has the login. Set `BELLJAR_PROFILE_KEY` (32 bytes, hex or base64) to keep the key elsewhere. A server keeps its logins itself ([how](docs/DEPLOYMENT.md#saved-logins)).
 
 ### What each client can do
 
@@ -254,7 +253,8 @@ Cookies and storage are saved only for `allowedOrigins`, and a profile opens onl
 | Open, read, act, tabs, screenshots | yes            | yes        | yes | yes           |
 | Upload and download files          | yes            | yes        | yes | yes           |
 | Pause for a person, live view      | yes            | pause only | yes | yes           |
-| Fill registered secrets            | yes            | yes        | yes | no            |
+| Fill registered secrets            | yes            | yes        | yes | yes           |
+| Stay signed in between runs        | yes            | yes        | yes | yes           |
 | Record a run and download it       | yes            | yes        | yes | no            |
 | Tasks with your model              | yes            | yes        | yes | no            |
 | Persistent workspaces              | yes            | yes        | no  | no            |
@@ -316,20 +316,19 @@ import { createBrowser } from "@belljar/sdk";
 await using browser = createBrowser({
   onExfilAttempt: (e) => console.warn("blocked secret", e.secretName, "->", e.targetOrigin),
 });
-browser.registerSecret("db_pw", process.env.DB_PW ?? "", { allowedOrigins: ["https://app.example.com"] });
-
 await using session = await browser.open({ allow: ["https://app.example.com"] });
+await session.registerSecret("db_pw", process.env.DB_PW, { allowedOrigins: ["https://app.example.com"] });
 await session.goto("https://app.example.com/login");
 await session.act({ op: "fill", target: { name: "Password" }, secret: "db_pw" });
 ```
 
-On a daemon or router, register it on the session: `await session.registerSecret("db_pw", value, { allowedOrigins })`. The value is held in the daemon's memory until the lease ends.
+A secret belongs to its session and is gone with it. A server holds the value in memory until then. A variable that is not set is refused by name: `db_pw is empty`. Python has `session.register_secret(name, value, allowed_origins=[...])` and Go `session.RegisterSecret(ctx, name, value, opts)`. `onExfilAttempt` works with local Chrome.
 
 The value is redacted from receipts, snapshots and traces, and covered in screenshots ([limits](SECURITY.md#secrets-in-pictures)). Requests that carry it to another origin are blocked and reported, including URL-encoded and base64 copies. Other transformations (encryption, splitting, compression) are not detected, so keep the allow-list tight.
 
 ### Forks and speculative branches
 
-`fork()` opens fresh isolated browsers (local Chrome or new microVMs) and replays the parent's cookies, storage and open tabs into each one. Page memory is not carried over, so every clone loads its pages again.
+`fork()` opens fresh isolated browsers (local Chrome or new microVMs) and replays the parent's cookies, storage and open tabs into each one. A copy guards what the original guards: the same secrets, `onRequest` filter and egress policy are in place before its first page. On a server it runs beside the original, because secrets do not travel. Page memory is not carried over, so every clone loads its pages again.
 
 ```ts
 import { createBrowser, raceSession } from "@belljar/sdk";
@@ -373,20 +372,34 @@ Recording works the same on local, daemon, and routed sessions:
 
 ### Files, and what outlives a session
 
-On a daemon or router, send the file first, then use the path it returns. Keep the session's id to read its recordings and downloads after the browser is gone:
+```ts
+import { createBrowser } from "@belljar/sdk";
+
+await using browser = createBrowser();
+await using session = await browser.open({ allow: ["https://jobs.example.com"] });
+await session.goto("https://jobs.example.com/apply");
+
+const resume = await session.uploadFile("./resume.pdf");
+await session.act({ op: "upload", target: "input[type=file]", files: [resume.path] });
+
+await session.act({ op: "click", target: { name: "Get CSV" } });
+const file = await session.waitForDownload(); // each call returns the next one
+await session.downloadFile(file.filename, "./report.csv");
+```
+
+An `upload` step sends only files the session was given with `uploadFile`, and its own downloads. So a model that writes the steps can't send another file of yours.
+
+On a server, keep the session's id to read its recordings and downloads after the browser is gone:
 
 ```ts
 import { createBrowser } from "@belljar/sdk";
 
-const apiKey = process.env.BELLJAR_API_KEY ?? "";
-await using browser = createBrowser({ endpoint: "https://belljar.example.com", apiKey });
+await using browser = createBrowser(); // with BELLJAR_ENDPOINT and BELLJAR_API_KEY set
 const session = await browser.open({ allow: ["https://jobs.example.com"], waitMs: 60_000 });
 const { leaseId } = session.lease;
 
-const resume = await session.uploadFile("resume.pdf", "./resume.pdf");
 const recording = session.startTraceRecording({ traceId: "application" });
 await session.goto("https://jobs.example.com/apply");
-await session.act({ op: "upload", target: "input[type=file]", files: [resume.path] });
 const { publicKeyPem } = await recording.stop();
 await session.close();
 
@@ -435,11 +448,11 @@ Until then `goto`, `act` and `run` refuse with `controller_busy`. A driver that 
 
 The [self-check](#measured-numbers) covers default settings, not Playwright compatibility mode.
 
-### Dialogs, uploads, one-time codes
+### Dialogs, PDFs, one-time codes
 
 Native `alert`/`confirm`/`prompt` dialogs are auto-handled by policy instead of hanging and reported on action receipts when they fire. They are dismissed by default (`beforeunload` is accepted so navigation proceeds). A click whose only effect is an `alert` is `confirmed`; one that opens a `confirm` or `prompt` is not, because the default answer is no. To say yes, accept the next dialog and click again. A policy only applies to **future** dialogs, so arm it before the click that opens one: `await session.setDialogPolicy("accept")`, `await session.setDialogPolicy({ accept: true, promptText: "Ada", once: true })` (answer only the next dialog, then dismiss), or a local handler. `belljar browse dialog accept` and MCP `browser_dialog` with `action: "accept"` are one-shot by default: they accept the next dialog and dismiss any later surprise, unless you pass `--persist` or `persist: true`. A one-shot accept disarms back to dismiss when the next action or batch ends, even if no dialog fired, and also when that action is denied before it runs: a refusal (`stale_snapshot`, `controller_busy`), a `beforeAction` hook deny or fault, or an MCP `browser_act` rejected on its arguments. Only that unspent one-shot accept is disarmed; a persistent accept or a newer policy stays. A policy change waits for in-flight actions, and `await session.dialogs()` lists what happened.
 
-`browser.open({ uploadRoots: ["/abs/dir"] })` lets `upload` steps read files from those directories only. Pass `enablePdfViewer: false` (or `belljar browse open --no-pdf-viewer`, or MCP `browser_open` with `enablePdfViewer: false`) to download direct `application/pdf` navigations instead of opening Chrome's built-in PDF viewer (Chrome aborts the page navigation with `net::ERR_ABORTED` as the download begins; retrieve the file via `waitForDownload()`, `listDownloads()`, or `downloadFile()`). `browser.registerSecret(name, base32Seed, { allowedOrigins, type: "totp" })` fills the current 6-digit code by name, under the same origin rules as other secrets.
+Pass `enablePdfViewer: false` (or `belljar browse open --no-pdf-viewer`, or MCP `browser_open` with `enablePdfViewer: false`) to download direct `application/pdf` navigations instead of opening Chrome's built-in PDF viewer (Chrome aborts the page navigation with `net::ERR_ABORTED` as the download begins; retrieve the file via `waitForDownload()`, `listDownloads()`, or `downloadFile()`). `session.registerSecret(name, base32Seed, { allowedOrigins, type: "totp" })` fills the current 6-digit code by name, under the same origin rules as other secrets.
 
 ### MCP
 
@@ -452,10 +465,10 @@ claude mcp add belljar -- bun "$PWD/packages/cli/src/cli.ts" mcp
 Codex takes the same after `codex mcp add belljar --`. For Cursor, Claude Desktop and others, `bun run belljar mcp --print-config` prints the JSON to paste. Options go after `mcp` in both:
 
 - `--secrets-file secrets.json`: passwords, keys and one-time codes. It is [the same file](#quickstart) as in the shell. The agent calls `browser_fill_secret` with `"secret": "pw"`, and never sees the value. For a one-time code, add `"type": "totp"` to the secret and give it the base32 seed.
-- `--allow https://app.example.com`: the most that any session may reach. Without it, `browser_open` has to say.
+- `--allow https://app.example.com`: the most that any session may reach. Without it, `browser_open` has to say. An agent that knows the name of one of your [saved logins](#stay-signed-in) can use it, so name the sites here if it should not reach all of them.
 - `--allow-eval`: lets the agent run JavaScript on the page. It is off by default.
 
-The 18 tools take up about 10,000 characters of an agent's context. `browser_open` answers with the address, title and status; the agent then reads what it needs with `browser_snapshot`, or asks for the page at once with `snapshot: true`. JSON APIs that a site was seen to use, and with `--allow-dynamic-mutations` its forms, become tools at runtime.
+The 19 tools take up about 10,000 characters of an agent's context. `browser_open` answers with the address, title and status; the agent then reads what it needs with `browser_snapshot`, or asks for the page at once with `snapshot: true`. JSON APIs that a site was seen to use, and with `--allow-dynamic-mutations` its forms, become tools at runtime.
 
 Runnable OpenAI, Anthropic and local-model examples live in [examples/llm/](examples/llm/), including a multi-step observe-act loop (`agent-loop.ts`) that sends the model only snapshot diffs. The agent skill in [skills/belljar/SKILL.md](skills/belljar/SKILL.md) teaches coding agents the same workflow.
 

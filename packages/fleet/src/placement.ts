@@ -61,6 +61,8 @@ export class Placement {
     asked: CreateLease,
     waitMs: number,
     headers: Readonly<Record<string, string>>,
+    /** The daemon it has to be on, if only one will do. */
+    only?: string,
   ): Promise<Placed> {
     const bodyHash = sha256Hex(canonicalWireJson(asked));
     return inTurn(`create ${JSON.stringify(key)}`, async () => {
@@ -68,7 +70,7 @@ export class Placement {
       if (intent.bodyHash !== bodyHash)
         throw new HttpError(409, "idempotency_conflict", "create_body_mismatch");
       while (intent) {
-        const step = await this.#advance(intent, asked, waitMs, headers);
+        const step = await this.#advance(intent, asked, waitMs, headers, only);
         if (step && "reply" in step) return step;
         intent = step ?? (await this.intents.find(key));
       }
@@ -82,6 +84,7 @@ export class Placement {
     asked: CreateLease,
     waitMs: number,
     headers: Readonly<Record<string, string>>,
+    only?: string,
   ): Promise<Placed | Intent | undefined> {
     const { state, tried, reason = "capacity_refused", retryAfterMs } = intent;
     if (state === "refused") throw this.refused(reason, retryAfterMs);
@@ -89,7 +92,7 @@ export class Placement {
     const node = intent.nodeId ? this.nodes.get(intent.nodeId) : undefined;
     if (state === "accepted") return this.#replay(intent, node, waitMs, headers);
     if (!intent.nodeId) {
-      const next = tried.length < MAX_NODES ? this.nodes.pick(tried) : undefined;
+      const next = tried.length < MAX_NODES ? this.nodes.pick(tried, only) : undefined;
       if (next)
         return this.intents.change(intent, { nodeId: next.nodeId, attemptId: `router-${randomUUID()}` });
       if (tried.length) return this.intents.change(intent, { state: "refused", reason, retryAfterMs });

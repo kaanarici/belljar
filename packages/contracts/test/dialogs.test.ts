@@ -84,6 +84,7 @@ describe("session capability rules", () => {
       "pdf",
       "dialogs",
       "handoff",
+      "profiles",
       "tabs",
       "humanize",
       "secrets",
@@ -113,6 +114,7 @@ describe("session capability rules", () => {
       "pdf",
       "dialogs",
       "handoff",
+      "profiles",
       "tabs",
       "humanize",
     ]);

@@ -274,12 +274,12 @@ job("dialogs: dismissed by default, one-shot accept with text, listed", async ({
   await s.act({ op: "click", target: "#c" });
   has(await tree(s), "confirm:true");
 });
-job("uploads only from allowed roots", async ({ site, origin, tmp }) => {
+job("uploads only what the session was given", async ({ site, origin, tmp }) => {
   const dir = join(tmp, "up");
   mkdirSync(dir);
   writeFileSync(join(dir, "cv.txt"), "my resume");
   writeFileSync(join(tmp, "outside.txt"), "no");
-  await using x = await open(origin, { uploadRoots: [dir] });
+  await using x = await open(origin);
   const s = x.session;
   site.hits.length = 0;
   await s.goto(`${origin}/upload`);
@@ -293,13 +293,17 @@ job("uploads only from allowed roots", async ({ site, origin, tmp }) => {
     { throwOnRefusal: false },
   );
   eq(dots.effect, "refused", "dots refused");
-  await s.act({ op: "upload", target: "input[type=file]", files: [join(dir, "cv.txt")] });
+  await s.act({
+    op: "upload",
+    target: "input[type=file]",
+    files: [(await s.uploadFile(join(dir, "cv.txt"))).path],
+  });
   await click(s, "Upload it");
   await until(() => site.posts("/uploaded").length, "upload post");
   has(site.posts("/uploaded")[0]!.body, "my resume");
 });
 job("downloads: wait, list, fetch bytes and to disk", async ({ origin, tmp }) => {
-  await using x = await open(origin, { enableDownloads: true });
+  await using x = await open(origin);
   const s = x.session;
   await s.goto(`${origin}/download`);
   const wait = s.waitForDownload(15_000);
@@ -316,7 +320,7 @@ job("downloads: wait, list, fetch bytes and to disk", async ({ origin, tmp }) =>
   eq(readFileSync(p, "utf8"), "a,b\n1,2\n", "on disk");
 });
 job("pdf navigation downloads when the viewer is off; pdf() and screenshot()", async ({ origin }) => {
-  await using x = await open(origin, { enableDownloads: true, enablePdfViewer: false });
+  await using x = await open(origin, { enablePdfViewer: false });
   const s = x.session;
   await s.goto(`${origin}/doc.pdf`).catch(() => {});
   await until(async () => (await s.listDownloads()).length, "pdf download");
@@ -334,8 +338,8 @@ job(
     const pw = "s3cr3t-Value/42+x";
     const browser = createBrowser({ onExfilAttempt: (e: Json) => seen.push(e) });
     try {
-      browser.registerSecret("pw", pw, { allowedOrigins: [origin] });
       const s = await browser.open({ allow: [origin, other.origin] });
+      await s.registerSecret("pw", pw, { allowedOrigins: [origin] });
       site.hits.length = 0;
       other.hits.length = 0;
       await s.goto(`${origin}/login`);
@@ -378,11 +382,11 @@ job(
 job("TOTP: fills the current six digit code", async ({ site, origin }) => {
   const browser = createBrowser();
   try {
-    browser.registerSecret("otp", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", {
+    const s = await browser.open({ allow: [origin] });
+    await s.registerSecret("otp", "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", {
       allowedOrigins: [origin],
       type: "totp",
     });
-    const s = await browser.open({ allow: [origin] });
     site.hits.length = 0;
     await s.goto(`${origin}/login`);
     await s.act({ op: "fill", target: { name: "Code" }, secret: "otp" });
@@ -753,45 +757,36 @@ job("screen recording: start, stop, export frames", async ({ origin, tmp }) => {
     ok(v.bytes > 500 && v.codec === "h264", "mp4");
   }
 });
-job("encrypted profiles: same principal reloads, others cannot, versions conflict", async ({ origin }) => {
-  const store = new B.EncryptedProfileStore({ masterKey: B.generateProfileMasterKey() } as Json);
-  const b = createBrowser();
-  try {
-    const s = await b.open({ allow: [origin], principalId: "ada" });
-    await s.goto(`${origin}/login`);
-    await click(s, "Sign in");
-    const m = await s.saveProfile(store, { profileId: "acct", allowedOrigins: [origin] });
-    eq(m.version, 1, "v1");
-    await s.close();
-    const t = await b.open({
-      allow: [origin],
-      principalId: "ada",
-      profile: { store, profileId: "acct", allowedOrigins: [origin] },
-    });
-    await t.goto(`${origin}/whoami`);
-    has(await tree(t), "Signed in user");
-    await throws(
-      () => t.saveProfile(store, { profileId: "acct", allowedOrigins: [origin], expectedVersion: 7 }),
-      /Conflict/i,
-      "conflict",
-    );
-    await t.close();
-    await throws(
-      async () => {
-        const u = await b.open({
-          allow: [origin],
-          principalId: "eve",
-          profile: { store, profileId: "acct", required: true },
-        });
-        await u.close();
-      },
-      /not.?found|Profile|auth/i,
-      "other principal",
-    );
-  } finally {
-    await b.close();
-  }
-});
+job(
+  "a saved login comes back by its name, not for another principal, and versions conflict",
+  async ({ origin, tmp }) => {
+    mkdirSync(join(tmp, "logins"));
+    process.env.BELLJAR_PROFILE_DIR = join(tmp, "logins");
+    const b = createBrowser();
+    try {
+      const s = await b.open({ allow: [origin], profile: "acct" });
+      eq(s.profile?.isNew, true, "new");
+      await throws(() => s.saveProfile(), /blank page/, "nothing to save yet");
+      await s.goto(`${origin}/login`);
+      await click(s, "Sign in");
+      const m = await s.saveProfile();
+      eq(m.version, 1, "v1");
+      await s.close();
+      const t = await b.open({ allow: [origin], profile: "acct" });
+      eq(t.profile?.isNew, false, "known");
+      await t.goto(`${origin}/whoami`);
+      has(await tree(t), "Signed in user");
+      await throws(() => t.saveProfile({ expectedVersion: 7 }), /Conflict/i, "conflict");
+      await t.close();
+      const u = await b.open({ allow: [origin], principalId: "eve", profile: "acct" });
+      eq(u.profile?.isNew, true, "another principal's");
+      await u.close();
+    } finally {
+      delete process.env.BELLJAR_PROFILE_DIR;
+      await b.close();
+    }
+  },
+);
 job("signed receipts verify and tampering fails", async ({ origin }) => {
   await using x = await open(origin);
   const s = x.session;

@@ -86,6 +86,8 @@ export interface AdviceWords {
   readonly takeBack: string;
   /** How to go on after a driver, once one has looked at the page. */
   readonly review: string;
+  /** How to give a session a file that a step may upload. */
+  readonly giveFile: string;
 }
 
 /** A target that reads like the words on a button and not like a CSS selector. */
@@ -119,6 +121,8 @@ export function adviceFor(
       return "Go to a page again to get away from it";
     case "expect_unmet":
       return `The step was sent, so look before you repeat it. ${say.look}`;
+    case "upload_path_refused":
+      return say.giveFile;
     case "controller_busy":
       if (detail === UNREVIEWED) return say.review;
       return detail === PAUSED ? say.takeBack : undefined;

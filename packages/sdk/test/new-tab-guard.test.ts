@@ -8,7 +8,7 @@ import https from "node:https";
 import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type BelljarBrowser, type BrowserSession, createBrowser } from "../src/index.ts";
+import { type BrowserSession, createBrowser } from "../src/index.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "belljar-tabs-"));
 const [key, cert] = [join(dir, "key"), join(dir, "cert")];
@@ -75,20 +75,17 @@ afterAll(() => {
 
 type Mode = "secret" | "read-only" | "filter" | "no guard";
 
-async function withSession(
-  mode: Mode,
-  use: (session: BrowserSession, browser: BelljarBrowser) => Promise<void>,
-): Promise<void> {
+async function withSession(mode: Mode, use: (session: BrowserSession) => Promise<void>): Promise<void> {
   const browser = createBrowser({ warmPoolSize: 0, caBundlePem: readFileSync(cert, "utf8") });
   try {
-    if (mode === "secret") browser.registerSecret("pw", SECRET, { allowedOrigins: [home] });
     const readOnly = mode === "read-only" ? { egressPolicy: { readOnly: true } } : {};
     const session = await browser.open({ allow: [home, other], ...readOnly });
+    if (mode === "secret") await session.registerSecret("pw", SECRET, { allowedOrigins: [home] });
     if (mode === "filter") {
       session.use({ onRequest: (ctx) => (ctx.url.includes("/steal") ? ctx.block("mine") : undefined) });
     }
     await session.goto(`${home}/`);
-    await use(session, browser);
+    await use(session);
   } finally {
     await browser.close();
   }
@@ -149,14 +146,14 @@ describe.each(["secret", "read-only", "filter"] as const)("in a session with a %
 });
 
 describe.each(["secret", "filter"] as const)("a late %s", (guard) => {
-  async function add(session: BrowserSession, browser: BelljarBrowser): Promise<void> {
-    if (guard === "secret") browser.registerSecret("pw", SECRET, { allowedOrigins: [home] });
+  async function add(session: BrowserSession): Promise<void> {
+    if (guard === "secret") await session.registerSecret("pw", SECRET, { allowedOrigins: [home] });
     else session.use({ onRequest: (ctx) => (ctx.url.includes("/steal") ? ctx.block("mine") : undefined) });
     await session.act({ op: "eval", fn: "() => 1" });
   }
 
   test("holds for a page that Chrome kept for going back to", async () => {
-    await withSession("no guard", async (session, browser) => {
+    await withSession("no guard", async (session) => {
       const goBack = async () => {
         await session.goto(`${other}/`);
         arrived.length = 0;
@@ -170,14 +167,14 @@ describe.each(["secret", "filter"] as const)("a late %s", (guard) => {
       expect(arrived).not.toEqual([]);
 
       await session.goto(`${other}/`);
-      await add(session, browser);
+      await add(session);
       await goBack();
       expect(arrived).toEqual([]);
     });
   }, 60_000);
 
   test("closes a blank popup that gave itself an address and outlived its opener, and nothing more leaves it", async () => {
-    await withSession("no guard", async (session, browser) => {
+    await withSession("no guard", async (session) => {
       // Written to first: only a page with an address of its own may change it.
       const code = `setInterval(() => { ${send("disguised")} }, 30);`;
       await click(
@@ -189,7 +186,7 @@ describe.each(["secret", "filter"] as const)("a late %s", (guard) => {
       expect(popup?.url).toBe(`${home}/child`);
       await session.switchTab(popup?.targetId ?? "");
       await session.closeTab(opener?.targetId ?? "");
-      await add(session, browser);
+      await add(session);
       // A request that was on its way may still land. So may a socket, up to a second later: Chrome queues them.
       await Bun.sleep(50);
       arrived.length = 0;

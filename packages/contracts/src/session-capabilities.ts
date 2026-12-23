@@ -26,7 +26,8 @@ const FEATURE_RULES = {
   liveView: "",
   // Local pause/resume is controller state any role may set; the daemon refuses it on read grants.
   handoff: "rbt",
-  profiles: "l",
+  // The daemon wants a full grant: a profile is every cookie of the site.
+  profiles: "mfbt",
   tabs: "mbt",
   fork: "m",
   humanize: "mbt",

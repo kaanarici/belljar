@@ -12,12 +12,11 @@ import {
   selfCommand,
   writeAtomicPrivateFile,
 } from "@belljar/contracts";
-
+import { LoginFolder, type LoginPlace } from "@belljar/runtime";
 import type { FirecrackerLeaseProviderOptions, SignedCohortManifest } from "@belljar/sandbox";
 import { type DaemonOptions, startDaemon } from "./factory.ts";
 import { type DaemonConfig, daemonUsage, parseDaemonOptions } from "./options.ts";
 import { Owners } from "./owners.ts";
-import { LoginFolder, type LoginPlace } from "./profiles.ts";
 
 function firecrackerOptions(config: DaemonConfig): FirecrackerLeaseProviderOptions {
   const { "fc-manifest": manifestPath, "fc-manifest-key": key } = config;
@@ -60,7 +59,7 @@ function apiKeyFor(config: DaemonConfig): string {
   if (config["router-service-token"]) return made;
   if (!config["ephemeral-dev-key"] && !process.stderr.isTTY)
     throw new OptionError(
-      "belljar-daemon: no API key configured. Set BELLJAR_DAEMON_API_KEY, pass --api-key-file <path>, or pass --ephemeral-dev-key.",
+      "belljar-daemon: no API key configured. Set BELLJAR_API_KEY, pass --api-key-file <path>, or pass --ephemeral-dev-key.",
     );
   console.error(`belljar-daemon: ephemeral dev API key (dev only, changes every boot): ${made}`);
   return made;
@@ -151,7 +150,7 @@ async function startOwners(config: DaemonConfig, options: DaemonOptions, logins:
       ...process.argv.slice(2),
       ...Object.entries({ ...own, ...databases }).map(([name, value]) => `--${name}=${value}`),
     ],
-    env: { ...process.env, BELLJAR_DAEMON_API_KEY: apiKey },
+    env: { ...process.env, BELLJAR_API_KEY: apiKey },
     admission: new HostAdmission(admissionFor(config), config["max-concurrent"]),
     apiKey,
     logins,

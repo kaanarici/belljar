@@ -17,6 +17,7 @@ const SAY: AdviceWords = {
     "If this pause is yours, end it with session.handoff().resume(); if a person is reviewing the page, wait for them",
   review:
     "Look at it with session.snapshot(), then take control back with session.handoff().resume(undefined, { reviewed: true })",
+  giveFile: "Give it one with session.uploadFile(path), and use the path that returns",
 };
 
 /** The same error, and what to do about it. */
