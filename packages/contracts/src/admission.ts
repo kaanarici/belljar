@@ -322,8 +322,9 @@ export class HostAdmission {
   }
 
   /**
-   * Ends one that waits, or else the largest one, when half of the reserve is used up, or when a very large one would leave nothing in a
-   * second, before the kernel ends whatever it likes: a session may grow to any size after it was let in.
+   * Ends one that waits, or else the largest one, when half of the reserve is used up, or when a very large one would
+   * leave nothing in a second, before the kernel ends whatever it likes: a session may grow to any size after it was
+   * let in.
    */
   #relieve(): void {
     const reading = this.#sample();

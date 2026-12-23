@@ -341,6 +341,32 @@ describe("browsers ahead of demand", () => {
     await until(() => browsers.machines.length === 0, "it made way");
   });
 
+  test("are never more than two, however many kinds are asked for, and serve the latest kinds", async () => {
+    await using browsers = onDemand();
+    for (const locale of ["de-DE", "fr-FR", "en-US"]) for (let i = 0; i < 3; i++) await use(browsers, locale);
+    await until(() => waiting(browsers) === 2, "two of all kinds");
+    await Bun.sleep(1_100);
+    expect(browsers.machines.length).toBe(2);
+    expect(await use(browsers, "en-US")).toBe("warm_pool");
+  });
+
+  test("one that has to go for want of memory is not lent out meanwhile", async () => {
+    const host = roomy();
+    await using browsers = onDemand(host);
+    await use(browsers);
+    await use(browsers);
+    await until(() => waiting(browsers) === 1, "one that waits");
+    const [spare] = browsers.machines;
+    const gate = hold();
+    browsers.before.end = () => gate.promise;
+    host.availableMiB = 100;
+    await until(() => browsers.calls.end === 3, "it is told to go");
+    host.availableMiB = 90_000;
+    later(1_000);
+    expect(browsers.acquire(spec()).machine).not.toBe(spare as never);
+    gate.resolve();
+  });
+
   test("go with the provider, also those that still start", async () => {
     const browsers = onDemand();
     await use(browsers);

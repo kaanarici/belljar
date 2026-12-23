@@ -26,6 +26,8 @@ const KEEP_COMING_MS = 60_000;
 /** Three sessions within this time are a rush. */
 const RUSH_MS = 10_000;
 const LOOK_MS = 1_000;
+/** So many are ready ahead of demand, of all kinds together. */
+const MOST_AHEAD = 2;
 
 interface Running<M> extends Kind {
   readonly machine: M;
@@ -40,8 +42,8 @@ export interface LeaseProviderOptions {
   /** Leases at the same time (default: 8, or with `admission` as many as there is room for). */
   readonly maxConcurrent?: number;
   /**
-   * Browsers of each kind to have ready. With `demand` that is one while sessions of the kind keep coming, two in a
-   * rush, and none that `admission` has no room to spare for.
+   * Browsers of each kind to have ready. With `demand` that is one while sessions of the kind keep coming and two in a
+   * rush, never more than two of all kinds, and none that `admission` has no room to spare for.
    */
   readonly warmPoolSize: number | "demand";
 }
@@ -120,7 +122,7 @@ export abstract class LeaseProvider<K extends Kind, M extends Machine> {
     } catch (error) {
       const isShort = error instanceof LeaseRefusedError && error.reason === "host_memory_ceiling";
       const spare = isShort && this.#demand ? this.#waiting() : [];
-      for (const running of spare) this.#giveUp(running);
+      for (const running of spare) void this.#giveUp(running);
       throw spare.length ? new LeaseRefusedError("host_memory_ceiling", LOOK_MS) : error;
     }
   }
@@ -140,7 +142,7 @@ export abstract class LeaseProvider<K extends Kind, M extends Machine> {
     place.pid = () => machine.pid;
     place.evict = () => {
       const lease = [...this.#leases].find((lease) => lease.machine === machine);
-      return lease?.onEvict() ?? machine.destroy();
+      return lease?.onEvict() ?? this.#giveUp(running);
     };
     machine.up.then(place.started, place.started);
     const running: Running<M> = { key: kind.key, machine, place };
@@ -155,33 +157,39 @@ export abstract class LeaseProvider<K extends Kind, M extends Machine> {
       (running) => running.place.use === "warm" && !this.#leaving.has(running),
     );
   }
-  #giveUp(running: Running<M>): void {
+  /** Nobody gets it any more, from this moment on. */
+  async #giveUp(running: Running<M>): Promise<void> {
     this.#leaving.add(running);
-    running.machine.destroy().catch(ignored("provider: browser that waited"));
+    await running.machine.destroy().catch(ignored("provider: browser that waited"));
   }
   /** Those of a kind that wait for a lease. */
   #ready({ key }: Kind): Running<M>[] {
     const waiting = this.#waiting();
-    for (const running of waiting) if (!running.machine.isAlive) this.#giveUp(running);
+    for (const running of waiting) if (!running.machine.isAlive) void this.#giveUp(running);
     return waiting.filter((running) => key !== undefined && running.key === key && running.machine.isAlive);
   }
 
   #noteDemand(kind: K): void {
     if (!this.#demand || kind.key === undefined) return;
     const { came = [] } = this.#demand.get(kind.key) ?? {};
+    this.#demand.delete(kind.key);
     this.#demand.set(kind.key, { kind, came: [...came, Date.now()].slice(-3) });
     this.#look ??= setInterval(() => this.#tend(), LOOK_MS).unref();
   }
   /** Starts what is worth having ready, and gives up what is not any more. */
   #tend(): void {
     if (this.#isStopped) return;
-    for (const [key, { kind, came }] of this.#demand ?? []) {
+    let left = MOST_AHEAD;
+    // The kinds asked for last come first.
+    for (const [key, { kind, came }] of [...(this.#demand ?? [])].reverse()) {
       const [last = 0, before = 0, first = 0] = came.toReversed();
       const isOver = Date.now() - last > KEEP_COMING_MS;
       const isRush = Date.now() - first < RUSH_MS;
-      const count = isOver || last - before > KEEP_COMING_MS ? 0 : isRush ? 2 : 1;
+      const worth = isOver || last - before > KEEP_COMING_MS ? 0 : isRush ? 2 : 1;
+      const count = Math.min(worth, left);
+      left -= count;
       if (count) void this.fill(kind, count).catch(ignored("provider: ahead of demand"));
-      for (const running of this.#ready(kind).slice(count)) this.#giveUp(running);
+      for (const running of this.#ready(kind).slice(count)) void this.#giveUp(running);
       if (isOver) this.#demand?.delete(key);
     }
     if (this.#demand?.size) return;

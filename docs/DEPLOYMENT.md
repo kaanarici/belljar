@@ -111,7 +111,7 @@ A daemon asks the machine, not a fixed count. A session gets in when all of this
 
 Browsers start a few at a time (half as many as there are cores, at least two). A session whose browser has to wait for its turn says so in its status (`startsInMs`), and in its readiness receipt afterwards (`phases.queueMs`).
 
-While sessions keep coming (two came within a minute), the daemon keeps one browser started for the next one, and two when three came within 10 seconds. It is used once, by one session, like any other. Such a browser takes about 130 MiB, and there is none while a session waits for its turn, while the processors are more than a fifth under pressure, or without memory to spare. It ends a minute after the last session came, and at once when a session needs its memory. `--warm-pool` sets a fixed number instead, which is kept whatever the machine is doing.
+While sessions keep coming (two came within a minute), the daemon keeps one browser started for the next one, and two when three came within 10 seconds, but never more than two in all. It is used once, by one session, like any other. Such a browser takes about 130 MiB, and there is none while a session waits for its turn, while the processors are more than a fifth under pressure, or without memory to spare. It ends a minute after the last session came, and at once when a session needs its memory. `--warm-pool` sets a fixed number instead, which is kept whatever the machine is doing.
 
 Everybody else gets `429 capacity_refused` with `Retry-After`. The reason is also what `/v1/capacity` (`refusing`) and `/metrics` (`belljar_daemon_refusing`) show:
 
