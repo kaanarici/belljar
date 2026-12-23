@@ -27,8 +27,8 @@ export interface LocalLeaseProviderOptions extends ChromeMachineOptions {
   defaultSpkiPins?: readonly string[];
   /**
    * How the machine decides how many there can be, by its free memory and how busy its processors are. With `false`
-   * only `maxConcurrent` counts (then 8 unless you say). That is also the default on a Mac under Node, which cannot
-   * tell there.
+   * only `maxConcurrent` counts (then 8 unless you say). That is also the default where nobody can
+   * tell, such as on a Mac under Node.
    */
   admission?: Contracts.HostAdmissionOptions | false;
   secretVault?: SecretVault;
@@ -36,7 +36,8 @@ export interface LocalLeaseProviderOptions extends ChromeMachineOptions {
 
 /** Whoever opens eight sessions at once in a program of their own gets them where they fit. */
 const OWN_PROGRAM: Contracts.HostAdmissionOptions = { lightSessions: 8 };
-const canMeasure = process.platform !== "darwin" || process.versions.bun !== undefined;
+const canMeasure =
+  process.platform === "linux" || (process.platform === "darwin" && process.versions.bun !== undefined);
 
 const DEFAULT_PROFILE: Contracts.RenderProfile = {
   mode: "headless-new",
