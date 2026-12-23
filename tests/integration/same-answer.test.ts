@@ -314,7 +314,7 @@ with browser.open(allow=["${origin}"]) as session:
         print("carried on")
     except belljar.EgressRefusedError as error:
         print(error.reason, error.url)
-    print(session.goto("${blocked}", raise_on_refusal=False)["receipt"]["outcome"])`);
+    print(session.goto("${blocked}", options={"throwOnRefusal": False})["receipt"]["outcome"])`);
   expect(python).toMatchObject({ code: 0, out: `origin_not_allowed ${blocked}\negress_refused\n` });
   const go = await clients.go(
     `
@@ -361,8 +361,8 @@ describe("dialogs", () => {
     const { sessionId } = (await call("browser_open", { url: `${origin}/ask`, allow: [origin] })).data;
     for (const target of ["#confirm", "#prompt", "#told"]) {
       const clicked = await browse("click", target);
-      expect(clicked.code).toBe(1);
-      expect(clicked.err).toContain("dismissed");
+      expect(clicked.out).toContain("effect=unverifiable");
+      expect(clicked.out).toContain("dismissed");
       const acted = await call("browser_act", { sessionId, steps: [{ op: "click", target }] });
       expect(acted.data.ok).toBe(false);
       expect(acted.text).not.toContain('"confirmed"');

@@ -77,7 +77,7 @@ console.log((await session.snapshot()).tree);
 
 A step names its target as the page does: `{ role: "button", name: "Send" }`, or just `{ name: "Email" }`. A part of the name is enough, in any case. The page is looked at when the step runs, for up to 3 seconds if the control is not there yet, so no snapshot is needed first. When several fit, the step is refused and lists them; `exact: true` asks for the whole name. `snapshot().find({ role, name })` follows the same rule.
 
-- `allow` is the egress allow-list. Leave it out and `goto()` fails closed. `allow: ["*"]` opens the public web but still blocks private, loopback, link-local and cloud-metadata addresses.
+- `allow` is the egress allow-list. Leave it out and `goto()` fails closed. `allow: ["*"]` opens the public web but still blocks private, loopback, link-local and cloud-metadata addresses. `http://shop.com` and `https://shop.com` are two addresses: list both when the site sends http visitors to https. A redirect is followed to any address the list allows, so list `https://www.shop.com` too if `https://shop.com` sends visitors there. `egressPolicy: { followOffsiteRedirects: false }` (`egress` in Python, `Egress` in Go) refuses redirects to another origin, except from a site's http address to its own https one.
 - `snapshot()` returns the page's accessibility tree. Each interactive node gets a ref such as `@e7`, which is what a model passes as `target`. CSS selectors work too.
 - One snapshot reads 500 nodes. When the page goes on, the snapshot has `truncated: true` and its last line says so. `browse snapshot --search "text"`, `session.searchSnapshot("text")` and MCP `search` look through up to 10,000 nodes.
 - To find controls on a long page, use `session.snapshot({ interactive: true, diff: false })`, `browse snapshot --interactive` or `interactive: true` on MCP `browser_open` and `browser_snapshot`. The view keeps the page header and each control's ancestors. Use a full snapshot to read status messages. Each view tracks its own diffs.
@@ -263,7 +263,7 @@ flowchart LR
 
 - **One browser per session.** Each session gets a fresh Chrome process or microVM. Every state change carries a generation number, so stale callers are rejected.
 - **No main-world CDP.** Belljar drives Chrome over the DevTools pipe and never calls `Runtime.enable` in the page's main world. DOM reads and actions run in an isolated world.
-- **Egress through a policy.** Browser traffic leaves through a host-side proxy that checks the allow-list and pins DNS. For HTTPS, the proxy sees only the `CONNECT` host and port; secret scanning and off-site redirect checks for HTTPS run inside the browser through CDP `Fetch`. The opt-in microVM `netns_tap` mode enforces policy in the kernel and at DNS instead. Details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#threat-model-summary).
+- **Egress through a policy.** Browser traffic leaves through a host-side proxy that checks the allow-list and pins DNS. For HTTPS, the proxy sees only the `CONNECT` host and port; secret scanning, and refusing off-site redirects when a session asks for that, run for HTTPS inside the browser through CDP `Fetch`. The opt-in microVM `netns_tap` mode enforces policy in the kernel and at DNS instead. Details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#threat-model-summary).
 - **Stateless routing.** Session handles are HMAC-signed, so any router replica can serve an existing session.
 
 ## Capabilities

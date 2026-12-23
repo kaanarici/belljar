@@ -42,7 +42,7 @@ test("Python and Go follow it, and keep a false", async () => {
   const python = await clients.python(`
 for egress in (None, {"followOffsiteRedirects": False}):
     with browser.open(allow=["${from}", "${to}"], egress=egress) as session:
-        nav = session.goto("${from}", raise_on_refusal=False)
+        nav = session.goto("${from}", options={"throwOnRefusal": False})
         print(nav["finalUrl"], nav["receipt"].get("refusalReason"))`);
   expect(python).toMatchObject({ code: 0, out: `${landed} None\n${from} ${blocked}\n` });
   const go = await clients.go(`
