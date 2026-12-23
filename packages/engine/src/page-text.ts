@@ -2,6 +2,7 @@
 // Where on a page a text can be read, from what Chrome laid out: text as it is shown, whatever element, shadow
 // root or generated content it is in, with a box for each line. Nothing runs in the page, and what is searched
 // for never goes there.
+import { dense, densePlaces, type Needles } from "./needles.ts";
 import type { Rect } from "./png-cover.ts";
 
 /** Asked for with every search, in this order. */
@@ -48,45 +49,12 @@ export interface Place extends Rect {
   readonly key: string;
 }
 
-/** Shorter beginnings of a secret are too common, as in `SecretVault.redact`. */
-const MIN_CUT_LENGTH = 6;
 /** Glyphs reach a little out of their line. */
 const INK = 2;
-/** What a reader skips: "482-913", "482 913" and "482913" are one code. */
-const UNREAD = /[\s\u00ad\u200b-\u200f\u2060-\u2064\ufeff\p{Pd}]/gu;
 /** Fields that do not show their value. */
 const SILENT = /^(?:password|hidden|checkbox|radio|range|color|image|file)$/i;
 /** With any other `display`, `overflow` may do nothing. */
 const CUTS = /^(?:block|flow-root|list-item|inline-block|(?:inline-)?(?:flex|grid))$/;
-
-const dense = (text: string) => text.replace(UNREAD, "").toLowerCase();
-
-export class Needles {
-  readonly #texts: readonly string[];
-
-  constructor(texts: Iterable<string>) {
-    this.#texts = [...new Set([...texts].map(dense))].filter(Boolean);
-  }
-
-  /** Where they are in a text that is `dense`: whole, or cut off by an ellipsis. */
-  find(text: string): [from: number, to: number][] {
-    const found: [number, number][] = [];
-    for (const needle of this.#texts)
-      for (let at = text.indexOf(needle); at !== -1; at = text.indexOf(needle, at + 1))
-        found.push([at, at + needle.length]);
-    for (const { index } of text.matchAll(/…|\.{3}/g))
-      for (const needle of this.#texts)
-        for (let length = Math.min(needle.length - 1, index); length >= MIN_CUT_LENGTH; length--)
-          if (text.endsWith(needle.slice(0, length), index)) {
-            found.push([index - length, index]);
-            break;
-          }
-    return found;
-  }
-  isIn(texts: readonly string[]): boolean {
-    return this.find(dense(texts.join(""))).length > 0;
-  }
-}
 
 const rectOf = ([x = 0, y = 0, width = 0, height = 0]: readonly number[] = []): Rect => ({
   x,
@@ -240,13 +208,7 @@ export class PageText {
   /** The lines of a text with a character that `isHit`, given its place in the `dense` text. */
   #lines(layoutIndex: number, node: number, text: string, isHit: (at: number) => boolean): Place[] {
     const { textBoxes } = this.page;
-    const hits: number[] = [];
-    let at = 0;
-    for (let i = 0; i < text.length; i++) {
-      const { length } = dense(text.charAt(i));
-      if (length && isHit(at)) hits.push(i);
-      at += length;
-    }
+    const hits = densePlaces(text).filter((_, at) => isHit(at));
     return textBoxes.layoutIndex.flatMap((of, line) => {
       const start = textBoxes.start[line] ?? 0;
       const end = start + (textBoxes.length[line] ?? 0);

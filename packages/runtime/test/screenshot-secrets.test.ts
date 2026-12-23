@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Pictures of pages that show a registered secret. Secrets are written in red and nothing else is, so a red pixel
+// Pictures and texts of pages that show a registered secret. Secrets are written in red and nothing else is, so a red pixel
 // is a part of a secret somebody could read. Other text is blue: on Linux the edges of black letters are reddish.
 // The green square has to survive: a black picture protects nobody.
 import { afterAll, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
@@ -26,6 +26,8 @@ const PAGES: Record<string, string> = {
   "text in capitals": `<p class=s style="text-transform: uppercase">${PASSWORD}</p>`,
   "text in groups": `<p class=s>482 913</p><p class=s>482-913</p>`,
   "text cut off by the page": `<p class=s>${PASSWORD.slice(0, 9)}…</p>`,
+  "text in many lines": `<div class=s><div>4</div><div>8</div><div>2</div><div>9</div><div>1</div><div>3</div></div>`,
+  "text with something nobody sees": `<p class=s>482\u200b91\u00ad3</p>`,
   "text over two lines": `<p class=s style="width: 40px; word-break: break-all">${CODE}</p>`,
   "text split over elements": `<p class=s><b>48</b><i>2</i><span>9</span>13</p>`,
   "one field for each digit": `<p>${[...CODE].map((digit) => `<input class=s size=1 value=${digit}>`).join(" ")}</p>`,
@@ -136,6 +138,16 @@ describe("pictures of a page with a registered secret", () => {
   const asAgent = async (params = {}) =>
     (await control.send<{ data: string }>("Page.captureScreenshot", params)).data;
 
+  /** Nor can it be read in the text an agent gets: anywhere, or in its texts or its fields one after the other. */
+  async function expectNoText(): Promise<void> {
+    const { tree } = await session.snapshot({ diff: false });
+    const row = (each: RegExp) => [...tree.matchAll(each)].map(([, text]) => text).join("");
+    for (const text of [tree, row(/^ *text "(.*)"$/gm), row(/val="([^"]*)"/g)]) {
+      const read = text.toLowerCase().replace(/[^a-z0-9]/g, "");
+      expect({ tree, hasCode: read.includes(CODE) }).toEqual({ tree, hasCode: false });
+      expect({ tree, hasPassword: read.includes("hunter2z") }).toEqual({ tree, hasPassword: false });
+    }
+  }
   /** The secret can be read by a person, not in the agent's picture, and the rest is still there. */
   async function expectCovered(params = {}): Promise<string> {
     const [person, agent] = [await asPerson(params), await asAgent(params)];
@@ -168,7 +180,17 @@ describe("pictures of a page with a registered secret", () => {
       if (name.includes("frame")) await control.waitForSelector("iframe");
       if (name.includes("another site")) await Bun.sleep(300);
       await expectCovered();
+      await expectNoText();
     });
+
+  test("a code read from a field for each digit", async () => {
+    await open(PAGES["one field for each digit"] ?? "");
+    const { value } = await session.act({
+      op: "extract",
+      schema: { digits: { selector: "input", attr: "value", all: true } },
+    });
+    expect(value).toEqual({ digits: Array(CODE.length).fill("[REDACTED:code]") });
+  });
 
   test("a frame that does not answer is covered whole", async () => {
     await open(`<iframe src="http://localhost:${server.port}/stuck" width=300 height=200></iframe>`);

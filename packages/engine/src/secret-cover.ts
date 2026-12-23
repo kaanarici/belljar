@@ -4,7 +4,8 @@
 import { CatalogOpError, ignored, takeTurn } from "@belljar/contracts";
 import type { Params, QuietCdpClient } from "./cdp.ts";
 import type { SecretVault } from "./egress.ts";
-import { type LaidOutDocument, Needles, overlap, PageText, type Place, STYLES } from "./page-text.ts";
+import { Needles } from "./needles.ts";
+import { type LaidOutDocument, overlap, PageText, type Place, STYLES } from "./page-text.ts";
 import { coverPng, pngSize, type Rect } from "./png-cover.ts";
 import { boxOf, type Target, type Targets } from "./targets.ts";
 import type { Worlds } from "./worlds.ts";

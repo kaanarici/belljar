@@ -229,6 +229,41 @@ describe("SecretVault scoping, streaming, and snapshot redaction", () => {
     );
     expect(vault.redact("Read more…")).toBe("Read more…");
   });
+
+  const ALLOWED = { allowedOrigins: ["https://app.example.com"] };
+  test.each([
+    ["4111 1111 1111 1111 or 4111-1111-1111-1111", "[REDACTED:card] or [REDACTED:card]"],
+    ["Visa4111 1111 1111 1111, 4111 1111…", "Visa[REDACTED:card], [REDACTED:card]"],
+    ["HUNTER-GREEN-42, Hunter Green 42", "[REDACTED:pw], [REDACTED:pw]"],
+    ["İ 482\u200b913 𝒳 482\u00ad913", "İ [REDACTED:code] 𝒳 [REDACTED:code]"],
+    ["Order 1482 9137, 482914, 482 91, 1,482,913", "Order 1482 9137, 482914, 482 91, 1,482,913"],
+  ])("redact covers what is still read as the secret, and nothing like it: %s", (text, shown) => {
+    const vault = new SecretVault();
+    vault.register("card", "4111111111111111", ALLOWED);
+    vault.register("code", "482913", ALLOWED);
+    vault.register("pw", "hunter-green-42", ALLOWED);
+    expect(vault.redact(text)).toBe(shown);
+    expect(vault.redact(shown)).toBe(shown);
+  });
+
+  test("a secret in several texts beside each other is covered where it takes up all of each", () => {
+    const vault = new SecretVault();
+    vault.register("code", "482913", ALLOWED);
+    const hidden = "[REDACTED:code]";
+    expect(vault.redactRow([..."482913"])).toEqual(Array(6).fill(hidden));
+    expect(vault.redactRow(["7", "482", "", "913", "7"])).toEqual(["7", hidden, "", hidden, "7"]);
+    for (const other of [["$482", "913 items"], ["1482", "913"], [..."482914"]])
+      expect(vault.redactRow(other)).toEqual(other);
+  });
+
+  test("a page full of cut-off words does not hold up a server that has a long secret", () => {
+    const vault = new SecretVault();
+    vault.register("key", "Aa0-".repeat(4_000), ALLOWED);
+    const text = "Read more… ".repeat(50_000);
+    const start = performance.now();
+    expect(vault.redact(text)).toBe(text);
+    expect(performance.now() - start).toBeLessThan(2_000);
+  });
 });
 
 describe("HostEgressBroker exfiltration tripwire", () => {
