@@ -181,7 +181,8 @@ describe("a session between commands", () => {
     const refused = { ...step, effect: "refused", outcome: "action_failed" };
     const refusal = (status: number, code: string) => () => Response.json({ error: { code } }, { status });
     const lost = () => "lost" as const;
-    const unknown = "4 no answer came, so nobody can say whether it was done";
+    const lostAnswer = "4 nobody can say whether it was done: no answer came";
+    const keyed = ["click", "@e1", "--key", "order-1", "--expect-text", "Received"];
     for (const [says, instead, command = ["click", "@e1"]] of [
       ["0 done", page()],
       [
@@ -191,8 +192,13 @@ describe("a session between commands", () => {
       ["1 failed or refused", page({ act: refused })],
       ["2 there is no session or it is over", refusal(410, "lease_expired")],
       ["3 the server refused", refusal(403, "unauthorized")],
-      [unknown, lost],
-      [unknown, () => new Response("bad gateway", { status: 502 })],
+      [lostAnswer, lost],
+      [lostAnswer, () => new Response("bad gateway", { status: 502 })],
+      [
+        `${lostAnswer}, or a step with --key did not show what it was to show`,
+        refusal(409, "action_unknown_after_dispatch"),
+        keyed,
+      ],
       // Only what may have changed something is unknown. A read has failed.
       ["1 failed", lost, ["snapshot"]],
     ] as const) {

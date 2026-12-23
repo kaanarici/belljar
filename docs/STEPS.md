@@ -86,7 +86,7 @@ console.log(receipt.steps.length, receipt.title); // 3 Thank you, Bo
 | `unverifiable`, `suspected_noop` | It was sent, and nothing shows that it worked | Look at the page before you repeat it |
 | `refused`                        | It was not done                               | Read `error.reason`                   |
 
-- **In the shell a step that was sent exits with 0,** also when nothing shows that it worked, or when a question it raised was answered no. A script that has to know reads `effect`: `belljar browse click --name Delete --json | jq -e '.receipt.effect == "confirmed"'`. Exit code 4 means that no answer came, so nobody can say whether it was done. `belljar browse --help` lists them all.
+- **In the shell a step that was sent exits with 0,** also when nothing shows that it worked, or when a question it raised was answered no. A script that has to know reads `effect`: `belljar browse click --name Delete --json | jq -e '.receipt.effect == "confirmed"'`. Exit code 4 means that nobody can say whether it was done, as when no answer came. `belljar browse --help` lists them all.
 - **To be told when an outcome is missing, name it.** `expect` takes `textContains` or `urlContains`:
 
   ```ts
