@@ -8,7 +8,7 @@ import { UnsupportedRemoteOperationError } from "./remote-http.ts";
 /** Default session lease TTL: 5 minutes (300,000 ms). */
 export const DEFAULT_SESSION_TTL_MS = 5 * 60_000;
 
-/** A login in a store of yours. Local sessions only: its version is the session's `profileVersion`. */
+/** A login in a store of yours. Local sessions only. */
 export interface OpenSessionProfileOptions {
   store: EncryptedProfileStore;
   profileId: string;

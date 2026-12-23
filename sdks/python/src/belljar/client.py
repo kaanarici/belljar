@@ -129,12 +129,15 @@ class BrowserSession:
         handle: str,
         generation: int,
         transport: HttpSessionTransport,
+        profile_version: int | None = None,
     ) -> None:
         self._http = http
         self._held = held
         self.lease_id = lease_id
         self.handle = handle
         self.generation = generation
+        # Of the saved profile it was opened with.
+        self.profile_version = profile_version
         self.transport = transport
         self.catalog = CatalogClient(transport)
         self._closed = False
@@ -145,17 +148,23 @@ class BrowserSession:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
-    def goto(self, url: str, *, options: dict[str, Any] | None = None) -> dict[str, Any]:
+    def goto(
+        self, url: str, *, options: dict[str, Any] | None = None, timeout: float = 35.0
+    ) -> dict[str, Any]:
         args: dict[str, Any] = {"url": url}
         if options:
             args["options"] = options
-        return self.transport.call_op("goto", args, idempotency_key=str(uuid.uuid4()))
+        return self.transport.call_op("goto", args, idempotency_key=str(uuid.uuid4()), timeout=timeout)
 
-    def act(self, step: dict[str, Any], *, options: dict[str, Any] | None = None) -> dict[str, Any]:
+    def act(
+        self, step: dict[str, Any], *, options: dict[str, Any] | None = None, timeout: float = 35.0
+    ) -> dict[str, Any]:
+        """Gives up after ``timeout`` seconds: ``network_error`` when it did not happen and never will, or
+        ``action_unknown_after_dispatch`` when it may have."""
         args: dict[str, Any] = {"step": step}
         if options:
             args["options"] = options
-        return self.transport.call_op("act", args, idempotency_key=str(uuid.uuid4()))
+        return self.transport.call_op("act", args, idempotency_key=str(uuid.uuid4()), timeout=timeout)
 
     def snapshot(self, **kwargs: Any) -> dict[str, Any]:
         return self.catalog.snapshot(**kwargs)
@@ -568,6 +577,7 @@ class Belljar:
             handle=handle,
             generation=grant_gen,
             transport=transport,
+            profile_version=status_obj.get("profileVersion"),
         )
 
     def close(self) -> None:

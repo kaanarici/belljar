@@ -130,6 +130,7 @@ const outcome = async (p: Promise<unknown>): Promise<string> => {
 
 beforeAll(async () => {
   root = mkdtempSync(join(tmpdir(), "bj-effect-gate-"));
+  process.env.BELLJAR_EFFECTS_DIR = root;
   const srv = http.createServer(shop);
   srv.listen(0, "127.0.0.1");
   await once(srv, "listening");
@@ -169,15 +170,6 @@ afterAll(async () => {
 });
 
 describe("durable keyed act on the real executor", () => {
-  test("without a place to write it down, nothing is clicked", async () => {
-    process.env.BELLJAR_EFFECTS_DIR = "/dev/null/nowhere";
-    const o = { principal: "p", run: "r-no-store", key: "k" };
-    const id = await openOrder(o);
-    expect(await outcome(act(o, id))).toBe("service_unavailable:effect_prepare_failed");
-    expect(posts.get(id) ?? 0).toBe(0);
-    process.env.BELLJAR_EFFECTS_DIR = root;
-  });
-
   test("the prepare record is on disk before the click reaches the origin; a retry replays", async () => {
     const o = { principal: "p", run: "r-basic", key: "k1" };
     const id = await openOrder(o);
@@ -186,6 +178,16 @@ describe("durable keyed act on the real executor", () => {
     expect(await outcome(act(o, id))).toBe("replay");
     expect(orders.get(id)).toBe(1);
     expect(stepOnDisk(o)?.state).toBe("confirmed");
+  });
+
+  test("without a place to write it down, nothing is clicked", async () => {
+    // Another store is open already, which must not stand in for this one.
+    process.env.BELLJAR_EFFECTS_DIR = "/dev/null/nowhere";
+    const o = { principal: "p", run: "r-no-store", key: "k" };
+    const id = await openOrder(o);
+    expect(await outcome(act(o, id))).toBe("service_unavailable:effect_prepare_failed");
+    expect(posts.get(id) ?? 0).toBe(0);
+    process.env.BELLJAR_EFFECTS_DIR = root;
   });
 
   test("F1: principals that differ only in punctuation keep separate records", async () => {

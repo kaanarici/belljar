@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // A Chrome process and a proxy of its own. Until it is lent out, that proxy lets nothing through.
 import type * as Contracts from "@belljar/contracts";
-import { ignored, UnconfirmedProcessExitError } from "@belljar/contracts";
+import { ignored, takeTurn, UnconfirmedProcessExitError } from "@belljar/contracts";
 import { type CdpSendOptions, createPipeTransport, QuietCdpClient } from "./cdp.ts";
 import { type LaunchedChrome, launchChrome } from "./chrome.ts";
 import { inspectChromeBinary } from "./chrome-binary.ts";
@@ -60,6 +60,7 @@ export class ChromeMachine implements Machine {
     private readonly kind: ChromeKind,
     readonly isWarm: boolean,
     private readonly onGone: () => void,
+    private readonly turn: Promise<void>,
   ) {
     this.up = this.#start();
     this.up.catch(ignored("chrome: start"));
@@ -82,6 +83,7 @@ export class ChromeMachine implements Machine {
   async #start(): Promise<Up> {
     const { kind, options } = this;
     const { upstreamProxy, fallbackUpstreamProxies, caBundlePem, onExfilAttempt } = options;
+    await takeTurn(this.turn, this.#calledOff.signal);
     const limits = this.#limits();
     const proxy = { upstreamProxy, fallbackUpstreamProxies, caBundlePem, onExfilAttempt };
     this.#broker = await HostEgressBroker.start(proxy);

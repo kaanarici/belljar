@@ -27,6 +27,9 @@ import (
 	"time"
 )
 
+// callOffTimeout is how long a caller who gave up waits to hear whether it had begun.
+const callOffTimeout = 2 * time.Second
+
 func IsLoopbackHost(host string) bool {
 	clean := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
 	if clean == "localhost" {
@@ -641,12 +644,14 @@ func (t *HTTPSessionTransport) CallOpEnvelope(ctx context.Context, op string, ar
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
+	attempt := newUUID()
 	if args == nil {
 		args = map[string]any{}
 	}
 	headers := map[string]string{
-		"If-Match":  FormatGenerationETag(t.Generation),
-		StateHeader: StateHeaderNone,
+		"If-Match":          FormatGenerationETag(t.Generation),
+		StateHeader:         StateHeaderNone,
+		"X-Belljar-Attempt": attempt,
 	}
 	timeout := 35 * time.Second
 	if opts != nil {
@@ -665,6 +670,12 @@ func (t *HTTPSessionTransport) CallOpEnvelope(ctx context.Context, op string, ar
 	})
 	// A look at the page can be repeated. Everything else that has a key may have happened.
 	if opts != nil && opts.IdempotencyKey != "" && op != "snapshot" && isUnanswered(err) {
+		if t.callOff(ctx, attempt) {
+			if ctx.Err() != nil {
+				err = ctx.Err()
+			}
+			return nil, nil, err
+		}
 		return nil, nil, &HTTPError{Code: "action_unknown_after_dispatch", Reason: err.Error(), Cause: err}
 	}
 	if err != nil {
@@ -673,6 +684,17 @@ func (t *HTTPSessionTransport) CallOpEnvelope(ctx context.Context, op string, ar
 	envelope, _ := data.(map[string]any)
 	meta, _ := envelope["meta"].(map[string]any)
 	return envelope["value"], meta, nil
+}
+
+// callOff has the server leave a request undone that nobody got an answer to. False when it had begun, or may have.
+func (t *HTTPSessionTransport) callOff(ctx context.Context, attempt string) bool {
+	_, said, _, err := t.http.RequestJSON(context.WithoutCancel(ctx), http.MethodDelete, t.leasePath("/ops/"+attempt), RequestOptions{
+		Bearer:  t.grantToken,
+		Timeout: callOffTimeout,
+	})
+	reply, _ := said.(map[string]any)
+	begun, isKnown := reply["begun"].(bool)
+	return err == nil && isKnown && !begun
 }
 
 func (t *HTTPSessionTransport) CallOpRaw(ctx context.Context, op string, args map[string]any, opts *CallOpOptions) (any, error) {

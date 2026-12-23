@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // What holds for every browser that is lent out, whatever kind it is.
 import { describe, expect, test } from "bun:test";
+import { availableParallelism } from "node:os";
 import {
   IncompleteCloseError,
   LeaseExpiredError,
@@ -147,15 +148,12 @@ describe("a lease", () => {
 
 describe("room on the host", () => {
   test("is counted for browsers in use and those that wait", async () => {
-    const admission = {
-      hostMemoryMiB: 1_000,
-      ramReserveFraction: 0,
-      hostPhysicalCores: 100,
-      perLeaseActiveMemoryMiB: 400,
-      perLeaseWarmMemoryMiB: 300,
-      maxConcurrentRefills: 9,
+    // Half a GB of it is kept free.
+    const host = {
+      read: () => ({ cores: 8, memoryMiB: 2_000, availableMiB: 2_000, cpuPressure: 0 }),
+      memoryOf: () => new Map<number, number>(),
     };
-    await using browsers = new FakeBrowsers({ admission, warmPoolSize: 0 });
+    await using browsers = new FakeBrowsers({ admission: { host, sessionMemoryMiB: 400 } });
     await browsers.warm(5);
     // Not a failure: there is no more room.
     expect(waiting(browsers)).toBe(3);
@@ -167,18 +165,20 @@ describe("room on the host", () => {
       }
     };
     expect(refused()).toBe("host_memory_ceiling");
-    // One that waits needs only what it is counted with more.
+    // One that waits has its room already.
     const lease = browsers.acquire(spec());
-    expect([used(browsers), waiting(browsers), browsers.capacity().freeMemoryMiB]).toEqual([1, 2, 0]);
+    expect([used(browsers), waiting(browsers)]).toEqual([1, 2]);
+    expect(browsers.capacity()).toMatchObject({ refusing: "host_memory_ceiling", maxActiveSlots: 3 });
     await lease.end("completed");
-    expect(browsers.capacity().freeMemoryMiB).toBe(400);
+    expect(browsers.capacity().refusing).toBeUndefined();
+    expect(browsers.acquire(inLocale("de-DE")).generation).toBe(1);
   });
 
   test("a full provider says when to ask again", async () => {
     await using browsers = new FakeBrowsers({ maxConcurrent: 1 });
     browsers.acquire(spec());
     expect(() => browsers.acquire(spec())).toThrow(
-      expect.objectContaining({ reason: "max_concurrent_reached (1)", retryAfterMs: expect.any(Number) }),
+      expect.objectContaining({ reason: "max_active_slots_reached", retryAfterMs: expect.any(Number) }),
     );
   });
 });
@@ -197,8 +197,9 @@ describe("browsers that wait", () => {
   });
 
   test("start a few at a time, and never more than asked for", async () => {
-    const options = { hostMemoryMiB: 1e9, hostPhysicalCores: 1e6, maxConcurrentRefills: 2 };
-    await using browsers = new FakeBrowsers({ admission: options });
+    await using browsers = new FakeBrowsers();
+    const atOnce = Math.max(2, Math.floor(availableParallelism() / 2));
+    const many = atOnce + 2;
     let starting = 0;
     let most = 0;
     browsers.before.ready = async () => {
@@ -206,8 +207,8 @@ describe("browsers that wait", () => {
       await Bun.sleep(5);
       starting -= 1;
     };
-    await Promise.all([browsers.warm(4), browsers.warm(3), browsers.warm(4)]);
-    expect([waiting(browsers), browsers.calls.start, most]).toEqual([4, 4, 2]);
+    await Promise.all([browsers.warm(many), browsers.warm(3), browsers.warm(many)]);
+    expect([waiting(browsers), browsers.calls.start, most]).toEqual([many, many, atOnce]);
   });
 
   test("are not lent out once they died", async () => {
