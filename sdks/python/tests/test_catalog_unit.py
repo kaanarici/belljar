@@ -6,7 +6,10 @@ import inspect
 import io
 import json
 import os
+import shutil
 import stat
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -15,6 +18,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+import belljar
 from belljar import (
     CATALOG_ERRORS,
     CATALOG_OP_FIELDS,
@@ -292,6 +296,31 @@ class CatalogUnitTest(unittest.TestCase):
             {"allowPublicInternet": True, "allowedOrigins": ["https://docs.example.com"]},
         )
         self.assertEqual(_split_egress(["*"], None), {"allowPublicInternet": True})
+
+    def test_a_clone_runs_itself_and_an_installed_package_runs_what_is_on_path(self) -> None:
+        sdk = Path(belljar.__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copytree(sdk, Path(tmp) / "site" / "belljar")
+            tools = Path(tmp) / "bin"
+            tools.mkdir()
+
+            def found(where: Path, *programs: str) -> str:
+                for old in tools.iterdir():
+                    old.unlink()
+                for name in programs:
+                    (tools / name).write_text("#!/bin/sh\n")
+                    (tools / name).chmod(0o755)
+                code = "from belljar.transport import resolve_command; print(*resolve_command())"
+                env = {"PATH": str(tools), "PYTHONPATH": str(where), "PYTHONDONTWRITEBYTECODE": "1"}
+                run = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)
+                return run.stdout.strip() or run.stderr.strip().splitlines()[-1]
+
+            cli = sdk.parents[3] / "packages/cli/src/cli.ts"
+            self.assertEqual(found(sdk.parent, "bun", "belljar"), f"{tools / 'bun'} {cli}")
+            self.assertEqual(found(sdk.parent, "belljar"), str(tools / "belljar"))
+            self.assertIn("needs Bun, which runs this clone", found(sdk.parent))
+            self.assertEqual(found(Path(tmp) / "site", "bun", "belljar"), str(tools / "belljar"))
+            self.assertIn("set BELLJAR_ENDPOINT and BELLJAR_API_KEY to use a server", found(Path(tmp) / "site"))
 
     def test_daemon_launch_spec_owners_and_proxy_strip(self) -> None:
         rt = Path("/tmp/belljar-rt")
