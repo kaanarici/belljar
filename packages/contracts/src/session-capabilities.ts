@@ -26,12 +26,13 @@ const FEATURE_RULES = {
   liveView: "",
   // Local pause/resume is controller state any role may set; the daemon refuses it on read grants.
   handoff: "rbt",
-  profiles: "l",
+  // The daemon wants a full grant: a profile is every cookie of the site.
+  profiles: "mfbt",
   tabs: "mbt",
   fork: "m",
   humanize: "mbt",
   requestHook: "lm",
-  secrets: "mft",
+  secrets: "mfbt",
 } as const;
 export type SessionFeature = keyof typeof FEATURE_RULES;
 export const SESSION_FEATURES = Object.keys(FEATURE_RULES) as readonly SessionFeature[];
@@ -98,19 +99,12 @@ function unavailableReason(
 
 /** Single source for SDK `capabilities()`, `belljar browse capabilities`, and MCP `browser_capabilities`. */
 export function describeSessionCapabilities(input: SessionCapabilityInput): SessionCapabilities {
-  const features = {} as Record<SessionFeature, SessionFeatureSupport>;
-  for (const feature of SESSION_FEATURES) {
+  const features = SESSION_FEATURES.map((feature) => {
     const reason = unavailableReason(feature, input);
-    features[feature] = reason ? { supported: false, reason } : { supported: true };
-  }
-  return {
-    transport: input.transport,
-    role: input.role,
-    capability: input.capability,
-    readOnly: input.readOnly === true,
-    ...(input.secretTripwire !== undefined ? { secretTripwire: input.secretTripwire } : {}),
-    features,
-  };
+    return [feature, reason ? { supported: false, reason } : { supported: true }];
+  });
+  const { transport, role, capability, readOnly = false, secretTripwire } = input;
+  return { transport, role, capability, readOnly, secretTripwire, features: Object.fromEntries(features) };
 }
 
 /** Compact form for agent-facing metadata: every feature not listed in `unsupported` is supported. */

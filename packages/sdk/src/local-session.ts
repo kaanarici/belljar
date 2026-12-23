@@ -1,139 +1,215 @@
 // SPDX-License-Identifier: Apache-2.0
+// A session whose browser this process started.
+import { randomUUID } from "node:crypto";
+import { CdpGateway, serveCdp } from "@belljar/bridge";
 import type * as Contracts from "@belljar/contracts";
-import {
-  attachSnapshotHelpers,
-  CATALOG_VERSION,
-  CatalogDispatcher,
-  type CatalogInputMap,
-  CatalogOpError,
-  type CatalogOpName,
-  type CatalogOutputMap,
-  type CatalogTransport,
-  catalogRightsForControl,
-  saveAtomically,
-  streamWatchCatalog,
-  toWireSnapshotOptions,
-} from "@belljar/contracts";
-import { isValidTraceId, type ListLeaseTracesReply, MAX_TRACE_BYTES } from "@belljar/contracts/traces";
-import {
-  parseAndVerifyTrace,
-  RuntimeSession,
-  type RuntimeSessionOptions,
-  runtimeCatalogHandlers,
-  type WatchEvent,
-  type WatchOptions,
-} from "@belljar/runtime";
-import { CatalogClient } from "./generated/catalog-client.ts";
-import type { DownloadedLeaseTrace, DownloadTraceOptions } from "./remote-trace.ts";
-import type { SessionOpsFacade } from "./session-ops.ts";
+import { CatalogOpError, ControlAuthError, defined, WIRE_LIMITS, WS_CLOSE_CODES } from "@belljar/contracts";
+import type { LocalLeaseProvider, SecretVault } from "@belljar/engine";
+import { LiveServer, LoginFolder, RuntimeSession, type SessionRender } from "@belljar/runtime";
+import type * as Backend from "./backend.ts";
+import { type DownloadedLeaseTrace, type DownloadTraceOptions, openTraceFile } from "./remote-files.ts";
 
-const localCatalogDispatcher = new CatalogDispatcher(runtimeCatalogHandlers);
+const DEFAULT_VIEW_MS = 60_000;
 
-/**
- * Local session adapter routing catalog operations (`snapshot`, `watch`) through the generated
- * `CatalogClient` and authenticated `CatalogDispatcher` (same contract as daemon and routed sessions).
- */
-export class LocalSession extends RuntimeSession implements SessionOpsFacade {
+type LocalBrowser = ReturnType<LocalLeaseProvider["acquire"]>;
+
+export interface LocalSessionOptions {
+  readonly browser: LocalBrowser;
+  readonly ready: Awaited<LocalBrowser["ready"]>;
+  readonly render: SessionRender;
+  readonly profile?: Contracts.OpenedProfile;
+}
+
+export class LocalSession extends RuntimeSession implements Backend.SessionBackend {
   readonly isRemote = false;
-  readonly #catalog: CatalogClient;
-  readonly #catalogTransport: CatalogTransport;
-  #pendingSignal: AbortSignal | undefined;
+  readonly lease: Contracts.ReadyLease;
+  readonly profile?: Contracts.OpenedProfile;
+  readonly readiness: Contracts.ReadinessReceipt;
+  readonly persona?: Contracts.ResolvedPersona;
+  readonly renderProfile: Contracts.RenderProfile;
+  readonly capability: Contracts.ControlCapability;
+  readonly secrets: Backend.SessionSecrets;
+  readonly #live = new LiveServer(this, "Resume");
 
-  constructor(
-    control: Contracts.BrowserControl,
-    options: RuntimeSessionOptions & { readonly credentialId?: string } = {},
-  ) {
-    super(control, options);
-    const principalId = options.principalId ?? "local";
-    const credentialId = options.credentialId ?? control.leaseId;
-    const baseSnapshot = super.snapshot.bind(this);
-    const baseWatchPoll = super.watchPoll.bind(this);
-    const baseWatchCursor = super.watchCursor.bind(this);
-    const runtimeView = Object.assign(Object.create(this), {
-      snapshot: baseSnapshot,
-      watchPoll: baseWatchPoll,
-      watchCursor: baseWatchCursor,
-    }) as RuntimeSession;
-    this.#catalogTransport = {
-      transportKind: "local",
-      invoke: async <K extends CatalogOpName>(
-        op: K,
-        args: CatalogInputMap[K],
-        callOpts?: { clientVersion?: string },
-      ): Promise<CatalogOutputMap[K]> => {
-        const signal = this.#pendingSignal;
-        this.#pendingSignal = undefined;
-        const dispatched = await localCatalogDispatcher.invoke(
-          { runtime: runtimeView, ...(signal ? { signal } : {}) },
-          {
-            op,
-            args,
-            clientVersion: callOpts?.clientVersion ?? CATALOG_VERSION,
-            auth: {
-              authenticated: !this.closed,
-              principalId,
-              credentialId,
-              rights: catalogRightsForControl(control.role, control.capability),
-              ...(this.closed ? { denyCode: "lease_expired" as const, denyReason: "lease_ended" } : {}),
-            },
-          },
-        );
-        return dispatched.value;
+  constructor(private readonly own: LocalSessionOptions) {
+    const { browser, ready, render } = own;
+    const { control, lease, receipt } = ready;
+    super(control, {
+      secretVault: browser.vault,
+      principalId: lease.principalId,
+      humanize: render.humanize,
+    });
+    this.lease = lease;
+    this.profile = own.profile;
+    this.readiness = receipt;
+    this.persona = render.persona;
+    this.renderProfile = render.renderProfile;
+    this.capability = control.capability;
+    this.secrets = this.#secrets();
+  }
+
+  #secrets(): Backend.SessionSecrets {
+    const { browser, ready } = this.own;
+    const { control } = ready;
+    const { leaseId, principalId } = this.lease;
+    const vault = () => {
+      browser.assertActive();
+      return browser.vault as SecretVault;
+    };
+    const assertMayChange = () => {
+      if (control.capability === "read")
+        throw new ControlAuthError("capability_exceeded", leaseId, "read capability cannot change secrets");
+    };
+    return {
+      async register(name, value, options) {
+        assertMayChange();
+        // Nothing may use it before every page is watched for it.
+        return vault().registerArmed(name, value, { ...options, principalId }, () => control.guarded());
+      },
+      list: async () => vault().list(),
+      async delete(name) {
+        assertMayChange();
+        return vault().delete(name);
       },
     };
-    this.#catalog = new CatalogClient(this.#catalogTransport);
   }
 
-  get catalogTransport(): CatalogTransport {
-    return this.#catalogTransport;
+  async guards() {
+    const { browser } = this.own;
+    // Once it is over it has forgotten them.
+    browser.assertActive();
+    return { secrets: browser.vault?.contents() };
   }
 
-  override async snapshot(
-    options: Contracts.SnapshotOptions & Contracts.SnapshotCatalogInput = {},
-  ): Promise<Contracts.PageSnapshot> {
-    this.#pendingSignal = options.signal;
-    const result = await this.#catalog.snapshot(toWireSnapshotOptions(options));
-    return attachSnapshotHelpers(result);
+  async saveProfile(
+    profileId: string,
+    { allowedOrigins, expectedVersion }: Backend.SaveProfileOptions,
+  ): Promise<Contracts.EncryptedProfileMetadata> {
+    const captured = await this.captureProfileData(allowedOrigins);
+    const { principalId } = this.lease;
+    return new LoginFolder().store.save({ principalId, profileId, expectedVersion, ...captured });
   }
 
-  override watchPoll(options: Contracts.WatchCatalogInput = {}): Promise<Contracts.WatchCatalogResult> {
-    return this.#catalog.watch(options);
+  get endedBy(): Contracts.RetirementReason | undefined {
+    return this.own.browser.endedBy;
+  }
+  touch(): void {
+    this.control.use()();
+  }
+  async isOver(): Promise<boolean> {
+    return this.endedBy !== undefined;
   }
 
-  override watch(options?: WatchOptions): AsyncGenerator<WatchEvent, void, void> {
-    return streamWatchCatalog((args) => this.#catalog.watch(args), options);
+  setRequestHook(handler: Contracts.RequestHookHandler | null): Promise<void> {
+    return this.control.setRequestHook(handler);
   }
 
-  async listTraces(): Promise<ListLeaseTracesReply> {
-    const active = this.activeTraceRecording();
-    return { ...(active ? { active } : {}), traces: this.tracer.finished.map((t) => t.summary) };
+  async listTraces(): Promise<Contracts.ListLeaseTracesReply> {
+    return defined({
+      active: this.tracer.active,
+      traces: this.tracer.finished.map(({ summary }) => summary),
+    });
   }
-
   async downloadTrace(
     traceId: string,
     destPath?: string,
     options?: DownloadTraceOptions,
   ): Promise<DownloadedLeaseTrace> {
-    if (!isValidTraceId(traceId)) throw new CatalogOpError("invalid_argument", "invalid_trace_id");
     const found = this.tracer.find(traceId);
     if (!found) throw new CatalogOpError("not_found", "trace_not_found");
-    const ndjson = new TextDecoder().decode(found.file);
-    const verified = parseAndVerifyTrace(ndjson, options?.publicKeyPem);
-    if (destPath !== undefined) await saveAtomically(destPath, found.file, MAX_TRACE_BYTES);
+    return openTraceFile(found.file, traceId, destPath, options);
+  }
+
+  async rotateProxy({
+    proxy,
+    closeActiveConnections,
+  }: Contracts.RotateProxyRequest): Promise<Contracts.RotateProxyReply> {
+    const { browser } = this.own;
+    browser.assertActive();
+    return browser.machine.rotateProxy(proxy, { closeActiveConnections });
+  }
+
+  async openCdpEndpoint({
+    role = "owner",
+    ttlMs = Number.POSITIVE_INFINITY,
+    compatibility = "quiet",
+  }: Backend.OpenCdpEndpointOptions): Promise<Backend.LentCdpEndpoint> {
+    const { lease, control, writers } = this;
+    const writerId = `driver:${randomUUID()}`;
+    const gateway = await CdpGateway.open({
+      control,
+      role,
+      writerId,
+      allowRawRuntimeEnable: compatibility === "playwright",
+      allowedDownloadDir: this.downloadDirectory ?? undefined,
+    });
+    const { httpUrl, wsUrl, token, stop } = serveCdp(gateway, lease.leaseId);
+    const expiresAtMs = Math.min(lease.deadlineMs, Date.now() + ttlMs);
+    const cut = (reason: string) => {
+      clearTimeout(expiry);
+      gateway.close(WS_CLOSE_CODES.SCOPE_OR_REVOKED, reason);
+      stop();
+    };
+    const expiry = setTimeout(() => cut("endpoint_expired"), Math.max(0, expiresAtMs - Date.now()));
+    expiry.unref();
     return {
-      traceId: verified.header.traceId,
-      ndjson,
-      sha256: found.summary.sha256,
-      bodySha256: verified.sha256,
-      publicKeyPem: verified.publicKeyPem,
-      keyPinned: verified.keyPinned,
-      bytes: found.file.byteLength,
-      ...(destPath !== undefined ? { path: destPath } : {}),
+      role,
+      compatibility,
+      httpUrl,
+      wsUrl,
+      wsEndpoint: wsUrl,
+      headers: { Authorization: `Bearer ${token}` },
+      token,
+      expiresAtMs,
+      get isClosed() {
+        return gateway.isClosed;
+      },
+      close: async ({ takeBack = false } = {}) => {
+        const isBack = takeBack && writers.handBack(writerId);
+        writers.revoke(writerId);
+        cut("endpoint_closed");
+        if (isBack) await this.takeBack();
+      },
     };
   }
 
-  override async close(): Promise<void> {
+  async openLiveView({
+    mode = "watch",
+    ttlMs = mode === "watch" ? DEFAULT_VIEW_MS : WIRE_LIMITS.DEFAULT_REVIEW_MS,
+    ...options
+  }: Parameters<Backend.SessionBackend["openLiveView"]>[0]): Promise<Backend.LiveViewEndpoint> {
+    const untilMs = Date.now() + ttlMs;
+    if (mode === "interactive") this.own.browser.extendForReview(untilMs);
+    const expiresAtMs = Math.min(this.lease.deadlineMs, untilMs);
+    const { url, token, close } = await this.#live.open({ ...options, mode, expiresAtMs });
+    let isClosed = false;
+    return {
+      mode,
+      url: `${url}#token=${token}`,
+      streamUrl: `${url}/stream`,
+      frameUrl: `${url}/frame`,
+      inputUrl: `${url}/input`,
+      token,
+      expiresAtMs,
+      get isClosed() {
+        return isClosed || Date.now() > expiresAtMs;
+      },
+      async close() {
+        isClosed = true;
+        close();
+      },
+    };
+  }
+
+  async end(reason: Contracts.RetirementReason): Promise<Contracts.RetirementReceipt> {
     this.tracer.releaseFinished();
-    await super.close();
+    this.#live.close();
+    let retirement: Contracts.RetirementReceipt;
+    try {
+      await this.close();
+    } finally {
+      retirement = await this.own.browser.end(reason);
+    }
+    return retirement;
   }
 }

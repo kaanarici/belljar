@@ -1,1752 +1,898 @@
 // SPDX-License-Identifier: Apache-2.0
-
-import { Database } from "bun:sqlite";
-import { afterAll, beforeAll, describe, expect, setSystemTime, test } from "bun:test";
-import { once } from "node:events";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
-import http from "node:http";
-import type net from "node:net";
-import { availableParallelism, tmpdir, totalmem } from "node:os";
+// The daemon over HTTP, with made-up browsers: who may do what, and what happens when things go wrong.
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  type AcquireResult,
-  ActionUnknownAfterDispatchError,
-  type CapacityV1,
-  type ControlAttachReply,
-  ControlAuthError,
-  type ControlIssueReply,
-  type CreateReply,
+  type ArtifactStore,
   formatGenerationEtag,
-  HostAdmissionController,
-  type HostBackend,
-  LeaseExpiredError,
-  type LeaseStatus,
-  type OpReply,
+  openDb,
   type PendingLease,
   type RetirementReceipt,
-  StaleGenerationError,
-  WIRE_LIMITS,
-  WS_CLOSE_CODES,
+  ROUTER_PRINCIPAL_HEADER,
+  signRouterPrincipalAssertion,
+  zip,
 } from "@belljar/contracts";
-import { CdpConnectionClosedError, isProcessAlive, LocalLeaseProvider } from "@belljar/engine";
-import { WriterGate } from "@belljar/engine/internal";
-import { createLocalHostBackend, resolveHostAdmission } from "../src/factory.ts";
-import { parseDaemonCliArgs, startDaemon } from "../src/index.ts";
-import { DaemonJournal } from "../src/journal.ts";
-import type { DaemonCapacity } from "../src/leases.ts";
-import { LeaseOpLane, mapRuntimeErrorToHttp } from "../src/ops.ts";
+import { NetnsPolicyIncompatibleError } from "@belljar/sandbox";
+import { parseDaemonOptions } from "../src/index.ts";
+import { JOURNAL_TABLES, Journal } from "../src/journal.ts";
+import { Daemon, FakeBrowsers, KEY, OTHER_KEY, refusal, until } from "./harness.ts";
 
-describe("Daemon HTTP/WS Lease & Ops Plane", () => {
-  let fixtureServer: http.Server;
-  let fixtureOrigin: string;
+const DAY = 24 * 60 * 60_000;
+const hold = () => Promise.withResolvers<void>();
 
-  beforeAll(async () => {
-    let clicks = 0;
-    fixtureServer = http.createServer((req, res) => {
-      if (req.url === "/api/items") {
-        res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
-        res.end(JSON.stringify({ items: [{ id: "i1", label: "Widget" }], clicks }));
-        return;
-      }
-      if (req.url === "/api/click" && req.method === "POST") {
-        clicks += 1;
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: true, clicks }));
-        return;
-      }
-      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-      res.end(`<!doctype html><html><head><title>Daemon Fixture</title></head><body>
-        <h1 id="heading">Hello Daemon</h1>
-        <input id="q" aria-label="Search" placeholder="Type here" />
-        <button id="btn" type="button">Increment</button>
-        <div id="status">count=0</div>
-        <script>
-          let n = 0;
-          fetch('/api/items').catch(() => {});
-          document.getElementById('btn').addEventListener('click', () => {
-            n += 1;
-            document.getElementById('status').textContent = 'count=' + n;
-            fetch('/api/click', { method: 'POST' }).catch(() => {});
-          });
-        </script>
-      </body></html>`);
+/** A store that finds an extension under any id, once `gate` opens. */
+const artifactsAfter = (gate: Promise<void>) => {
+  const manifest = { manifest_version: 3, name: "Test", version: "1" };
+  const body = zip([{ path: "manifest.json", data: Buffer.from(JSON.stringify(manifest)) }]);
+  return { get: () => gate.then(() => ({ body })) } as unknown as ArtifactStore;
+};
+
+describe("creating", () => {
+  test("a repeated key gets the same session and token back, however often it is sent at once", async () => {
+    await using daemon = new Daemon();
+    const answers = await Promise.all(
+      [1, 2, 3, 4].map(() => daemon.create("one", { labels: { team: "x" } })),
+    );
+    expect(answers.map(({ status }) => status)).toEqual([201, 201, 201, 201]);
+    const [first] = answers;
+    expect(first?.body.status).toMatchObject({
+      state: "leased",
+      labels: { team: "x" },
+      ready: { lease: {} },
     });
-    fixtureServer.listen(0, "127.0.0.1");
-    await once(fixtureServer, "listening");
-    const port = (fixtureServer.address() as net.AddressInfo).port;
-    fixtureOrigin = `http://127.0.0.1:${port}`;
+    expect(first?.body.status.owner.token).toStartWith("belljar_g1_");
+    expect(new Set(answers.map(({ body }) => `${body.handle} ${body.status.owner.token}`)).size).toBe(1);
+    expect(daemon.browsers.calls.acquire).toBe(1);
+    expect(refusal(await daemon.create("one", { ttlMs: 9_000 }))).toEqual([
+      409,
+      "idempotency_conflict",
+      "create_body_mismatch",
+    ]);
+    expect((await daemon.create("one", {}, { token: OTHER_KEY })).body.handle).not.toBe(first?.body.handle);
   });
 
-  afterAll(async () => {
-    await new Promise<void>((resolve) => fixtureServer.close(() => resolve()));
+  test("a bad request starts nothing", async () => {
+    await using daemon = new Daemon({
+      apiKeys: [{ key: KEY, principalId: "a", maxTtlMs: 5_000, allowedOrigins: ["https://ok.example"] }],
+    });
+    const refused = async (body: object) =>
+      refusal(await daemon.create(undefined, { ttlMs: 2_000, ...body }));
+    expect(refusal(await daemon.ask("/v1/leases", "POST", { body: { ttlMs: 2_000 } }))).toEqual([
+      400,
+      "bad_request",
+      "missing_idempotency_key",
+    ]);
+    expect(refusal(await daemon.create(undefined, {}, { token: "nobody" }))).toEqual([
+      401,
+      "unauthorized",
+      "invalid_api_key",
+    ]);
+    const { status, body } = await daemon.create(undefined, { ttlMs: 6_000 });
+    expect([status, body.error]).toMatchObject([
+      400,
+      { reason: "ttl_exceeds_policy_ceiling", message: expect.stringContaining("at most 5 seconds") },
+    ]);
+    expect(await refused({ nonsense: 1 })).toEqual([400, "bad_request", "unknown_field:nonsense"]);
+    expect(await refused({ engineDigest: "other" })).toEqual([400, "bad_request", "engine_digest_mismatch"]);
+    expect(await refused({ workspaceId: "w" })).toEqual([400, "bad_request", "artifact_store_unavailable"]);
+    expect(await refused({ profileId: "p" })).toEqual([400, "bad_request", "profile_store_unavailable"]);
+    const egress = async (egress: object) => (await refused({ egress }))[2];
+    expect(await egress({ allowPublicInternet: true })).toBe("public_internet_forbidden_by_policy");
+    expect(await egress({ allowedOrigins: ["https://other.example"] })).toBe("origin_exceeds_policy_ceiling");
+    expect(await egress({ allowedOrigins: ["http://127.0.0.1:1"] })).toBe(
+      "loopback_must_use_allowLoopbackOrigins",
+    );
+    expect(await egress({ allowLoopbackOrigins: ["http://127.0.0.1:1"] })).toBe(
+      "loopback_forbidden_by_policy",
+    );
+    expect(await egress({ allowLoopbackOrigins: ["https://ok.example"] })).toBe("invalid_loopback_origin");
+    expect(daemon.browsers.calls.acquire).toBe(0);
+    expect(
+      (await daemon.create(undefined, { ttlMs: 2_000, egress: { allowedOrigins: ["https://ok.example"] } }))
+        .status,
+    ).toBe(201);
   });
 
-  test("full HTTP/WS lifecycle, idempotent create & conflict, cross-tenant 404, stale gen 409, capacity 429, fenced CDP WS, graceful drain, and 0 leaked PIDs", async () => {
-    const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
-    const trackedPids = new Set<number>();
-    const backend = {
-      provider,
-      status: (id: string) => provider.getLeaseStatus(id),
-      capacity: () => provider.getCapacity("node-test-1", "boot-test-1"),
-      stopRefill: () => provider.stopRefill(),
-      evictRetired: (older?: number, max?: number) => provider.evictRetiredLeases(older, max),
-      close: () => provider.close(),
+  test("a full machine refuses, and refuses the same key again", async () => {
+    await using daemon = new Daemon();
+    daemon.browsers.slots = 1;
+    const { end } = await daemon.open();
+    const full = await daemon.create("late");
+    expect(refusal(full)).toEqual([429, "capacity_refused", "max_active_slots_reached"]);
+    expect(full.headers.get("retry-after")).toBe("2");
+    await end();
+    expect(refusal(await daemon.create("late"))).toEqual([
+      429,
+      "capacity_refused",
+      "max_active_slots_reached",
+    ]);
+    expect((await daemon.create("later")).status).toBe(201);
+  });
+
+  test("a day of refusals, or of finished sessions, takes no room from the next session", async () => {
+    await using daemon = new Daemon();
+    const { manager } = daemon.server;
+    const actor = { principalId: "tenant-a", keyId: "a", capability: "full" } as const;
+    const create = (key: string) => manager.create(actor, key, { ttlMs: 30_000 }, { waitMs: 0 });
+    daemon.browsers.slots = 0;
+    for (let i = 0; i < 4_100; i++)
+      expect(await create(`no-${i}`).catch(({ reason }) => reason)).toBe("max_active_slots_reached");
+    daemon.browsers.slots = 8;
+    expect((await daemon.create()).status).toBe(201);
+    const { body: first } = await daemon.create("first");
+    for (let i = 0; i < 4_100; i++) {
+      const { reply } = await create(`done-${i}`);
+      const lease = manager.leases.get(reply.handle);
+      if (lease) await manager.end(lease, "completed");
+    }
+    expect((await daemon.create()).status).toBe(201);
+    // Only what is over makes room: a running session is still what its key stands for.
+    expect((await daemon.create("first")).body.handle).toBe(first.handle);
+  }, 60_000);
+
+  test("memory that runs out refuses the next session, and ends the largest only when it has to", async () => {
+    let availableMiB = 3_500;
+    const used = new Map([[1, 900]]);
+    const host = {
+      read: () => ({ cores: 8, memoryMiB: 10_000, availableMiB, cpuPressure: 0.25 }),
+      memoryOf: (pids: readonly number[]) => new Map(pids.map((pid) => [pid, used.get(pid) ?? 300])),
     };
-
-    const apiKeyA = "belljar_sk_tenant_alpha_secret_123456";
-    const apiKeyB = "belljar_sk_tenant_beta_secret_654321";
-    const capKey = "belljar_cap_internal_reader_999999";
-
-    const daemon = startDaemon({
-      nodeId: "node-test-1",
-      bootId: "boot-test-1",
-      hostname: "127.0.0.1",
-      port: 0,
-      customBackend: backend,
-      apiKeys: [
-        {
-          keyId: "key-alpha",
-          key: apiKeyA,
-          principalId: "tenant-alpha",
-          allowLoopbackOrigins: [fixtureOrigin],
-        },
-        {
-          keyId: "key-beta",
-          key: apiKeyB,
-          principalId: "tenant-beta",
-          allowLoopbackOrigins: [fixtureOrigin],
-        },
-      ],
-      capacityReaderKeys: [capKey],
+    await using daemon = new Daemon({
+      backend: new FakeBrowsers({ maxConcurrent: undefined, admission: { host } }),
     });
+    const large = await daemon.open();
+    const small = await daemon.open();
+    const capacity = async () => (await daemon.ask("/v1/capacity", "GET", { token: "capacity-key" })).body;
+    await until(async () => (await capacity()).refusing === undefined);
 
-    try {
-      // 1. Unauthenticated /v1/health & separate /v1/capacity credential
-      const healthRes = await fetch(`${daemon.origin}/v1/health`);
-      expect(healthRes.status).toBe(200);
-      expect(await healthRes.json()).toEqual({ state: "accepting" });
-
-      const capBad = await fetch(`${daemon.origin}/v1/capacity`, {
-        headers: { authorization: `Bearer ${apiKeyA}` },
-      });
-      expect(capBad.status).toBe(401);
-
-      const capOk = await fetch(`${daemon.origin}/v1/capacity`, {
-        headers: { authorization: `Bearer ${capKey}` },
-      });
-      expect(capOk.status).toBe(200);
-      const capBody = (await capOk.json()) as CapacityV1;
-      expect(capBody.nodeId).toBe("node-test-1");
-      expect(capBody.maxActiveSlots).toBe(1);
-      expect(capBody.activeSlots).toBe(0);
-
-      // 2. Create lease with idempotency key
-      const createPayload = {
-        ttlMs: 30_000,
-        egress: { allowLoopbackOrigins: [fixtureOrigin] },
-      };
-      const createRes = await fetch(`${daemon.origin}/v1/leases?waitMs=1000`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${apiKeyA}`,
-          "content-type": "application/json",
-          "idempotency-key": "idem-create-1",
-        },
-        body: JSON.stringify(createPayload),
-      });
-      expect([201, 202]).toContain(createRes.status);
-      expect(createRes.headers.get("location")).toContain("/v1/leases/");
-      expect(createRes.headers.get("cache-control")).toBe("no-store");
-      const created = (await createRes.json()) as CreateReply;
-
-      // 3. Idempotent replay returns exact same lease without second allocation!
-      const replayRes = await fetch(`${daemon.origin}/v1/leases?waitMs=1000`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${apiKeyA}`,
-          "content-type": "application/json",
-          "idempotency-key": "idem-create-1",
-        },
-        body: JSON.stringify(createPayload),
-      });
-      expect([201, 202]).toContain(replayRes.status);
-      const replayed = (await replayRes.json()) as CreateReply;
-      expect(replayed.handle).toBe(created.handle);
-
-      // 4. Same idempotency key with different body => 409 idempotency_conflict
-      const conflictRes = await fetch(`${daemon.origin}/v1/leases`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${apiKeyA}`,
-          "content-type": "application/json",
-          "idempotency-key": "idem-create-1",
-        },
-        body: JSON.stringify({ ttlMs: 45_000, egress: { allowLoopbackOrigins: [fixtureOrigin] } }),
-      });
-      expect(conflictRes.status).toBe(409);
-      const conflictJson = (await conflictRes.json()) as { error: { code: string } };
-      expect(conflictJson.error.code).toBe("idempotency_conflict");
-
-      // 5. Capacity refusal (429 with Retry-After) for a second distinct lease while maxConcurrent=1
-      const capRefusedRes = await fetch(`${daemon.origin}/v1/leases`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${apiKeyB}`,
-          "content-type": "application/json",
-          "idempotency-key": "idem-beta-1",
-        },
-        body: JSON.stringify(createPayload),
-      });
-      expect(capRefusedRes.status).toBe(429);
-      expect(Number(capRefusedRes.headers.get("retry-after"))).toBeGreaterThanOrEqual(1);
-      const capRefusedBody = (await capRefusedRes.json()) as { error: { code: string } };
-      expect(capRefusedBody.error.code).toBe("capacity_refused");
-
-      // 6. Wait for readiness via GET /v1/leases/:id?waitMs=2000&include=owner
-      let statusObj: LeaseStatus = replayed.status;
-      for (let i = 0; i < 10 && !statusObj.ready; i++) {
-        const stRes = await fetch(
-          `${daemon.origin}/v1/leases/${encodeURIComponent(created.handle)}?waitMs=2000&include=owner`,
-          { headers: { authorization: `Bearer ${apiKeyA}` } },
-        );
-        expect(stRes.status).toBe(200);
-        statusObj = (await stRes.json()) as LeaseStatus;
-      }
-      expect(statusObj.ready).toBeDefined();
-      expect(statusObj.owner).toBeDefined();
-      for (const pid of provider.liveTrackedPids) trackedPids.add(pid);
-
-      // 7. Cross-tenant GET and DELETE must return 404 (never leak existence!)
-      const crossGet = await fetch(`${daemon.origin}/v1/leases/${encodeURIComponent(created.handle)}`, {
-        headers: { authorization: `Bearer ${apiKeyB}` },
-      });
-      expect(crossGet.status).toBe(404);
-
-      const crossDel = await fetch(`${daemon.origin}/v1/leases/${encodeURIComponent(created.handle)}`, {
-        method: "DELETE",
-        headers: {
-          authorization: `Bearer ${apiKeyB}`,
-          "if-match": formatGenerationEtag(statusObj.generation),
-        },
-      });
-      expect(crossDel.status).toBe(404);
-
-      // 8. Missing If-Match => 428 precondition_required; stale generation => 409 stale_generation
-      const missingPre = await fetch(`${daemon.origin}/v1/leases/${encodeURIComponent(created.handle)}`, {
-        method: "DELETE",
-        headers: { authorization: `Bearer ${apiKeyA}` },
-      });
-      expect(missingPre.status).toBe(428);
-
-      const staleGenDel = await fetch(`${daemon.origin}/v1/leases/${encodeURIComponent(created.handle)}`, {
-        method: "DELETE",
-        headers: {
-          authorization: `Bearer ${apiKeyA}`,
-          "if-match": formatGenerationEtag(1),
-        },
-      });
-      expect(staleGenDel.status).toBe(409);
-
-      // 9. Attach owner control grant
-      const attachRes = await fetch(
-        `${daemon.origin}/v1/leases/${encodeURIComponent(created.handle)}/control`,
-        {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${statusObj.owner!.token}`,
-            "if-match": formatGenerationEtag(statusObj.generation),
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({ op: "attach", capability: "full" }),
-        },
-      );
-      expect(attachRes.status).toBe(200);
-      const attached = (await attachRes.json()) as ControlAttachReply;
-      expect(attached.grant.scope).toBe("session");
-
-      // Incompatible reattach capability => 409 owner_conflict
-      const reattachConflict = await fetch(
-        `${daemon.origin}/v1/leases/${encodeURIComponent(created.handle)}/control`,
-        {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${statusObj.owner!.token}`,
-            "if-match": formatGenerationEtag(statusObj.generation),
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({ op: "attach", capability: "read" }),
-        },
-      );
-      expect(reattachConflict.status).toBe(409);
-
-      // 10. Dispatch ops over 1-RTT /ops endpoint: goto -> snapshot -> act -> snapshot(diff) -> prepareReceipt
-      const opHeaders = {
-        authorization: `Bearer ${attached.grant.token}`,
-        "if-match": formatGenerationEtag(statusObj.generation),
-        "content-type": "application/json",
-      };
-
-      const gotoRes = await fetch(`${daemon.origin}/v1/leases/${encodeURIComponent(created.handle)}/ops`, {
-        method: "POST",
-        headers: { ...opHeaders, "idempotency-key": "op-goto-1" },
-        body: JSON.stringify({
-          op: "goto",
-          args: { url: `${fixtureOrigin}/`, options: { waitUntil: "load" } },
-        }),
-      });
-      expect(gotoRes.status).toBe(200);
-      const gotoReply = (await gotoRes.json()) as OpReply<"goto">;
-      expect(gotoReply.value.receipt.outcome).toBe("ok");
-
-      const snap1Res = await fetch(`${daemon.origin}/v1/leases/${encodeURIComponent(created.handle)}/ops`, {
-        method: "POST",
-        headers: { ...opHeaders, "idempotency-key": "op-snap-1" },
-        body: JSON.stringify({ op: "snapshot", args: { diff: false } }),
-      });
-      expect(snap1Res.status).toBe(200);
-      const snap1 = (await snap1Res.json()) as OpReply<"snapshot">;
-      expect(snap1.value.diffMode).toBe("full");
-      expect(snap1.meta.latestSnapshotId).toBe(snap1.value.snapshotId);
-
-      const actRes = await fetch(`${daemon.origin}/v1/leases/${encodeURIComponent(created.handle)}/ops`, {
-        method: "POST",
-        headers: { ...opHeaders, "idempotency-key": "op-act-1" },
-        body: JSON.stringify({
-          op: "act",
-          args: { step: { op: "click", target: "#btn" }, options: { snapshotId: snap1.value.snapshotId } },
-        }),
-      });
-      expect(actRes.status).toBe(200);
-      const actReply = (await actRes.json()) as OpReply<"act">;
-      expect(actReply.value.ok).toBe(true);
-
-      const snap2Res = await fetch(`${daemon.origin}/v1/leases/${encodeURIComponent(created.handle)}/ops`, {
-        method: "POST",
-        headers: { ...opHeaders, "idempotency-key": "op-snap-2" },
-        body: JSON.stringify({ op: "snapshot", args: { diff: true } }),
-      });
-      expect(snap2Res.status).toBe(200);
-      const snap2 = (await snap2Res.json()) as OpReply<"snapshot">;
-      expect(snap2.value.diffMode).toBe("diff");
-      expect(snap2.value.tree).toContain("count=1");
-
-      // 11. Issue CDP owner grant, inspect discovery, test fenced WS rejecting Runtime.enable, then revoke -> immediate close 4403!
-      const issueCdpRes = await fetch(
-        `${daemon.origin}/v1/leases/${encodeURIComponent(created.handle)}/control`,
-        {
-          method: "POST",
-          headers: { ...opHeaders, "idempotency-key": "issue-cdp-1" },
-          body: JSON.stringify({ op: "issue", scope: "cdp_owner" }),
-        },
-      );
-      expect(issueCdpRes.status).toBe(201);
-      const issuedCdp = (await issueCdpRes.json()) as ControlIssueReply;
-      expect(issuedCdp.grant.scope).toBe("cdp_owner");
-
-      const verRes = await fetch(
-        `${daemon.origin}/v1/leases/${encodeURIComponent(created.handle)}/cdp/json/version`,
-        { headers: { authorization: `Bearer ${issuedCdp.grant.token}` } },
-      );
-      expect(verRes.status).toBe(200);
-      const verJson = (await verRes.json()) as { webSocketDebuggerUrl: string };
-      expect(verJson.webSocketDebuggerUrl).toContain("/cdp/ws");
-      expect(verJson.webSocketDebuggerUrl).not.toContain(issuedCdp.grant.token);
-
-      const ws = new WebSocket(verJson.webSocketDebuggerUrl, {
-        headers: { authorization: `Bearer ${issuedCdp.grant.token}` },
-      } as unknown as string[]);
-      await new Promise<void>((resolve, reject) => {
-        ws.addEventListener("open", () => resolve(), { once: true });
-        ws.addEventListener("error", (e) => reject(e), { once: true });
-      });
-
-      const rpcReply = await new Promise<Record<string, unknown>>((resolve) => {
-        ws.addEventListener(
-          "message",
-          (ev) => resolve(JSON.parse(String(ev.data)) as Record<string, unknown>),
-          { once: true },
-        );
-        ws.send(JSON.stringify({ id: 1, method: "Runtime.enable" }));
-      });
-      expect(rpcReply.id).toBe(1);
-      expect(rpcReply.error).toBeDefined();
-
-      const closePromise = new Promise<{ code: number; reason: string }>((resolve) => {
-        ws.addEventListener("close", (ev) => resolve({ code: ev.code, reason: ev.reason }), { once: true });
-      });
-      const revokeRes = await fetch(
-        `${daemon.origin}/v1/leases/${encodeURIComponent(created.handle)}/control`,
-        {
-          method: "POST",
-          headers: opHeaders,
-          body: JSON.stringify({ op: "revoke", grantId: issuedCdp.grant.grantId }),
-        },
-      );
-      expect(revokeRes.status).toBe(204);
-      const closedEvt = await closePromise;
-      expect(closedEvt.code).toBe(WS_CLOSE_CODES.SCOPE_OR_REVOKED);
-
-      // 12. DELETE exact generation -> 200 RetirementReceipt, idempotent replay preserves reason
-      const delRes = await fetch(
-        `${daemon.origin}/v1/leases/${encodeURIComponent(created.handle)}?reason=completed`,
-        {
-          method: "DELETE",
-          headers: {
-            authorization: `Bearer ${apiKeyA}`,
-            "if-match": formatGenerationEtag(statusObj.generation),
-          },
-        },
-      );
-      expect(delRes.status).toBe(200);
-      const receipt = (await delRes.json()) as RetirementReceipt;
-      expect(receipt.reason).toBe("completed");
-      expect(receipt.idempotentReplay).toBe(false);
-
-      const delReplay = await fetch(
-        `${daemon.origin}/v1/leases/${encodeURIComponent(created.handle)}?reason=client_ended`,
-        {
-          method: "DELETE",
-          headers: {
-            authorization: `Bearer ${apiKeyA}`,
-            "if-match": formatGenerationEtag(statusObj.generation),
-          },
-        },
-      );
-      expect(delReplay.status).toBe(200);
-      const replayedReceipt = (await delReplay.json()) as RetirementReceipt;
-      expect(replayedReceipt.idempotentReplay).toBe(true);
-      expect(replayedReceipt.reason).toBe("completed");
-
-      // Once the reaped lease ages out of memory, a same-key replay is answered from the journal and
-      // still carries the live boot epoch.
-      setSystemTime(new Date(Date.now() + 16 * 60_000));
-      daemon.manager.compact();
-      setSystemTime();
-      const retiredReplay = await fetch(`${daemon.origin}/v1/leases?waitMs=0`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${apiKeyA}`,
-          "content-type": "application/json",
-          "idempotency-key": "idem-create-1",
-        },
-        body: JSON.stringify(createPayload),
-      });
-      expect(retiredReplay.status).toBe(201);
-      const retiredReply = (await retiredReplay.json()) as CreateReply;
-      expect(retiredReply.status.state).toBe("reaped");
-      expect([created.bootId, replayed.bootId, retiredReply.bootId]).toEqual([
-        "boot-test-1",
-        "boot-test-1",
-        "boot-test-1",
-      ]);
-
-      // 13. Graceful drain: health -> 503 draining, new creates -> 429 host_draining
-      const drainTask = daemon.drain(50);
-      const healthDraining = await fetch(`${daemon.origin}/v1/health`).catch(() => null);
-      if (healthDraining) {
-        expect(healthDraining.status).toBe(503);
-      }
-      await drainTask;
-    } finally {
-      await daemon.close();
-    }
-
-    await new Promise((r) => setTimeout(r, 100));
-    expect(provider.liveTrackedPids).toEqual([]);
-    for (const pid of trackedPids) {
-      expect(isProcessAlive(pid)).toBe(false);
-    }
-  }, 30_000);
-
-  test("createLocalHostBackend drains cleanly when daemon rejects new creates under draining state", async () => {
-    const backend = createLocalHostBackend("node-drain-2", "boot-drain-2", {
-      warmPoolSize: 0,
-      maxConcurrent: 1,
+    availableMiB = 3_300;
+    await until(async () => (await capacity()).refusing === "host_memory_ceiling");
+    const full = await daemon.create();
+    expect(refusal(full)).toEqual([429, "capacity_refused", "host_memory_ceiling"]);
+    expect(Number(full.headers.get("retry-after"))).toBeGreaterThan(0);
+    expect(await capacity()).toMatchObject({
+      activeSlots: 2,
+      maxActiveSlots: 2,
+      memory: { totalMiB: 10_000, availableMiB: 3_300, reserveMiB: 1_000 },
+      cpuPressure: 0.25,
     });
-    const daemon = startDaemon({
-      nodeId: "node-drain-2",
-      bootId: "boot-drain-2",
-      hostname: "127.0.0.1",
-      port: 0,
-      customBackend: backend,
-      apiKeys: [{ keyId: "k1", key: "drain_secret_key", principalId: "p-drain" }],
-    });
-    try {
-      daemon.manager.setHealthState("draining");
-      const h = await fetch(`${daemon.origin}/v1/health`);
-      expect(h.status).toBe(503);
-      expect(await h.json()).toEqual({ state: "draining" });
+    const { body: metrics } = await daemon.ask("/metrics", "GET", { token: "" });
+    expect(metrics).toContain('belljar_daemon_refusing{reason="host_memory_ceiling"} 1');
+    expect(metrics).toContain('belljar_daemon_memory_mib{part="available"} 3300');
+    expect(metrics).toContain("belljar_daemon_evictions_total 0");
+    // Nobody inside notices.
+    const look = (session: typeof large) => session.op("controlQueryText", { selector: "h1" });
+    for (const session of [large, small]) expect((await look(session)).status).toBe(200);
 
-      const createDuringDrain = await fetch(`${daemon.origin}/v1/leases`, {
-        method: "POST",
-        headers: {
-          authorization: "Bearer drain_secret_key",
-          "content-type": "application/json",
-          "idempotency-key": "drain-idem-1",
-        },
-        body: JSON.stringify({ ttlMs: 10_000 }),
-      });
-      expect(createDuringDrain.status).toBe(429);
-      const body = (await createDuringDrain.json()) as { error: { code: string; reason?: string } };
-      expect(body.error.code).toBe("capacity_refused");
-      expect(body.error.reason).toBe("host_draining");
-    } finally {
-      await daemon.close();
-    }
+    availableMiB = 300;
+    await until(async () => (await large.status()).body.retirement !== undefined);
+    availableMiB = 8_000;
+    expect(refusal(await look(large))).toEqual([410, "lease_expired", "host_memory_exhausted"]);
+    expect((await large.status()).body.failureCode).toBe("host_memory_exhausted");
+    expect((await look(small)).status).toBe(200);
+    expect((await daemon.ask("/metrics", "GET", { token: "" })).body).toContain(
+      "belljar_daemon_evictions_total 1",
+    );
+    await until(async () => (await daemon.create()).status === 201);
   });
 
-  test("DaemonJournal enforces 0o700/0o600 perms and daemon aborts chunked >1MiB upload with 413", async () => {
-    const tmpRoot = mkdtempSync(join(tmpdir(), "belljar-daemon-hardening-"));
-    const privateDir = join(tmpRoot, "journal-dir");
-    const dbPath = join(privateDir, "daemon.sqlite");
-    const backend = createLocalHostBackend("node-cap-1", "boot-cap-1", {
-      warmPoolSize: 0,
-      maxConcurrent: 1,
-    });
-    const apiKey = "belljar_sk_daemon_chunked_test_1234";
-    const daemon = startDaemon({
-      nodeId: "node-cap-1",
-      bootId: "boot-cap-1",
-      hostname: "127.0.0.1",
-      port: 0,
-      customBackend: backend,
-      journalDbPath: dbPath,
-      apiKeys: [{ keyId: "k1", key: apiKey, principalId: "p-chunk" }],
-    });
-
-    try {
-      // Verify journal dir is 0o700 and db/wal/shm files are 0o600
-      expect(statSync(privateDir).mode & 0o777).toBe(0o700);
-      expect(statSync(dbPath).mode & 0o777).toBe(0o600);
-      for (const suffix of ["", "-wal", "-shm"]) {
-        const p = `${dbPath}${suffix}`;
-        if (existsSync(p)) {
-          expect(statSync(p).mode & 0o777).toBe(0o600);
-        }
-      }
-
-      // Send chunked >1 MiB upload WITHOUT Content-Length header -> aborted immediately with 413!
-      const chunkedRes = await new Promise<{ status: number; body: string }>((resolveReq, rejectReq) => {
-        const req = http.request(
-          {
-            hostname: "127.0.0.1",
-            port: daemon.port,
-            path: "/v1/leases",
-            method: "POST",
-            headers: {
-              authorization: `Bearer ${apiKey}`,
-              "content-type": "application/json",
-              "idempotency-key": "daemon-chunked-413",
-              "transfer-encoding": "chunked",
-            },
-          },
-          (res) => {
-            let data = "";
-            res.on("data", (d: Buffer) => {
-              data += d.toString("utf8");
-            });
-            res.on("end", () => resolveReq({ status: res.statusCode ?? 0, body: data }));
-          },
-        );
-        req.on("error", (err) => {
-          if (
-            (err as NodeJS.ErrnoException).code !== "EPIPE" &&
-            (err as NodeJS.ErrnoException).code !== "ECONNRESET"
-          ) {
-            rejectReq(err);
-          }
-        });
-        req.write('{"ttlMs":10000,"pad":"');
-        const chunk = "Z".repeat(64 * 1024);
-        for (let i = 0; i < 20; i++) {
-          if (req.destroyed) break;
-          req.write(chunk);
-        }
-        if (!req.destroyed) req.end('"}');
-      });
-      expect(chunkedRes.status).toBe(413);
-      expect(chunkedRes.body).toContain("payload_too_large");
-    } finally {
-      await daemon.close();
-      rmSync(tmpRoot, { recursive: true, force: true });
-    }
-  }, 20_000);
-
-  test("single-flight CdpGateway construction prevents dual-owner fencing bypass and revocation leaks", async () => {
-    const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
-    const backend = {
-      provider,
-      status: (id: string) => provider.getLeaseStatus(id),
-      capacity: () => provider.getCapacity("node-sf-1", "boot-sf-1"),
-      stopRefill: () => provider.stopRefill(),
-      evictRetired: (older?: number, max?: number) => provider.evictRetiredLeases(older, max),
-      close: () => provider.close(),
+  test("a browser that could not even be asked for leaves the key free", async () => {
+    await using daemon = new Daemon();
+    const { browsers } = daemon;
+    const acquire = browsers.acquire.bind(browsers);
+    browsers.acquire = () => {
+      throw new NetnsPolicyIncompatibleError("max_bytes_unsupported", "does not count bytes");
     };
-    const apiKey = "belljar_sk_single_flight_gw_test";
-    const daemon = startDaemon({
-      nodeId: "node-sf-1",
-      bootId: "boot-sf-1",
-      hostname: "127.0.0.1",
-      port: 0,
-      customBackend: backend,
-      apiKeys: [{ keyId: "k1", key: apiKey, principalId: "p-sf", allowLoopbackOrigins: [fixtureOrigin] }],
-    });
+    expect(refusal(await daemon.create("x"))).toEqual([400, "bad_request", "max_bytes_unsupported"]);
+    browsers.acquire = acquire;
+    expect((await daemon.create("x")).status).toBe(201);
+  });
 
-    try {
-      const createRes = await fetch(`${daemon.origin}/v1/leases?waitMs=1000`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${apiKey}`,
-          "content-type": "application/json",
-          "idempotency-key": "sf-gw-create",
-        },
-        body: JSON.stringify({ ttlMs: 30_000, egress: { allowLoopbackOrigins: [fixtureOrigin] } }),
-      });
-      const created = (await createRes.json()) as CreateReply;
-      let st = created.status;
-      for (let i = 0; i < 12 && (!st.ready || !st.owner); i++) {
-        const r = await fetch(
-          `${daemon.origin}/v1/leases/${encodeURIComponent(created.handle)}?waitMs=2000&include=owner`,
-          { headers: { authorization: `Bearer ${apiKey}` } },
-        );
-        st = (await r.json()) as LeaseStatus;
-      }
-      expect(st.owner).toBeDefined();
+  test("a slow browser is waited for as long as asked, and a failed one is taken down", async () => {
+    await using daemon = new Daemon();
+    const gate = hold();
+    daemon.browsers.before.ready = () => gate.promise;
+    const early = await daemon.create("slow", {}, { wait: 0 });
+    expect(early.status).toBe(202);
+    expect(early.body.status.ready).toBeUndefined();
+    const waiting = daemon.ask(`/v1/leases/${early.body.handle}?waitMs=2000&include=owner`);
+    gate.resolve();
+    expect((await waiting).body).toMatchObject({ state: "leased", owner: { scope: "owner_bootstrap" } });
+    daemon.browsers.before.ready = () => Promise.reject(new Error("no chrome"));
+    const failed = await daemon.create("broken");
+    expect(failed.body.status).toMatchObject({ state: "reaped", failureCode: "readiness_failed" });
+    expect(failed.body.status.owner).toBeUndefined();
+    expect(daemon.browsers.active).toBe(1);
+  });
+});
 
-      const attachRes = await fetch(
-        `${daemon.origin}/v1/leases/${encodeURIComponent(created.handle)}/control`,
-        {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${st.owner!.token}`,
-            "if-match": formatGenerationEtag(st.generation),
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({ op: "attach", capability: "full" }),
-        },
-      );
-      const attached = (await attachRes.json()) as ControlAttachReply;
-
-      const issueRes = await fetch(
-        `${daemon.origin}/v1/leases/${encodeURIComponent(created.handle)}/control`,
-        {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${attached.grant.token}`,
-            "if-match": formatGenerationEtag(st.generation),
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({ op: "issue", scope: "cdp_owner" }),
-        },
-      );
-      expect(issueRes.status).toBe(201);
-      const issued = (await issueRes.json()) as ControlIssueReply;
-      const cdpToken = issued.grant.token;
-
-      // Fire simultaneous getOrCreateCdpGateway calls (simulating concurrent WS upgrades + discovery)
-      // on a brand-new grant -> MUST return the EXACT SAME gateway instance!
-      const [g1, g2, g3] = await Promise.all([
-        daemon.manager.access.getOrCreateCdpGateway(created.handle, cdpToken),
-        daemon.manager.access.getOrCreateCdpGateway(created.handle, cdpToken),
-        daemon.manager.access.getOrCreateCdpGateway(created.handle, cdpToken),
-      ]);
-      expect(g1.gateway).toBe(g2.gateway);
-      expect(g2.gateway).toBe(g3.gateway);
-
-      // Two sockets of one cdp_owner grant are one driver on the lease writer gate: both stay open, and
-      // revoking the grant MUST close both.
-      const wsUrl = `ws://127.0.0.1:${daemon.port}/v1/leases/${encodeURIComponent(created.handle)}/cdp/ws`;
-      const ws1 = new WebSocket(wsUrl, {
-        headers: { authorization: `Bearer ${cdpToken}` },
-      } as unknown as string[]);
-      const ws2 = new WebSocket(wsUrl, {
-        headers: { authorization: `Bearer ${cdpToken}` },
-      } as unknown as string[]);
-
-      const closedCodes: number[] = [];
-      const closed = (ws: WebSocket) =>
-        new Promise<number>((r) =>
-          ws.addEventListener("close", (ev) => {
-            closedCodes.push(ev.code);
-            r(ev.code);
-          }),
-        );
-      const ws1Closed = closed(ws1);
-      const ws2Closed = closed(ws2);
-      const opened = (ws: WebSocket) => new Promise<void>((r) => ws.addEventListener("open", () => r()));
-      await Promise.all([opened(ws1), opened(ws2)]);
-      await new Promise((r) => setTimeout(r, 200));
-      expect(closedCodes).toEqual([]);
-
-      // Revoke the grant -> MUST immediately close the remaining owner socket too!
-      const revokeRes = await fetch(
-        `${daemon.origin}/v1/leases/${encodeURIComponent(created.handle)}/control`,
-        {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${attached.grant.token}`,
-            "if-match": formatGenerationEtag(st.generation),
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({ op: "revoke", grantId: issued.grant.grantId }),
-        },
-      );
-      expect(revokeRes.status).toBe(204);
-
-      const [c1, c2] = await Promise.all([ws1Closed, ws2Closed]);
-      expect(c1).toBeGreaterThanOrEqual(1000);
-      expect(c2).toBeGreaterThanOrEqual(1000);
-      expect(closedCodes).toContain(WS_CLOSE_CODES.SCOPE_OR_REVOKED);
-    } finally {
-      await daemon.close();
-    }
-  }, 25_000);
-
-  test("closing op lane wakes and rejects all 3 queued waiters promptly with zero hang", async () => {
-    const lane = new LeaseOpLane({ maxQueued: 8 });
-    let releaseActive!: () => void;
-    const activeStarted = new Promise<void>((resolveStarted) => {
-      // stub runtime whose goto blocks until releaseActive()
-      const fakeRuntime = {
-        latestSnapshotId: 0,
-        humanInteractionSeq: 0,
-        isNetworkDomainEnabled: false,
-        writers: new WriterGate(),
-        handoff: () => ({ state: "idle" as const, events: () => [] }),
-        goto: async () => {
-          resolveStarted();
-          await new Promise<void>((r) => {
-            releaseActive = r;
-          });
-          return {
-            finalUrl: "http://127.0.0.1/",
-            status: 200,
-            navMs: 1,
-            receipt: { outcome: "ok" as const, url: "http://127.0.0.1/" },
-          };
-        },
-      };
-
-      // Dispatch 1 active op + 3 queued ops
-      const activePromise = lane.dispatch({
-        runtime: fakeRuntime as never,
-        generation: 1,
-        grantId: "gr1",
-        capability: "full",
-        request: { op: "goto", args: { url: "http://127.0.0.1/0" } },
-        assertAuthorized: () => {},
-      });
-
-      void activeStarted.then(async () => {
-        const queued = [1, 2, 3].map((i) =>
-          lane.dispatch({
-            runtime: fakeRuntime as never,
-            generation: 1,
-            grantId: "gr1",
-            capability: "full",
-            request: { op: "goto", args: { url: `http://127.0.0.1/${i}` } },
-            assertAuthorized: () => {},
-          }),
-        );
-
-        // Close lane while active op is still running -> ALL 3 queued ops MUST reject immediately!
-        lane.close();
-
-        const results = await Promise.allSettled(queued);
-        expect(results.length).toBe(3);
-        for (const r of results) {
-          expect(r.status).toBe("rejected");
-          if (r.status === "rejected") {
-            expect(String(r.reason)).toContain("lease_closed");
-          }
-        }
-        releaseActive();
-        await activePromise.catch(() => {});
-      });
-    });
-
-    // Wait for test body above to finish cleanly within 2s (verifying queued waiters unblock on close)
-    await Promise.race([
-      activeStarted.then(() => new Promise((r) => setTimeout(r, 150))),
-      new Promise((_, rej) => setTimeout(() => rej(new Error("Queued waiters hung!")), 2_000)),
+describe("who may use a session", () => {
+  test("another tenant, or a made-up token, finds nothing", async () => {
+    await using daemon = new Daemon();
+    const mine = await daemon.open();
+    expect(refusal(await mine.status("", OTHER_KEY))).toEqual([404, "not_found", "lease_not_found"]);
+    expect(refusal(await mine.end("", OTHER_KEY))).toEqual([404, "not_found", "lease_not_found"]);
+    const theirs = await daemon.open();
+    expect(
+      refusal(await mine.ask("/ops", "POST", { token: theirs.token, body: { op: "tabList", args: {} } })),
+    ).toEqual([403, "forbidden", "grant_lease_mismatch"]);
+    expect((await mine.ask("/ops", "POST", { token: `${mine.token}x`, body: {} })).status).toBe(401);
+    expect((await mine.ask("/ops", "POST", { token: KEY, body: {} })).status).toBe(401);
+    expect((await daemon.ask("/v1/leases", "GET", { token: OTHER_KEY })).body.leases).toEqual([]);
+    const { body } = await daemon.ask("/v1/audit?event=auth.denied", "GET", { token: OTHER_KEY });
+    expect(body.events.map(({ reason }: { reason: string }) => reason)).toEqual([
+      "lease_not_found",
+      "lease_not_found",
     ]);
   });
 
-  test("drain() joins suspended provider.acquire, reconciles retirement, 0 closed-DB errors & 0 pending journal rows", async () => {
-    const tmpRoot = mkdtempSync(join(tmpdir(), "belljar-drain-join-"));
-    const dbPath = join(tmpRoot, "journal.sqlite");
-
-    let resolveAcquire!: (res: AcquireResult) => void;
-    let acquireEntered!: () => void;
-    const acquireStarted = new Promise<void>((r) => {
-      acquireEntered = r;
-    });
-    const endedLeases: Array<{ leaseId: string; reason: string }> = [];
-    let backendClosed = false;
-
-    const customBackend: HostBackend = {
-      provider: {
-        acquire: async () => {
-          acquireEntered();
-          return new Promise<AcquireResult>((resolve) => {
-            resolveAcquire = resolve;
-          });
-        },
-        ready: async () => {
-          throw new Error("should not be called during drain");
-        },
-        openControl: async () => {
-          throw new Error("should not be called during drain");
-        },
-        end: async (leaseId, generation, reason) => {
-          endedLeases.push({ leaseId, reason });
-          const now = Date.now();
-          return {
-            leaseId,
-            generation,
-            reason,
-            outcome: "ok",
-            revokedAtMs: now,
-            reapedAtMs: now,
-            idempotentReplay: false,
-          };
-        },
-      },
-      status: () => undefined,
-      capacity: () => ({
-        nodeId: "node-drain-join",
-        bootId: "boot-drain-join",
-        sampledAtMs: Date.now(),
-        state: "accepting",
-        engineDigest: "sha256:test",
-        isolation: "process_single_use",
-        renderModes: ["headless-new"],
-        warmSlots: 0,
-        activeSlots: 0,
-        maxActiveSlots: 2,
-        freeMemoryMiB: 2048,
-        freeCores: 2,
-        coldCost: { memoryMiB: 256, cores: 0.5 },
-        warmPromotionCost: { memoryMiB: 64, cores: 0.25 },
-      }),
-      stopRefill: () => {},
-      close: async () => {
-        backendClosed = true;
-      },
-    };
-
-    const apiKey = "belljar_sk_drain_join_test";
-    const daemon = startDaemon({
-      nodeId: "node-drain-join",
-      bootId: "boot-drain-join",
-      hostname: "127.0.0.1",
-      port: 0,
-      customBackend,
-      journalDbPath: dbPath,
-      apiKeys: [{ keyId: "k1", key: apiKey, principalId: "p-drain-join" }],
-    });
-
-    try {
-      // Fire POST /v1/leases which suspends inside provider.acquire
-      const createPromise = fetch(`${daemon.origin}/v1/leases?waitMs=100`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${apiKey}`,
-          "content-type": "application/json",
-          "idempotency-key": "drain-join-suspended-create",
-        },
-        body: JSON.stringify({ ttlMs: 15_000 }),
-      });
-
-      await acquireStarted;
-
-      // Start drain(500) while acquire is suspended so it joins within grace!
-      const drainPromise = daemon.drain(500);
-      await new Promise((r) => setTimeout(r, 50));
-      // Backend MUST NOT be closed yet while acquire is in flight!
-      expect(backendClosed).toBe(false);
-
-      // Now release acquire -> daemon must bindAccepted on open journal AND drain must retire it cleanly!
-      const now = Date.now();
-      const acquiredLease: PendingLease = {
-        ok: true,
-        leaseId: "lease_in_flight_reconcile_1",
-        requestId: "req-drain-join",
-        principalId: "p-drain-join",
-        generation: 1,
-        state: "allocated",
-        acquiredAtMs: now,
-        deadlineMs: now + 15_000,
-      };
-      resolveAcquire(acquiredLease);
-
-      const createRes = await createPromise;
-      // Should succeed (202) without any 500 closed-DB error!
-      expect([201, 202]).toContain(createRes.status);
-
-      await drainPromise;
-      expect(backendClosed).toBe(true);
-      expect(endedLeases).toEqual([{ leaseId: "lease_in_flight_reconcile_1", reason: "pool_shutdown" }]);
-
-      // Reopen SQLite journal and verify 0 dangling 'pending' rows AND retirement recorded!
-      const db = new Database(dbPath, { readonly: true });
-      try {
-        const pendingCnt = db
-          .query("SELECT COUNT(*) AS cnt FROM create_intents WHERE status = 'pending'")
-          .get() as { cnt: number };
-        expect(pendingCnt.cnt).toBe(0);
-        const leaseRow = db
-          .query("SELECT state, retirement_json FROM lease_index WHERE lease_id = ?")
-          .get("lease_in_flight_reconcile_1") as { state: string; retirement_json: string | null } | null;
-        expect(leaseRow?.state).toBe("retired");
-        expect(leaseRow?.retirement_json).toBeTruthy();
-      } finally {
-        db.close();
-      }
-    } finally {
-      await daemon.close();
-      rmSync(tmpRoot, { recursive: true, force: true });
-    }
-  }, 15_000);
-
-  test("transient backend end() failure clears deletingPromise so subsequent DELETE retry succeeds", async () => {
-    const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
-    let failNextEnd = true;
-    const wrappedProvider = {
-      acquire: provider.acquire.bind(provider),
-      ready: provider.ready.bind(provider),
-      openControl: provider.openControl.bind(provider),
-      end: async (leaseId: string, generation: number, reason: Parameters<typeof provider.end>[2]) => {
-        if (failNextEnd) {
-          failNextEnd = false;
-          throw new Error("transient_backend_end_error");
-        }
-        return provider.end(leaseId, generation, reason);
-      },
-    };
-    const backend: HostBackend = {
-      provider: wrappedProvider,
-      status: (id: string) => provider.getLeaseStatus(id),
-      capacity: () => provider.getCapacity("node-retry-delete", "boot-retry-delete"),
-      stopRefill: () => provider.stopRefill(),
-      evictRetired: (older?: number, max?: number) => provider.evictRetiredLeases(older, max),
-      close: () => provider.close(),
-    };
-    const apiKey = "belljar_sk_retry_delete_test";
-    const daemon = startDaemon({
-      nodeId: "node-retry-delete",
-      bootId: "boot-retry-delete",
-      hostname: "127.0.0.1",
-      port: 0,
-      customBackend: backend,
-      apiKeys: [{ keyId: "k1", key: apiKey, principalId: "p-retry-del" }],
-    });
-
-    try {
-      const createRes = await fetch(`${daemon.origin}/v1/leases?waitMs=1000`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${apiKey}`,
-          "content-type": "application/json",
-          "idempotency-key": "retry-delete-create",
-        },
-        body: JSON.stringify({ ttlMs: 30_000 }),
-      });
-      const created = (await createRes.json()) as CreateReply;
-      let st = created.status;
-      for (let i = 0; i < 12 && !st.ready; i++) {
-        const r = await fetch(
-          `${daemon.origin}/v1/leases/${encodeURIComponent(created.handle)}?waitMs=2000`,
-          {
-            headers: { authorization: `Bearer ${apiKey}` },
-          },
-        );
-        st = (await r.json()) as LeaseStatus;
-      }
-      expect(st.ready).toBeDefined();
-
-      // First DELETE hits transient backend end() error -> 503
-      const del1 = await fetch(
-        `${daemon.origin}/v1/leases/${encodeURIComponent(created.handle)}?reason=completed`,
-        {
-          method: "DELETE",
-          headers: {
-            authorization: `Bearer ${apiKey}`,
-            "if-match": formatGenerationEtag(st.generation),
-          },
-        },
-      );
-      expect(del1.status).toBe(503);
-
-      // Second DELETE MUST retry backend.provider.end() (NOT replay the poisoned rejection!) and succeed 200!
-      const del2 = await fetch(
-        `${daemon.origin}/v1/leases/${encodeURIComponent(created.handle)}?reason=completed`,
-        {
-          method: "DELETE",
-          headers: {
-            authorization: `Bearer ${apiKey}`,
-            "if-match": formatGenerationEtag(st.generation),
-          },
-        },
-      );
-      expect(del2.status).toBe(200);
-      const receipt = (await del2.json()) as RetirementReceipt;
-      expect(receipt.leaseId).toBe(created.acquired.leaseId);
-      expect(receipt.reason).toBe("completed");
-    } finally {
-      await daemon.close();
-    }
-  }, 25_000);
-
-  test("same-key replay arriving after drain() begins reconciles existing/in-flight reservation instead of returning 429", async () => {
-    let resolveAcquire!: (res: AcquireResult) => void;
-    let acquireEntered!: () => void;
-    const acquireStarted = new Promise<void>((r) => {
-      acquireEntered = r;
-    });
-    const leasesById = new Map<string, PendingLease>();
-
-    const customBackend: HostBackend = {
-      provider: {
-        acquire: async () => {
-          acquireEntered();
-          return new Promise<AcquireResult>((resolve) => {
-            resolveAcquire = resolve;
-          });
-        },
-        ready: async () => {
-          throw new Error("unused");
-        },
-        openControl: async () => {
-          throw new Error("unused");
-        },
-        end: async (leaseId, generation, reason) => ({
-          leaseId,
-          generation,
-          reason,
-          outcome: "ok",
-          revokedAtMs: Date.now(),
-          reapedAtMs: Date.now(),
-          idempotentReplay: false,
-        }),
-      },
-      status: (id) => {
-        const l = leasesById.get(id);
-        if (!l) return undefined;
-        return { leaseId: id, generation: l.generation, state: l.state, deadlineMs: l.deadlineMs };
-      },
-      capacity: () => ({
-        nodeId: "node-drain-replay",
-        bootId: "boot-drain-replay",
-        sampledAtMs: Date.now(),
-        state: "accepting",
-        engineDigest: "sha256:test",
-        isolation: "process_single_use",
-        renderModes: ["headless-new"],
-        warmSlots: 0,
-        activeSlots: 0,
-        maxActiveSlots: 2,
-        freeMemoryMiB: 2048,
-        freeCores: 2,
-        coldCost: { memoryMiB: 256, cores: 0.5 },
-        warmPromotionCost: { memoryMiB: 64, cores: 0.25 },
-      }),
-      stopRefill: () => {},
-      close: async () => {},
-    };
-
-    const apiKey = "belljar_sk_drain_replay_test";
-    const daemon = startDaemon({
-      nodeId: "node-drain-replay",
-      bootId: "boot-drain-replay",
-      hostname: "127.0.0.1",
-      port: 0,
-      customBackend,
-      apiKeys: [{ keyId: "k1", key: apiKey, principalId: "p-drain-replay" }],
-    });
-
-    try {
-      const payload = JSON.stringify({ ttlMs: 15_000 });
-      const firstCreate = fetch(`${daemon.origin}/v1/leases?waitMs=50`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${apiKey}`,
-          "content-type": "application/json",
-          "idempotency-key": "drain-replay-key",
-        },
-        body: payload,
-      });
-
-      await acquireStarted;
-
-      // Start drain(1000) while firstCreate is in-flight
-      const drainPromise = daemon.drain(1_000);
-
-      // Brand-new unseen create during drain MUST still get 429 host_draining
-      const unseenCreate = await fetch(`${daemon.origin}/v1/leases?waitMs=50`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${apiKey}`,
-          "content-type": "application/json",
-          "idempotency-key": "drain-replay-unseen-new-key",
-        },
-        body: payload,
-      });
-      expect(unseenCreate.status).toBe(429);
-
-      // Same-key replay arriving AFTER drain() began MUST wait/reconcile and NEVER return 429!
-      const replayDuringDrain = fetch(`${daemon.origin}/v1/leases?waitMs=50`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${apiKey}`,
-          "content-type": "application/json",
-          "idempotency-key": "drain-replay-key",
-        },
-        body: payload,
-      });
-
-      await new Promise((r) => setTimeout(r, 30));
-      const now = Date.now();
-      const acquiredLease: PendingLease = {
-        ok: true,
-        leaseId: "lease_drain_reconciled",
-        requestId: "req-drain-replay",
-        principalId: "p-drain-replay",
-        generation: 1,
-        state: "allocated",
-        acquiredAtMs: now,
-        deadlineMs: now + 15_000,
-      };
-      leasesById.set(acquiredLease.leaseId, acquiredLease);
-      resolveAcquire(acquiredLease);
-
-      const [res1, resReplay] = await Promise.all([firstCreate, replayDuringDrain]);
-      expect([201, 202]).toContain(res1.status);
-      expect([201, 202]).toContain(resReplay.status);
-      expect(resReplay.status).not.toBe(429);
-      const replayBody = (await resReplay.json()) as CreateReply;
-      expect(replayBody.acquired.leaseId).toBe("lease_drain_reconciled");
-
-      await drainPromise;
-    } finally {
-      await daemon.close();
-    }
-  }, 15_000);
-
-  test("unexpected backend acquire() exception returns 503 (not 429) on initial call and replay", async () => {
-    let calls = 0;
-    const customBackend: HostBackend = {
-      provider: {
-        acquire: async () => {
-          calls += 1;
-          throw new Error("ambiguous_backend_crash_after_partial_alloc");
-        },
-        ready: async () => {
-          throw new Error("unused");
-        },
-        openControl: async () => {
-          throw new Error("unused");
-        },
-        end: async () => {
-          throw new Error("unused");
-        },
-      },
-      status: () => undefined,
-      capacity: () => ({
-        nodeId: "node-uncertain-acquire",
-        bootId: "boot-uncertain-acquire",
-        sampledAtMs: Date.now(),
-        state: "accepting",
-        engineDigest: "sha256:test",
-        isolation: "process_single_use",
-        renderModes: ["headless-new"],
-        warmSlots: 0,
-        activeSlots: 0,
-        maxActiveSlots: 2,
-        freeMemoryMiB: 2048,
-        freeCores: 2,
-        coldCost: { memoryMiB: 256, cores: 0.5 },
-        warmPromotionCost: { memoryMiB: 64, cores: 0.25 },
-      }),
-      stopRefill: () => {},
-      close: async () => {},
-    };
-
-    const apiKey = "belljar_sk_uncertain_acquire_test";
-    const daemon = startDaemon({
-      nodeId: "node-uncertain-acquire",
-      bootId: "boot-uncertain-acquire",
-      hostname: "127.0.0.1",
-      port: 0,
-      customBackend,
-      apiKeys: [{ keyId: "k1", key: apiKey, principalId: "p-uncertain" }],
-    });
-
-    try {
-      const headers = {
-        authorization: `Bearer ${apiKey}`,
-        "content-type": "application/json",
-        "idempotency-key": "uncertain-acquire-key",
-      };
-      const r1 = await fetch(`${daemon.origin}/v1/leases?waitMs=50`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ ttlMs: 15_000 }),
-      });
-      expect(r1.status).toBe(503);
-      expect(calls).toBe(1);
-
-      const r2 = await fetch(`${daemon.origin}/v1/leases?waitMs=50`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({ ttlMs: 15_000 }),
-      });
-      expect(r2.status).toBe(503);
-      expect(calls).toBe(1);
-    } finally {
-      await daemon.close();
-    }
+  test("the owner's token attaches once, at one capability", async () => {
+    await using daemon = new Daemon();
+    const session = await daemon.open({}, "interact");
+    const again = await session.control({ op: "attach", capability: "interact" }, {}, session.owner);
+    expect(again.body.grant.token).toBe(session.token);
+    expect(refusal(await session.control({ op: "attach", capability: "full" }, {}, session.owner))).toEqual([
+      409,
+      "owner_conflict",
+      "incompatible_reattach_capability",
+    ]);
+    expect(refusal(await session.control({ op: "attach", capability: "interact" }))).toEqual([
+      403,
+      "forbidden",
+      "attach_requires_owner_bootstrap_grant",
+    ]);
+    expect(refusal(await session.control({ op: "issue", scope: "live_view" }, {}, session.owner))).toEqual([
+      403,
+      "forbidden",
+      "requires_attached_session_grant",
+    ]);
+    const { status } = (await session.status("?include=owner")).body.attachedCapability
+      ? { status: "seen" }
+      : { status: "" };
+    expect(status).toBe("seen");
   });
 
-  test("DaemonJournal preserves 0o755 on an existing parent directory while enforcing 0o600 on DB", () => {
-    const tmpRoot = mkdtempSync(join(tmpdir(), "belljar-journal-perms-"));
-    const sharedDir = join(tmpRoot, "shared-755");
-    mkdirSync(sharedDir, { recursive: true });
-    chmodSync(sharedDir, 0o755);
-    expect(statSync(sharedDir).mode & 0o777).toBe(0o755);
-
-    const dbPath = join(sharedDir, "daemon.sqlite");
-    const journal = new DaemonJournal({ dbPath, bootId: "boot-journal-perms" });
-    try {
-      expect(statSync(sharedDir).mode & 0o777).toBe(0o755);
-      expect(statSync(dbPath).mode & 0o777).toBe(0o600);
-    } finally {
-      journal.close();
-      rmSync(tmpRoot, { recursive: true, force: true });
-    }
+  test("a session token does no more than its capability", async () => {
+    await using daemon = new Daemon();
+    const reader = await daemon.open({}, "read");
+    expect((await reader.op("controlQueryText", { selector: "h1" })).body.value).toBe("text of h1");
+    expect(refusal(await reader.op("goto", { url: "https://x.example" }))).toEqual([
+      403,
+      "forbidden",
+      "capability_read_only",
+    ]);
+    expect(refusal(await reader.control({ op: "issue", scope: "live_view", mode: "interactive" }))).toEqual([
+      403,
+      "forbidden",
+      "interactive_requires_interact",
+    ]);
+    const actor = await daemon.open({}, "interact");
+    for (const [op, args] of [
+      ["controlEvaluateIsolated", { expression: "1" }],
+      ["act", { step: { op: "eval", expression: "1" } }],
+      ["run", { steps: [{ op: "eval", expression: "1" }] }],
+    ] as const)
+      expect(refusal(await actor.op(op, args))).toEqual([403, "forbidden", "capability_requires_full"]);
+    expect(refusal(await actor.control({ op: "issue", scope: "cdp_owner" }))).toEqual([
+      403,
+      "forbidden",
+      "capability_requires_full",
+    ]);
+    expect((await actor.control({ op: "issue", scope: "cdp_observer" })).body.grant.capability).toBe("read");
+    expect(refusal(await actor.ask("/uploads?filename=x", "POST", { body: "x" }))).toEqual([
+      403,
+      "forbidden",
+      "capability_requires_full",
+    ]);
   });
 
-  test("hung provider.acquire never blocks drain(100) beyond graceMs and late settlement produces zero unhandled rejections", async () => {
-    let resolveHungAcquire!: (res: AcquireResult) => void;
-    let acquireEntered!: () => void;
-    const acquireStarted = new Promise<void>((r) => {
-      acquireEntered = r;
+  test("issued tokens repeat with their key, end when told to, and expire", async () => {
+    await using daemon = new Daemon();
+    const session = await daemon.open();
+    const issue = (request: object, key?: string) =>
+      session.control({ op: "issue", ...request }, key ? { "idempotency-key": key } : {});
+    const first = await issue({ scope: "cdp_owner", ticketTtlMs: 5_000 }, "k");
+    const { origin } = daemon.server;
+    expect(first.body).toMatchObject({
+      grant: { scope: "cdp_owner", capability: "full" },
+      endpoint: { scope: "cdp_owner" },
     });
-    const unhandled: unknown[] = [];
-    const onUnhandled = (reason: unknown) => {
-      unhandled.push(reason);
-    };
-    process.on("unhandledRejection", onUnhandled);
+    expect(first.body.ticket.wsUrl).toStartWith(
+      `${origin.replace("http", "ws")}/v1/leases/${session.leaseId}/cdp/ws?ticket=belljar_t1_`,
+    );
+    expect((await issue({ scope: "cdp_owner", ticketTtlMs: 5_000 }, "k")).body.grant.token).toBe(
+      first.body.grant.token,
+    );
+    expect(refusal(await issue({ scope: "cdp_observer" }, "k"))).toEqual([
+      409,
+      "idempotency_conflict",
+      "issue_args_mismatch",
+    ]);
+    const { grantId } = first.body.grant;
+    expect((await session.control({ op: "revoke", grantId })).status).toBe(204);
+    expect(refusal(await issue({ scope: "cdp_owner", ticketTtlMs: 5_000 }, "k"))).toEqual([
+      403,
+      "forbidden",
+      "grant_revoked",
+    ]);
+    expect(refusal(await session.control({ op: "revoke", grantId: "gr_none" }))).toEqual([
+      404,
+      "not_found",
+      "grant_not_found",
+    ]);
+    const discovery = (url: string) =>
+      daemon.ask(url.slice(origin.length).replace("/cdp?", "/cdp/json/version?"), "GET", { token: "" });
+    expect(refusal(await discovery(first.body.ticket.discoveryUrl))).toEqual([
+      403,
+      "forbidden",
+      "grant_revoked",
+    ]);
+    const at = `/v1/leases/${session.leaseId}/cdp/json/version`;
+    expect(refusal(await daemon.ask(`${at}?ticket=${KEY}`, "GET", { token: "" }))).toEqual([
+      401,
+      "unauthorized",
+      "api_key_in_url_forbidden",
+    ]);
+    expect(refusal(await daemon.ask(`${at}?token=${session.token}`, "GET", { token: "" }))).toEqual([
+      401,
+      "unauthorized",
+      "raw_token_in_url_forbidden",
+    ]);
+    const brief = await issue({ scope: "live_view", ttlMs: 1_000 });
+    expect(brief.body.grant.expiresAtMs - Date.now()).toBeLessThanOrEqual(1_000);
+    await Bun.sleep(1_050);
+    const frame = await session.ask("/live/frame", "GET", { token: brief.body.grant.token });
+    expect(refusal(frame)).toEqual([410, "lease_expired", "grant_expired"]);
+  });
 
-    const customBackend: HostBackend = {
-      provider: {
-        acquire: async () => {
-          acquireEntered();
-          return new Promise<AcquireResult>((resolve) => {
-            resolveHungAcquire = resolve;
-          });
-        },
-        ready: async () => {
-          throw new Error("unused");
-        },
-        openControl: async () => {
-          throw new Error("unused");
-        },
-        end: async (leaseId, generation, reason) => ({
-          leaseId,
-          generation,
-          reason,
-          outcome: "ok",
-          revokedAtMs: Date.now(),
-          reapedAtMs: Date.now(),
-          idempotentReplay: false,
-        }),
-      },
-      status: () => undefined,
-      capacity: () => ({
-        nodeId: "node-bounded-drain",
-        bootId: "boot-bounded-drain",
-        sampledAtMs: Date.now(),
-        state: "accepting",
-        engineDigest: "sha256:test",
-        isolation: "process_single_use",
-        renderModes: ["headless-new"],
-        warmSlots: 0,
-        activeSlots: 0,
-        maxActiveSlots: 2,
-        freeMemoryMiB: 2048,
-        freeCores: 2,
-        coldCost: { memoryMiB: 256, cores: 0.5 },
-        warmPromotionCost: { memoryMiB: 64, cores: 0.25 },
-      }),
-      stopRefill: () => {},
-      close: async () => {},
-    };
+  test("a ticket is only made where it stays on this machine", async () => {
+    await using daemon = new Daemon({ publicOrigin: "https://browsers.example" });
+    const session = await daemon.open();
+    expect(refusal(await session.control({ op: "issue", scope: "cdp_owner", ticketTtlMs: 5_000 }))).toEqual([
+      403,
+      "forbidden",
+      "loopback_ticket_requires_loopback",
+    ]);
+    const live = await session.control({ op: "issue", scope: "live_view" });
+    expect(live.body.endpoint.url).toBe(`https://browsers.example/v1/leases/${session.leaseId}/live`);
+  });
 
-    const apiKey = "belljar_sk_bounded_drain_test";
-    const daemon = startDaemon({
-      nodeId: "node-bounded-drain",
-      bootId: "boot-bounded-drain",
-      hostname: "127.0.0.1",
-      port: 0,
-      customBackend,
-      apiKeys: [{ keyId: "k1", key: apiKey, principalId: "p-hung" }],
+  test("changes need the generation the caller believes in", async () => {
+    await using daemon = new Daemon();
+    const { leaseId, token, owner } = await daemon.open();
+    const at = `/v1/leases/${leaseId}`;
+    const body = { op: "tabList", args: {} };
+    const wrong = { "if-match": formatGenerationEtag(9) };
+    expect(refusal(await daemon.ask(`${at}/ops`, "POST", { token, body }))).toEqual([
+      428,
+      "precondition_required",
+      "missing_if_match_generation",
+    ]);
+    expect(
+      refusal(await daemon.ask(`${at}/ops`, "POST", { token, body, headers: { "if-match": "nine" } })),
+    ).toEqual([400, "bad_request", "invalid_if_match_format"]);
+    for (const [path, method, as, body] of [
+      ["/ops", "POST", token, { op: "controlQueryText", args: { selector: "h1" } }],
+      ["/control", "POST", owner, { op: "attach", capability: "full" }],
+      ["", "DELETE", KEY, undefined],
+    ] as const)
+      expect(refusal(await daemon.ask(`${at}${path}`, method, { token: as, body, headers: wrong }))).toEqual([
+        409,
+        "stale_generation",
+        "generation_mismatch",
+      ]);
+  });
+
+  test("a router speaks for its tenants only with its service token", async () => {
+    await using daemon = new Daemon({
+      routerServiceTokens: [{ token: "service-token", capabilityCeiling: "interact" }],
     });
+    const vouched = (token: string) =>
+      signRouterPrincipalAssertion(token, { principalId: "tenant-z", credentialId: "key-z" });
+    const list = (token: string, header: string) =>
+      daemon.ask("/v1/leases", "GET", { token, headers: { [ROUTER_PRINCIPAL_HEADER]: header } });
+    const allowed = await list("service-token", vouched("service-token"));
+    expect(allowed.status).toBe(200);
+    expect(allowed.headers.get(ROUTER_PRINCIPAL_HEADER)).toBe("tenant-z");
+    expect((await list("service-token", vouched("another"))).status).toBe(401);
+    expect((await list(KEY, vouched("service-token"))).status).toBe(401);
+    expect((await list("service-token", "tenant-z")).status).toBe(401);
+  });
 
-    try {
-      const hungReq = fetch(`${daemon.origin}/v1/leases?waitMs=50`, {
+  test("a page from another site may not call the API", async () => {
+    await using daemon = new Daemon();
+    const from = (origin: string) => daemon.ask("/v1/leases", "GET", { headers: { origin } });
+    expect(refusal(await from("https://evil.example"))).toEqual([403, "forbidden", "origin_not_allowed"]);
+    expect((await from(daemon.server.origin)).status).toBe(200);
+  });
+});
+
+describe("operations", () => {
+  test("changes run one at a time and in order, reads beside them, and a long line is refused", async () => {
+    await using daemon = new Daemon();
+    const session = await daemon.open();
+    const gates = Array.from({ length: 12 }, hold);
+    const ran: string[] = [];
+    daemon.browsers.before.evaluate = async (expression) => {
+      ran.push(expression);
+      await gates[Number(expression)]?.promise;
+      return expression;
+    };
+    const evaluate = (expression: string) => session.op("controlEvaluateIsolated", { expression });
+    const running = [evaluate("0")];
+    await until(() => ran.length === 1);
+    for (let i = 1; i <= 8; i++) {
+      running.push(evaluate(`${i}`));
+      await Bun.sleep(5);
+    }
+    expect(refusal(await evaluate("9"))).toEqual([429, "operation_busy", "lease_op_queue_full"]);
+    expect((await session.op("controlQueryText", { selector: "h1" })).status).toBe(200);
+    expect(ran).toEqual(["0"]);
+    for (const gate of gates) gate.resolve();
+    expect((await Promise.all(running)).map(({ body }) => body.value)).toEqual([
+      "0",
+      "1",
+      "2",
+      "3",
+      "4",
+      "5",
+      "6",
+      "7",
+      "8",
+    ]);
+    expect(ran).toEqual(["0", "1", "2", "3", "4", "5", "6", "7", "8"]);
+  });
+
+  test("a repeated key does it once", async () => {
+    await using daemon = new Daemon();
+    const session = await daemon.open();
+    let count = 0;
+    daemon.browsers.before.evaluate = async () => {
+      count += 1;
+      await Bun.sleep(20);
+      return { count };
+    };
+    const once = (expression: string, key = "k") =>
+      session.op("controlEvaluateIsolated", { expression }, { "idempotency-key": key });
+    const answers = await Promise.all([once("a"), once("a")]);
+    answers.push(await once("a"));
+    expect(answers.map(({ body }) => body.value)).toEqual([{ count: 1 }, { count: 1 }, { count: 1 }]);
+    expect(refusal(await once("b"))).toEqual([409, "idempotency_conflict", "op_args_mismatch"]);
+    expect((await once("b", "other")).body.value).toEqual({ count: 2 });
+  });
+
+  test("a repeated action says that it is a repeat, and a changed one is refused as in a local session", async () => {
+    await using daemon = new Daemon();
+    const { op, leaseId } = await daemon.open();
+    const press = (key: string) =>
+      op("act", { step: { op: "press", key }, options: { settle: false } }, { "idempotency-key": "k" });
+    const [first, second] = await Promise.all([press("Tab"), press("Tab")]);
+    const third = await press("Tab");
+    const receipts = [first, second, third].map(({ body }) => body.value);
+    expect(receipts.map(({ idempotentReplay }) => idempotentReplay)).toEqual([false, true, true]);
+    expect(new Set(receipts.map(({ actionId }) => actionId)).size).toBe(1);
+    expect(receipts[0].leaseId).toBe(leaseId);
+    expect((await press("Enter")).body.value).toMatchObject({
+      ok: false,
+      effect: "refused",
+      evidence: { reason: "idempotency_conflict" },
+      idempotentReplay: false,
+    });
+  });
+
+  test("what waits is left undone when its caller is gone, unless someone else waits for it too", async () => {
+    await using daemon = new Daemon();
+    const { op, ask, leaseId, token, etag } = await daemon.open();
+    const ran: string[] = [];
+    const gate = hold();
+    daemon.browsers.before.evaluate = async (expression) => {
+      ran.push(expression);
+      if (expression === "first") await gate.promise;
+      return expression;
+    };
+    const first = op("controlEvaluateIsolated", { expression: "first" }, { "x-belljar-attempt": "a" });
+    await until(() => ran.length === 1);
+    const leave = (expression: string, key: string, signal: AbortSignal) =>
+      fetch(`http://127.0.0.1:${daemon.server.port}/v1/leases/${leaseId}/ops`, {
         method: "POST",
         headers: {
-          authorization: `Bearer ${apiKey}`,
+          ...etag,
+          authorization: `Bearer ${token}`,
           "content-type": "application/json",
-          "idempotency-key": "bounded-drain-hung-key",
+          "idempotency-key": key,
         },
-        body: JSON.stringify({ ttlMs: 15_000 }),
-      }).catch(() => undefined);
+        body: JSON.stringify({ op: "controlEvaluateIsolated", args: { expression } }),
+        signal,
+      }).catch(() => "left");
+    const signal = AbortSignal.timeout(100);
+    const left = [leave("nobody", "k1", signal), leave("shared", "k2", signal)];
+    await Bun.sleep(30);
+    const shared = op("controlEvaluateIsolated", { expression: "shared" }, { "idempotency-key": "k2" });
+    expect(await Promise.all(left)).toEqual(["left", "left"]);
+    const callOff = async (attempt: string) => (await ask(`/ops/${attempt}`, "DELETE")).body.begun;
+    expect([await callOff("a"), await callOff("late")]).toEqual([true, false]);
+    gate.resolve();
+    expect((await first).body.value).toBe("first");
+    expect((await shared).body.value).toBe("shared");
+    // Called off before it arrived.
+    const late = await op("controlEvaluateIsolated", { expression: "late" }, { "x-belljar-attempt": "late" });
+    expect(refusal(late)).toEqual([409, "action_cancelled", "cancelled_before_it_began"]);
+    expect(ran).toEqual(["first", "shared"]);
+  });
 
-      await acquireStarted;
+  test("bad arguments and unknown operations are refused by name", async () => {
+    await using daemon = new Daemon();
+    const { op } = await daemon.open();
+    expect(refusal(await op("fly"))).toEqual([400, "bad_request", "unknown_op"]);
+    expect(refusal(await op("goto"))).toEqual([400, "bad_request", "invalid_url"]);
+    expect(refusal(await op("snapshot", { nonsense: 1 }))[1]).toBe("invalid_argument");
+  });
 
-      const t0 = performance.now();
-      await daemon.drain(100);
-      const elapsedMs = performance.now() - t0;
-      expect(elapsedMs).toBeLessThan(500);
+  test("an answer over the size limit is refused", async () => {
+    await using daemon = new Daemon();
+    const { op } = await daemon.open();
+    daemon.browsers.before.evaluate = async () => "x".repeat(9 * 1024 * 1024);
+    expect(refusal(await op("controlEvaluateIsolated", { expression: "1" }))).toEqual([
+      413,
+      "payload_too_large",
+      "operation_result_exceeds_limit",
+    ]);
+  });
+});
 
-      // Even if the hung acquire resolves AFTER drain() closed SQLite, zero unhandled rejections occur!
-      const now = Date.now();
-      resolveHungAcquire({
-        ok: true,
-        leaseId: "lease_late_after_drain",
-        requestId: "req-late",
-        principalId: "p-hung",
-        generation: 1,
-        state: "allocated",
-        acquiredAtMs: now,
-        deadlineMs: now + 15_000,
-      });
-      await hungReq;
-      await new Promise((r) => setTimeout(r, 50));
-      expect(unhandled).toEqual([]);
-    } finally {
-      process.off("unhandledRejection", onUnhandled);
-      await daemon.close();
-    }
-  }, 15_000);
+describe("ending", () => {
+  test("many ends are one, a second is told so, and the tokens are dead at once", async () => {
+    await using daemon = new Daemon();
+    const session = await daemon.open();
+    const gate = hold();
+    daemon.browsers.before.end = () => gate.promise;
+    const ends = [session.end(), session.end("?sync=1")];
+    await until(() => daemon.browsers.calls.end === 1);
+    expect((await session.op("tabList")).status).toBe(403);
+    expect((await session.status()).body.state).toBe("revoked");
+    gate.resolve();
+    const answers = await Promise.all(ends);
+    expect(answers.map(({ body }) => [body.ok, body.reaping, body.idempotentReplay])).toEqual([
+      [true, false, false],
+      [true, false, true],
+    ]);
+    expect(daemon.browsers.calls.end).toBe(1);
+    expect((await session.end()).body.idempotentReplay).toBe(true);
+    expect((await session.status()).body).toMatchObject({
+      state: "reaped",
+      retirement: { reason: "client_ended" },
+    });
+  });
 
-  test("interact-only token is rejected (403) from minting cdp_owner while full/eval-capable token succeeds", async () => {
-    const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 2 });
-    const backend: HostBackend = {
-      provider,
-      status: (id: string) => provider.getLeaseStatus(id),
-      capacity: () => provider.getCapacity("node-cap-guard", "boot-cap-guard"),
-      stopRefill: () => provider.stopRefill(),
-      evictRetired: (older?: number, max?: number) => provider.evictRetiredLeases(older, max),
-      close: () => provider.close(),
-    };
+  test("with async reap the answer comes before the browser is gone, but its slot stays taken", async () => {
+    await using daemon = new Daemon({ asyncReap: true });
+    const session = await daemon.open();
+    const [cut, gate] = [hold(), hold()];
+    daemon.browsers.before.fence = () => cut.promise;
+    daemon.browsers.before.end = () => gate.promise;
+    let isAnswered = false;
+    const ending = session.end().finally(() => {
+      isAnswered = true;
+    });
+    // Not before it is cut off from the network, though.
+    await Bun.sleep(30);
+    expect(isAnswered).toBe(false);
+    cut.resolve();
+    expect((await ending).body).toMatchObject({ ok: true, reaping: true });
+    expect((await session.op("tabList")).status).toBe(403);
+    const capacity = () => daemon.ask("/v1/capacity", "GET", { token: "capacity-key" });
+    expect((await capacity()).body).toMatchObject({ activeSlots: 1, reapingSlots: 1, outstandingWork: 1 });
+    gate.resolve();
+    await until(async () => (await capacity()).body.activeSlots === 0);
+    expect((await session.end("?sync=1")).body).toMatchObject({ reaping: false, idempotentReplay: true });
+  });
 
-    const interactApiKey = "belljar_sk_interact_ceiling_only";
-    const fullApiKey = "belljar_sk_full_eval_capable";
+  test("a browser that will not go is reported, and can be tried again", async () => {
+    await using daemon = new Daemon();
+    const session = await daemon.open();
+    daemon.browsers.before.end = () => Promise.reject(new Error("stuck"));
+    expect(refusal(await session.end())).toEqual([503, "service_unavailable", "reap_failed"]);
+    expect((await session.status()).body).toMatchObject({ state: "revoked", failureCode: "reap_failed" });
+    expect((await daemon.ask("/metrics")).body).toContain('belljar_daemon_leases{state="reap_failed"} 1');
+    daemon.browsers.before.end = async () => {};
+    expect((await session.end()).status).toBe(200);
+  });
 
-    const daemon = startDaemon({
-      nodeId: "node-cap-guard",
-      bootId: "boot-cap-guard",
-      hostname: "127.0.0.1",
+  test("a session whose time is up, or whose browser is gone, ends without being told", async () => {
+    await using daemon = new Daemon();
+    const brief = await daemon.open({ ttlMs: 1_000 });
+    const crashed = await daemon.open();
+    void daemon.browsers.leases.get(crashed.leaseId)?.end("engine_crash");
+    await until(() => daemon.browsers.active === 0, 4_000);
+    await until(async () => (await brief.status()).body.retirement !== undefined);
+    expect((await brief.status()).body.retirement.reason).toBe("deadline_expired");
+    expect((await crashed.status()).body.retirement.reason).toBe("engine_crash");
+    expect((await daemon.ask("/v1/capacity", "GET", { token: "capacity-key" })).body.activeSlots).toBe(0);
+    const { events } = (await daemon.ask("/v1/audit?limit=100")).body;
+    const ends = events.filter(({ event }: { event: string }) => /^lease\.(ended|lost)$/.test(event));
+    expect(
+      ends.map(({ event, leaseId }: { event: string; leaseId: string }) => [event, leaseId]).sort(),
+    ).toEqual(
+      [
+        ["lease.ended", brief.leaseId],
+        ["lease.lost", crashed.leaseId],
+      ].sort(),
+    );
+  });
+
+  test("webhooks hear of a session's start and end once", async () => {
+    const got: string[] = [];
+    await using receiver = Bun.serve({
       port: 0,
-      customBackend: backend,
+      hostname: "127.0.0.1",
+      async fetch(req) {
+        const { event, leaseId } = (await req.json()) as { event: string; leaseId: string };
+        got.push(`${event} ${leaseId}`);
+        return new Response();
+      },
+    });
+    await using daemon = new Daemon({
+      allowLoopbackWebhooks: true,
       apiKeys: [
-        {
-          keyId: "key-interact",
-          key: interactApiKey,
-          principalId: "tenant-interact",
-          capabilityCeiling: "interact",
-          allowLoopbackOrigins: [fixtureOrigin],
-        },
-        {
-          keyId: "key-full",
-          key: fullApiKey,
-          principalId: "tenant-full",
-          capabilityCeiling: "full",
-          allowLoopbackOrigins: [fixtureOrigin],
-        },
+        { key: KEY, principalId: "tenant-a" },
+        { key: OTHER_KEY, principalId: "tenant-b", allowLoopbackOrigins: ["http://127.0.0.1:1"] },
       ],
     });
-
-    try {
-      const waitReady = async (
-        handle: string,
-        apiKey: string,
-        initial: LeaseStatus,
-      ): Promise<LeaseStatus> => {
-        let st = initial;
-        for (let i = 0; i < 15 && (!st.ready || !st.owner); i++) {
-          const r = await fetch(
-            `${daemon.origin}/v1/leases/${encodeURIComponent(handle)}?waitMs=2000&include=owner`,
-            { headers: { authorization: `Bearer ${apiKey}` } },
-          );
-          st = (await r.json()) as LeaseStatus;
-        }
-        return st;
-      };
-
-      // 1. Lease created with interact-only API key -> cannot mint cdp_owner (403), CAN mint cdp_observer (201)
-      const createInteract = await fetch(`${daemon.origin}/v1/leases?waitMs=2000`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${interactApiKey}`,
-          "content-type": "application/json",
-          "idempotency-key": "idem-cap-interact",
-        },
-        body: JSON.stringify({ ttlMs: 30_000, egress: { allowLoopbackOrigins: [fixtureOrigin] } }),
+    const register = (token: string) =>
+      daemon.ask("/v1/webhooks", "POST", {
+        token,
+        body: { url: receiver.url.href, events: ["lease.created", "lease.ended"] },
       });
-      expect([201, 202]).toContain(createInteract.status);
-      const createdInteract = (await createInteract.json()) as CreateReply;
-      const interactStatus = await waitReady(createdInteract.handle, interactApiKey, createdInteract.status);
-      expect(interactStatus.ready).toBeDefined();
-      expect(interactStatus.owner).toBeDefined();
+    expect(refusal(await register(OTHER_KEY))).toEqual([403, "forbidden", "webhook_origin_forbidden"]);
+    expect((await register(KEY)).status).toBe(201);
+    const session = await daemon.open();
+    await session.end();
+    await session.end();
+    await until(() => got.length === 2);
+    await Bun.sleep(50);
+    expect(got).toEqual([`lease.created ${session.leaseId}`, `lease.ended ${session.leaseId}`]);
+  });
+});
 
-      const attachInteract = await fetch(
-        `${daemon.origin}/v1/leases/${encodeURIComponent(createdInteract.handle)}/control`,
-        {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${interactStatus.owner!.token}`,
-            "if-match": formatGenerationEtag(interactStatus.generation),
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({ op: "attach", capability: "interact" }),
-        },
-      );
-      expect(attachInteract.status).toBe(200);
-      const interactSession = (await attachInteract.json()) as ControlAttachReply;
-
-      const issueOwnerDenied = await fetch(
-        `${daemon.origin}/v1/leases/${encodeURIComponent(createdInteract.handle)}/control`,
-        {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${interactSession.grant.token}`,
-            "if-match": formatGenerationEtag(interactStatus.generation),
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({ op: "issue", scope: "cdp_owner" }),
-        },
-      );
-      expect(issueOwnerDenied.status).toBe(403);
-      const deniedBody = (await issueOwnerDenied.json()) as { error: { code: string; reason: string } };
-      expect(deniedBody.error.code).toBe("forbidden");
-      expect(deniedBody.error.reason).toBe("capability_requires_full");
-
-      const issueObserverAllowed = await fetch(
-        `${daemon.origin}/v1/leases/${encodeURIComponent(createdInteract.handle)}/control`,
-        {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${interactSession.grant.token}`,
-            "if-match": formatGenerationEtag(interactStatus.generation),
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({ op: "issue", scope: "cdp_observer" }),
-        },
-      );
-      expect(issueObserverAllowed.status).toBe(201);
-
-      // 2. Lease created with full (eval-capable) API key -> minting cdp_owner succeeds (201)
-      const createFull = await fetch(`${daemon.origin}/v1/leases?waitMs=2000`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${fullApiKey}`,
-          "content-type": "application/json",
-          "idempotency-key": "idem-cap-full",
-        },
-        body: JSON.stringify({ ttlMs: 30_000, egress: { allowLoopbackOrigins: [fixtureOrigin] } }),
-      });
-      expect([201, 202]).toContain(createFull.status);
-      const createdFull = (await createFull.json()) as CreateReply;
-      const fullStatus = await waitReady(createdFull.handle, fullApiKey, createdFull.status);
-      expect(fullStatus.ready).toBeDefined();
-      expect(fullStatus.owner).toBeDefined();
-
-      const attachFull = await fetch(
-        `${daemon.origin}/v1/leases/${encodeURIComponent(createdFull.handle)}/control`,
-        {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${fullStatus.owner!.token}`,
-            "if-match": formatGenerationEtag(fullStatus.generation),
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({ op: "attach", capability: "full" }),
-        },
-      );
-      expect(attachFull.status).toBe(200);
-      const fullSession = (await attachFull.json()) as ControlAttachReply;
-
-      const issueOwnerAllowed = await fetch(
-        `${daemon.origin}/v1/leases/${encodeURIComponent(createdFull.handle)}/control`,
-        {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${fullSession.grant.token}`,
-            "if-match": formatGenerationEtag(fullStatus.generation),
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({ op: "issue", scope: "cdp_owner" }),
-        },
-      );
-      expect(issueOwnerAllowed.status).toBe(201);
-      const issuedOwner = (await issueOwnerAllowed.json()) as ControlIssueReply;
-      expect(issuedOwner.grant.scope).toBe("cdp_owner");
-      expect(issuedOwner.grant.capability).toBe("full");
-    } finally {
-      await daemon.close();
-    }
-  }, 30_000);
-
-  test("parseDaemonCliArgs keeps loopback egress disabled by default even on --host 127.0.0.1 and requires explicit opt-in", () => {
-    const defaultLocal = parseDaemonCliArgs(["--host", "127.0.0.1", "--port", "8790"], {});
-    expect(defaultLocal.ok).toBe(true);
-    if (defaultLocal.ok) {
-      expect(defaultLocal.config.allowAnyLoopback).toBe(false);
-    }
-
-    const explicitFlag = parseDaemonCliArgs(["--host", "127.0.0.1", "--allow-loopback-egress"], {});
-    expect(explicitFlag.ok).toBe(true);
-    if (explicitFlag.ok) {
-      expect(explicitFlag.config.allowAnyLoopback).toBe(true);
-    }
-
-    const explicitEnv = parseDaemonCliArgs(["--host", "127.0.0.1"], {
-      BELLJAR_DAEMON_ALLOW_LOOPBACK_EGRESS: "1",
-    });
-    expect(explicitEnv.ok).toBe(true);
-    if (explicitEnv.ok) {
-      expect(explicitEnv.config.allowAnyLoopback).toBe(true);
-    }
+describe("draining and restarting", () => {
+  test("a draining daemon takes no more, lets sessions finish, and says so", async () => {
+    await using daemon = new Daemon();
+    const session = await daemon.open();
+    expect(refusal(await daemon.ask("/v1/admin/drain", "POST"))).toEqual([
+      401,
+      "unauthorized",
+      "invalid_admin_credential",
+    ]);
+    const drained = await daemon.ask("/v1/admin/drain?graceMs=4000", "POST", { token: "admin-token" });
+    expect([drained.status, drained.body]).toEqual([
+      202,
+      { ok: true, state: "draining", activeLeases: 1, outstandingWork: 0 },
+    ]);
+    expect((await daemon.ask("/readyz")).status).toBe(503);
+    expect((await daemon.ask("/livez")).status).toBe(200);
+    expect((await daemon.ask("/v1/health")).body).toEqual({ state: "draining" });
+    expect(refusal(await daemon.create())).toEqual([429, "capacity_refused", "host_draining"]);
+    expect((await session.op("controlQueryText", { selector: "h1" })).status).toBe(200);
+    await session.end();
+    expect(await daemon.server.drain()).toEqual({ ok: true, timedOut: false, unreapedCount: 0 });
   });
 
-  test("daemon main fails fast without an API key when stderr is not a TTY", () => {
-    const env: Record<string, string> = {};
-    for (const [k, v] of Object.entries(process.env)) {
-      if (v !== undefined && !k.startsWith("BELLJAR_")) env[k] = v;
-    }
-    const proc = Bun.spawnSync([process.execPath, join(import.meta.dir, "../src/main.ts"), "--port", "0"], {
-      env,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    expect(proc.exitCode).toBe(1);
-    expect(proc.stderr.toString()).toContain(
-      "Set BELLJAR_DAEMON_API_KEY, pass --api-key-file <path>, or pass --ephemeral-dev-key.",
-    );
-    const parsed = parseDaemonCliArgs(["--ephemeral-dev-key"], {});
-    expect(parsed.ok && parsed.config.ephemeralDevKey).toBe(true);
+  test("a drain waits for a create under way, and wakes whoever waits for a slow browser", async () => {
+    const gate = hold();
+    const daemon = new Daemon({ artifacts: artifactsAfter(gate.promise) });
+    daemon.browsers.before.ready = () => new Promise(() => {});
+    const creating = daemon.create("x", { extensionIds: ["any"] });
+    await until(() => daemon.server.manager.outstanding === 1);
+    const draining = daemon.server.drain(400);
+    gate.resolve();
+    expect((await creating).status).toBe(202);
+    await draining;
+    expect(daemon.browsers.calls.end).toBe(1);
   });
 
-  test("mapRuntimeErrorToHttp classifies CdpConnectionClosedError via instanceof and never maps unrelated 'closed' errors to 410", () => {
-    const cdpClosed = mapRuntimeErrorToHttp(new CdpConnectionClosedError("transport_closed"));
-    expect(cdpClosed.status).toBe(410);
-    expect(cdpClosed.code).toBe("lease_expired");
-    expect(cdpClosed.reason).toBe("cdp_connection_closed");
-
-    const leaseExpired = mapRuntimeErrorToHttp(new LeaseExpiredError("lease-1", Date.now()));
-    expect(leaseExpired.status).toBe(410);
-    expect(leaseExpired.code).toBe("lease_expired");
-
-    const staleGen = mapRuntimeErrorToHttp(new StaleGenerationError("lease-1", 1, 2));
-    expect(staleGen.status).toBe(409);
-    expect(staleGen.code).toBe("stale_generation");
-
-    const authErr = mapRuntimeErrorToHttp(new ControlAuthError("token_revoked", "lease-1"));
-    expect(authErr.status).toBe(403);
-    expect(authErr.code).toBe("forbidden");
-
-    const unknownAfterDispatch = mapRuntimeErrorToHttp(
-      new ActionUnknownAfterDispatchError("click", "act-1", "transport ended"),
-    );
-    expect(unknownAfterDispatch.status).toBe(503);
-    expect(unknownAfterDispatch.code).toBe("action_unknown_after_dispatch");
-
-    for (const msg of [
-      "Modal dialog is closed",
-      "Element is not active",
-      "Invitation revoked by admin",
-      "Cache entry reaped",
-    ]) {
-      const mapped = mapRuntimeErrorToHttp(new Error(msg));
-      expect(mapped.status).toBe(500);
-      expect(mapped.code).toBe("internal_error");
-    }
-  });
-
-  test("daemon CDP WebSocket gives 2x frame headroom so oversized frames close cleanly with BACKPRESSURE", async () => {
-    const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
-    const backend = {
-      provider,
-      status: (id: string) => provider.getLeaseStatus(id),
-      capacity: () => provider.getCapacity("node-ws-cap", "boot-ws-cap"),
-      stopRefill: () => provider.stopRefill(),
-      evictRetired: (older?: number, max?: number) => provider.evictRetiredLeases(older, max),
-      close: () => provider.close(),
-    };
-
-    const apiKey = "belljar_sk_ws_headroom_secret_123456";
-    const daemon = startDaemon({
-      nodeId: "node-ws-cap",
-      bootId: "boot-ws-cap",
-      hostname: "127.0.0.1",
-      port: 0,
-      customBackend: backend,
-      apiKeys: [
-        {
-          keyId: "key-ws-cap",
-          key: apiKey,
-          principalId: "tenant-ws-cap",
-          allowLoopbackOrigins: [fixtureOrigin],
-        },
-      ],
-    });
-
-    try {
-      const createRes = await fetch(`${daemon.origin}/v1/leases?waitMs=2000`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${apiKey}`,
-          "content-type": "application/json",
-          "idempotency-key": "idem-ws-headroom",
-        },
-        body: JSON.stringify({ ttlMs: 30_000, egress: { allowLoopbackOrigins: [fixtureOrigin] } }),
-      });
-      expect([201, 202]).toContain(createRes.status);
-      const created = (await createRes.json()) as CreateReply;
-      let st = created.status;
-      for (let i = 0; i < 15 && (!st.ready || !st.owner); i++) {
-        const r = await fetch(
-          `${daemon.origin}/v1/leases/${encodeURIComponent(created.handle)}?waitMs=2000&include=owner`,
-          { headers: { authorization: `Bearer ${apiKey}` } },
-        );
-        st = (await r.json()) as LeaseStatus;
+  test("nothing that hangs holds a drain past its time", async () => {
+    const never = new Promise<void>(() => {});
+    for (const stuck of ["create", "end", "close"] as const) {
+      const gate = hold();
+      const daemon = new Daemon({ artifacts: artifactsAfter(gate.promise) });
+      if (stuck === "create") {
+        daemon.create("x", { extensionIds: ["any"] }).catch(() => {});
+        await until(() => daemon.server.manager.outstanding === 1);
+      } else {
+        await daemon.open();
+        daemon.browsers.before[stuck] = () => never;
       }
-      expect(st.owner).toBeDefined();
-
-      const attachRes = await fetch(
-        `${daemon.origin}/v1/leases/${encodeURIComponent(created.handle)}/control`,
-        {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${st.owner!.token}`,
-            "if-match": formatGenerationEtag(st.generation),
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({ op: "attach", capability: "full" }),
-        },
-      );
-      expect(attachRes.status).toBe(200);
-      const attached = (await attachRes.json()) as ControlAttachReply;
-
-      const issueRes = await fetch(
-        `${daemon.origin}/v1/leases/${encodeURIComponent(created.handle)}/control`,
-        {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${attached.grant.token}`,
-            "if-match": formatGenerationEtag(st.generation),
-            "content-type": "application/json",
-          },
-          body: JSON.stringify({ op: "issue", scope: "cdp_owner" }),
-        },
-      );
-      expect(issueRes.status).toBe(201);
-      const issued = (await issueRes.json()) as ControlIssueReply;
-
-      const wsUrl = `ws://127.0.0.1:${daemon.port}/v1/leases/${encodeURIComponent(created.handle)}/cdp/ws`;
-      const ws = new WebSocket(wsUrl, {
-        headers: { authorization: `Bearer ${issued.grant.token}` },
-      } as unknown as string[]);
-
-      await new Promise<void>((resolve, reject) => {
-        ws.addEventListener("open", () => resolve(), { once: true });
-        ws.addEventListener("error", (err) => reject(err), { once: true });
-      });
-
-      const closed = new Promise<{ code: number; reason: string }>((resolve) => {
-        ws.addEventListener("close", (ev) => resolve({ code: ev.code, reason: ev.reason }), { once: true });
-      });
-
-      // Exceeds the gateway's MAX_CDP_FRAME_BYTES while fitting inside Bun's 2x maxPayloadLength headroom.
-      ws.send("x".repeat(WIRE_LIMITS.MAX_CDP_FRAME_BYTES + 1));
-      const closeEvt = await closed;
-      expect(closeEvt.code).toBe(WS_CLOSE_CODES.BACKPRESSURE);
-      expect(closeEvt.reason).toBe("frame_too_large");
-    } finally {
-      await daemon.close();
+      const started = performance.now();
+      const { ok, timedOut } = await daemon.server.drain(200);
+      expect({ stuck, ok, timedOut }).toEqual({ stuck, ok: false, timedOut: true });
+      expect(performance.now() - started).toBeLessThan(600);
+      gate.resolve();
     }
-    expect(provider.liveTrackedPids).toEqual([]);
-  }, 30_000);
+  });
 
-  test("host admission defaults to real os.totalmem()/cores, honors overrides, and refuses over-admission", async () => {
-    const realMemoryMiB = Math.floor(totalmem() / (1024 * 1024));
-    const realCores = Math.max(1, availableParallelism());
-
-    expect(resolveHostAdmission({}, {})).toMatchObject({
-      hostMemoryMiB: realMemoryMiB,
-      hostPhysicalCores: realCores,
-    });
-    expect(
-      resolveHostAdmission({}, { BELLJAR_DAEMON_HOST_MEMORY_MIB: "15360", BELLJAR_DAEMON_HOST_CORES: "8" }),
-    ).toMatchObject({ hostMemoryMiB: 15_360, hostPhysicalCores: 8 });
-    expect(
-      resolveHostAdmission(
-        { hostMemoryMiB: 4_096 },
-        { BELLJAR_DAEMON_HOST_MEMORY_MIB: "15360", BELLJAR_DAEMON_HOST_CORES: "x" },
-      ),
-    ).toMatchObject({ hostMemoryMiB: 4_096, hostPhysicalCores: realCores });
-
-    // 4 GiB host, 20% reserve, 1229 MiB per active lease: exactly 2 fit, the 3rd is refused on memory.
-    const small = new HostAdmissionController(
-      resolveHostAdmission({ hostMemoryMiB: 4_096, hostPhysicalCores: 64 }, {}),
-    );
-    expect(small.tryAdmitActive("a").admitted).toBe(true);
-    expect(small.tryAdmitActive("b").admitted).toBe(true);
-    expect(small.tryAdmitActive("c")).toMatchObject({ admitted: false, reason: "host_memory_ceiling" });
-
-    const capKey = "belljar_cap_host_sizing_reader_123456";
-    const readCapacity = async (origin: string): Promise<DaemonCapacity> => {
-      const res = await fetch(`${origin}/v1/capacity`, { headers: { authorization: `Bearer ${capKey}` } });
-      expect(res.status).toBe(200);
-      return (await res.json()) as DaemonCapacity;
-    };
-    const common = {
-      hostname: "127.0.0.1",
-      port: 0,
-      apiKeys: [{ keyId: "k", key: "belljar_sk_host_sizing_secret_123456", principalId: "tenant-host" }],
-      capacityReaderKeys: [capKey],
-    };
-
-    const real = startDaemon({ ...common, localProviderOptions: { warmPoolSize: 0, maxConcurrent: 64 } });
+  test("a drain is over once nobody has used the last session for a while", async () => {
+    process.env.BELLJAR_TEST_IDLE_MS = "300";
     try {
-      const cap = await readCapacity(real.origin);
-      expect(cap.host).toMatchObject({ memoryMiB: realMemoryMiB, physicalCores: realCores });
-      expect(cap.host?.usableMemoryMiB).toBe(Math.floor(realMemoryMiB * 0.8));
-      expect(cap.freeMemoryMiB).toBeLessThanOrEqual(realMemoryMiB);
+      await using daemon = new Daemon();
+      const { leaseId } = await daemon.open({ ttlMs: DAY });
+      expect(await daemon.server.drain(20_000)).toEqual({ ok: true, timedOut: false, unreapedCount: 0 });
+      expect(daemon.browsers.leases.get(leaseId)?.retirement?.reason).toBe("idle_expired");
     } finally {
-      await real.close();
+      delete process.env.BELLJAR_TEST_IDLE_MS;
     }
+  });
 
-    const pinned = startDaemon({
-      ...common,
-      localProviderOptions: { warmPoolSize: 0, maxConcurrent: 64 },
-      admission: { hostMemoryMiB: 4_096, hostPhysicalCores: 2 },
-    });
-    try {
-      const cap = await readCapacity(pinned.origin);
-      expect(cap.host).toEqual({
-        memoryMiB: 4_096,
-        physicalCores: 2,
-        usableMemoryMiB: 3_276,
-        usableCores: 1.4,
-      });
-      expect(cap.freeMemoryMiB).toBeCloseTo(3_276.8, 1);
-    } finally {
-      await pinned.close();
+  test("a day-long session is remembered for a day after its end, and for as long as it runs", async () => {
+    const journal = new Journal(openDb(":memory:", JOURNAL_TABLES), "boot");
+    const now = Date.now();
+    const rows = { ended: now + DAY, running: undefined, unknown: undefined };
+    for (const [name, reapedAtMs] of Object.entries(rows)) {
+      const key = { principalId: "p", keyId: "k", idempotencyKey: name };
+      await journal.reserve(key, "hash");
+      if (name === "unknown") continue;
+      const retirement = reapedAtMs === undefined ? undefined : ({ reapedAtMs } as RetirementReceipt);
+      await journal.settle(key, { acquired: { leaseId: name } as PendingLease, retirement });
     }
+    const known = async (at: number) => {
+      await journal.sweep(at);
+      const found = await Promise.all(
+        Object.keys(rows).map((idempotencyKey) =>
+          journal.find({ principalId: "p", keyId: "k", idempotencyKey }),
+        ),
+      );
+      return found.map((row) => row !== undefined);
+    };
+    expect(await known(now + DAY - 1_000)).toEqual([true, true, true]);
+    expect(await known(now + 2 * DAY - 1_000)).toEqual([true, true, false]);
+    expect(await known(now + 2 * DAY + 1_000)).toEqual([false, true, false]);
+  });
+
+  test("a daemon restarted on its journal knows how sessions went", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "belljar-journal-"));
+    const journalDb = join(dir, "journal.sqlite");
+    const first = new Daemon({ journalDb });
+    const done = (await first.create("done")).body;
+    await first.ask(`/v1/leases/${done.handle}`, "DELETE", {
+      headers: { "if-match": formatGenerationEtag(2) },
+    });
+    const live = (await first.create("live")).body;
+    first.browsers.slots = 1;
+    await first.create("refused");
+    expect(statSync(journalDb).mode & 0o777).toBe(0o600);
+    {
+      // The first daemon is still there, but as far as the second can tell it crashed.
+      await using second = new Daemon({ journalDb });
+      expect((await second.create("done")).body).toMatchObject({
+        handle: done.handle,
+        status: { state: "reaped" },
+      });
+      expect((await second.ask(`/v1/leases/${done.handle}`)).body.retirement.reason).toBe("client_ended");
+      expect(refusal(await second.create("live"))).toEqual([410, "lease_lost", "owner_boot_lost"]);
+      expect(refusal(await second.ask(`/v1/leases/${live.handle}`))).toEqual([
+        410,
+        "lease_lost",
+        "owner_boot_lost",
+      ]);
+      expect(refusal(await second.create("refused"))[2]).toBe("max_active_slots_reached");
+      expect((await second.ask(`/v1/leases/${done.handle}`, "GET", { token: OTHER_KEY })).status).toBe(404);
+      expect(second.browsers.calls.acquire).toBe(0);
+    }
+    await first.server.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("sessions a daemon had when it died are in its log as lost, once", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "belljar-lost-"));
+    const files = { journalDb: join(dir, "journal.sqlite"), auditDb: join(dir, "audit.sqlite") };
+    // It is still there, but as far as the others can tell it crashed.
+    const first = new Daemon(files);
+    const done = await first.open();
+    await done.end();
+    const { leaseId } = await first.open();
+    await first.server.audit.flush();
+    const db = await openDb(files.auditDb, []);
+    await db`DELETE FROM belljar_audit WHERE lease_id = ${leaseId}`;
+    for (let i = 0; i < 2; i++) {
+      await using next = new Daemon(files);
+      const lost = async () => (await next.ask("/v1/audit?event=lease.lost")).body.events;
+      await until(async () => (await lost()).length > 0);
+      await Bun.sleep(50);
+      expect((await lost()).map((entry: { leaseId: string }) => entry.leaseId)).toEqual([leaseId]);
+      const { events } = (await next.ask(`/v1/audit?leaseId=${leaseId}`)).body;
+      expect(events.map(({ event }: { event: string }) => event)).toEqual(["lease.created", "lease.lost"]);
+    }
+    await first.server.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("an end that was not in the log yet when the daemon died is there after the next start, once", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "belljar-end-"));
+    const files = { journalDb: join(dir, "journal.sqlite"), auditDb: join(dir, "audit.sqlite") };
+    const first = new Daemon(files);
+    const session = await first.open();
+    const { audit } = first.server;
+    const write = audit.write.bind(audit);
+    const gate = hold();
+    audit.write = async (record) => {
+      if (record.event === "lease.ended") await gate.promise;
+      return write(record);
+    };
+    const ending = session.end();
+    await until(() => first.browsers.active === 0);
+    await Bun.sleep(50);
+    const ends = async (daemon: Daemon) =>
+      (await daemon.ask(`/v1/audit?leaseId=${session.leaseId}`)).body.events.filter(
+        ({ id }: { id: string }) => id.startsWith("ended:"),
+      );
+    {
+      await using next = new Daemon(files);
+      await until(async () => (await ends(next)).length === 1);
+    }
+    gate.resolve();
+    await ending;
+    expect(await ends(first)).toHaveLength(1);
+    await first.server.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("an idle daemon goes, a busy one stays", async () => {
+    const gone = hold();
+    const daemon = new Daemon({ idleShutdownMs: 300, onIdleShutdown: gone.resolve });
+    const session = await daemon.open();
+    await Bun.sleep(700);
+    expect((await session.end()).status).toBe(200);
+    await gone.promise;
+    expect(daemon.ask("/livez")).rejects.toThrow();
+  });
+});
+
+test("health, version, capacity and metrics", async () => {
+  await using daemon = new Daemon();
+  expect((await daemon.ask("/readyz", "GET", { token: "" })).body).toEqual({ ok: true, state: "healthy" });
+  expect((await daemon.ask("/v1/health", "GET", { token: "" })).body).toEqual({ state: "accepting" });
+  expect((await daemon.ask("/v1/version", "GET", { token: "" })).body.version).toBe("1.1");
+  expect((await daemon.ask("/v1/capacity")).status).toBe(401);
+  await daemon.open();
+  expect((await daemon.ask("/v1/capacity", "GET", { token: "capacity-key" })).body).toMatchObject({
+    nodeId: "node-1",
+    activeSlots: 1,
+    lifecycleState: "healthy",
+  });
+  const { body } = await daemon.ask("/metrics", "GET", { token: "" });
+  expect(body).toContain('belljar_daemon_node_state{state="healthy"} 1');
+  expect(body).toContain('belljar_daemon_lease_creates_total{outcome="accepted"} 1');
+  expect(refusal(await daemon.ask("/v1/nothing"))).toEqual([404, "not_found", "route_not_found"]);
+});
+
+describe("options", () => {
+  const parse = (args: string[], env = {}) => parseDaemonOptions(args, env);
+  test("flags win over the environment, and defaults over nothing", () => {
+    expect(parse([])).toMatchObject({
+      host: "127.0.0.1",
+      port: 8790,
+      backend: "local",
+      "fc-vcpu": 2,
+    });
+    expect(parse([])["allow-loopback-egress"]).toBeUndefined();
+    const env = { BELLJAR_DAEMON_PORT: "9001", BELLJAR_FC_XVFB: "1", BELLJAR_DAEMON_BACKEND: "firecracker" };
+    expect(parse(["--port", "9002"], env)).toMatchObject({
+      port: 9002,
+      "fc-xvfb": true,
+      backend: "firecracker",
+    });
+  });
+  test.each([
+    [["--port", "70000"], "Invalid --port: 70000"],
+    [["--fc-mem-mib", "10"], "Invalid --fc-mem-mib: 10"],
+    [["--backend", "docker"], "expected local|firecracker"],
+    [["--api-key", "s3cret"], "visible via ps"],
+    [["--chrome-arg=--remote-debugging-port=1"], "Invalid --chrome-arg"],
+    [["--owner-dir", "/tmp/x", "--backend", "firecracker"], "--owner-dir requires --backend local"],
+    [["--nonsense"], "nonsense"],
+  ])("refuses %p", (args, message) => {
+    expect(() => parse(args)).toThrow(message);
+    expect(() => parse(args)).not.toThrow("s3cret");
   });
 });

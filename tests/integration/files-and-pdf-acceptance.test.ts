@@ -195,7 +195,7 @@ describe("downloads, uploads and PDF across SDK, CLI and MCP (real daemon + Chro
       const staged = await session.uploadFile("sdk-upload.bin", payload);
       expect([staged.bytes, staged.sha256]).toEqual([payload.byteLength, sha(payload)]);
       await session.goto(`${origin}/form`);
-      await session.act({ op: "upload", target: "#f", files: [staged.path] }, { throwOnRefusal: true });
+      await session.act({ op: "upload", target: "#f", files: [staged.path] });
       await session.act({ op: "click", target: "#send" });
       await until(
         async () => received.get("sdk-upload.bin"),
@@ -218,16 +218,12 @@ describe("downloads, uploads and PDF across SDK, CLI and MCP (real daemon + Chro
     }
   }, 120_000);
 
-  test.each([
-    ["Browser", false],
-    ["Page", false],
-    ["Page", true],
-  ] as const)(
-    "a driver's plain `allow` via %s.setDownloadBehavior (own context: %p) cannot make a second report.txt overwrite the first",
-    async (domain, reusePrincipalSlot) => {
+  test.each(["Browser", "Page"])(
+    "a driver's plain `allow` via %s.setDownloadBehavior cannot make a second report.txt overwrite the first",
+    async (domain) => {
       const browser = createBrowser({ warmPoolSize: 0, maxConcurrent: 1 });
       try {
-        const session = await browser.open({ allow: [origin], enableDownloads: true, reusePrincipalSlot });
+        const session = await browser.open({ allow: [origin] });
         const ep = await session.openCdpEndpoint({ compatibility: "playwright" });
         const ws = new WebSocket(ep.wsEndpoint, { headers: { ...ep.headers } } as unknown as string[]);
         await once(ws as unknown as EventTarget, "open");
@@ -242,20 +238,15 @@ describe("downloads, uploads and PDF across SDK, CLI and MCP (real daemon + Chro
         await session
           .handoff()
           .resume(undefined, { reviewed: true })
-          .catch((e: { reason?: string }) => expect(e.reason).toBe("controller_busy"));
+          .catch((e: { reason?: string }) => expect(e.reason).toBe("not_paused"));
         await session.goto(`${origin}/`);
         await session.act({ op: "click", target: "#v1" });
-        await session.waitForDownload(10_000);
+        const first = await session.waitForDownload();
         await session.act({ op: "click", target: "#v2" });
-        const listed = await until(
-          () => session.listDownloads(),
-          (d) => d.length === 2,
-          "two same-name files on disk",
-        );
-        expect(new Set(listed.map((d) => d.sha256))).toEqual(EXPECTED.get("report.txt") as Set<string>);
-        expect(new Set(session.downloads().map((r) => r.sha256))).toEqual(
-          EXPECTED.get("report.txt") as Set<string>,
-        );
+        const second = await session.waitForDownload();
+        const hashes = EXPECTED.get("report.txt") as Set<string>;
+        expect(new Set([first.sha256, second.sha256])).toEqual(hashes);
+        expect(new Set((await session.listDownloads()).map((d) => d.sha256))).toEqual(hashes);
         await session.close();
       } finally {
         await browser.close();
@@ -388,7 +379,7 @@ describe("downloads, uploads and PDF across SDK, CLI and MCP (real daemon + Chro
       await call("browser_act", { sessionId, steps });
       const downloads = await until(
         async () =>
-          (await call("browser_downloads", { sessionId })).downloads as Contracts.LeaseDownloadEntry[],
+          (await call("browser_download", { sessionId })).downloads as Contracts.LeaseDownloadEntry[],
         (d) => d.length === 3,
         "mcp downloads",
       );

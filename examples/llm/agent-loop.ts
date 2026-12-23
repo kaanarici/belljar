@@ -26,8 +26,9 @@ type Action =
   | { action: "scroll"; deltaY: number }
   | { action: "done"; answer: string };
 
-const SYSTEM = `You drive a web browser to complete a task. Each turn you get the page as an accessibility tree
-(full on the first turn, then only the lines your last action changed). Refs look like @e12 or @f1e3.
+const SYSTEM = `You drive a web browser to complete a task. Each turn you get the page as text in reading order
+(all of it on the first turn, then only the lines your last action changed). A control in a sentence is
+[its words @e12 /address], on its own line: button @e12 "its words". Refs look like @e12 or @f1e3.
 Reply with exactly one JSON object and nothing else, one of:
 {"action":"goto","url":"https://..."} {"action":"click","ref":"@e1"} {"action":"hover","ref":"@e1"}
 {"action":"fill","ref":"@e1","value":"text"} {"action":"back"} {"action":"scroll","deltaY":600}
@@ -134,9 +135,10 @@ for (let step = 1; step <= MAX_STEPS && answer === undefined; step++) {
     answer = action.answer;
     break;
   }
-  const receipt = await session.act(toStep(action), { returnSnapshot: "diff" });
+  // The model reads what was refused and tries something else.
+  const receipt = await session.act(toStep(action), { returnSnapshot: "diff", throwOnRefusal: false });
   const observed = receipt.snapshot ? view(receipt.snapshot) : view(await session.snapshot({ diff: true }));
-  const status = receipt.ok ? "ok" : `refused (${receipt.evidence.reason ?? receipt.error ?? "unknown"})`;
+  const status = receipt.ok ? "ok" : `refused: ${receipt.error ?? receipt.evidence.reason}`;
   turns.push({ role: "user", content: `Result: ${status}\n\n${observed}` });
 }
 console.log(answer === undefined ? `stopped after ${MAX_STEPS} steps without done` : `answer: ${answer}`);

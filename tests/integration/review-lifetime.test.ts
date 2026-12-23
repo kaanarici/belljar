@@ -24,10 +24,10 @@ afterAll(async () => {
   await clients?.close();
   site.stop(true);
 });
+const DAY = 24 * 60 * 60_000;
 
 const SESSION_MS = 4_000;
 const REVIEW_MS = 12_000;
-const DAY = 24 * 60 * 60_000;
 
 /** Sends what the review page sends when the person types, or presses its return button. */
 async function person(link: string, path: string, body: object) {
@@ -111,7 +111,7 @@ test("MCP: the link browser_yield returns outlives the session's own time", asyn
   const { viewerUrl } = (await call("browser_yield", { sessionId, action: "start", ttlMs: REVIEW_MS })).data;
   await Bun.sleep(SESSION_MS + 1_000);
   expect(await person(viewerUrl, "input", { type: "type", text: "over mcp" })).toBe(200);
-  expect(await person(viewerUrl, "resume", {})).toBe(200);
+  expect(await person(viewerUrl, "return", {})).toBe(200);
   await call("browser_yield", { sessionId, action: "resume" });
   expect((await call("browser_act", { sessionId, steps: [{ op: "click", target: "button" }] })).data.ok).toBe(
     true,

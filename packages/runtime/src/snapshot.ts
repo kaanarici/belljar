@@ -1,468 +1,298 @@
 // SPDX-License-Identifier: Apache-2.0
+// What a page looks like to a model: its elements as lines of text, or what changed since it last looked.
 import {
   attachSnapshotHelpers,
-  type BrowserControl,
-  DEFAULT_SNAPSHOT_NODES,
-  isPageCutNotice,
-  MAX_SEARCH_ANSWER_TOKENS,
+  defined,
+  ignored,
+  MAX_SEARCH_TOKENS,
   MAX_SNAPSHOT_NODES,
   type PageSnapshot,
-  pageCutNotice,
-  type SnapshotCatalogResult,
-  type SnapshotNode,
+  SNAPSHOT_NODES,
   type SnapshotOptions,
+  type SnapshotProvenanceSummary,
 } from "@belljar/contracts";
-import {
-  buildSnapshotExpression,
-  type CrossOriginFramePlaceholder,
-  type RawSnapshotResult,
-  type RefScope,
-} from "@belljar/engine/internal";
-import { type CdpSessionBridge, extractCdpBridge, isolatedModuleCaller } from "./cdp-bridge.ts";
-import * as SnapshotBudget from "./snapshot-budget.ts";
-import { computeMyersLineDiff } from "./snapshot-diff.ts";
-import { interactiveTree, keepBranch, projectSnapshotQuery, REF_SLOT, treeLayout } from "./snapshot-tree.ts";
+import type { QuietBrowserControl } from "@belljar/engine";
+import type { CrossOriginFramePlaceholder, RawSnapshotResult, RefScope } from "@belljar/engine/internal";
+import { assertSnapshotBudget, estimateTokens, trimTree } from "./snapshot-budget.ts";
+import { snapshotDiff } from "./snapshot-diff.ts";
+import { type Lengths, REF, shorten, writeLine } from "./snapshot-lines.ts";
+import { scanSnapshot } from "./snapshot-search.ts";
+import { interactiveTree, nodesOn, projectSnapshotQuery } from "./snapshot-tree.ts";
 
-export { applySnapshotTokenBudget, estimateTokens } from "./snapshot-budget.ts";
-export { computeMyersLineDiff } from "./snapshot-diff.ts";
-export { projectSnapshotQuery } from "./snapshot-tree.ts";
+/** What was read of a page, its lines written. Text is whole in them. */
+type ReadPage = Omit<RawSnapshotResult, "lines" | "documentId"> & {
+  readonly lines: readonly string[];
+  readonly documentId?: number;
+};
+type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 
 /** `@fKeN` -> frame `K` and its in-frame ref `@eN`. */
-export function parseFrameRef(ref: string): { frameIndex: number; ref: string } | null {
-  const m = /^@f(\d+)(e\d+)$/.exec(ref);
-  return m ? { frameIndex: Number(m[1]), ref: `@${m[2]}` } : null;
+export function parseFrameRef(ref: string): { frameIndex: number; ref: string } | undefined {
+  const [, frame, inner] = /^@f(\d+)(e\d+)$/.exec(ref) ?? [];
+  return frame ? { frameIndex: Number(frame), ref: `@${inner}` } : undefined;
 }
 
-/** A `query` promises the whole page, so it reads to the maximum unless the caller set a limit. */
-export const snapshotNodeLimit = ({ maxNodes, query }: SnapshotOptions): number =>
-  maxNodes ?? (query?.trim() ? MAX_SNAPSHOT_NODES : DEFAULT_SNAPSHOT_NODES);
-
+const LEAST_NODES_IN_FRAME = 50;
 const MAX_FRAME_NESTING = 3;
-/** A frame must sit within this many CSS px of its `<iframe>` box to be matched by geometry. */
-const FRAME_MATCH_TOLERANCE_PX = 4;
+/** So close must a frame be to its `<iframe>` to be taken for the one in it. */
+const SAME_PLACE_PX = 4;
+
+type LookOptions = SnapshotOptions & { readonly search?: string; readonly contextLines?: number };
+type Limited = LookOptions & { readonly maxNodes: number };
+/** Whoever asks for something is told about the whole page, and so the answer gets a limit instead. */
+export function withLimits(options: LookOptions): Limited {
+  const isAsking = options.search !== undefined || Boolean(options.query?.trim());
+  const { maxNodes, budgetTokens = isAsking && maxNodes === undefined ? MAX_SEARCH_TOKENS : undefined } =
+    options;
+  return { ...options, maxNodes: maxNodes ?? (isAsking ? MAX_SNAPSHOT_NODES : SNAPSHOT_NODES), budgetTokens };
+}
+
+type Frame = Awaited<ReturnType<QuietBrowserControl["targets"]["listFrames"]>>[number];
+
+/** Which frame is in which `<iframe>`: the one at its place, or the only one left for the only place left. */
+function matchFrames(places: readonly CrossOriginFramePlaceholder[], frames: readonly Frame[]) {
+  const matched = new Map<CrossOriginFramePlaceholder, number>();
+  const free = new Set(frames);
+  for (const place of places) {
+    const distance = ({ ownerRect: is }: Frame) => {
+      const { x, y, width, height } = place.rect;
+      return is
+        ? Math.max(...[is.x - x, is.y - y, is.width - width, is.height - height].map(Math.abs))
+        : Number.POSITIVE_INFINITY;
+    };
+    const [nearest] = [...free].sort((a, b) => distance(a) - distance(b));
+    if (!nearest || distance(nearest) > SAME_PLACE_PX) continue;
+    free.delete(nearest);
+    matched.set(place, nearest.frameIndex);
+  }
+  const left = places.filter((place) => !matched.has(place));
+  const [[place], [frame]] = [left, [...free]];
+  if (left.length === 1 && free.size === 1 && place && frame) matched.set(place, frame.frameIndex);
+  return matched;
+}
+
+/** A frame as a part of the page around it: indented, its refs named after it, its places seen from outside. */
+function embed(
+  frame: ReadPage,
+  index: number,
+  { depth, content, framePath }: CrossOriginFramePlaceholder,
+): ReadPage {
+  const named = (ref: string) => ref.replace("@e", `@f${index}e`);
+  const pad = "  ".repeat(depth);
+  const [title = "", ...rest] = frame.lines;
+  const lines = [title.replace(/^page /, "frame "), ...rest];
+  const nodes = Object.entries(frame.nodes).map(([ref, node]) => {
+    const { rect } = node;
+    const moved = rect && {
+      ...rect,
+      x: Math.round(rect.x + content.x),
+      y: Math.round(rect.y + content.y),
+    };
+    const path = [...framePath, ...(node.framePath ?? [])];
+    return [named(ref), { ...node, ref: named(ref), framePath: path, rect: moved }] as const;
+  });
+  return {
+    ...frame,
+    lines: lines.map((line) => pad + line.replace(REF, named)),
+    nodes: Object.fromEntries(nodes),
+  };
+}
+
+/** Puts what is in frames of other sites where the page only says that there is one. Never fails for a frame. */
+async function withFrames(
+  control: QuietBrowserControl,
+  page: ReadPage,
+  options: Limited,
+  scope: RefScope,
+  write: (raw: RawSnapshotResult, maxNodes?: number) => ReadPage,
+): Promise<ReadPage> {
+  if (!page.crossOriginFrames?.length) return page;
+  const frames = (await control.targets.listFrames().catch(ignored("snapshot: frames"))) ?? [];
+  const fill = async (doc: ReadPage, index?: number, level = 1): Promise<ReadPage> => {
+    const { crossOriginFrames: places = [], ...rest } = doc;
+    const whole: Mutable<ReadPage> = rest;
+    if (level > MAX_FRAME_NESTING) return doc;
+    const children = frames.filter(({ parentFrameIndex }) => parentFrameIndex === index);
+    const maxNodes = Math.max(LEAST_NODES_IN_FRAME, options.maxNodes - doc.nodeCount);
+    const inner = new Map<number, ReadPage>();
+    const read = async ([place, frameIndex]: [CrossOriginFramePlaceholder, number]) => {
+      const frame = await control
+        .walk({ ...options, maxNodes }, scope, frameIndex)
+        .catch(ignored("snapshot: frame"));
+      if (frame)
+        inner.set(
+          place.line,
+          embed(await fill(write(frame, maxNodes), frameIndex, level + 1), frameIndex, place),
+        );
+    };
+    await Promise.all([...matchFrames(places, children)].map(read));
+    whole.lines = doc.lines.flatMap((line, i) => inner.get(i)?.lines ?? line);
+    for (const [, frame] of [...inner].sort(([a], [b]) => a - b)) {
+      whole.nodes = { ...whole.nodes, ...frame.nodes };
+      whole.nodeCount += frame.nodeCount;
+      whole.interactiveCount += frame.interactiveCount;
+      whole.truncated ||= frame.truncated;
+    }
+    return whole;
+  };
+  return fill(page);
+}
+
+/** Every control on the page and in its frames as they are now, for a step that names its target. */
+export async function lookUpControls(control: QuietBrowserControl): Promise<ReadPage["nodes"]> {
+  const options = { interactive: true, maxNodes: Number.MAX_SAFE_INTEGER };
+  const scope = { refs: "named" } as const;
+  const unwritten = (raw: RawSnapshotResult): ReadPage => ({ ...raw, lines: raw.lines.map(() => "") });
+  return (await withFrames(control, unwritten(await control.walk(options, scope)), options, scope, unwritten))
+    .nodes;
+}
+
+const DEFAULT_LENGTHS: Lengths = { text: 3_000, address: 200 };
+
+/** A page somebody was given, whole or as what had changed since the one before. */
+interface Given {
+  readonly snapshotId: number;
+  readonly documentId?: number;
+  readonly lines: readonly string[];
+}
 
 /**
- * Replaces each `[cross-origin]` placeholder with that frame's own isolated-world walk, its refs renamed
- * `@fKeN` and its rects moved into the parent's coordinates. A frame that cannot be matched or read keeps
- * its placeholder, so this never fails a snapshot.
+ * The numbers of the snapshots of a page, and what the caller was given last by each kind of look. Only that can be
+ * the base of a difference, and only while the document is still the same.
  */
-async function mergeCrossOriginFrames(
-  control: BrowserControl,
-  raw: RawSnapshotResult,
-  options: SnapshotOptions,
-  scope: RefScope,
-): Promise<RawSnapshotResult> {
-  if (!raw.crossOriginFrames?.length || !control.listFrameTargets || !control.evaluateIsolatedInFrame)
-    return raw;
-  const frames = await control.listFrameTargets().catch(() => []);
-  if (frames.length === 0) return raw;
-  const evalFrame = control.evaluateIsolatedInFrame.bind(control);
-  const expand = async (
-    doc: RawSnapshotResult,
-    parent: number | undefined,
-    level: number,
-  ): Promise<RawSnapshotResult> => {
-    const placeholders = doc.crossOriginFrames ?? [];
-    if (placeholders.length === 0 || level > MAX_FRAME_NESTING) return doc;
-    const candidates = frames.filter((f) => f.parentFrameIndex === parent);
-    const used = new Set<number>();
-    const matched = new Map<CrossOriginFramePlaceholder, number>();
-    for (const p of placeholders) {
-      let best: { index: number; diff: number } | undefined;
-      for (const c of candidates) {
-        if (used.has(c.frameIndex) || !c.ownerRect) continue;
-        const r = c.ownerRect;
-        const diff = Math.max(
-          Math.abs(r.x - p.rect.x),
-          Math.abs(r.y - p.rect.y),
-          Math.abs(r.width - p.rect.width),
-          Math.abs(r.height - p.rect.height),
-        );
-        if (diff <= FRAME_MATCH_TOLERANCE_PX && (!best || diff < best.diff))
-          best = { index: c.frameIndex, diff };
-      }
-      if (best) {
-        used.add(best.index);
-        matched.set(p, best.index);
-      }
-    }
-    // One unmatched placeholder and one unmatched frame are the same frame, whatever its transform.
-    const leftP = placeholders.filter((p) => !matched.has(p));
-    const leftF = candidates.filter((c) => !used.has(c.frameIndex));
-    if (leftP.length === 1 && leftF.length === 1 && leftP[0] && leftF[0])
-      matched.set(leftP[0], leftF[0].frameIndex);
-    if (matched.size === 0) return doc;
-
-    const budget = Math.max(50, snapshotNodeLimit(options) - doc.nodeCount);
-    const expression = buildSnapshotExpression({ ...options, maxNodes: budget }, scope);
-    const inner = new Map<CrossOriginFramePlaceholder, RawSnapshotResult>();
-    await Promise.all(
-      [...matched].map(async ([p, frameIndex]) => {
-        const frameRaw = await evalFrame<RawSnapshotResult>(frameIndex, expression).catch(() => null);
-        if (frameRaw?.lines)
-          inner.set(p, await expand(rewriteFrameRefs(frameRaw, frameIndex), frameIndex, level + 1));
-      }),
-    );
-    if (inner.size === 0) return doc;
-
-    const byLine = new Map([...inner].map(([p, r]) => [p.line, { p, r }]));
-    const lines: string[] = [];
-    const nodes = { ...doc.nodes };
-    let nodeCount = doc.nodeCount;
-    let interactiveCount = doc.interactiveCount;
-    let truncated = doc.truncated === true;
-    const webMcpTools = [...(doc.webMcpTools ?? [])];
-    for (const [i, line] of doc.lines.entries()) {
-      const hit = byLine.get(i);
-      if (!hit) {
-        lines.push(line);
-        continue;
-      }
-      const pad = "  ".repeat(hit.p.depth);
-      const [head, ...body] = hit.r.lines;
-      lines.push(`${pad}${(head ?? "").replace(/^page /, "frame ")}`);
-      for (const l of body) lines.push(pad + l);
-      for (const [ref, node] of Object.entries(hit.r.nodes)) {
-        nodes[ref] = {
-          ...node,
-          framePath: [...hit.p.framePath, ...(node.framePath ?? [])],
-          ...(node.rect
-            ? {
-                rect: {
-                  ...node.rect,
-                  x: Math.round(node.rect.x + hit.p.content.x),
-                  y: Math.round(node.rect.y + hit.p.content.y),
-                },
-              }
-            : {}),
-        };
-      }
-      nodeCount += hit.r.nodeCount;
-      interactiveCount += hit.r.interactiveCount;
-      truncated ||= hit.r.truncated === true;
-    }
-    const { crossOriginFrames: _placeholders, ...rest } = doc;
-    return {
-      ...rest,
-      lines,
-      nodes,
-      nodeCount,
-      interactiveCount,
-      webMcpTools,
-      ...(truncated ? { truncated } : {}),
-    };
-  };
-  return expand(raw, undefined, 1);
-}
-
-/** Renames a frame walk's `@eN` refs to `@fKeN`, only where a ref sits (after the role), never inside text. */
-function rewriteFrameRefs(raw: RawSnapshotResult, frameIndex: number): RawSnapshotResult {
-  const lines = raw.lines.map((line) =>
-    line.replace(REF_SLOT, (_, prefix, ref) => `${prefix}@f${frameIndex}${ref.slice(1)}`),
-  );
-  const nodes: Record<string, SnapshotNode> = {};
-  for (const [ref, node] of Object.entries(raw.nodes)) {
-    const renamed = `@f${frameIndex}${ref.slice(1)}`;
-    nodes[renamed] = { ...node, ref: renamed };
-  }
-  return { ...raw, lines, nodes };
-}
-
-interface SnapshotBaseline {
-  snapshotId: number;
-  lines: string[];
-}
-
 export class SnapshotTracker {
-  private seq = 0;
-  private readonly baselines = new Map<string, SnapshotBaseline>();
+  #latest = 0;
+  readonly #given = new Map<string, { readonly last: Given; readonly asked?: Given }>();
 
   get latestSnapshotId(): number {
-    return this.seq;
+    return this.#latest;
   }
-
   nextSnapshotId(): number {
-    this.seq += 1;
-    return this.seq;
+    return ++this.#latest;
   }
-
   resetBaselines(): void {
-    this.baselines.clear();
+    this.#given.clear();
   }
 
-  buildOptionsKey(options: SnapshotBudget.BudgetedSnapshotOptions): string {
-    return JSON.stringify({
-      maxNodes: snapshotNodeLimit(options),
-      maxTextLength: options.maxTextLength ?? 120,
-      includeText: options.includeText ?? !options.interactive,
-      interactive: options.interactive === true,
-      query: options.query?.trim().toLowerCase() ?? "",
-      budgetTokens: options.budgetTokens ?? null,
-    });
-  }
-
+  /**
+   * `isAttached`: the page comes along with something else, such as the receipt of an action. A caller may not have
+   * looked at it, so a later look builds on it only when it asks for a difference.
+   */
   finalize(
-    raw: RawSnapshotResult,
+    raw: ReadPage,
     targetId: string,
-    options: SnapshotBudget.BudgetedSnapshotOptions,
+    { budgetTokens, diff: wantsDiff, resetDiff, search, contextLines, ...options }: LookOptions,
     snapshotId: number,
     snapshotMs: number,
     capturedAtMs: number,
+    isAttached = false,
   ): PageSnapshot {
-    const rawFullTree = raw.lines.join("\n");
-    const rawFullTokens = SnapshotBudget.estimateTokens(rawFullTree);
+    const query = options.query?.trim().toLowerCase() ?? "";
+    const found = query ? projectSnapshotQuery(raw, query) : raw;
+    const wanted = options.interactive ? interactiveTree(found) : found;
+    const searchMatch =
+      search === undefined ? undefined : scanSnapshot(wanted.lines, search, { contextLines, budgetTokens });
+    const matches = searchMatch?.matchText.split("\n");
+    const view = matches ? { lines: matches, nodes: nodesOn(matches, wanted.nodes) } : wanted;
+    const { maxNodes = SNAPSHOT_NODES, maxTextLength, includeText, interactive = false } = options;
+    const lengths = maxTextLength
+      ? { text: maxTextLength, address: Math.max(maxTextLength, DEFAULT_LENGTHS.address) }
+      : DEFAULT_LENGTHS;
+    const short = view.lines.map((line) => shorten(line, lengths));
+    if (short.some((line, i) => line !== view.lines[i]))
+      short.push(
+        "  ... (+N characters: so much was cut there. To read it, search for it or raise maxTextLength)",
+      );
+    // Before the difference is taken, so that it is one to what the caller has seen.
+    const { lines, nodes, kept } = trimTree(short, view.nodes, budgetTokens);
+    const isCut = raw.truncated || searchMatch?.truncated || kept < short.length;
+    const kind = JSON.stringify([
+      targetId,
+      maxNodes,
+      maxTextLength,
+      includeText ?? !interactive,
+      interactive,
+      query,
+      budgetTokens,
+    ]);
+    const before = this.#given.get(kind);
+    const base = isAttached || wantsDiff ? before?.last : before?.asked;
+    const isUnseen = search !== undefined || (resetDiff && wantsDiff === false);
+    const now = { snapshotId, documentId: raw.documentId, lines };
+    if (!isUnseen) this.#given.set(kind, { last: now, asked: isAttached ? before?.asked : now });
 
-    const query = options.query?.trim();
-    const queried = query ? projectSnapshotQuery(raw.lines, raw.nodes, query) : raw;
-    const view = options.interactive === true ? interactiveTree(queried) : queried;
-    const notice = raw.truncated ? pageCutNotice(snapshotNodeLimit(options)) : "";
-    // A budget trims the full tree before diffing, so the stored baseline is exactly what the caller saw.
-    const budgeted =
-      options.budgetTokens === undefined
-        ? null
-        : SnapshotBudget.budgetSnapshotTree(
-            view.lines.join("\n"),
-            view.nodes,
-            Math.max(32, options.budgetTokens - SnapshotBudget.estimateTokens(notice)),
-          );
-    const projected = budgeted ? { lines: budgeted.tree.split("\n"), nodes: budgeted.nodes } : view;
-
-    const workingFullTree = projected.lines.join("\n");
-    const workingFullTokens = SnapshotBudget.estimateTokens(workingFullTree);
-
-    const baselineKey = `${targetId}::${this.buildOptionsKey(options)}`;
-    const prev = this.baselines.get(baselineKey);
-    const wantDiff = options.diff ?? true;
-
-    this.baselines.set(baselineKey, {
-      snapshotId,
-      lines: [...projected.lines],
-    });
-
-    let tree = workingFullTree;
-    let diffMode: "full" | "diff" = "full";
-    let estimatedTokens = workingFullTokens;
-    let savedTokens = Math.max(0, rawFullTokens - workingFullTokens);
-
-    if (wantDiff && !options.resetDiff && prev) {
-      const diff = computeMyersLineDiff(prev.lines, projected.lines, snapshotId, prev.snapshotId);
-      if (diff.text !== null && diff.text.length < workingFullTree.length) {
-        const diffTokens = SnapshotBudget.estimateTokens(diff.text);
-        tree = diff.text;
-        diffMode = "diff";
-        estimatedTokens = diffTokens;
-        savedTokens = Math.max(0, rawFullTokens - diffTokens);
-      }
-    }
-
-    if (notice) {
-      tree += `\n${notice}`;
-      estimatedTokens = SnapshotBudget.estimateTokens(tree);
-    }
-
-    return attachSnapshotHelpers({
-      snapshotId,
-      url: raw.url,
-      title: raw.title,
-      tree,
-      nodes: projected.nodes,
-      nodeCount: raw.nodeCount,
-      interactiveCount: raw.interactiveCount,
-      diffMode,
-      estimatedTokens,
-      savedTokens,
-      webMcpTools: raw.webMcpTools ?? [],
-      snapshotMs,
-      capturedAtMs,
-      ...(notice || (budgeted && budgeted.kept < view.lines.length) ? { truncated: true } : {}),
-    });
+    const whole = lines.join("\n");
+    const diff =
+      base && base.documentId === raw.documentId && wantsDiff !== false && !resetDiff && !isUnseen
+        ? snapshotDiff(base.lines, lines, snapshotId, base.snapshotId)
+        : undefined;
+    const isShorter = diff !== undefined && diff.length < whole.length;
+    const tree = isShorter ? diff : whole;
+    const estimatedTokens = estimateTokens(tree);
+    return attachSnapshotHelpers(
+      defined({
+        snapshotId,
+        url: raw.url,
+        title: raw.title,
+        tree,
+        nodes,
+        nodeCount: raw.nodeCount,
+        interactiveCount: raw.interactiveCount,
+        diffMode: isShorter ? "diff" : "full",
+        estimatedTokens,
+        savedTokens: Math.max(0, estimateTokens(raw.lines.join("\n")) - estimatedTokens),
+        webMcpTools: raw.webMcpTools ?? [],
+        snapshotMs,
+        capturedAtMs,
+        truncated: isCut || undefined,
+        searchMatch,
+      }),
+    );
   }
 }
 
+/** Walks the page and its frames. `isReadOnly` leaves the refs that actions resolve against alone. */
 export async function captureSnapshot(
-  control: BrowserControl,
-  requested: SnapshotBudget.BudgetedSnapshotOptions = {},
-  bridge?: CdpSessionBridge | null,
-  tracker?: SnapshotTracker,
-  /** Write the read-only ref table (a watcher), never the owner table pinned acts resolve against. */
-  scope: { readOnlyRefs?: boolean } = {},
-  /** An owner walk already run in another eval (stamped with this tracker's next id). */
-  prefetched?: { raw: RawSnapshotResult; ms: number },
+  control: QuietBrowserControl,
+  { signal: _, ...asked }: LookOptions,
+  tracker: SnapshotTracker,
+  {
+    isReadOnly = control.capability === "read",
+    taken,
+    isAttached,
+    redact = (raw) => raw,
+  }: {
+    isReadOnly?: boolean;
+    /** A walk that came along with something else, stamped with the tracker's next id. */
+    taken?: { readonly raw: RawSnapshotResult; readonly ms: number };
+    isAttached?: boolean;
+    /** Takes secrets out, while everything is still as the page had it. */
+    redact?: (raw: RawSnapshotResult) => RawSnapshotResult;
+  } = {},
 ): Promise<PageSnapshot> {
-  const { query, maxNodes, budgetTokens } = requested;
-  // A common word can match most of a long page, so its answer has a ceiling.
-  const ceiling = query?.trim() && maxNodes === undefined ? MAX_SEARCH_ANSWER_TOKENS : undefined;
-  const budget = budgetTokens ?? ceiling;
-  const options = {
-    ...requested,
-    maxNodes: snapshotNodeLimit(requested),
-    ...(budget !== undefined ? { budgetTokens: budget } : {}),
-  };
-  if (options.budgetTokens !== undefined) SnapshotBudget.assertSnapshotBudget(options.budgetTokens);
-  const startedPerf = performance.now();
+  const options = withLimits(asked);
+  if (options.budgetTokens !== undefined) assertSnapshotBudget(options.budgetTokens);
+  const start = performance.now();
   const capturedAtMs = Date.now();
-  const activeTracker = tracker ?? new SnapshotTracker();
-  const snapshotId = activeTracker.nextSnapshotId();
-  const activeBridge = bridge === undefined ? extractCdpBridge(control) : bridge;
-  const isReadOnly =
-    scope.readOnlyRefs === true || control.role === "observer" || control.capability === "read";
-
-  const refScope: RefScope = isReadOnly ? { refs: "read_only" } : { refs: "owner", snapshotId };
-  // The engine's installed `dom` module walks the page without resending the walker source.
-  const callModule = isolatedModuleCaller(control);
-  const topRaw = prefetched
-    ? prefetched.raw
-    : isReadOnly && activeBridge
-      ? await activeBridge.runReadOnlyProbe<RawSnapshotResult>({ kind: "snapshot", options })
-      : callModule
-        ? await callModule<RawSnapshotResult>("dom", "", "snapshot", { options, scope: refScope })
-        : await control.evaluateIsolated<RawSnapshotResult>(buildSnapshotExpression(options, refScope));
-  const raw = await mergeCrossOriginFrames(control, topRaw, options, refScope);
-
-  const snapshotMs = Math.max(1, Math.round(prefetched ? prefetched.ms : performance.now() - startedPerf));
-  const targetId = activeBridge?.sessionId ?? control.leaseId;
-  return activeTracker.finalize(raw, targetId, options, snapshotId, snapshotMs, capturedAtMs);
-}
-
-export function formatSnapshotTree(snapshot: PageSnapshot, budgetTokens?: number): string {
-  if (snapshot.diffMode !== "full") {
-    throw new RangeError("Snapshot is a diff; capture it with { diff: false } to get the full tree.");
-  }
-  return budgetTokens === undefined
-    ? snapshot.tree
-    : SnapshotBudget.applySnapshotTokenBudget(snapshot, budgetTokens).snapshot.tree;
-}
-
-export interface SnapshotSearchOptions {
-  contextLines?: number;
-  /** Longest answer in tokens (default and most: 25,000). The whole text is searched either way. */
-  budgetTokens?: number;
-}
-
-export interface SnapshotSearchResult {
-  matchText: string;
-  totalLines: number;
-  matchedLines: number;
-  truncated: boolean;
-}
-
-const MAX_SEARCH_PATTERN_LENGTH = 500;
-
-function snapshotLineMatcher(pattern: string | RegExp): (line: string) => boolean {
-  const source = typeof pattern === "string" ? pattern.trim() : pattern.source;
-  if (!source || source === "(?:)") throw new RangeError("Snapshot search pattern must not be empty.");
-  if (source.length > MAX_SEARCH_PATTERN_LENGTH) {
-    throw new RangeError(`Snapshot search pattern exceeds ${MAX_SEARCH_PATTERN_LENGTH} characters.`);
-  }
-  if (typeof pattern !== "string") return (line) => line.search(pattern) !== -1;
-  const needle = pattern.toLowerCase();
-  return (line) => line.toLowerCase().includes(needle);
-}
-
-/**
- * Keeps matching lines, ±contextLines around them, and every indentation ancestor; `...` marks gaps. An
- * answer that does not fit its budget keeps matches before their surroundings and says how many it shows.
- */
-export function scanSnapshot(
-  snapshotText: string,
-  pattern: string | RegExp,
-  options: SnapshotSearchOptions = {},
-): SnapshotSearchResult {
-  const budget = Math.min(options.budgetTokens ?? MAX_SEARCH_ANSWER_TOKENS, MAX_SEARCH_ANSWER_TOKENS);
-  SnapshotBudget.assertSnapshotBudget(budget);
-  const matches = snapshotLineMatcher(pattern);
-  const context = Math.min(20, Math.max(0, Math.floor(options.contextLines ?? 3)));
-  const lines = snapshotText.split("\n");
-  // The cut notice is not page text: it is never a match, and it ends every result of a cut page.
-  const notice = isPageCutNotice(lines.at(-1)) ? lines.pop() : undefined;
-  const { parentOf } = treeLayout(lines);
-  const keep = new Set<number>();
-  const matched = new Set<number>();
-  for (const [i, line] of lines.entries()) {
-    if (!matches(line)) continue;
-    matched.add(i);
-    for (let j = Math.max(0, i - context); j <= Math.min(lines.length - 1, i + context); j++) {
-      keepBranch(keep, parentOf, j);
-    }
-  }
-  const matchedLines = matched.size;
-  const totalLines = lines.length;
-  if (matchedLines === 0)
-    return { matchText: notice ?? "", totalLines, matchedLines, truncated: notice !== undefined };
-
-  // Room for a gap marker and the line breaks.
-  const cost = (i: number) => (lines[i]?.length ?? 0) + 5;
-  const cutNotice = (shown: number) =>
-    `... (answer cut at ${budget} tokens: ${shown} of ${matchedLines} matches; ${
-      budget < MAX_SEARCH_ANSWER_TOKENS
-        ? `raise budgetTokens, up to ${MAX_SEARCH_ANSWER_TOKENS}`
-        : "search for something rarer"
-    })`;
-  let shown = matchedLines;
-  const whole = [...keep].reduce((sum, i) => sum + cost(i), notice?.length ?? 0);
-  const fits = whole <= budget * 4;
-  if (!fits) {
-    let left = budget * 4 - cutNotice(matchedLines).length - (notice ? notice.length + 1 : 0);
-    const take = (from: Iterable<number>) => {
-      const taken: number[] = [];
-      for (const i of from) {
-        if (cost(i) > left) continue;
-        left -= cost(i);
-        taken.push(i);
-      }
-      return taken;
-    };
-    // Matches first; what surrounds them only fills the room that is left.
-    const found = take(matched);
-    shown = found.length;
-    const around = shown > 0 ? take([...keep].filter((i) => !matched.has(i))) : [];
-    keep.clear();
-    for (const i of [...found, ...around]) keep.add(i);
-  }
-
-  const out: string[] = [];
-  let prev = -1;
-  for (const i of [...keep].sort((a, b) => a - b)) {
-    if (i > prev + 1) out.push("...");
-    out.push(lines[i] ?? "");
-    prev = i;
-  }
-  if (!fits) out.push(cutNotice(shown));
-  else if (prev < lines.length - 1) out.push("...");
-  if (notice) out.push(notice);
-  return {
-    matchText: out.join("\n"),
-    totalLines,
-    matchedLines,
-    truncated: !fits || notice !== undefined,
+  const snapshotId = tracker.nextSnapshotId();
+  const scope: RefScope = isReadOnly ? { refs: "read_only" } : { refs: "owner", snapshotId };
+  const write = (raw: RawSnapshotResult, maxNodes = options.maxNodes): ReadPage => {
+    const page = redact(raw);
+    return { ...page, lines: page.lines.map((line) => writeLine(line, page.nodes, maxNodes)) };
   };
+  const top = write(taken?.raw ?? (await control.walk(options, scope)));
+  const raw = await withFrames(control, top, options, scope, write);
+  const ms = Math.max(1, Math.round(taken?.ms ?? performance.now() - start));
+  return tracker.finalize(raw, control.sessionId, options, snapshotId, ms, capturedAtMs, isAttached);
 }
 
-export function searchSnapshot(
-  snapshotText: string,
-  pattern: string | RegExp,
-  options?: SnapshotSearchOptions,
-): string {
-  return scanSnapshot(snapshotText, pattern, options).matchText;
-}
-
-/** The catalog wire form of a snapshot (also returned when control comes back from a handoff). */
-export function toSnapshotWire(snap: PageSnapshot, cursor: number): SnapshotCatalogResult {
+/** Where a snapshot came from, in numbers. */
+export function describeSource({ url, nodes }: PageSnapshot): SnapshotProvenanceSummary {
+  const list = Object.values(nodes);
   return {
-    snapshotId: snap.snapshotId,
-    url: snap.url,
-    title: snap.title,
-    tree: snap.tree,
-    nodes: snap.nodes,
-    nodeCount: snap.nodeCount,
-    interactiveCount: snap.interactiveCount,
-    diffMode: snap.diffMode,
-    estimatedTokens: snap.estimatedTokens,
-    savedTokens: snap.savedTokens,
-    webMcpTools: snap.webMcpTools,
-    snapshotMs: snap.snapshotMs,
-    capturedAtMs: snap.capturedAtMs,
-    cursor,
-    ...(snap.truncated ? { truncated: true } : {}),
+    origin: URL.parse(url)?.origin ?? "",
+    frameCount: new Set(list.flatMap(({ framePath }) => framePath?.join("/") || [])).size,
+    linkCount: list.filter((node) => node.href).length,
+    refCount: list.length,
   };
 }

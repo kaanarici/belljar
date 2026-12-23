@@ -3,7 +3,8 @@ import { once } from "node:events";
 import http from "node:http";
 import type net from "node:net";
 import type { GateHookContext, GateHookDecision } from "@belljar/contracts";
-import { isProcessAlive, QuietBrowserControl } from "@belljar/engine";
+import { isProcessAlive } from "@belljar/contracts";
+import { QuietBrowserControl } from "@belljar/engine";
 import { HookBus } from "../src/hooks.ts";
 import { ActionRefusalError, type BelljarBrowser, type BrowserSession, createBrowser } from "../src/index.ts";
 
@@ -61,10 +62,10 @@ describe("onGate deadline", () => {
   test("onGate gets its own budget beyond the 30s validating-hook cap", async () => {
     const bus = new HookBus();
     bus.use(slowEnd(60), { timeoutMs: 10 });
-    expect(await gate(bus)).toBe("end");
+    expect(await gate(bus)).toBe(true);
     const tight = new HookBus();
     tight.use(slowEnd(60), { gateTimeoutMs: 10 });
-    expect(await gate(tight)).toBe("continue");
+    expect(await gate(tight)).toBe(false);
   });
 });
 
@@ -158,7 +159,7 @@ describe("session.use() hooks + session.attach() baton (real Chrome)", () => {
       },
     });
 
-    const denied = await session.act({ op: "eval", fn: "() => 1" });
+    const denied = await session.act({ op: "eval", fn: "() => 1" }, { throwOnRefusal: false });
     expect(denied.ok).toBe(false);
     expect(denied.evidence.reason).toBe("hook_denied");
     expect(denied.error).toBe("no eval in prod");
@@ -171,13 +172,14 @@ describe("session.use() hooks + session.attach() baton (real Chrome)", () => {
         durationMs: expect.any(Number),
       },
     ]);
-    await expect(session.act({ op: "eval", fn: "() => 1" }, { throwOnRefusal: true })).rejects.toBeInstanceOf(
-      ActionRefusalError,
+    await expect(session.act({ op: "eval", fn: "() => 1" })).rejects.toBeInstanceOf(ActionRefusalError);
+    const batch = await session.run(
+      [
+        { op: "extract", selector: "#out" },
+        { op: "eval", fn: "() => 2" },
+      ],
+      { throwOnRefusal: false },
     );
-    const batch = await session.run([
-      { op: "extract", selector: "#out" },
-      { op: "eval", fn: "() => 2" },
-    ]);
     expect(batch.evidence?.reason).toBe("hook_denied");
     expect(batch.steps).toHaveLength(0);
 
@@ -374,7 +376,7 @@ describe("session.use() hooks + session.attach() baton (real Chrome)", () => {
   test("slow beforeAction fails closed on timeout; close() aborts pending hooks with zero leaked PIDs", async () => {
     const session = await open();
     const offSlow = session.use({ beforeAction: () => new Promise(() => {}) }, { timeoutMs: 100 });
-    const timedOut = await session.act({ op: "eval", fn: "() => 1" });
+    const timedOut = await session.act({ op: "eval", fn: "() => 1" }, { throwOnRefusal: false });
     expect(timedOut.evidence.reason).toBe("hook_denied");
     expect(timedOut.error).toBe("hook_timeout");
     expect(timedOut.hooks?.[0]?.decision).toBe("timeout");
@@ -393,7 +395,7 @@ describe("session.use() hooks + session.attach() baton (real Chrome)", () => {
       },
       { timeoutMs: 30_000 },
     );
-    const pending = session.act({ op: "eval", fn: "() => 1" });
+    const pending = session.act({ op: "eval", fn: "() => 1" }, { throwOnRefusal: false });
     await new Promise((r) => setTimeout(r, 50));
     const startedAt = Date.now();
     const retired = await session.close();
@@ -413,10 +415,13 @@ describe("session.use() hooks + session.attach() baton (real Chrome)", () => {
     const controller = await session.attach({ mode: "exclusive" });
     expect(controller.role).toBe("owner");
 
-    const busy = await session.act({ op: "eval", fn: "() => 1" });
-    expect(busy.ok).toBe(false);
-    expect(busy.evidence.reason).toBe("controller_busy");
-    expect((await session.run([{ op: "eval", fn: "() => 1" }])).evidence?.reason).toBe("controller_busy");
+    const look = { op: "eval", fn: "() => 1" } as const;
+    const busy = {
+      reason: "controller_busy",
+      message: expect.stringContaining("its release() gives control back"),
+    };
+    await expect(session.act(look)).rejects.toMatchObject(busy);
+    await expect(session.run([look])).rejects.toMatchObject(busy);
     await expect(session.goto(`${fixture.origin}/`)).rejects.toBeInstanceOf(ActionRefusalError);
     await expect(session.attach()).rejects.toBeInstanceOf(ActionRefusalError);
 

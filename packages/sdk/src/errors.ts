@@ -1,30 +1,34 @@
 // SPDX-License-Identifier: Apache-2.0
 import { BelljarError, type RetirementReason } from "@belljar/contracts";
 
-export interface LeaseRefusal {
-  readonly outcome: "capacity_refused";
-  readonly reason: string;
-  readonly retryAfterMs?: number;
-}
-
-/** The provider refused a lease (`browser.open()`/`fork()`); `retryAfterMs` hints when to retry. */
-export class LeaseRefusedError extends BelljarError {
-  readonly code = "lease_refused";
-  readonly outcome: LeaseRefusal["outcome"];
-  readonly reason: string;
-  readonly retryAfterMs?: number;
-
-  constructor(refusal: LeaseRefusal) {
-    super(`Browser lease refused (${refusal.outcome}): ${refusal.reason}`, { retryable: true });
-    this.name = "LeaseRefusedError";
-    this.outcome = refusal.outcome;
-    this.reason = refusal.reason;
-    if (refusal.retryAfterMs !== undefined) this.retryAfterMs = refusal.retryAfterMs;
-  }
-}
-
 /** Why a session stopped: its retirement reason, or `gate_ended` when an `onGate` hook returned `end()`. */
 export type SessionClosedReason = RetirementReason | "gate_ended";
+
+/**
+ * The server did not confirm that these ended, so they may stay open until their time is up. The client still
+ * holds them: `close()` tries again.
+ */
+export class SessionsLeftOpenError extends BelljarError {
+  readonly code = "sessions_left_open";
+
+  /** `leaseIds` has `undefined` for one that was asked for and never confirmed. */
+  constructor(
+    readonly leaseIds: readonly (string | undefined)[],
+    readonly errors: readonly unknown[],
+    /** Its address, when it did not answer. */
+    server?: string,
+  ) {
+    const names = leaseIds.map((id) => id ?? "one never confirmed").join(", ");
+    const where = server
+      ? `The Belljar server at ${server} does not answer, so nobody can say whether they ended. `
+      : "";
+    super(`${where}${leaseIds.length} session(s) may still be open on the server: ${names}`, {
+      retryable: true,
+      cause: errors[0],
+    });
+    this.name = "SessionsLeftOpenError";
+  }
+}
 
 /** Thrown by every call on a session that is closed or closing. */
 export class SessionClosedError extends BelljarError {
@@ -35,5 +39,14 @@ export class SessionClosedError extends BelljarError {
     super(message);
     this.name = "SessionClosedError";
     this.reason = reason;
+  }
+}
+
+/** Nobody listens at the address of the server. */
+export class ServerUnreachableError extends BelljarError {
+  readonly code = "endpoint_unavailable";
+  constructor(server: string, cause: unknown) {
+    super(`The Belljar server at ${server} does not answer`, { retryable: true, cause });
+    this.name = "ServerUnreachableError";
   }
 }

@@ -2,26 +2,23 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { ActionStep, ActReceipt, SnapshotNode } from "@belljar/contracts";
 import {
+  AgentError,
   BudgetExceededError,
-  BudgetKeyConflictError,
   BudgetLedgerError,
   calculateMicroUsd,
+  createAgentOn,
   createOpenAICompatibleModel,
-  createSemanticSession,
-  MICRO_USD_PER_USD,
   type ModelMessage,
   type ModelPricing,
   modelPricingFromUsd,
-  parseUsdToMicroUsd,
-  replaySteps,
   type SemanticDriver,
-  SemanticError,
   type SemanticPage,
   SpendingCapLedger,
   usdToMicroUsd,
 } from "../src/index.ts";
-import { createModelMeter, estimatePromptTokens } from "../src/semantic/metered-model.ts";
+import { estimatePromptTokens, ModelMeter } from "../src/model/meter.ts";
 
+const NO_MODEL = { id: "none", complete: () => Promise.reject(new Error("asked")) };
 const node = (ref: string, role: string, name: string, extra: Partial<SnapshotNode> = {}): SnapshotNode => ({
   ref,
   role,
@@ -66,181 +63,84 @@ function assertMicroUsdConservation(ledger: SpendingCapLedger, cap: number): voi
 }
 
 describe("SpendingCapLedger invariants and exact integer accounting", () => {
-  test("100 concurrent reservations + duplicate keys + cancellations hold 0 over-cap, 0 double-charges, exact conservation", async () => {
+  test("calls at the same time never hold or spend more than the cap, and what is not used comes back", async () => {
     const CAP = 5_000;
-    const RESERVE = 100;
+    const HOLD = 100;
     const ledger = new SpendingCapLedger({ maxMicroUsd: CAP });
-    let admitted = 0;
-    let refused = 0;
-    let settledCount = 0;
-    let cancelledCount = 0;
-    let expectedSpent = 0;
-    let expectedPrompt = 0;
-    let expectedCompletion = 0;
-
-    // 100 unique concurrent callers + 20 duplicate retries racing against a 5,000 microUsd cap.
-    const uniqueTasks = Array.from({ length: 100 }, (_, i) => async () => {
-      const key = `req:${i}`;
+    let [refused, cancelled, spent, tokens] = [0, 0, 0, 0];
+    const settled = new Set<string>();
+    const call = async (i: number) => {
+      const key = `call:${i}`;
       try {
-        ledger.reserve({ key, maxMicroUsd: RESERVE });
-      } catch (err) {
-        expect(err).toBeInstanceOf(BudgetExceededError);
-        const e = err as BudgetExceededError;
-        expect(e.code).toBe("budget_exceeded");
-        expect(e.limit).toBe("micro_usd");
-        expect(e.requested).toBe(RESERVE);
-        expect(e.cap).toBe(CAP);
+        ledger.reserve({ key, maxMicroUsd: HOLD });
+      } catch (error) {
+        expect(error).toMatchObject({
+          code: "budget_exceeded",
+          limit: "micro_usd",
+          requested: HOLD,
+          cap: CAP,
+        });
         refused += 1;
-        assertMicroUsdConservation(ledger, CAP);
         return;
       }
-      admitted += 1;
       assertMicroUsdConservation(ledger, CAP);
-      await new Promise((r) => setTimeout(r, (i % 5) + 1));
-
-      // Cancel every 5th admitted call to verify full reservation release under concurrency.
+      await Bun.sleep((i % 5) + 1);
       if (i % 5 === 0) {
-        const c1 = ledger.cancel(key);
-        const c2 = ledger.cancel(key); // idempotent repeat cancel
-        expect(c1.alreadyCancelled).toBe(false);
-        expect(c1.releasedMicroUsd).toBe(RESERVE);
-        expect(c2.alreadyCancelled).toBe(true);
-        cancelledCount += 1;
-        assertMicroUsdConservation(ledger, CAP);
-        return;
+        ledger.cancel(key);
+        cancelled += 1;
+        return assertMicroUsdConservation(ledger, CAP);
       }
-
-      const actual = 60 + (i % 35); // <= RESERVE (refunds unused headroom)
-      const pTok = 40;
-      const cTok = 20 + (i % 10);
-      const s1 = ledger.settle(key, { actualMicroUsd: actual, promptTokens: pTok, completionTokens: cTok });
-      const s2 = ledger.settle(key, { actualMicroUsd: actual, promptTokens: pTok, completionTokens: cTok });
-      expect(s1).toEqual(s2);
-      expect(s1.refundedMicroUsd).toBe(RESERVE - actual);
-      settledCount += 1;
-      expectedSpent += actual;
-      expectedPrompt += pTok;
-      expectedCompletion += cTok;
+      const [actualMicroUsd, promptTokens, completionTokens] = [60 + (i % 35), 40, 20 + (i % 10)];
+      ledger.settle(key, { actualMicroUsd, promptTokens, completionTokens });
+      settled.add(key);
+      spent += actualMicroUsd;
+      tokens += promptTokens + completionTokens;
       assertMicroUsdConservation(ledger, CAP);
+    };
+    await Promise.all(Array.from({ length: 100 }, (_, i) => call(i)));
+    expect(refused).toBe(50);
+    expect(cancelled).toBe(10);
+    expect(ledger.snapshot()).toMatchObject({
+      ...{ reservedMicroUsd: 0, spentMicroUsd: spent, calls: settled.size, totalTokens: tokens },
     });
-
-    const duplicateRetries = Array.from({ length: 20 }, (_, i) => async () => {
-      const key = `req:${i}`;
-      await new Promise((r) => setTimeout(r, 1));
-      try {
-        ledger.reserve({ key, maxMicroUsd: RESERVE });
-      } catch (err) {
-        expect(err).toBeInstanceOf(BudgetExceededError);
-      }
-      assertMicroUsdConservation(ledger, CAP);
-    });
-
-    await Promise.all([...uniqueTasks.map((fn) => fn()), ...duplicateRetries.map((fn) => fn())]);
-
-    expect(admitted + refused).toBe(100);
-    expect(admitted).toBeGreaterThanOrEqual(50);
-    expect(refused).toBeGreaterThan(0);
-    expect(settledCount + cancelledCount).toBe(admitted);
-    expect(cancelledCount).toBeGreaterThan(0);
-
-    const final = ledger.snapshot();
-    assertMicroUsdConservation(ledger, CAP);
-    expect(final.reservedMicroUsd).toBe(0);
-    expect(final.spentMicroUsd).toBe(expectedSpent);
-    expect(final.calls).toBe(settledCount);
-    expect(final.promptTokens).toBe(expectedPrompt);
-    expect(final.completionTokens).toBe(expectedCompletion);
-    expect(final.totalTokens).toBe(expectedPrompt + expectedCompletion);
   });
 
-  test("idempotency conflicts, overflow guard, token/call caps, and exact integer pricing", () => {
+  test("each cap holds for itself, and a call is settled once", () => {
     const ledger = new SpendingCapLedger({ maxMicroUsd: 1_000, maxTokens: 500, maxCalls: 2 });
-
-    const r1 = ledger.reserve({ key: "k1", maxMicroUsd: 400, maxTokens: 200 });
-    expect(ledger.reserve({ key: "k1", maxMicroUsd: 400, maxTokens: 200 })).toEqual(r1);
-    expect(() => ledger.reserve({ key: "k1", maxMicroUsd: 401, maxTokens: 200 })).toThrow(
-      BudgetKeyConflictError,
-    );
-    try {
-      ledger.reserve({ key: "k1", maxMicroUsd: 401, maxTokens: 200 });
-    } catch (err) {
-      expect((err as BudgetKeyConflictError).code).toBe("budget_key_conflict");
-    }
-
-    // Actual > reserved refused without allowOverflow; reservation stays intact.
-    const overflowErr = (() => {
+    const refusal = (work: () => void) => {
       try {
-        ledger.settle("k1", { actualMicroUsd: 450, promptTokens: 100, completionTokens: 50 });
-        return null;
-      } catch (err) {
-        return err;
+        work();
+        return "none";
+      } catch (error) {
+        const { code, limit } = error as BudgetExceededError;
+        return limit ? `${code}:${limit}` : code;
       }
-    })();
-    expect(overflowErr).toBeInstanceOf(BudgetLedgerError);
-    expect((overflowErr as BudgetLedgerError).code).toBe("budget_settlement_overflow");
-    expect(ledger.snapshot().reservedMicroUsd).toBe(400);
-
-    // Normal settle refunds unused headroom; mismatched repeat settle throws conflict.
-    const settled = ledger.settle("k1", { actualMicroUsd: 250, promptTokens: 100, completionTokens: 50 });
-    expect(settled.refundedMicroUsd).toBe(150);
-    expect(settled.refundedTokens).toBe(50);
-    expect(() =>
-      ledger.settle("k1", { actualMicroUsd: 251, promptTokens: 100, completionTokens: 50 }),
-    ).toThrow(BudgetKeyConflictError);
-    expect(() => ledger.cancel("k1")).toThrow(BudgetLedgerError);
-
-    // Cancel restores full reservation so call cap headroom is reusable.
-    ledger.reserve({ key: "k2", maxMicroUsd: 300, maxTokens: 200 });
-    const cancelled = ledger.cancel("k2");
-    expect(cancelled).toEqual({
-      key: "k2",
-      releasedMicroUsd: 300,
-      releasedTokens: 200,
-      releasedCalls: 1,
-      alreadyCancelled: false,
-    });
-    expect(ledger.snapshot().remainingCalls).toBe(1);
-    assertMicroUsdConservation(ledger, 1_000);
-
-    // Token cap hit before microUsd cap
-    expect(() => ledger.reserve({ key: "k3", maxMicroUsd: 100, maxTokens: 400 })).toThrow(
-      BudgetExceededError,
-    );
-    // Call cap enforced after 2nd active reservation
-    ledger.reserve({ key: "k4", maxMicroUsd: 100, maxTokens: 100 });
-    const callCapErr = (() => {
-      try {
-        ledger.reserve({ key: "k5", maxMicroUsd: 1, maxTokens: 1 });
-        return null;
-      } catch (err) {
-        return err;
-      }
-    })();
-    expect(callCapErr).toBeInstanceOf(BudgetExceededError);
-    expect((callCapErr as BudgetExceededError).limit).toBe("calls");
-    ledger.settle("k4", { actualMicroUsd: 100, promptTokens: 60, completionTokens: 40 });
-    assertMicroUsdConservation(ledger, 1_000);
-
-    // Exact decimal USD parsing and integer pricing (no floating-point 0.1 + 0.2 drift).
-    expect(parseUsdToMicroUsd("0.1") + parseUsdToMicroUsd("0.2")).toBe(parseUsdToMicroUsd("0.3"));
-    expect(parseUsdToMicroUsd("1")).toBe(MICRO_USD_PER_USD);
-    expect(() => parseUsdToMicroUsd("-0.5")).toThrow(BudgetLedgerError);
-    expect(() => parseUsdToMicroUsd("0.1234567")).toThrow(BudgetLedgerError);
-
-    const pricing: ModelPricing = {
-      promptPerMillionMicroUsd: 2_500_000, // $2.50 / 1M
-      completionPerMillionMicroUsd: 10_000_000, // $10.00 / 1M
     };
-    // 100 prompt * 2.5 + 50 completion * 10 = 250 + 500 = 750 microUsd exact
+    ledger.reserve({ key: "a", maxMicroUsd: 400, maxTokens: 200 });
+    expect(refusal(() => ledger.reserve({ key: "a", maxMicroUsd: 1 }))).toBe("budget_key_conflict");
+    expect(refusal(() => ledger.reserve({ key: "b", maxMicroUsd: 601 }))).toBe("budget_exceeded:micro_usd");
+    expect(refusal(() => ledger.reserve({ key: "b", maxTokens: 301 }))).toBe("budget_exceeded:tokens");
+    expect(refusal(() => ledger.reserve({ key: "b", maxMicroUsd: -1 }))).toBe("budget_invalid_amount");
+    ledger.reserve({ key: "b", maxMicroUsd: 600, maxTokens: 300 });
+    expect(refusal(() => ledger.reserve({ key: "c" }))).toBe("budget_exceeded:calls");
+    // One that was never made leaves room for another.
+    ledger.cancel("b");
+    expect(ledger.snapshot()).toMatchObject({ reservedMicroUsd: 400, remainingCalls: 1, calls: 0 });
+    // What it really cost counts, also when that is more than was held.
+    ledger.settle("a", { actualMicroUsd: 450, promptTokens: 100, completionTokens: 50 });
+    expect(ledger.snapshot()).toMatchObject({ spentMicroUsd: 450, remainingMicroUsd: 550, totalTokens: 150 });
+    for (const again of [() => ledger.settle("a", { actualMicroUsd: 1 }), () => ledger.cancel("a")])
+      expect(refusal(again)).toBe("budget_reservation_not_found");
+    assertMicroUsdConservation(ledger, 1_000);
+  });
+
+  test("a price is exact, and never rounded down", () => {
+    const pricing = modelPricingFromUsd({ promptPerMillionUsd: "2.50", completionPerMillionUsd: "10" });
+    // 100 x 2.5 + 50 x 10
     expect(calculateMicroUsd({ promptTokens: 100, completionTokens: 50 }, pricing)).toBe(750);
-    // Nonzero sub-micro-USD cost rounds up to 1 microUsd so spend is never undercounted
-    expect(
-      calculateMicroUsd(
-        { promptTokens: 1, completionTokens: 0 },
-        { promptPerMillionMicroUsd: 500_000, completionPerMillionMicroUsd: 0 },
-      ),
-    ).toBe(1);
     expect(calculateMicroUsd({ promptTokens: 0, completionTokens: 0 }, pricing)).toBe(0);
+    const cheap = { promptPerMillionMicroUsd: 500_000, completionPerMillionMicroUsd: 0 };
+    expect(calculateMicroUsd({ promptTokens: 1, completionTokens: 0 }, cheap)).toBe(1);
   });
 
   test("ergonomic USD helpers and maxCostUsd preserve exact integer micro-USD", () => {
@@ -363,7 +263,7 @@ describe("SemanticSession metering and pre-call budget gate over local HTTP fixt
       node("@e2", "link", "Alpha", { href: "/alpha" }),
     ]);
     const { driver } = makeDriver([catalog]);
-    const nl = createSemanticSession(driver, model, {
+    const nl = createAgentOn(driver, model, {
       budget: { ledger, pricing, reserveMaxMicroUsd: 6_000 },
     });
 
@@ -371,8 +271,8 @@ describe("SemanticSession metering and pre-call budget gate over local HTTP fixt
     requestCount = 0;
     nextStatus = 500;
     const failErr = await nl.act("click Load").catch((e: unknown) => e);
-    expect(failErr).toBeInstanceOf(SemanticError);
-    expect((failErr as SemanticError).code).toBe("model_unavailable");
+    expect(failErr).toBeInstanceOf(AgentError);
+    expect((failErr as AgentError).code).toBe("model_unavailable");
     expect(requestCount).toBe(1);
     expect(nl.metrics()).toEqual({
       calls: 0,
@@ -447,12 +347,12 @@ describe("SemanticSession metering and pre-call budget gate over local HTTP fixt
     nextStatus = 200;
     nextReply = '{"op":"click","ref":"@e1"}';
     // Learn the prompt this act sends: under a token cap each call reserves its prompt estimate plus 100.
-    await createSemanticSession(makeDriver([page]).driver, model).act("click Go");
+    await createAgentOn(makeDriver([page]).driver, model).act("click Go");
     const est = estimatePromptTokens(lastMessages);
     const perCall = est + 100;
     const ledger = new SpendingCapLedger({ maxTokens: 3 * perCall });
     const { driver } = makeDriver([page]);
-    const nl = createSemanticSession(driver, model, {
+    const nl = createAgentOn(driver, model, {
       budget: { ledger, reserveMaxTokens: 100 },
     });
 
@@ -490,7 +390,7 @@ describe("SemanticSession metering and pre-call budget gate over local HTTP fixt
   });
 });
 
-describe("replaySteps secret authorization (R5B parity)", () => {
+describe("replay: secret authorization (R5B parity)", () => {
   const loginPage = makePage("https://vault.example/login", [
     node("@e1", "textbox", "API token"),
     node("@e2", "textbox", "Promo code"),
@@ -511,33 +411,43 @@ describe("replaySteps secret authorization (R5B parity)", () => {
     const { driver, acted } = makeDriver([loginPage]);
 
     // 1. Omitted authorizeSecrets (default) -> refused before driver.act!
-    const noAuthFill = await replaySteps(driver, [fillSecretStep]).catch((e: unknown) => e);
-    expect(noAuthFill).toBeInstanceOf(SemanticError);
-    expect((noAuthFill as SemanticError).code).toBe("secret_not_authorized");
+    const noAuthFill = await createAgentOn(driver, NO_MODEL)
+      .replay([fillSecretStep])
+      .catch((e: unknown) => e);
+    expect(noAuthFill).toBeInstanceOf(AgentError);
+    expect((noAuthFill as AgentError).code).toBe("secret_not_authorized");
 
-    const noAuthType = await replaySteps(driver, [typeSecretStep]).catch((e: unknown) => e);
-    expect(noAuthType).toBeInstanceOf(SemanticError);
-    expect((noAuthType as SemanticError).code).toBe("secret_not_authorized");
+    const noAuthType = await createAgentOn(driver, NO_MODEL)
+      .replay([typeSecretStep])
+      .catch((e: unknown) => e);
+    expect(noAuthType).toBeInstanceOf(AgentError);
+    expect((noAuthType as AgentError).code).toBe("secret_not_authorized");
 
     // 2. Wrong origin -> refused
-    const wrongOrigin = await replaySteps(driver, [fillSecretStep], {
-      authorizeSecrets: { api_tok: { origin: "https://other.example", targetName: "API token" } },
-    }).catch((e: unknown) => e);
-    expect((wrongOrigin as SemanticError).code).toBe("secret_not_authorized");
+    const wrongOrigin = await createAgentOn(driver, NO_MODEL)
+      .replay([fillSecretStep], {
+        authorizeSecrets: { api_tok: { origin: "https://other.example", targetName: "API token" } },
+      })
+      .catch((e: unknown) => e);
+    expect((wrongOrigin as AgentError).code).toBe("secret_not_authorized");
 
     // 3. Wrong targetName -> refused
-    const wrongTarget = await replaySteps(driver, [fillSecretStep], {
-      authorizeSecrets: { api_tok: { origin: "https://vault.example", targetName: "Promo code" } },
-    }).catch((e: unknown) => e);
-    expect((wrongTarget as SemanticError).code).toBe("secret_not_authorized");
+    const wrongTarget = await createAgentOn(driver, NO_MODEL)
+      .replay([fillSecretStep], {
+        authorizeSecrets: { api_tok: { origin: "https://vault.example", targetName: "Promo code" } },
+      })
+      .catch((e: unknown) => e);
+    expect((wrongTarget as AgentError).code).toBe("secret_not_authorized");
 
     // 4. Wrong targetRole -> refused
-    const wrongRole = await replaySteps(driver, [fillSecretStep], {
-      authorizeSecrets: {
-        api_tok: { origin: "https://vault.example", targetName: "API token", targetRole: "combobox" },
-      },
-    }).catch((e: unknown) => e);
-    expect((wrongRole as SemanticError).code).toBe("secret_not_authorized");
+    const wrongRole = await createAgentOn(driver, NO_MODEL)
+      .replay([fillSecretStep], {
+        authorizeSecrets: {
+          api_tok: { origin: "https://vault.example", targetName: "API token", targetRole: "combobox" },
+        },
+      })
+      .catch((e: unknown) => e);
+    expect((wrongRole as AgentError).code).toBe("secret_not_authorized");
 
     // 5. Tampered CSS selector, point target, or forged SnapshotNode name -> all refused!
     const tamperedSteps: ActionStep[] = [
@@ -551,13 +461,15 @@ describe("replaySteps secret authorization (R5B parity)", () => {
       },
     ];
     for (const tampered of tamperedSteps) {
-      const err = await replaySteps(driver, [tampered], {
-        authorizeSecrets: {
-          api_tok: { origin: "https://vault.example", targetName: "API token", targetRole: "textbox" },
-        },
-      }).catch((e: unknown) => e);
-      expect(err).toBeInstanceOf(SemanticError);
-      expect((err as SemanticError).code).toBe("secret_not_authorized");
+      const err = await createAgentOn(driver, NO_MODEL)
+        .replay([tampered], {
+          authorizeSecrets: {
+            api_tok: { origin: "https://vault.example", targetName: "API token", targetRole: "textbox" },
+          },
+        })
+        .catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(AgentError);
+      expect((err as AgentError).code).toBe("secret_not_authorized");
     }
 
     expect(acted).toEqual([]);
@@ -566,18 +478,18 @@ describe("replaySteps secret authorization (R5B parity)", () => {
   test("refuses secret replay if an earlier step navigates to an attacker origin, and allows matching binding", async () => {
     const attackerPage = makePage("https://evil.example/phish", [node("@e1", "textbox", "API token")], 2);
     const { driver: navDriver, acted: navActed } = makeDriver([loginPage, attackerPage]);
-    const crossOriginErr = await replaySteps(
-      navDriver,
-      [{ op: "click", target: { role: "button", name: "Continue", exact: true } }, fillSecretStep],
-      { authorizeSecrets: { api_tok: { origin: "https://vault.example", targetName: "API token" } } },
-    ).catch((e: unknown) => e);
-    expect(crossOriginErr).toBeInstanceOf(SemanticError);
-    expect((crossOriginErr as SemanticError).code).toBe("secret_not_authorized");
+    const crossOriginErr = await createAgentOn(navDriver, NO_MODEL)
+      .replay([{ op: "click", target: { role: "button", name: "Continue", exact: true } }, fillSecretStep], {
+        authorizeSecrets: { api_tok: { origin: "https://vault.example", targetName: "API token" } },
+      })
+      .catch((e: unknown) => e);
+    expect(crossOriginErr).toBeInstanceOf(AgentError);
+    expect((crossOriginErr as AgentError).code).toBe("secret_not_authorized");
     expect(navActed).toHaveLength(1); // Click ran, secret fill on evil.example was blocked!
 
     // Exact matching origin + targetName + targetRole succeeds.
     const { driver: okDriver, acted: okActed } = makeDriver([loginPage]);
-    const receipts = await replaySteps(okDriver, [fillSecretStep], {
+    const receipts = await createAgentOn(okDriver, NO_MODEL).replay([fillSecretStep], {
       authorizeSecrets: {
         api_tok: { origin: "https://vault.example", targetName: "API token", targetRole: "textbox" },
       },
@@ -633,7 +545,7 @@ describe("R6 P1-A spending cap probe (30,000 prompt + 500 completion, $2.50/M in
     maxTokensSeen = [];
   };
   const session = (ledger: SpendingCapLedger, pricing?: ModelPricing) =>
-    createSemanticSession(
+    createAgentOn(
       makeDriver([bigPage]).driver,
       createOpenAICompatibleModel({ baseUrl: `http://127.0.0.1:${server.port}/v1`, model: "probe" }),
       { budget: { ledger, ...(pricing ? { pricing } : {}) } },
@@ -649,8 +561,8 @@ describe("R6 P1-A spending cap probe (30,000 prompt + 500 completion, $2.50/M in
         return e;
       }
     })();
-    expect(err).toBeInstanceOf(SemanticError);
-    expect((err as SemanticError).code).toBe("pricing_required_for_cost_cap");
+    expect(err).toBeInstanceOf(AgentError);
+    expect((err as AgentError).code).toBe("pricing_required_for_cost_cap");
     expect(billedResponses).toBe(0);
   });
 
@@ -694,7 +606,7 @@ describe("R6 P1-A spending cap probe (30,000 prompt + 500 completion, $2.50/M in
       const ledger = new SpendingCapLedger({ maxMicroUsd: CAP });
       const nl = session(ledger, PRICING);
       const err = await nl.act("click Item 0").catch((e: unknown) => e);
-      expect((err as SemanticError).code).toBe("model_output_invalid");
+      expect((err as AgentError).code).toBe("model_output_invalid");
       expect(billedResponses).toBe(1);
       expect(ledger.snapshot().spentMicroUsd).toBe(BILLED_PER_CALL);
       expect(ledger.snapshot().reservedMicroUsd).toBe(0);
@@ -738,24 +650,26 @@ describe("interrupted calls and token reservations stay inside a hard cap", () =
   test("a timeout or abort after dispatch settles the full reservation; never-sent calls cancel it", async () => {
     delayMs = 400;
     const ledger = new SpendingCapLedger({ maxMicroUsd: 1_000_000 });
-    const meter = createModelMeter("fr1", { ledger, pricing, reserveMaxMicroUsd: 50_000 }, undefined);
-    const code = (e: unknown) => (e as SemanticError).code;
+    const meter = new ModelMeter({ ledger, pricing, reserveMaxMicroUsd: 50_000 });
+    const code = (e: unknown) => (e as AgentError).code;
 
-    expect(code(await meter.invoke(model(100), request).catch((e: unknown) => e))).toBe("model_unavailable");
+    expect(code(await meter.ask(model(100), request).catch((e: unknown) => e))).toBe("model_unavailable");
     expect(ledger.snapshot()).toMatchObject({ spentMicroUsd: 50_000, reservedMicroUsd: 0 });
 
     const ac = new AbortController();
     setTimeout(() => ac.abort("user_cancelled"), 100);
-    expect(code(await meter.invoke(model(), request, ac.signal).catch((e: unknown) => e))).toBe(
+    expect(code(await meter.ask(model(), request, { signal: ac.signal }).catch((e: unknown) => e))).toBe(
       "model_unavailable",
     );
     expect(ledger.snapshot()).toMatchObject({ spentMicroUsd: 100_000, reservedMicroUsd: 0 });
 
     // Aborted before dispatch, or refused at connect: the provider never saw it, so nothing is spent.
     const before = hits;
-    const early = await meter.invoke(model(), request, AbortSignal.abort("early")).catch((e: unknown) => e);
+    const early = await meter
+      .ask(model(), request, { signal: AbortSignal.abort("early") })
+      .catch((e: unknown) => e);
     const refused = createOpenAICompatibleModel({ baseUrl: "http://127.0.0.1:1/v1", model: "down" });
-    const down = await meter.invoke(refused, request).catch((e: unknown) => e);
+    const down = await meter.ask(refused, request).catch((e: unknown) => e);
     expect([code(early), code(down), hits - before]).toEqual(["model_unavailable", "model_unavailable", 0]);
     expect(ledger.snapshot()).toMatchObject({ spentMicroUsd: 100_000, reservedMicroUsd: 0 });
     delayMs = 0;
@@ -765,18 +679,15 @@ describe("interrupted calls and token reservations stay inside a hard cap", () =
     const est = estimatePromptTokens(request);
     const tight = new SpendingCapLedger({ maxTokens: est + 50 });
     const before = hits;
-    const refused = await createModelMeter("fr4", { ledger: tight, reserveMaxTokens: 100 }, undefined)
-      .invoke(model(), request)
+    const refused = await new ModelMeter({ ledger: tight, reserveMaxTokens: 100 })
+      .ask(model(), request)
       .catch((e: unknown) => e);
     expect(refused).toBeInstanceOf(BudgetExceededError);
     expect(hits).toBe(before);
 
     delayMs = 150;
     const roomy = new SpendingCapLedger({ maxTokens: est + 100 });
-    const call = createModelMeter("fr4", { ledger: roomy, reserveMaxTokens: 100 }, undefined).invoke(
-      model(),
-      request,
-    );
+    const call = new ModelMeter({ ledger: roomy, reserveMaxTokens: 100 }).ask(model(), request);
     await Bun.sleep(50);
     expect(roomy.snapshot().reservedTokens).toBe(est + 100);
     await call;

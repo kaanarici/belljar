@@ -9,6 +9,8 @@ const DANGER = `<!doctype html><html><head><title>Danger</title></head><body>
   </body></html>`;
 
 /** Every denial before the runtime runs an action must expire exactly the one-shot accept it found armed. */
+const quietly = { throwOnRefusal: false } as const;
+
 describe("one-shot dialog consent never outlives a denied action (real Chrome)", () => {
   let server: http.Server;
   let origin: string;
@@ -61,32 +63,30 @@ describe("one-shot dialog consent never outlives a denied action (real Chrome)",
     });
     const refused = (pending: Promise<unknown>) => expect(pending).rejects.toBeInstanceOf(ActionRefusalError);
     const denials: Array<() => unknown> = [
-      () => session.act({ op: "eval", fn: "() => 1" }),
-      () => refused(session.act({ op: "eval", fn: "() => 1" }, { throwOnRefusal: true })),
-      () => session.act({ op: "extract", selector: "body" }),
-      () => session.run([{ op: "eval", fn: "() => 1" }]),
-      () => refused(session.run([{ op: "extract", selector: "body" }], { throwOnRefusal: true })),
+      () => session.act({ op: "eval", fn: "() => 1" }, quietly),
+      () => refused(session.act({ op: "eval", fn: "() => 1" })),
+      () => session.act({ op: "extract", selector: "body" }, quietly),
+      () => session.run([{ op: "eval", fn: "() => 1" }], quietly),
+      () => refused(session.run([{ op: "extract", selector: "body" }])),
     ];
     for (const deny of denials) {
       await session.setDialogPolicy({ accept: true, once: true });
       await deny();
-      expect(session.armedOneShotDialogGen()).toBeNull();
       expect(await deleteAnswer(session)).toEqual(["dismissed"]);
     }
 
     await session.setDialogPolicy({ accept: true });
-    expect((await session.act({ op: "eval", fn: "() => 1" })).evidence.reason).toBe("hook_denied");
+    expect((await session.act({ op: "eval", fn: "() => 1" }, quietly)).evidence.reason).toBe("hook_denied");
     expect(await deleteAnswer(session)).toEqual(["accepted"]);
 
     // A newer one-shot accept armed while the denied action's hook ran stays armed for the next action.
     await session.setDialogPolicy({ accept: true, once: true });
     const gate = Promise.withResolvers<void>();
     hold = gate.promise;
-    const denied = session.act({ op: "eval", fn: "() => 1" });
+    const denied = session.act({ op: "eval", fn: "() => 1" }, quietly);
     await session.setDialogPolicy({ accept: true, once: true });
     gate.resolve();
     expect((await denied).evidence.reason).toBe("hook_denied");
-    expect(session.armedOneShotDialogGen()).not.toBeNull();
     expect(await deleteAnswer(session)).toEqual(["accepted"]);
     expect(await deleteAnswer(session)).toEqual(["dismissed"]);
     // Only the two accepted confirms may ever reach the server.
@@ -99,10 +99,13 @@ describe("one-shot dialog consent never outlives a denied action (real Chrome)",
     await using session = await open();
     const controller = await session.attach({ mode: "exclusive" });
     await session.setDialogPolicy({ accept: true, once: true });
-    expect((await session.act({ op: "click", target: "#d" })).evidence.reason).toBe("controller_busy");
+    expect((await session.act({ op: "click", target: "#d" }, quietly)).evidence.reason).toBe(
+      "controller_busy",
+    );
     await session.setDialogPolicy({ accept: true, once: true });
-    expect((await session.run([{ op: "click", target: "#d" }])).evidence?.reason).toBe("controller_busy");
-    expect(session.armedOneShotDialogGen()).toBeNull();
+    expect((await session.run([{ op: "click", target: "#d" }], quietly)).evidence?.reason).toBe(
+      "controller_busy",
+    );
     await controller.release();
     const before = deletes;
     expect(await deleteAnswer(session)).toEqual(["dismissed"]);

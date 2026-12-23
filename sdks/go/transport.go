@@ -14,17 +14,22 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
 )
+
+// callOffTimeout is how long a caller who gave up waits to hear whether it had begun.
+const callOffTimeout = 2 * time.Second
 
 func IsLoopbackHost(host string) bool {
 	clean := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
@@ -75,6 +80,7 @@ func readBoundedBody(r io.Reader, maxBytes int) ([]byte, error) {
 			Code:      "network_error",
 			Retryable: true,
 			Reason:    err.Error(),
+			Cause:     err,
 		}
 	}
 	if len(raw) > maxBytes {
@@ -198,6 +204,11 @@ func (c *HTTPClient) RequestBytes(ctx context.Context, method, path string, opts
 		reqCtx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
+	// Go asks again by itself when a kept connection dies, so its last error may not be about the first try.
+	var isSent atomic.Bool
+	reqCtx = httptrace.WithClientTrace(reqCtx, &httptrace.ClientTrace{
+		WroteHeaderField: func(string, []string) { isSent.Store(true) },
+	})
 
 	bodyReader := opts.Stream
 	if opts.Body != nil {
@@ -234,11 +245,18 @@ func (c *HTTPClient) RequestBytes(ctx context.Context, method, path string, opts
 		if errors.As(err, &httpErr) {
 			return 0, nil, nil, httpErr
 		}
+		message := ""
+		if !isSent.Load() && reqCtx.Err() == nil {
+			message = "The Belljar server at " + c.Origin + " does not answer"
+		}
 		return 0, nil, nil, &HTTPError{
 			Status:    0,
 			Code:      "network_error",
 			Retryable: true,
 			Reason:    err.Error(),
+			Message:   message,
+			Cause:     err,
+			isUnsent:  !isSent.Load(),
 		}
 	}
 	defer resp.Body.Close()
@@ -271,7 +289,8 @@ func (c *HTTPClient) RequestJSON(ctx context.Context, method, path string, opts 
 	}
 	var decoded any
 	if err := json.Unmarshal(raw, &decoded); err != nil {
-		return status, nil, headers, err
+		// Cut off on the way.
+		return 0, nil, headers, &HTTPError{Code: "network_error", Retryable: true, Reason: err.Error(), Cause: err}
 	}
 	return status, decoded, headers, nil
 }
@@ -336,13 +355,15 @@ func resolveRuntimeDir(override string) (string, error) {
 	return filepath.Join(home, ".belljar", "run"), nil
 }
 
-func resolveBinaryPath(override string) (string, error) {
-	checkFile := func(p, label string) (string, error) {
+// resolveCommand says how to run belljar: what was named, the clone of the repository this was built in, or the one on
+// PATH.
+func resolveCommand(override string) ([]string, error) {
+	checkFile := func(p, label string) ([]string, error) {
 		st, err := os.Stat(p)
 		if err != nil || st.IsDir() {
-			return "", fmt.Errorf("%s not found: %s", label, p)
+			return nil, fmt.Errorf("%s not found: %s", label, p)
 		}
-		return p, nil
+		return []string{p}, nil
 	}
 	if strings.TrimSpace(override) != "" {
 		return checkFile(override, "Belljar binary")
@@ -350,11 +371,21 @@ func resolveBinaryPath(override string) (string, error) {
 	if v := strings.TrimSpace(os.Getenv(envBin)); v != "" {
 		return checkFile(v, "BELLJAR_BIN")
 	}
+	needs := "the belljar program on PATH"
+	if _, here, _, ok := runtime.Caller(0); ok && strings.HasSuffix(filepath.ToSlash(here), "/sdks/go/transport.go") {
+		cli := filepath.Join(filepath.Dir(here), "..", "..", "packages", "cli", "src", "cli.ts")
+		if _, err := os.Stat(cli); err == nil {
+			if bun, err := exec.LookPath("bun"); err == nil {
+				return []string{bun, cli}, nil
+			}
+			needs = "Bun, which runs this clone of Belljar"
+		}
+	}
 	found, err := exec.LookPath("belljar")
 	if err != nil {
-		return "", errors.New("could not find installed `belljar` binary on PATH; install belljar or pass BinaryPath / set BELLJAR_BIN")
+		return nil, fmt.Errorf("a browser on this machine needs %s. Install it, name the program in BELLJAR_BIN, or set BELLJAR_ENDPOINT and BELLJAR_API_KEY to use a server", needs)
 	}
-	return found, nil
+	return []string{found}, nil
 }
 
 func resolveIdleShutdownMs(override int) int {
@@ -443,11 +474,10 @@ func cleanLocalEnv() []string {
 }
 
 type LocalDaemonOptions struct {
-	BinaryPath          string
-	RuntimeDir          string
-	AllowLoopbackEgress bool
-	IdleShutdownMs      int
-	StartupTimeout      time.Duration
+	BinaryPath     string
+	RuntimeDir     string
+	IdleShutdownMs int
+	StartupTimeout time.Duration
 }
 
 type daemonLocator struct {
@@ -512,7 +542,7 @@ func ResolveOrStartLocalDaemon(ctx context.Context, opts LocalDaemonOptions) (*R
 			}
 		}
 
-		binary, binErr := resolveBinaryPath(opts.BinaryPath)
+		command, binErr := resolveCommand(opts.BinaryPath)
 		if binErr != nil {
 			return binErr
 		}
@@ -522,10 +552,16 @@ func ResolveOrStartLocalDaemon(ctx context.Context, opts LocalDaemonOptions) (*R
 		}
 		_ = os.Remove(locatorPath)
 
-		allowLoopback := opts.AllowLoopbackEgress || os.Getenv(envAllowLoopbackEgress) == "1"
-		args := buildDaemonStartArgs(idleMs, keyPath, locatorPath, journalPath, allowLoopback)
-		cmd := exec.Command(binary, args...)
+		args := buildDaemonStartArgs(idleMs, keyPath, locatorPath, journalPath)
+		cmd := exec.Command(command[0], append(command[1:], args...)...)
 		cmd.Env = cleanLocalEnv()
+		logPath := filepath.Join(rtDir, daemonLogFile)
+		logFile, logErr := os.OpenFile(logPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		if logErr != nil {
+			return logErr
+		}
+		defer logFile.Close()
+		cmd.Stderr = logFile
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		if startErr := cmd.Start(); startErr != nil {
 			return startErr
@@ -540,7 +576,8 @@ func ResolveOrStartLocalDaemon(ctx context.Context, opts LocalDaemonOptions) (*R
 			select {
 			case waitErr := <-done:
 				_ = os.Remove(locatorPath)
-				return fmt.Errorf("local belljar daemon exited early: %v", waitErr)
+				said, _ := os.ReadFile(logPath)
+				return fmt.Errorf("the local Belljar daemon ended at once: %v. %s", waitErr, strings.TrimSpace(string(said)))
 			case <-ctx.Done():
 				killStartupChild(cmd.Process.Pid, done)
 				_ = os.Remove(locatorPath)
@@ -562,7 +599,7 @@ func ResolveOrStartLocalDaemon(ctx context.Context, opts LocalDaemonOptions) (*R
 							DaemonPID:   pid,
 							LocatorPath: locatorPath,
 							RuntimeDir:  rtDir,
-							BinaryPath:  binary,
+							BinaryPath:  strings.TrimSpace(opts.BinaryPath),
 							StartedByUs: true,
 							done:        done,
 						}
@@ -588,16 +625,15 @@ func StopLocalDaemon(ctx context.Context, opts LocalDaemonOptions) (CLIDaemonSto
 	if err != nil {
 		return CLIDaemonStopResult{}, err
 	}
-	binary, err := resolveBinaryPath(opts.BinaryPath)
+	command, err := resolveCommand(opts.BinaryPath)
 	if err != nil {
 		return CLIDaemonStopResult{}, err
 	}
-	return runCLIDaemonStop(ctx, binary, rtDir, cleanLocalEnv(), daemonStopCommandTimeout)
+	return runCLIDaemonStop(ctx, command, rtDir, cleanLocalEnv(), daemonStopCommandTimeout)
 }
 
 type CallOpOptions struct {
 	IdempotencyKey string
-	CatalogVersion *string
 	Timeout        time.Duration
 }
 
@@ -647,20 +683,23 @@ func (t *HTTPSessionTransport) CallOpEnvelope(ctx context.Context, op string, ar
 	if err := t.ensureOpen(); err != nil {
 		return nil, nil, err
 	}
+	// Cancelled before it was sent, so it does not happen.
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	attempt := newUUID()
 	if args == nil {
 		args = map[string]any{}
 	}
 	headers := map[string]string{
-		"If-Match":  FormatGenerationETag(t.Generation),
-		StateHeader: StateHeaderNone,
+		"If-Match":          FormatGenerationETag(t.Generation),
+		StateHeader:         StateHeaderNone,
+		"X-Belljar-Attempt": attempt,
 	}
 	timeout := 35 * time.Second
 	if opts != nil {
 		if opts.IdempotencyKey != "" {
 			headers["Idempotency-Key"] = opts.IdempotencyKey
-		}
-		if opts.CatalogVersion != nil {
-			headers[CatalogVersionHeader] = *opts.CatalogVersion
 		}
 		if opts.Timeout > 0 {
 			timeout = opts.Timeout
@@ -672,12 +711,33 @@ func (t *HTTPSessionTransport) CallOpEnvelope(ctx context.Context, op string, ar
 		Body:    map[string]any{"op": op, "args": args},
 		Timeout: timeout,
 	})
+	// A look at the page can be repeated. Everything else that has a key may have happened.
+	if opts != nil && opts.IdempotencyKey != "" && op != "snapshot" && isUnanswered(err) {
+		if t.callOff(ctx, attempt) {
+			if ctx.Err() != nil {
+				err = ctx.Err()
+			}
+			return nil, nil, err
+		}
+		return nil, nil, &HTTPError{Code: "action_unknown_after_dispatch", Reason: err.Error(), Cause: err}
+	}
 	if err != nil {
 		return nil, nil, err
 	}
 	envelope, _ := data.(map[string]any)
 	meta, _ := envelope["meta"].(map[string]any)
 	return envelope["value"], meta, nil
+}
+
+// callOff has the server leave a request undone that nobody got an answer to. False when it had begun, or may have.
+func (t *HTTPSessionTransport) callOff(ctx context.Context, attempt string) bool {
+	_, said, _, err := t.http.RequestJSON(context.WithoutCancel(ctx), http.MethodDelete, t.leasePath("/ops/"+attempt), RequestOptions{
+		Bearer:  t.grantToken,
+		Timeout: callOffTimeout,
+	})
+	reply, _ := said.(map[string]any)
+	begun, isKnown := reply["begun"].(bool)
+	return err == nil && isKnown && !begun
 }
 
 func (t *HTTPSessionTransport) CallOpRaw(ctx context.Context, op string, args map[string]any, opts *CallOpOptions) (any, error) {
@@ -736,7 +796,7 @@ func (t *HTTPSessionTransport) Control(ctx context.Context, body map[string]any,
 	}, true)
 }
 
-func (t *HTTPSessionTransport) Invoke(ctx context.Context, op string, args map[string]any, clientVersion string) (map[string]any, error) {
+func (t *HTTPSessionTransport) Invoke(ctx context.Context, op string, args map[string]any) (map[string]any, error) {
 	timeout := 35 * time.Second
 	if rawWait, ok := args["waitMs"]; ok {
 		var waitMs float64
@@ -753,17 +813,12 @@ func (t *HTTPSessionTransport) Invoke(ctx context.Context, op string, args map[s
 			timeout = candidate
 		}
 	}
-	ver := clientVersion
-	if ver == "" {
-		ver = GeneratedCatalogVersion
-	}
 	idem := ""
 	if op == "snapshot" {
 		idem = newUUID()
 	}
 	return t.CallOp(ctx, op, args, &CallOpOptions{
 		IdempotencyKey: idem,
-		CatalogVersion: &ver,
 		Timeout:        timeout,
 	})
 }

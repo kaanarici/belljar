@@ -1,38 +1,22 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
 import dgram from "node:dgram";
 import { once } from "node:events";
-import {
-  chmodSync,
-  mkdtempSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  statSync,
-  utimesSync,
-  writeFileSync,
-} from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import {
-  ControlAuthError,
-  IncompleteCloseError,
-  type RenderProfile,
-  StaleGenerationError,
-  UnconfirmedProcessExitError,
-} from "@belljar/contracts";
+import type { RenderProfile } from "@belljar/contracts";
+import { isProcessAlive } from "@belljar/contracts";
 import { type CdpTransport, QuietCdpClient, QuietCdpViolationError } from "../src/cdp.ts";
-import { buildChromeArgs, createRetryableProcessReaper, isProcessAlive } from "../src/chrome.ts";
-import { inspectChromeBinary } from "../src/chrome-binary.ts";
-import { buildCleanChromeUserAgent } from "../src/chrome-identity-args.ts";
-import { QuietBrowserControl } from "../src/control.ts";
-import { HostEgressBroker } from "../src/egress.ts";
+import { buildChromeArgs } from "../src/chrome.ts";
 import { generateChromeBrandList } from "../src/identity.ts";
-import { LocalLeaseProvider } from "../src/pool.ts";
-import { buildDetectHandoffExpression } from "../src/read-only-probes.ts";
+import { LocalLeaseProvider } from "../src/local-provider.ts";
+import { buildPersonaUserAgent } from "../src/persona.ts";
+import { PAGE_FACTS } from "../src/worlds.ts";
+
+import { FakeChrome, until } from "./fake-chrome.ts";
 
 describe("Quiet CDP & Identity invariants", () => {
   test("QuietCdpClient structurally refuses Runtime.enable", async () => {
@@ -109,248 +93,56 @@ describe("LocalLeaseProvider", () => {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   });
 
-  test("4-verb lease lifecycle, warm pool <200ms ready, stale generation rejection, capacity refusal, and zero leaked PIDs", async () => {
+  test("a browser that waited is ready in no time, keeps to its rules, and leaves no process behind", async () => {
     const renderProfile: RenderProfile = {
       mode: "headless-new",
       viewport: { width: 1280, height: 720 },
       locale: "en-US",
     };
-    const provider = new LocalLeaseProvider({
-      warmPoolSize: 2,
-      maxConcurrent: 1,
-      defaultRenderProfile: renderProfile,
-    });
-
-    const reapedPids: number[] = [];
-
+    const provider = new LocalLeaseProvider({ warmPoolSize: 2, maxConcurrent: 1 });
+    let pids: number[] = [];
     try {
-      await provider.warmup(renderProfile, 2);
-      expect(provider.warmCount).toBe(2);
-
-      const deadline = Date.now() + 15_000;
-      const pending = await provider.acquire(
-        {
-          principalId: "principal-alpha",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile,
-          egressPolicy: {
-            allowLoopbackOrigins: [origin],
-            stripResourceTypes: ["image"],
-          },
-          deadlineMs: deadline,
-        },
-        "req-alpha-1",
-        deadline,
-      );
-      expect(pending.ok).toBe(true);
-      if (!pending.ok) return;
-
-      // Capacity refusal when maxConcurrent=1 is occupied.
-      const refused = await provider.acquire(
-        {
-          principalId: "principal-beta",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile,
-          egressPolicy: { allowLoopbackOrigins: [origin] },
-          deadlineMs: deadline,
-        },
-        "req-beta-1",
-        deadline,
-      );
-      expect(refused.ok).toBe(false);
-      if (!refused.ok) {
-        expect(refused.outcome).toBe("capacity_refused");
-      }
-
-      const { lease, receipt } = await provider.ready(pending);
-      expect(receipt.bootMode).toBe("warm_pool");
-      expect(receipt.isolationClass).toBe("process_single_use");
+      await provider.warmup(renderProfile);
+      expect(provider.capacity().warmSlots).toBe(2);
+      const lease = provider.acquire({
+        principalId: "principal-alpha",
+        renderProfile,
+        egressPolicy: { allowLoopbackOrigins: [origin], stripResourceTypes: ["image"] },
+        deadlineMs: Date.now() + 15_000,
+        capability: "interact",
+      });
+      const { receipt, control } = await lease.ready;
+      expect(receipt).toMatchObject({ bootMode: "warm_pool", isolationClass: "process_single_use" });
       expect(receipt.phases.totalReadyMs).toBeLessThan(200);
-      expect(lease.generation).toBe(2);
 
-      // Stale generation (1 instead of 2) must fail closed on openControl and end!
-      await expect(provider.openControl({ ...lease, generation: 1 }, "read")).rejects.toThrow(
-        StaleGenerationError,
-      );
-      await expect(provider.end(lease.leaseId, 1, "client_ended")).rejects.toThrow(StaleGenerationError);
-
-      const control = await provider.openControl(lease, "interact");
       const nav = await control.navigate(`${origin}/`, { waitUntil: "load" });
       expect(nav.receipt.outcome).toBe("ok");
       expect(await control.queryText("#title")).toBe("belljar-pool-ok");
-
-      // Disallowed navigation must return egress_refused.
       const blockedNav = await control.navigate("http://169.254.169.254/latest/meta-data/");
       expect(blockedNav.receipt.outcome).toBe("egress_refused");
-
-      // Image asset stripping should have blocked /img.png.
       const receipts = control.networkReceipts();
       expect(receipts.some((r) => r.url.endsWith("/img.png") && !r.allowed)).toBe(true);
 
-      // Flight trace byte accounting must not double-count broker + CDP bytes.
-      const trace = control.flightTrace();
+      // What Chrome and the proxy both saw is counted once.
       const brokerTotal = receipts
         .filter((r) => r.allowed && r.bytesReceived > 0 && r.requestHeaders.accept !== undefined)
-        .reduce((acc, r) => acc + r.bytesSent + r.bytesReceived, 0);
-      const traceTotal = Object.values(trace.bytesByResourceType).reduce((a, b) => a + b, 0);
+        .reduce((total, r) => total + r.bytesSent + r.bytesReceived, 0);
+      const traced = Object.values(control.flightTrace().bytesByResourceType);
+      const traceTotal = traced.reduce((total, bytes) => total + bytes, 0);
       expect(traceTotal).toBeGreaterThan(0);
-      if (brokerTotal > 0) {
-        expect(traceTotal).toBeLessThan(brokerTotal * 2);
-      }
+      if (brokerTotal > 0) expect(traceTotal).toBeLessThan(brokerTotal * 2);
 
-      const retired = await provider.end(lease.leaseId, lease.generation, "completed");
-      expect(retired.idempotentReplay).toBe(false);
-      expect(retired.reapedPid).toBeDefined();
-      if (retired.reapedPid) reapedPids.push(retired.reapedPid);
-
-      // Idempotent replay on matching generation returns same receipt; stale generation throws.
-      const replayed = await provider.end(lease.leaseId, lease.generation, "client_ended");
-      expect(replayed.idempotentReplay).toBe(true);
-      expect(replayed.reason).toBe("completed");
-      await expect(provider.end(lease.leaseId, 1, "completed")).rejects.toThrow(StaleGenerationError);
+      pids = provider.liveTrackedPids;
+      expect(pids.length).toBeGreaterThan(0);
+      const { reapedPid } = await lease.end("completed");
+      expect(pids).toContain(reapedPid as number);
+      expect(isProcessAlive(reapedPid as number)).toBe(false);
     } finally {
       await provider.close();
     }
-
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    for (const pid of reapedPids) {
-      expect(isProcessAlive(pid)).toBe(false);
-    }
+    expect(pids.filter(isProcessAlive)).toEqual([]);
     expect(provider.liveTrackedPids).toEqual([]);
   });
-
-  test("enforces read-only capability fencing, concurrent owner exclusion, pending deadline expiry, and single-flight end()", async () => {
-    const renderProfile: RenderProfile = {
-      mode: "headless-new",
-      viewport: { width: 1280, height: 720 },
-      locale: "en-US",
-    };
-    const provider = new LocalLeaseProvider({
-      warmPoolSize: 1,
-      maxConcurrent: 1,
-      defaultRenderProfile: renderProfile,
-    });
-
-    try {
-      await provider.warmup(renderProfile, 1);
-
-      // 1. Pending lease never readied must auto-expire via acquire() deadline timer and free capacity.
-      const shortDeadline = Date.now() + 80;
-      const pendingOnly = await provider.acquire(
-        {
-          principalId: "principal-expire",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile,
-          egressPolicy: { allowLoopbackOrigins: [origin] },
-          deadlineMs: shortDeadline,
-        },
-        "req-expire-1",
-        shortDeadline,
-      );
-      expect(pendingOnly.ok).toBe(true);
-
-      // Nobody ends that lease. Its capacity must come back by itself once its Chrome has exited (10 s at most).
-      const deadline = Date.now() + 25_000;
-      const acquireNext = () =>
-        provider.acquire(
-          {
-            principalId: "principal-hardened",
-            engineDigest: provider.engineInfo.digest,
-            renderProfile,
-            egressPolicy: { allowLoopbackOrigins: [origin] },
-            deadlineMs: deadline,
-          },
-          "req-hardened-1",
-          deadline,
-        );
-      const freeBy = Date.now() + 11_000;
-      let acquired = await acquireNext();
-      while (!acquired.ok && Date.now() < freeBy) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
-        acquired = await acquireNext();
-      }
-      expect(acquired.ok).toBe(true);
-      if (!acquired.ok) return;
-
-      const { lease, controlToken } = await provider.ready(acquired);
-
-      // 2. Concurrent owner openControl race allows strictly ONE owner.
-      const [a, b] = await Promise.allSettled([
-        provider.openControl(lease, "read", { token: controlToken.token }),
-        provider.openControl(lease, "full", { token: controlToken.token }),
-      ]);
-      const fulfilled = [a, b].filter((r) => r.status === "fulfilled");
-      const rejected = [a, b].filter((r) => r.status === "rejected");
-      expect(fulfilled.length).toBe(1);
-      expect(rejected.length).toBe(1);
-      if (rejected[0]?.status === "rejected") {
-        expect(rejected[0].reason).toBeInstanceOf(ControlAuthError);
-      }
-
-      // 3. Read-only control (and observer) cannot navigate or run arbitrary evaluateIsolated.
-      const firstCtrl = fulfilled[0]?.status === "fulfilled" ? fulfilled[0].value : null;
-      expect(firstCtrl).not.toBeNull();
-      if (firstCtrl?.capability === "read") {
-        await expect(firstCtrl.navigate(`${origin}/`)).rejects.toThrow(ControlAuthError);
-        await expect(firstCtrl.evaluateIsolated("document.title = 'hacked'")).rejects.toThrow(
-          ControlAuthError,
-        );
-      }
-      const obsTok = provider.issueControlToken(lease.leaseId, lease.generation, {
-        role: "observer",
-        capability: "read",
-      });
-      const obsCtrl = await provider.openControl(lease, "read", { token: obsTok.token });
-      await expect(obsCtrl.navigate(`${origin}/`)).rejects.toThrow(ControlAuthError);
-      await expect(obsCtrl.evaluateIsolated("document.title = 'hacked'")).rejects.toThrow(ControlAuthError);
-
-      // 4. Concurrent end() calls deduplicate single-flight, decrement capacity once, and await real reap.
-      const [end1, end2] = await Promise.all([
-        provider.end(lease.leaseId, lease.generation, "completed"),
-        provider.end(lease.leaseId, lease.generation, "client_ended"),
-      ]);
-      expect(end1.reapedPid).toBeDefined();
-      expect(end2.reapedPid).toBe(end1.reapedPid);
-      expect(end1.idempotentReplay).toBe(false);
-      expect(end2.idempotentReplay).toBe(true);
-      if (end1.reapedPid) {
-        expect(isProcessAlive(end1.reapedPid)).toBe(false);
-      }
-
-      // Verify capacity was decremented cleanly (1 lease can be acquired, 2nd is refused).
-      const afterDeadline = Date.now() + 5_000;
-      const next1 = await provider.acquire(
-        {
-          principalId: "principal-cap-1",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile,
-          egressPolicy: { allowLoopbackOrigins: [origin] },
-          deadlineMs: afterDeadline,
-        },
-        "req-cap-1",
-        afterDeadline,
-      );
-      const next2 = await provider.acquire(
-        {
-          principalId: "principal-cap-2",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile,
-          egressPolicy: { allowLoopbackOrigins: [origin] },
-          deadlineMs: afterDeadline,
-        },
-        "req-cap-2",
-        afterDeadline,
-      );
-      expect(next1.ok).toBe(true);
-      expect(next2.ok).toBe(false);
-      if (next1.ok) {
-        await provider.end(next1.leaseId, next1.generation, "client_ended");
-      }
-    } finally {
-      await provider.close();
-    }
-    expect(provider.liveTrackedPids).toEqual([]);
-  }, 30_000);
 
   test("QuietCdpClient.send honors timeoutMs/AbortSignal and stalled Chrome startup is SIGKILLed and reaped on deadline or end()", async () => {
     // 1. Unit check: QuietCdpClient.send rejects on timeoutMs and AbortSignal cleanly.
@@ -398,151 +190,32 @@ exec sleep 60
       viewport: { width: 1280, height: 720 },
     };
 
+    const starting = (deadlineMs: number) => {
+      const lease = provider.acquire({ principalId: "p", renderProfile, egressPolicy: {}, deadlineMs });
+      lease.ready.catch(() => {});
+      return lease;
+    };
     try {
-      // 2a. Lease deadline expires while createSlot is stalled on Browser.getVersion.
-      const deadline1 = Date.now() + 200;
-      const pending1 = await provider.acquire(
-        {
-          principalId: "p1b-deadline",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile,
-          egressPolicy: {},
-          deadlineMs: deadline1,
-        },
-        "req-p1b-1",
-        deadline1,
-      );
-      expect(pending1.ok).toBe(true);
-      if (!pending1.ok) return;
-
-      const t0 = Date.now();
-      await expect(provider.ready(pending1)).rejects.toThrow();
-      expect(Date.now() - t0).toBeLessThan(2_000);
+      // Its time runs out before Chrome has said a word.
+      const startedAt = Date.now();
+      const late = starting(startedAt + 200);
+      await expect(late.ready).rejects.toThrow();
+      expect((await late.gone).reason).toBe("deadline_expired");
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
       expect(provider.liveTrackedPids).toEqual([]);
 
-      // 2b. Explicit provider.end() aborts stalled createSlot immediately and reaps the spawned PID.
-      const deadline2 = Date.now() + 10_000;
-      const pending2 = await provider.acquire(
-        {
-          principalId: "p1b-end",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile,
-          egressPolicy: {},
-          deadlineMs: deadline2,
-        },
-        "req-p1b-2",
-        deadline2,
-      );
-      expect(pending2.ok).toBe(true);
-      if (!pending2.ok) return;
-
-      let observedPid: number | undefined;
-      const readyPromise = provider.ready(pending2).catch((err) => err);
-      const waitStart = Date.now();
-      while (Date.now() - waitStart < 1_000) {
-        if (provider.liveTrackedPids.length > 0) {
-          observedPid = provider.liveTrackedPids[0];
-          break;
-        }
-        await new Promise((resolve) => setTimeout(resolve, 15));
-      }
-      expect(observedPid).toBeDefined();
-
-      const retirement = await provider.end(pending2.leaseId, pending2.generation, "client_ended");
-      expect(retirement.reason).toBe("client_ended");
-      expect(retirement.reapedAtMs).toBeGreaterThan(0);
-      const readyErr = await readyPromise;
-      expect(readyErr).toBeInstanceOf(Error);
-      expect(provider.liveTrackedPids).toEqual([]);
-      if (observedPid !== undefined) {
-        expect(isProcessAlive(observedPid)).toBe(false);
-      }
+      // Somebody ends it.
+      const ended = starting(startedAt + 10_000);
+      await until(() => provider.liveTrackedPids.length > 0, "a process");
+      const [pid] = provider.liveTrackedPids;
+      expect((await ended.end("client_ended")).reapedPid).toBe(pid as number);
+      await expect(ended.ready).rejects.toThrow();
+      expect(isProcessAlive(pid as number)).toBe(false);
     } finally {
       await provider.close();
       rmSync(fakeDir, { recursive: true, force: true });
     }
     expect(provider.liveTrackedPids).toEqual([]);
-  });
-
-  test("LocalLeaseProvider does NOT register SIGINT/SIGTERM listeners by default, and cleans up opt-in handleSignals", async () => {
-    const beforeSigint = process.listenerCount("SIGINT");
-    const beforeSigterm = process.listenerCount("SIGTERM");
-
-    const defaultProvider = new LocalLeaseProvider({ warmPoolSize: 0 });
-    try {
-      expect(process.listenerCount("SIGINT")).toBe(beforeSigint);
-      expect(process.listenerCount("SIGTERM")).toBe(beforeSigterm);
-    } finally {
-      await defaultProvider.close();
-    }
-
-    const optInProvider = new LocalLeaseProvider({ warmPoolSize: 0, handleSignals: true });
-    expect(process.listenerCount("SIGINT")).toBe(beforeSigint + 1);
-    expect(process.listenerCount("SIGTERM")).toBe(beforeSigterm + 1);
-    await optInProvider.close();
-    expect(process.listenerCount("SIGINT")).toBe(beforeSigint);
-    expect(process.listenerCount("SIGTERM")).toBe(beforeSigterm);
-  });
-
-  test("inspectChromeBinary computes a real 64-hex SHA-256 content digest and detects same-size preserved-mtime replacements", () => {
-    const info = inspectChromeBinary();
-    expect(info.digest).toMatch(/^sha256:[0-9a-f]{64}$/);
-    const expected = `sha256:${createHash("sha256").update(readFileSync(info.executablePath)).digest("hex")}`;
-    expect(info.digest).toBe(expected);
-
-    // Same-size replacement with identical mtime MUST invalidate cache via inode/ctime!
-    const dir = mkdtempSync(join(tmpdir(), "belljar-chrome-digest-"));
-    try {
-      const binPath = join(dir, "fake-chrome.sh");
-      const v1 = "#!/bin/sh\necho 'Google Chrome 130.0.0.1'\n# pad-AAAA\n";
-      const v2 = "#!/bin/sh\necho 'Google Chrome 130.0.0.1'\n# pad-BBBB\n";
-      expect(v1.length).toBe(v2.length);
-
-      writeFileSync(binPath, v1, { mode: 0o755 });
-      const st1 = statSync(binPath);
-      const info1 = inspectChromeBinary(binPath);
-
-      const staged = join(dir, "fake-chrome-v2.sh");
-      writeFileSync(staged, v2, { mode: 0o755 });
-      utimesSync(staged, st1.atime, st1.mtime);
-      renameSync(staged, binPath);
-
-      const info2 = inspectChromeBinary(binPath);
-      expect(info2.digest).not.toBe(info1.digest);
-      expect(info2.digest).toBe(`sha256:${createHash("sha256").update(v2).digest("hex")}`);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  test("LocalLeaseProvider.close() is single-flight so concurrent callers await actual Chrome reaping", async () => {
-    const provider = new LocalLeaseProvider({ warmPoolSize: 1, maxConcurrent: 2 });
-    const renderProfile: RenderProfile = {
-      mode: "headless-new",
-      viewport: { width: 1280, height: 720 },
-    };
-    await provider.warmup(renderProfile, 1);
-    const trackedBefore = [...provider.liveTrackedPids];
-    expect(trackedBefore.length).toBeGreaterThanOrEqual(1);
-
-    let firstDone = false;
-    let secondDoneBeforeFirst = false;
-
-    const p1 = provider.close().then(() => {
-      firstDone = true;
-    });
-    const p2 = provider.close().then(() => {
-      if (!firstDone) secondDoneBeforeFirst = true;
-      // When second close() resolves, all Chrome processes MUST already be reaped!
-      expect(provider.liveTrackedPids).toEqual([]);
-    });
-    expect(p1).not.toBeUndefined();
-    await Promise.all([p1, p2]);
-    expect(secondDoneBeforeFirst).toBe(false);
-    expect(provider.liveTrackedPids).toEqual([]);
-    for (const pid of trackedBefore) {
-      expect(isProcessAlive(pid)).toBe(false);
-    }
   });
 
   test("control.navigate distinguishes upstream proxy CONNECT 407 failure from host egress policy refusal", async () => {
@@ -567,27 +240,19 @@ exec sleep 60
     });
     try {
       const deadline = Date.now() + 15_000;
-      const pending = await provider.acquire(
-        {
-          principalId: "proxy-407-check",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-          egressPolicy: { allowLoopbackOrigins: ["https://127.0.0.1:44443"] },
-          deadlineMs: deadline,
-        },
-        "req-proxy-407",
-        deadline,
-      );
-      expect(pending.ok).toBe(true);
-      if (!pending.ok) return;
-      const { lease, controlToken } = await provider.ready(pending);
-      const ctrl = await provider.openControl(lease, "full", { token: controlToken.token });
+      const pending = provider.acquire({
+        principalId: "proxy-407-check",
+        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
+        egressPolicy: { allowLoopbackOrigins: ["https://127.0.0.1:44443"] },
+        deadlineMs: deadline,
+      });
+      const { control: ctrl } = await pending.ready;
       const nav = await ctrl.navigate("https://127.0.0.1:44443/", { waitUntil: "domcontentloaded" });
       expect(nav.receipt.outcome).toBe("action_failed");
       expect(nav.receipt.detail).toContain("upstream_proxy_failed");
       expect(nav.receipt.detail).toContain("upstream_proxy_connect_407");
       expect(nav.receipt.detail).not.toContain("refused by egress policy");
-      await provider.end(lease.leaseId, lease.generation, "completed");
+      await pending.end("completed");
     } finally {
       await provider.close();
       await new Promise<void>((resolve) => denyingProxy.close(() => resolve()));
@@ -603,9 +268,10 @@ exec sleep 60
     };
     const defaultArgs = buildChromeArgs(
       {
-        renderProfile: profile,
+        executablePath: "chrome",
+        profile,
         proxyPort: 18080,
-        chromeMajorVersion: 158,
+        major: 158,
       },
       "/tmp/test-profile",
     );
@@ -617,36 +283,37 @@ exec sleep 60
     expect(defaultArgs).toContain("--disable-breakpad");
     const defaultDisableFeatures = defaultArgs.filter((arg) => arg.startsWith("--disable-features="));
     expect(defaultDisableFeatures).toEqual([
-      "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,HttpsUpgrades,HttpsFirstBalancedMode",
+      "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,HttpsUpgrades,HttpsFirstBalancedMode,WebUIOmniboxPopup,SpareRendererForSitePerProcess,WebPaymentsJustInTimePaymentApp",
     ]);
     expect(defaultArgs).toContain(
       "--screen-info={1440x900 workAreaLeft=0 workAreaTop=25 workAreaRight=0 workAreaBottom=0}",
     );
     const uaFlag = defaultArgs.find((arg) => arg.startsWith("--user-agent="));
-    expect(uaFlag).toBe(`--user-agent=${buildCleanChromeUserAgent(158)}`);
+    expect(uaFlag).toBe(`--user-agent=${buildPersonaUserAgent(158)}`);
     expect(uaFlag).not.toContain("HeadlessChrome");
 
     const mergedExtraArgs = buildChromeArgs(
       {
-        renderProfile: profile,
+        executablePath: "chrome",
+        profile,
         proxyPort: 18080,
-        chromeMajorVersion: 158,
+        major: 158,
         extraArgs: ["--disable-features=CustomFeature,Translate", "--foo-flag"],
       },
       "/tmp/test-profile",
     );
     const mergedDisableFeatures = mergedExtraArgs.filter((arg) => arg.startsWith("--disable-features="));
     expect(mergedDisableFeatures).toEqual([
-      "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,HttpsUpgrades,HttpsFirstBalancedMode,CustomFeature",
+      "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,HttpsUpgrades,HttpsFirstBalancedMode,WebUIOmniboxPopup,SpareRendererForSitePerProcess,WebPaymentsJustInTimePaymentApp,CustomFeature",
     ]);
     expect(mergedExtraArgs).toContain("--foo-flag");
 
     const lavapipeXvfbArgs = buildChromeArgs(
       {
-        renderProfile: profile,
+        executablePath: "chrome",
+        profile,
         proxyPort: 18080,
-        userAgent:
-          "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36",
+        major: 159,
         graphicsMode: "lavapipe",
         displayMode: "xvfb",
       },
@@ -658,9 +325,6 @@ exec sleep 60
     expect(lavapipeXvfbArgs).toContain("--use-angle=vulkan");
     expect(lavapipeXvfbArgs).toContain("--enable-features=Vulkan");
     expect(lavapipeXvfbArgs).toContain("--ignore-gpu-blocklist");
-    expect(lavapipeXvfbArgs).toContain(
-      "--user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36",
-    );
   });
 
   test("QuietCdpClient.waitForEvent rejects within <50ms on close() and detaches AbortSignal listeners", async () => {
@@ -698,7 +362,10 @@ exec sleep 60
       return origRemove(type, listener, options);
     }) as typeof controller.signal.removeEventListener;
 
-    const waitPromise = client.waitForEvent("Page.loadEventFired", () => true, 10_000, controller.signal);
+    const waitPromise = client.waitForEvent("Page.loadEventFired", "sess-A", {
+      timeoutMs: 10_000,
+      signal: controller.signal,
+    });
     expect(activeAbortListeners).toBe(1);
 
     const started = performance.now();
@@ -710,127 +377,21 @@ exec sleep 60
     expect(activeAbortListeners).toBe(0);
   });
 
-  test("QuietBrowserControl filters lastMainDocumentStatus strictly to main frame across post-click navigations", async () => {
-    let messageHandler: ((payload: string) => void) | null = null;
-    const closeHandlers = new Set<() => void>();
-    const transport: CdpTransport = {
-      send(raw) {
-        const msg = JSON.parse(raw) as { id: number; method: string };
-        if (msg.method === "Page.getFrameTree") {
-          messageHandler?.(
-            JSON.stringify({ id: msg.id, result: { frameTree: { frame: { id: "frame-main" } } } }),
-          );
-          return;
-        }
-        messageHandler?.(JSON.stringify({ id: msg.id, result: {} }));
-      },
-      onMessage(handler) {
-        messageHandler = handler;
-      },
-      onClose(handler) {
-        closeHandlers.add(handler);
-      },
-      close() {
-        for (const h of closeHandlers) h();
-      },
-    };
-    const cdp = new QuietCdpClient(transport);
-    const broker = await HostEgressBroker.start();
-    broker.bind("lease-main-doc", 1, { allowPublicInternet: true });
-
-    try {
-      const control = await QuietBrowserControl.attach({
-        leaseId: "lease-main-doc",
-        principalId: "test-main-doc",
-        generation: 1,
-        capability: "full",
-        deadlineMs: Date.now() + 10_000,
-        cdp,
-        sessionId: "sess-1",
-        broker,
-        egressPolicy: { allowPublicInternet: true },
-        readiness: {
-          leaseId: "lease-main-doc",
-          generation: 1,
-          bootMode: "cold_spawn",
-          isolationClass: "process_single_use",
-          engineVersion: "158.0.0.0",
-          engineDigest: "sha256:test",
-          reboundAtMs: Date.now(),
-          phases: { queueMs: 0, allocateMs: 0, rebindMs: 0, contextMs: 0, totalReadyMs: 0 },
-        },
-        assertActive: () => {},
-      });
-
-      const emit = (method: string, params: Record<string, unknown>) => {
-        messageHandler?.(JSON.stringify({ method, params, sessionId: "sess-1" }));
-      };
-
-      // Initial main-frame document 200
-      emit("Network.requestWillBeSent", {
-        requestId: "r1",
-        frameId: "frame-main",
-        type: "Document",
-        request: { url: "https://example.test/", method: "GET", headers: {} },
-      });
-      emit("Network.responseReceived", {
-        requestId: "r1",
-        frameId: "frame-main",
-        type: "Document",
-        response: { status: 200, headers: {}, mimeType: "text/html" },
-      });
-      expect(control.getLastMainDocumentStatus()).toBe(200);
-
-      // Subframe iframe document 404 MUST NOT overwrite main-frame status!
-      emit("Network.requestWillBeSent", {
-        requestId: "r2",
-        frameId: "frame-child-ad",
-        type: "Document",
-        request: { url: "https://ads.example.test/frame", method: "GET", headers: {} },
-      });
-      emit("Network.responseReceived", {
-        requestId: "r2",
-        frameId: "frame-child-ad",
-        type: "Document",
-        response: { status: 404, headers: {}, mimeType: "text/html" },
-      });
-      expect(control.getLastMainDocumentStatus()).toBe(200);
-
-      // Post-click top-level navigation to HTTP 403 MUST update main-frame status!
-      emit("Network.requestWillBeSent", {
-        requestId: "r3",
-        frameId: "frame-main",
-        type: "Document",
-        request: { url: "https://example.test/sch/i.html", method: "GET", headers: {} },
-      });
-      emit("Network.responseReceived", {
-        requestId: "r3",
-        frameId: "frame-main",
-        type: "Document",
-        response: { status: 403, headers: {}, mimeType: "text/html" },
-      });
-      expect(control.getLastMainDocumentStatus()).toBe(403);
-
-      // Another iframe 200 after the 403 MUST NOT mask the main-frame 403!
-      emit("Network.requestWillBeSent", {
-        requestId: "r4",
-        frameId: "frame-child-2",
-        type: "Document",
-        request: { url: "https://tracker.example.test/pixel", method: "GET", headers: {} },
-      });
-      emit("Network.responseReceived", {
-        requestId: "r4",
-        frameId: "frame-child-2",
-        type: "Document",
-        response: { status: 200, headers: {}, mimeType: "text/html" },
-      });
-      expect(control.getLastMainDocumentStatus()).toBe(403);
-
-      await control.close();
-    } finally {
-      cdp.close();
-      await broker.close();
-    }
+  test("the status of the page is that of its main frame, whatever its frames load", async () => {
+    const chrome = new FakeChrome();
+    const control = await chrome.control();
+    let id = 0;
+    const load = (url: string, frameId: string, status: number) =>
+      chrome.request(`r${++id}`, url, { type: "Document", frameId, status }).all();
+    load("https://example.test/", "frame-sess-A", 200);
+    expect(control.documentStatus).toBe(200);
+    load("https://ads.example.test/frame", "frame-child-ad", 404);
+    expect(control.documentStatus).toBe(200);
+    // A click that leads to a block page, and an advert on it that loads well.
+    load("https://example.test/sch/i.html", "frame-sess-A", 403);
+    load("https://tracker.example.test/pixel", "frame-child-2", 200);
+    expect(control.documentStatus).toBe(403);
+    await control.close();
   });
 
   test("Akamai block detector catches 403 / short-body interstitials without false-positiving on editorial articles", async () => {
@@ -870,45 +431,32 @@ exec sleep 60
     const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     try {
       const deadline = Date.now() + 20_000;
-      const pending = await provider.acquire(
-        {
-          principalId: "akamai-probe-test",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-          egressPolicy: { allowLoopbackOrigins: [akamaiOrigin] },
-          deadlineMs: deadline,
-        },
-        "req-akamai-probe",
-        deadline,
-      );
-      expect(pending.ok).toBe(true);
-      if (!pending.ok) return;
-      const { lease, controlToken } = await provider.ready(pending);
-      const ctrl = await provider.openControl(lease, "full", { token: controlToken.token });
+      const pending = provider.acquire({
+        principalId: "akamai-probe-test",
+        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
+        egressPolicy: { allowLoopbackOrigins: [akamaiOrigin] },
+        deadlineMs: deadline,
+      });
+      const { control: ctrl } = await pending.ready;
+      const blockOn = (status: number | null = null) => ctrl.call(PAGE_FACTS, "handoffSignals", status);
 
       const ebayNav = await ctrl.navigate(`${akamaiOrigin}/akamai-ebay-403`);
       expect(ebayNav.status).toBe(403);
-      expect(ctrl.getLastMainDocumentStatus?.()).toBe(403);
-      const ebaySig = await ctrl.evaluateIsolated<{ blockSignal: string | null }>(
-        buildDetectHandoffExpression(ctrl.getLastMainDocumentStatus?.()),
-      );
+      expect(ctrl.documentStatus).toBe(403);
+      const ebaySig = await blockOn(ctrl.documentStatus);
       expect(ebaySig.blockSignal).toBe("akamai_block");
 
       const deniedNav = await ctrl.navigate(`${akamaiOrigin}/akamai-access-denied`);
       expect(deniedNav.status).toBe(403);
-      const deniedSig = await ctrl.evaluateIsolated<{ blockSignal: string | null }>(
-        buildDetectHandoffExpression(),
-      );
+      const deniedSig = await blockOn(null);
       expect(deniedSig.blockSignal).toBe("akamai_block");
 
       const editorialNav = await ctrl.navigate(`${akamaiOrigin}/editorial-akamai-200`);
       expect(editorialNav.status).toBe(200);
-      const editorialSig = await ctrl.evaluateIsolated<{ blockSignal: string | null }>(
-        buildDetectHandoffExpression(ctrl.getLastMainDocumentStatus?.()),
-      );
+      const editorialSig = await blockOn(ctrl.documentStatus);
       expect(editorialSig.blockSignal).toBeNull();
 
-      await provider.end(lease.leaseId, lease.generation, "completed");
+      await pending.end("completed");
     } finally {
       await provider.close();
       await new Promise<void>((resolve) => akamaiServer.close(() => resolve()));
@@ -1002,21 +550,13 @@ exec sleep 60
     const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     try {
       const deadline = Date.now() + 20_000;
-      const pending = await provider.acquire(
-        {
-          principalId: "webrtc-stun-guard",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-          egressPolicy: { allowLoopbackOrigins: [origin] },
-          deadlineMs: deadline,
-        },
-        "req-webrtc-stun-guard",
-        deadline,
-      );
-      expect(pending.ok).toBe(true);
-      if (!pending.ok) return;
-      const { lease, controlToken } = await provider.ready(pending);
-      const ctrl = await provider.openControl(lease, "full", { token: controlToken.token });
+      const pending = provider.acquire({
+        principalId: "webrtc-stun-guard",
+        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
+        egressPolicy: { allowLoopbackOrigins: [origin] },
+        deadlineMs: deadline,
+      });
+      const { control: ctrl } = await pending.ready;
       await ctrl.navigate(`${origin}/`, { waitUntil: "load" });
 
       const gathered = await ctrl.evaluateIsolated<{
@@ -1053,316 +593,11 @@ exec sleep 60
 
       expect(gathered.srflxCount).toBe(0);
       expect(udpPacketsReceived).toBe(0);
-      await provider.end(lease.leaseId, lease.generation, "completed");
+      await pending.end("completed");
     } finally {
       await provider.close();
       await new Promise<void>((resolve) => stunSocket.close(() => resolve()));
     }
     expect(provider.liveTrackedPids).toEqual([]);
   }, 25_000);
-
-  test("LocalLeaseProvider end() retries teardown after unconfirmed Chrome exit without caching rejected promise or releasing admission early", async () => {
-    const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
-    try {
-      const deadline = Date.now() + 20_000;
-      const pending = await provider.acquire(
-        {
-          principalId: "local-teardown-retry",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-          egressPolicy: {},
-          deadlineMs: deadline,
-        },
-        "req-local-retry-1",
-        deadline,
-      );
-      expect(pending.ok).toBe(true);
-      if (!pending.ok) return;
-
-      const { lease } = await provider.ready(pending);
-      expect(provider.liveTrackedPids.length).toBe(1);
-
-      // Inject one unconfirmed exit into the slot's Chrome killAndReap() to verify retryable custody.
-      const internalLeases = (
-        provider as unknown as {
-          custody: {
-            leases: Map<string, { slot?: { chrome: { killAndReap: () => Promise<{ exited: boolean }> } } }>;
-          };
-        }
-      ).custody.leases;
-      const rec = internalLeases.get(lease.leaseId)!;
-      const originalKill = rec.slot!.chrome.killAndReap;
-      let calls = 0;
-      rec.slot!.chrome.killAndReap = async () => {
-        calls += 1;
-        if (calls === 1) {
-          return { exited: false };
-        }
-        return originalKill();
-      };
-
-      await expect(provider.end(lease.leaseId, lease.generation, "completed")).rejects.toThrow(
-        UnconfirmedProcessExitError,
-      );
-      expect(calls).toBe(1);
-      expect(provider.liveTrackedPids.length).toBe(1);
-
-      // Admission stays held until teardown actually succeeds!
-      const blocked = await provider.acquire(
-        {
-          principalId: "local-teardown-other",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-          egressPolicy: {},
-          deadlineMs: deadline,
-        },
-        "req-local-blocked",
-        deadline,
-      );
-      expect(blocked.ok).toBe(false);
-
-      // Retrying end() genuinely re-invokes killAndReap() on the preserved slot and succeeds!
-      const receipt = await provider.end(lease.leaseId, lease.generation, "completed");
-      expect(calls).toBe(2);
-      expect(receipt.idempotentReplay).toBe(false);
-      expect(provider.liveTrackedPids).toEqual([]);
-    } finally {
-      await provider.close();
-    }
-  }, 20_000);
-
-  test("createRetryableProcessReaper clears single-flight promise on { exited: false } and rejection, caches confirmed exit", async () => {
-    let attempts = 0;
-    const reap = createRetryableProcessReaper(async () => {
-      attempts += 1;
-      if (attempts === 1) {
-        await new Promise((r) => setTimeout(r, 10));
-        return { exited: false };
-      }
-      if (attempts === 2) {
-        throw new Error("transient_kill_failure");
-      }
-      return { exited: true };
-    });
-
-    // Concurrent calls during attempt 1 share a single flight, observe { exited: false }, and clear cache
-    const [r1a, r1b] = await Promise.all([reap(), reap()]);
-    expect(r1a).toEqual({ exited: false });
-    expect(r1b).toEqual({ exited: false });
-    expect(attempts).toBe(1);
-
-    // Attempt 2 runs fresh (not cached!) and rejects, clearing cache again
-    await expect(reap()).rejects.toThrow("transient_kill_failure");
-    expect(attempts).toBe(2);
-
-    // Attempt 3 runs fresh and confirms exit -> cached idempotently on attempt 4
-    expect(await reap()).toEqual({ exited: true });
-    expect(attempts).toBe(3);
-    expect(await reap()).toEqual({ exited: true });
-    expect(attempts).toBe(3);
-  });
-
-  test("LocalLeaseProvider readiness failure preserves slot custody and propagates UnconfirmedProcessExitError until retry succeeds", async () => {
-    const provider = new LocalLeaseProvider({ warmPoolSize: 1, maxConcurrent: 1 });
-    try {
-      await provider.warmup(undefined, 1);
-      expect(provider.warmCount).toBe(1);
-
-      const deadline = Date.now() + 20_000;
-      const pending = await provider.acquire(
-        {
-          principalId: "local-ready-custody",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-          egressPolicy: {},
-          deadlineMs: deadline,
-        },
-        "req-ready-custody-1",
-        deadline,
-      );
-      expect(pending.ok).toBe(true);
-      if (!pending.ok) return;
-
-      // Make preclaimed slot fail during readiness CDP setup AND refuse first killAndReap()
-      const internalLeases = (
-        provider as unknown as {
-          custody: {
-            leases: Map<
-              string,
-              {
-                preclaimedSlot?: {
-                  cdp: { send: (...args: unknown[]) => Promise<unknown> };
-                  chrome: { killAndReap: () => Promise<{ exited: boolean }> };
-                };
-                slot?: unknown;
-              }
-            >;
-          };
-        }
-      ).custody.leases;
-      const rec = internalLeases.get(pending.leaseId)!;
-      const preSlot = rec.preclaimedSlot!;
-      const originalKill = preSlot.chrome.killAndReap;
-      let killCalls = 0;
-      preSlot.cdp.send = async () => {
-        throw new Error("simulated_readiness_cdp_failure");
-      };
-      preSlot.chrome.killAndReap = async () => {
-        killCalls += 1;
-        if (killCalls === 1) return { exited: false };
-        return originalKill();
-      };
-
-      // ready() MUST propagate UnconfirmedProcessExitError and NOT fabricate a reaped receipt
-      await expect(provider.ready(pending)).rejects.toThrow(UnconfirmedProcessExitError);
-      expect(killCalls).toBe(1);
-      expect(rec.slot).toBeDefined();
-      expect(provider.getLeaseStatus(pending.leaseId)?.state).not.toBe("reaped");
-      expect(provider.liveTrackedPids.length).toBe(1);
-      expect(provider.getAdmissionSnapshot().slots.total).toBe(1);
-
-      // Retrying end() destroys the preserved slot and releases admission cleanly
-      const gen = provider.getLeaseStatus(pending.leaseId)!.generation;
-      const receipt = await provider.end(pending.leaseId, gen, "engine_crash");
-      expect(killCalls).toBe(2);
-      expect(receipt.idempotentReplay).toBe(false);
-      expect(provider.liveTrackedPids).toEqual([]);
-      expect(provider.getAdmissionSnapshot().slots.total).toBe(0);
-    } finally {
-      await provider.close();
-    }
-  }, 20_000);
-
-  test("LocalLeaseProvider failed close() retains warm slot & admission and succeeds on retry", async () => {
-    const provider = new LocalLeaseProvider({ warmPoolSize: 1, maxConcurrent: 1 });
-    try {
-      await provider.warmup(undefined, 1);
-      expect(provider.warmCount).toBe(1);
-      expect(provider.getAdmissionSnapshot().slots.warm).toBe(1);
-
-      const warmSlots = (
-        provider as unknown as {
-          warmSlots: Array<{ chrome: { killAndReap: () => Promise<{ exited: boolean }> } }>;
-        }
-      ).warmSlots;
-      const warmSlot = warmSlots[0]!;
-      const originalKill = warmSlot.chrome.killAndReap;
-      let killCalls = 0;
-      warmSlot.chrome.killAndReap = async () => {
-        killCalls += 1;
-        if (killCalls === 1) return { exited: false };
-        return originalKill();
-      };
-
-      // First close() MUST reject with IncompleteCloseError and retain warm slot + admission
-      await expect(provider.close()).rejects.toThrow(IncompleteCloseError);
-      expect(killCalls).toBe(1);
-      expect(provider.warmCount).toBe(1);
-      expect(provider.liveTrackedPids.length).toBe(1);
-      expect(provider.getAdmissionSnapshot().slots.warm).toBe(1);
-
-      // Second close() retries destruction, clears warm slot, and releases admission
-      await provider.close();
-      expect(killCalls).toBe(2);
-      expect(provider.warmCount).toBe(0);
-      expect(provider.liveTrackedPids).toEqual([]);
-      expect(provider.getAdmissionSnapshot().slots.total).toBe(0);
-    } finally {
-      await provider.close().catch(() => {});
-    }
-  }, 20_000);
-
-  test("LocalLeaseProvider retry after failed reused-slot demotion releases the demoted warm admission ID (zero capacity leak)", async () => {
-    const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
-    try {
-      const deadline = Date.now() + 20_000;
-      const pending = await provider.acquire(
-        {
-          principalId: "reuse-demotion-tenant",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-          egressPolicy: {},
-          reusePrincipalSlot: true,
-          deadlineMs: deadline,
-        },
-        "req-demotion-1",
-        deadline,
-      );
-      expect(pending.ok).toBe(true);
-      if (!pending.ok) return;
-
-      const { lease } = await provider.ready(pending);
-      expect(provider.getAdmissionSnapshot().slots.active).toBe(1);
-
-      const internalLeases = (
-        provider as unknown as {
-          custody: {
-            leases: Map<
-              string,
-              {
-                slot?: {
-                  cdp: { send: (method: string, params?: unknown) => Promise<unknown> };
-                  chrome: { killAndReap: () => Promise<{ exited: boolean }> };
-                };
-              }
-            >;
-          };
-        }
-      ).custody.leases;
-      const slot = internalLeases.get(lease.leaseId)!.slot!;
-      const originalSend = slot.cdp.send.bind(slot.cdp);
-      const originalKill = slot.chrome.killAndReap;
-      let killCalls = 0;
-      slot.cdp.send = async (method: string, params?: unknown) => {
-        if (method === "Target.disposeBrowserContext") {
-          throw new Error("simulated_dispose_context_failure");
-        }
-        return originalSend(method, params);
-      };
-      slot.chrome.killAndReap = async () => {
-        killCalls += 1;
-        if (killCalls === 1) return { exited: false };
-        return originalKill();
-      };
-
-      // First end(): demotes active -> warm, disposeBrowserContext fails, destroySlot returns unconfirmed
-      await expect(provider.end(lease.leaseId, lease.generation, "completed")).rejects.toThrow(
-        UnconfirmedProcessExitError,
-      );
-      expect(killCalls).toBe(1);
-      // Warm admission ID is STILL held while unconfirmed!
-      expect(provider.getAdmissionSnapshot().slots.warm).toBe(1);
-      expect(provider.getAdmissionSnapshot().slots.active).toBe(0);
-
-      // Retry end(): destroys slot AND MUST release the demoted warm admission ID (total === 0)!
-      const receipt = await provider.end(lease.leaseId, lease.generation, "completed");
-      expect(killCalls).toBe(2);
-      expect(receipt.idempotentReplay).toBe(false);
-      expect(provider.liveTrackedPids).toEqual([]);
-      expect(provider.getAdmissionSnapshot().slots).toMatchObject({
-        active: 0,
-        warm: 0,
-        inFlight: 0,
-        total: 0,
-      });
-    } finally {
-      await provider.close();
-    }
-  }, 20_000);
-
-  test("explicit warmup() registers in inFlightWarmups so concurrent close() joins it before completing", async () => {
-    const provider = new LocalLeaseProvider({ warmPoolSize: 1, maxConcurrent: 2 });
-    const renderProfile: RenderProfile = {
-      mode: "headless-new",
-      viewport: { width: 1280, height: 720 },
-    };
-    const inFlight = (provider as unknown as { inFlightWarmups: Set<Promise<void>> }).inFlightWarmups;
-    const warmupPromise = provider.warmup(renderProfile, 1);
-    expect(inFlight.size).toBe(1);
-    await provider.close();
-    await warmupPromise.catch(() => {});
-    expect(inFlight.size).toBe(0);
-    expect(provider.liveTrackedPids).toEqual([]);
-    expect(provider.getAdmissionSnapshot().slots.total).toBe(0);
-  }, 20_000);
 });

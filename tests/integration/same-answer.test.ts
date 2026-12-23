@@ -19,6 +19,7 @@ const paragraphs = (n: number) =>
 let received: { name: string; sha256: string }[] = [];
 let keys: string[] = [];
 let deleted = 0;
+let rung = false;
 const site = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
@@ -26,6 +27,10 @@ const site = Bun.serve({
   maxRequestBodySize: 200 * MIB,
   async fetch(req) {
     const { pathname, searchParams } = new URL(req.url);
+    if (pathname === "/ring") {
+      rung = true;
+      return new Response("ok");
+    }
     if (req.method === "POST") {
       const file = (await req.formData()).get("file") as File;
       received.push({ name: file.name, sha256: sha(new Uint8Array(await file.arrayBuffer())) });
@@ -51,11 +56,19 @@ const site = Bun.serve({
         await Bun.sleep(36_000);
         return html("Slower", "<h1>Arrived late</h1>");
       case "/noisy":
-        return html("Noisy", `<script>setInterval(() => alert("elsewhere"), 40)</script>`);
+        return html(
+          "Noisy",
+          `<script>(async () => { for (;;) { await fetch("/rung"); alert("elsewhere"); } })()</script>`,
+        );
+      case "/rung":
+        while (!rung) await Bun.sleep(5);
+        rung = false;
+        return new Response("ok");
       case "/busy":
         return html(
           "Busy",
-          `<button onclick="const t = Date.now(); while (Date.now() - t < 400);">Work</button>`,
+          // Has the other tab raise a dialog while this one works.
+          `<button onclick="navigator.sendBeacon('/ring'); const t = Date.now(); while (Date.now() - t < 700);">Work</button>`,
         );
       case "/s20":
         await Bun.sleep(20_000);
@@ -138,25 +151,25 @@ describe("a page longer than one snapshot", () => {
     for (const view of [["snapshot"], ["snapshot", "--interactive"]]) {
       const { out } = await browse(...view);
       expect(out).not.toContain("link 2999");
-      expect(out.trimEnd().split("\n").at(-1)).toMatch(/^\.\.\. \(page cut at 500 nodes/);
+      expect(out.trimEnd().split("\n").at(-1)).toMatch(/^ {2}\.\.\. \(cut at 500 nodes\. Not shown: /);
       expect(JSON.parse((await browse(...view, "--json")).out).snapshot.truncated).toBe(true);
     }
     // A page that fits exactly is not reported as cut.
     await browse("goto", `${origin}/exact`);
     const whole = JSON.parse((await browse("snapshot", "--json")).out).snapshot;
     expect(whole.nodeCount).toBe(500);
-    expect(whole.tree).not.toContain("page cut");
+    expect(whole.tree).not.toContain("(cut");
     expect(whole.truncated).toBeUndefined();
     // Past the hard limit a search that finds nothing says it did not read everything.
     await browse("goto", `${origin}/huge`);
     for (const flag of ["--query", "--search"])
-      expect((await browse("snapshot", flag, "link 5999")).out).toContain("page cut at 10000 nodes");
+      expect((await browse("snapshot", flag, "link 5999")).out).toContain("cut at 10000 nodes");
     await browse("close");
   }, 60_000);
 
   test("MCP, TypeScript, Python and Go find it too", async () => {
     const call = clients.mcp();
-    const opened = await call("browser_open", { url: `${origin}/long`, allow: [origin] });
+    const opened = await call("browser_open", { url: `${origin}/long`, allow: [origin], snapshot: true });
     expect(opened.data).toMatchObject({ ok: true, truncated: true });
     const { sessionId } = opened.data;
     const found = await call("browser_snapshot", { sessionId, search: "link 2999" });
@@ -164,7 +177,7 @@ describe("a page longer than one snapshot", () => {
     expect(found.page).toContain('"link 2999"');
     // The cut notice is not page text, so a search never matches it.
     expect(
-      (await call("browser_snapshot", { sessionId, search: "page cut", maxNodes: 50 })).data,
+      (await call("browser_snapshot", { sessionId, search: "cut at", maxNodes: 50 })).data,
     ).toMatchObject({
       matchedLines: 0,
       truncated: true,
@@ -281,8 +294,8 @@ with browser.open(allow=["${origin}"]) as session:
       call("browser_open", { url, allow: [origin] }),
       clients.cli("never")("open", url),
     ]);
-    expect(mcp.data).toMatchObject({ ok: false, outcome: "action_unknown_after_dispatch" });
-    expect(mcp.data.detail).toBe("navigation timed out after 30 s");
+    expect(mcp.data).toMatchObject({ ok: false, outcome: "action_failed" });
+    expect(mcp.data.detail).toBe("navigation timed out after 30 s: the server did not answer");
     expect(cli.code).not.toBe(0);
     expect(cli.err).toContain("navigation timed out after 30 s");
     expect(cli.err).not.toContain("broken");
@@ -301,7 +314,7 @@ with browser.open(allow=["${origin}"]) as session:
         print("carried on")
     except belljar.EgressRefusedError as error:
         print(error.reason, error.url)
-    print(session.goto("${blocked}", raise_on_refusal=False)["receipt"]["outcome"])`);
+    print(session.goto("${blocked}", options={"throwOnRefusal": False})["receipt"]["outcome"])`);
   expect(python).toMatchObject({ code: 0, out: `origin_not_allowed ${blocked}\negress_refused\n` });
   const go = await clients.go(
     `
@@ -348,8 +361,8 @@ describe("dialogs", () => {
     const { sessionId } = (await call("browser_open", { url: `${origin}/ask`, allow: [origin] })).data;
     for (const target of ["#confirm", "#prompt", "#told"]) {
       const clicked = await browse("click", target);
-      expect(clicked.code).toBe(1);
-      expect(clicked.err).toContain("dismissed");
+      expect(clicked.out).toContain("effect=unverifiable");
+      expect(clicked.out).toContain("dismissed");
       const acted = await call("browser_act", { sessionId, steps: [{ op: "click", target }] });
       expect(acted.data.ok).toBe(false);
       expect(acted.text).not.toContain('"confirmed"');
@@ -411,7 +424,7 @@ test("a key that does not exist is refused before anything is pressed", async ()
   const refused = await browse("press", "Banana", "input");
   expect(refused.code).not.toBe(0);
   expect(refused.err).toContain('Unknown key "Banana"');
-  expect((await browse("press", "Ctrl+A", "input")).err).toContain("use fill");
+  expect((await browse("press", "Ctrl+A", "input")).err).toContain("written Control+a");
   expect(await browse("press", "ArrowDown", "input")).toMatchObject({ code: 0 });
   await browse("close");
   const python = await clients.python(`
@@ -432,21 +445,20 @@ describe("files", () => {
     writeFileSync(env.TOO_BIG, Buffer.alloc(100 * MIB + 1));
     const python = await clients.python(
       `
-import hashlib, time
+import hashlib
 with browser.open(allow=["${origin}"]) as session:
     session.goto("${origin}/files")
     with open(os.environ["TOO_BIG"], "rb") as f:
         try:
-            session.upload("big.bin", f)
+            session.upload_file("big.bin", f)
         except belljar.BelljarHttpError as error:
             print(error.code, error)
     session.act({"op": "click", "target": "#big"})
-    while not session.list_downloads():
-        time.sleep(0.1)
-    print(hashlib.sha256(session.download("big.bin")).hexdigest())
-    session.download_to("big.bin", "python.bin")
+    big = session.download_file(session.wait_for_download(30).filename)
+    print(big.sha256 if hashlib.sha256(big.data).hexdigest() == big.sha256 else "not what it says")
+    session.download_file("big.bin", "python.bin")
     with open(os.environ["UPLOAD"], "rb") as f:
-        path = session.upload("python.bin", f).path
+        path = session.upload_file("python.bin", f).path
     session.act({"op": "upload", "target": "input", "files": [path]})
     print(session.act({"op": "click", "target": "button"})["ok"])`,
       env,
@@ -471,20 +483,13 @@ with browser.open(allow=["${origin}"]) as session:
 	fmt.Println(err)
 	_, err = session.Act(ctx, map[string]any{"op": "click", "target": "#big"}, nil)
 	check(err)
-	for {
-		files, err := session.ListDownloads(ctx)
-		check(err)
-		if len(files) > 0 {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	raw, err := session.Download(ctx, "big.bin")
+	file, err := session.WaitForDownload(ctx, 30*time.Second)
 	check(err)
-	fmt.Printf("%x\\n", sha256.Sum256(raw))
-	resume, err := os.Open(os.Getenv("UPLOAD"))
+	raw, err := session.DownloadFile(ctx, file.Filename, "")
 	check(err)
-	receipt, err := session.Upload(ctx, "go.bin", resume)
+	fmt.Printf("%x\\n", sha256.Sum256(raw.Data))
+	check(os.Rename(os.Getenv("UPLOAD"), "go.bin"))
+	receipt, err := session.UploadFile(ctx, "go.bin")
 	check(err)
 	_, err = session.Act(ctx, map[string]any{"op": "upload", "target": "input", "files": []string{receipt.Path}}, nil)
 	check(err)
@@ -511,7 +516,7 @@ with browser.open(allow=["${origin}"]) as session:
 with browser.open(allow=[]) as session:
     for name in ("a", "b", "c"):
         try:
-            session.upload(name, bytes(90 * 1024 * 1024))
+            session.upload_file(name, bytes(90 * 1024 * 1024))
         except belljar.BelljarHttpError as error:
             print(name, error.reason)`);
     expect(python).toMatchObject({ code: 0, out: `c ${reason}\n` });
@@ -578,8 +583,10 @@ except belljar.BelljarHttpError as error:
     const { sessionId } = (await call("browser_open", { url: `${origin}/files`, allow: [origin] })).data;
     await call("browser_act", { sessionId, steps: [{ op: "click", target: "#report" }] });
     let files: { filename: string }[] = [];
-    for (let i = 0; i < 100 && files.length === 0; i++)
-      files = (await call("browser_downloads", { sessionId })).data.downloads;
+    for (let i = 0; i < 100 && files.length === 0; i++) {
+      files = (await call("browser_download", { sessionId })).data.downloads;
+      await Bun.sleep(20);
+    }
     const { path } = (await call("browser_download", { sessionId, filename: files[0]?.filename })).data;
     expect(basename(path)).toBe("report.csv");
     expect(existsSync(dirname(path))).toBe(true);

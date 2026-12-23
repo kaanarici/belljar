@@ -2,7 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # The pull request conflicts with main, so its own checks cannot run: build pushes to the branch instead.
+    branches: [main, experiment/half]
   pull_request:
 
 concurrency:
@@ -37,13 +38,12 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Type check, lint, boundaries, docs & catalog
+      - name: Type check, lint, boundaries & docs
         run: |
           bun run type-check
           bun run lint
           bun run check:boundaries
           bun run check:docs
-          bun run catalog:check
 
       - name: SDK checks & build
         run: |
@@ -53,10 +53,6 @@ jobs:
       - name: Release tarball packaging smoke
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          if ! command -v cc >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq gcc
-          fi
           bun test tests/release-pack.test.ts
 
   linux-chrome:
@@ -114,6 +110,8 @@ jobs:
           fi
           python3 -m pip install --quiet --timeout 15 --retries 3 setuptools wheel
           google-chrome-stable --version
+          # The first read of its 300 MB from a runner's cold disk can take longer than a test waits for a browser.
+          cat "$(dirname "$(readlink -f "$(command -v google-chrome-stable)")")/chrome" > /dev/null
           ffmpeg -version | head -n 1
 
       - name: Install dependencies
@@ -129,14 +127,51 @@ jobs:
           bun run oracle -- --strict
           bun run eval
 
+      - name: Customer jobs from a clean install
+        if: matrix.shard == 2
+        run: CONC=3 bun run jobs
+
+      - name: Networks of microVMs on the real kernel
+        if: matrix.shard == 3
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nftables wireguard-tools
+          sudo env "PATH=$PATH" bun test packages/sandbox/test/network-linux.test.ts
+
       - name: Test suite, shard ${{ matrix.shard }} of 4
         run: bun test packages/ tests/ --shard=${{ matrix.shard }}/4
+
+  postgres:
+    name: Servers on Postgres
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: belljar
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 20
+    env:
+      BELLJAR_TEST_DATABASE_URL: postgres://postgres:belljar@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: What routers and daemons remember, and two routers on one database
+        run: bun test packages/fleet packages/contracts/test/server-stores.test.ts
 
   # The one check to require: a shard that failed, was cancelled, or never ran fails it too.
   linux-chrome-all:
     name: Linux x86_64 Chrome doctor, oracle, eval & tests
-    needs: linux-chrome
+    needs: [linux-chrome, postgres]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - run: test "${{ needs.linux-chrome.result }}" = success
+      - run: test "${{ needs.linux-chrome.result }} ${{ needs.postgres.result }}" = "success success"

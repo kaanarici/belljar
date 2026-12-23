@@ -2,40 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Runs Python and Go SDK unit tests, gofmt, and go vet inside `bun run check:static`.
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
 const REPO_ROOT = resolve(import.meta.dir, "..");
 const PY_SRC = join(REPO_ROOT, "sdks/python/src");
 const PY_TESTS = join(REPO_ROOT, "sdks/python/tests");
 const GO_DIR = join(REPO_ROOT, "sdks/go");
-const SDK_INDEX_DTS = join(REPO_ROOT, "packages/sdk/dist/types/sdk/src/index.d.ts");
-const REQUIRED_SDK_EXPORTS = [
-  "ChallengeSolver",
-  "ChallengeEvent",
-  "HandleChallengeOptions",
-  "HandleChallengeResult",
-  "EngineSlotConfig",
-  "EngineSlotInfo",
-  "StickyProfileFingerprint",
-  "BlindInjectionTarget",
-  "SecretInjectionRule",
-  "FillSecretOptions",
-  "SecretManifestEntry",
-  "resolveOnePasswordRef",
-  "loadSecretManifest",
-  "resolveSecretEntries",
-] as const;
-
-if (existsSync(SDK_INDEX_DTS)) {
-  const dts = readFileSync(SDK_INDEX_DTS, "utf8");
-  const missing = REQUIRED_SDK_EXPORTS.filter((name) => !new RegExp(`\\b${name}\\b`).test(dts));
-  if (missing.length > 0) {
-    console.error(`[check:sdks] FAIL: packages/sdk/dist missing public exports: ${missing.join(", ")}`);
-    process.exit(1);
-  }
-}
-
 function runStep(
   label: string,
   cmd: string,

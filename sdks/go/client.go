@@ -14,8 +14,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
-
-	"github.com/kaanarici/belljar/sdks/go/v1_0"
 )
 
 func Ptr[T any](v T) *T {
@@ -71,15 +69,17 @@ func splitEgress(allow []string, egress map[string]any) map[string]any {
 }
 
 type BrowserSession struct {
-	http       *HTTPClient
-	apiKey     string
-	LeaseID    string
+	http *HTTPClient
+	held *heldSession
+	// ID names this session to the shell and the audit log.
+	ID         string
 	Handle     string
 	Generation int
-	Transport  *HTTPSessionTransport
-	Catalog    *CatalogClient
-	CatalogV10 *v1_0.CatalogClient
-	closed     atomic.Bool
+	// Profile is the saved login of OpenOptions.Profile, or nil.
+	Profile   *OpenedProfile
+	Transport *HTTPSessionTransport
+	Catalog   *CatalogClient
+	closed    atomic.Bool
 }
 
 // replyTimeout outlasts the server's own limit, so its answer arrives instead of a client timeout.
@@ -88,32 +88,42 @@ func replyTimeout(options map[string]any) time.Duration {
 	return max(35*time.Second, time.Duration(ms)*time.Millisecond+15*time.Second)
 }
 
-// Goto opens rawURL and waits up to 30 s for it; options["timeoutMs"] changes that. When the session may not
-// reach the site it returns an *EgressRefusedError along with the navigation result.
+// Goto goes to a page and waits up to 30 s for it; options["timeoutMs"] changes that. The error is an
+// *ActionRefusalError when it did not load, and an *EgressRefusedError when the session may not reach it.
 func (s *BrowserSession) Goto(ctx context.Context, rawURL string, options map[string]any) (map[string]any, error) {
 	args := map[string]any{"url": rawURL}
 	if len(options) > 0 {
 		args["options"] = options
 	}
-	nav, err := s.Transport.CallOp(ctx, "goto", args, &CallOpOptions{IdempotencyKey: newUUID(), Timeout: replyTimeout(options)})
-	if err != nil {
-		return nil, err
+	result, err := s.Transport.CallOp(ctx, "goto", args, &CallOpOptions{IdempotencyKey: newUUID(), Timeout: replyTimeout(options)})
+	var refused *HTTPError
+	if errors.As(err, &refused) && strings.HasPrefix(refused.Reason, "action_refused:") {
+		reason := strings.TrimPrefix(refused.Reason, "action_refused:")
+		detail := rawURL + " was not opened (" + reason + ")"
+		if refused.Message == unreviewed {
+			detail = unreviewed
+		}
+		return nil, &ActionRefusalError{Reason: reason, Detail: detail, advice: adviceFor(reason, detail, nil, rawURL)}
 	}
-	receipt, _ := nav["receipt"].(map[string]any)
-	if receipt["outcome"] == "egress_refused" {
-		reason, _ := receipt["refusalReason"].(string)
-		detail, _ := receipt["detail"].(string)
-		return nav, &EgressRefusedError{URL: rawURL, Reason: reason, Detail: detail}
+	if err != nil || !throws(options) {
+		return result, err
 	}
-	return nav, nil
+	return result, checkArrived(result, rawURL)
 }
 
+// Act takes one step, such as {"op": "click", "target": {"role": "button", "name": "Send"}}. The error is an
+// *ActionRefusalError when the step was refused or failed. A step that may have worked returns a receipt that says
+// so. A loop that hands every receipt to a model passes options {"throwOnRefusal": false}.
 func (s *BrowserSession) Act(ctx context.Context, step, options map[string]any) (map[string]any, error) {
 	args := map[string]any{"step": step}
 	if len(options) > 0 {
 		args["options"] = options
 	}
-	return s.Transport.CallOp(ctx, "act", args, &CallOpOptions{IdempotencyKey: newUUID(), Timeout: replyTimeout(step)})
+	receipt, err := s.Transport.CallOp(ctx, "act", args, &CallOpOptions{IdempotencyKey: newUUID(), Timeout: replyTimeout(step)})
+	if err != nil || !throws(options) {
+		return receipt, err
+	}
+	return receipt, checkDone(receipt, step)
 }
 
 func (s *BrowserSession) Snapshot(ctx context.Context, in SnapshotCatalogInput) (map[string]any, error) {
@@ -156,80 +166,56 @@ func (s *BrowserSession) Watch(ctx context.Context, in WatchCatalogInput, onEven
 	return nil
 }
 
+// Close ends the session, also when ctx is over. An error means it may still be open: call it again to try again.
 func (s *BrowserSession) Close(ctx context.Context, reason string) error {
-	if s.closed.Swap(true) {
-		return nil
-	}
+	s.closed.Store(true)
 	s.Transport.MarkClosed()
 	if reason == "" {
 		reason = "client_ended"
 	}
-	path := fmt.Sprintf("/v1/leases/%s?reason=%s", url.PathEscape(s.Handle), url.QueryEscape(reason))
-	for range 20 {
-		status, _, headers, err := s.http.RequestJSON(ctx, http.MethodDelete, path, RequestOptions{
-			Bearer:  s.apiKey,
-			Headers: map[string]string{"If-Match": FormatGenerationETag(s.Generation)},
-			Timeout: 15 * time.Second,
-		})
-		if err != nil {
-			var httpErr *HTTPError
-			if errors.As(err, &httpErr) && (httpErr.Status == http.StatusNotFound || httpErr.Status == http.StatusGone) {
-				return nil
-			}
-			return err
-		}
-		if status == http.StatusOK || status == http.StatusNoContent {
-			return nil
-		}
-		delay := 100 * time.Millisecond
-		if ra := strings.TrimSpace(headers.Get("Retry-After")); ra != "" {
-			if secs, err := strconv.ParseFloat(ra, 64); err == nil {
-				d := time.Duration(secs * float64(time.Second))
-				if d < 25*time.Millisecond {
-					d = 25 * time.Millisecond
-				}
-				if d > 500*time.Millisecond {
-					d = 500 * time.Millisecond
-				}
-				delay = d
-			}
-		}
-		time.Sleep(delay)
+	err := s.held.close(ctx, reason)
+	var lost *HTTPError
+	if errors.As(err, &lost) && lost.Status == 0 {
+		return fmt.Errorf("%w, so session %s may still be open on it", err, s.held.leaseID)
 	}
-	return nil
+	return err
 }
 
 type Options struct {
-	Endpoint            string
-	APIKey              string
-	BinaryPath          string
-	RuntimeDir          string
-	AllowLoopbackEgress bool
-	IdleShutdownMs      int
-	StopDaemonOnClose   *bool
+	// Endpoint is a server's address. Default: BELLJAR_ENDPOINT, and without one a private server on this machine.
+	Endpoint string
+	// APIKey is the server's key. Default: BELLJAR_API_KEY.
+	APIKey            string
+	BinaryPath        string
+	RuntimeDir        string
+	IdleShutdownMs    int
+	StopDaemonOnClose *bool
 }
 
 type OpenOptions struct {
+	// Allow lists the sites the session may reach, or "*" for the public internet.
 	Allow  []string
 	Egress map[string]any
-	// TTLMs is how long the session may last: 5 minutes by default, at most 24 hours. It ends sooner when nobody
-	// has used it for 30 minutes.
+	// TTLMs is how long the session may last: 5 minutes by default, at most 24 hours. It ends sooner when nobody has used
+	// it for 30 minutes.
 	TTLMs        int
 	Capability   string
 	ReadyTimeout time.Duration
-	Profile      *ProfileOptions
+	// Profile names a saved login, such as "acct". The session starts with its cookies and storage, or empty the first
+	// time: session.Profile.IsNew() says which, and SaveProfile saves it.
+	Profile string
 }
 
 type Belljar struct {
-	endpoint            string
-	apiKey              string
-	binaryPath          string
-	runtimeDir          string
-	allowLoopbackEgress bool
-	idleShutdownMs      int
-	stopDaemonOnClose   *bool
-	resolved            *ResolvedEndpoint
-	http                *HTTPClient
+	endpoint          string
+	apiKey            string
+	binaryPath        string
+	runtimeDir        string
+	idleShutdownMs    int
+	stopDaemonOnClose *bool
+	resolved          *ResolvedEndpoint
+	http              *HTTPClient
+	sessions          holder
 }
 
 func CreateBrowser(opts Options) *Belljar {
@@ -242,13 +228,12 @@ func CreateBrowser(opts Options) *Belljar {
 		apiKey = strings.TrimSpace(os.Getenv("BELLJAR_API_KEY"))
 	}
 	return &Belljar{
-		endpoint:            endpoint,
-		apiKey:              apiKey,
-		binaryPath:          opts.BinaryPath,
-		runtimeDir:          opts.RuntimeDir,
-		allowLoopbackEgress: opts.AllowLoopbackEgress,
-		idleShutdownMs:      opts.IdleShutdownMs,
-		stopDaemonOnClose:   opts.StopDaemonOnClose,
+		endpoint:          endpoint,
+		apiKey:            apiKey,
+		binaryPath:        opts.BinaryPath,
+		runtimeDir:        opts.RuntimeDir,
+		idleShutdownMs:    opts.IdleShutdownMs,
+		stopDaemonOnClose: opts.StopDaemonOnClose,
 	}
 }
 
@@ -266,16 +251,15 @@ func (b *Belljar) ensureEndpoint(ctx context.Context) (*ResolvedEndpoint, *HTTPC
 	var resolved *ResolvedEndpoint
 	if b.endpoint != "" {
 		if b.apiKey == "" {
-			return nil, nil, errors.New("remote endpoint requires APIKey or BELLJAR_API_KEY")
+			return nil, nil, fmt.Errorf("%s needs a key: set BELLJAR_API_KEY or Options.APIKey", b.endpoint)
 		}
 		resolved = &ResolvedEndpoint{Endpoint: b.endpoint, APIKey: b.apiKey, IsLocal: false}
 	} else {
 		var err error
 		resolved, err = ResolveOrStartLocalDaemon(ctx, LocalDaemonOptions{
-			BinaryPath:          b.binaryPath,
-			RuntimeDir:          b.runtimeDir,
-			AllowLoopbackEgress: b.allowLoopbackEgress,
-			IdleShutdownMs:      b.idleShutdownMs,
+			BinaryPath:     b.binaryPath,
+			RuntimeDir:     b.runtimeDir,
+			IdleShutdownMs: b.idleShutdownMs,
 		})
 		if err != nil {
 			return nil, nil, err
@@ -338,36 +322,30 @@ func (b *Belljar) Open(ctx context.Context, opts OpenOptions) (*BrowserSession, 
 	if merged := splitEgress(opts.Allow, opts.Egress); merged != nil {
 		payload["egress"] = merged
 	}
-	if opts.Profile != nil {
-		if strings.TrimSpace(opts.Profile.ProfileID) == "" {
-			return nil, errors.New("profile requires a non-empty ProfileID")
+	if opts.Profile != "" {
+		payload["profileId"] = opts.Profile
+	}
+	held := b.sessions.hold(httpClient, resolved.APIKey, payload)
+	created, err := held.open(ctx)
+	var session *BrowserSession
+	if err == nil {
+		if session, err = attach(ctx, resolved, httpClient, created, held, capability, readyTimeout); err == nil {
+			return session, nil
 		}
-		payload["profileId"] = opts.Profile.ProfileID
-		if len(opts.Profile.AllowedOrigins) > 0 {
-			if err := checkLoginOrigins(opts.Profile.AllowedOrigins); err != nil {
-				return nil, err
-			}
-			payload["profileAllowedOrigins"] = opts.Profile.AllowedOrigins
+		if ctx.Err() == nil {
+			_ = held.close(ctx, "engine_crash")
 		}
 	}
-	_, createdRaw, _, err := httpClient.RequestJSON(ctx, http.MethodPost, "/v1/leases?waitMs=2000", RequestOptions{
-		Bearer:  resolved.APIKey,
-		Headers: map[string]string{"Idempotency-Key": newUUID()},
-		Body:    payload,
-		Timeout: 30 * time.Second,
-	})
-	if err != nil {
-		return nil, err
+	if ctx.Err() != nil {
+		// The caller does not wait for this. Close does.
+		go func() { _ = held.close(ctx, "client_ended") }()
 	}
-	created, _ := createdRaw.(map[string]any)
+	return nil, err
+}
+
+func attach(ctx context.Context, resolved *ResolvedEndpoint, httpClient *HTTPClient, created map[string]any, held *heldSession, capability string, readyTimeout time.Duration) (*BrowserSession, error) {
 	handle, _ := created["handle"].(string)
 	statusObj, _ := created["status"].(map[string]any)
-	leaseID := handle
-	if acquired, ok := created["acquired"].(map[string]any); ok {
-		if id, ok := acquired["leaseId"].(string); ok && id != "" {
-			leaseID = id
-		}
-	}
 	encoded := url.PathEscape(handle)
 	deadline := time.Now().Add(readyTimeout)
 	for time.Now().Before(deadline) {
@@ -413,19 +391,25 @@ func (b *Belljar) Open(ctx context.Context, opts OpenOptions) (*BrowserSession, 
 		kind = "local"
 	}
 	transport := NewHTTPSessionTransport(httpClient, handle, grantGen, grantToken, kind)
+	var profile *OpenedProfile
+	if err := decodeWireValue(statusObj["profile"], &profile); err != nil {
+		return nil, fmt.Errorf("decode the session's profile: %w", err)
+	}
 	return &BrowserSession{
 		http:       httpClient,
-		apiKey:     resolved.APIKey,
-		LeaseID:    leaseID,
+		held:       held,
+		ID:         held.leaseID,
 		Handle:     handle,
 		Generation: grantGen,
+		Profile:    profile,
 		Transport:  transport,
 		Catalog:    NewCatalogClient(transport),
-		CatalogV10: v1_0.NewCatalogClient(transport),
 	}, nil
 }
 
-func (b *Belljar) Close() {
+// Close ends every session it opened. An error means one may still be open: call it again to try again.
+func (b *Belljar) Close() error {
+	err := b.sessions.closeAll(context.Background())
 	if b.resolved != nil {
 		shouldStop := false
 		if b.stopDaemonOnClose != nil {
@@ -446,4 +430,5 @@ func (b *Belljar) Close() {
 		b.resolved = nil
 		b.http = nil
 	}
+	return err
 }

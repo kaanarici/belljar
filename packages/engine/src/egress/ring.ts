@@ -1,73 +1,49 @@
 // SPDX-License-Identifier: Apache-2.0
-
-/**
- * Fixed-capacity FIFO ring buffer that evicts the oldest item on overflow
- * and tracks the total number of dropped items.
- */
-export class BoundedRing<T> {
-  readonly #capacity: number;
+/** The newest items of a stream. Cursors count from its start, so a reader learns when it missed some. */
+export class Ring<T> {
   readonly #items: T[] = [];
-  #head = 0;
+  readonly #sizes: number[] = [];
+  #size = 0;
   #dropped = 0;
 
-  constructor(capacity: number) {
-    if (!Number.isSafeInteger(capacity) || capacity < 1) {
-      throw new RangeError(`BoundedRing capacity must be a positive integer (received ${capacity})`);
-    }
-    this.#capacity = capacity;
-  }
+  constructor(
+    private readonly maxItems: number,
+    private readonly maxSize = Number.POSITIVE_INFINITY,
+  ) {}
 
-  get capacity(): number {
-    return this.#capacity;
-  }
-
-  get size(): number {
-    return this.#items.length;
-  }
-
+  /** Items that were pushed out by newer ones. */
   get dropped(): number {
     return this.#dropped;
   }
-
-  /** Total items ever pushed into the ring (monotonic cursor). */
+  /** Items ever added: the cursor of the next one. */
   get total(): number {
     return this.#dropped + this.#items.length;
   }
 
-  /** Slices items at or after monotonic cursor `since`, reporting how many fell off before the oldest retained item. */
-  sliceSince(since = 0): { items: T[]; nextCursor: number; dropped: number } {
-    const normalized = Number.isFinite(since) ? Math.max(0, Math.floor(since)) : 0;
-    const all = this.toArray();
-    const total = this.#dropped + all.length;
-    if (normalized < this.#dropped) {
-      return { items: all, nextCursor: total, dropped: this.#dropped - normalized };
+  push(item: T, size = 0): void {
+    this.#items.push(item);
+    this.#sizes.push(size);
+    this.#size += size;
+    while (this.#items.length > this.maxItems || (this.#size > this.maxSize && this.#items.length > 1)) {
+      this.#items.shift();
+      this.#size -= this.#sizes.shift() ?? 0;
+      this.#dropped += 1;
     }
-    if (normalized > total) {
-      return { items: all, nextCursor: total, dropped: normalized - total };
-    }
-    return { items: all.slice(normalized - this.#dropped), nextCursor: total, dropped: 0 };
-  }
-
-  push(item: T): void {
-    if (this.#items.length < this.#capacity) {
-      this.#items.push(item);
-      return;
-    }
-    this.#items[this.#head] = item;
-    this.#head = (this.#head + 1) % this.#capacity;
-    this.#dropped += 1;
   }
 
   toArray(): T[] {
-    if (this.#head === 0 || this.#items.length < this.#capacity) {
-      return [...this.#items];
-    }
-    return [...this.#items.slice(this.#head), ...this.#items.slice(0, this.#head)];
+    return [...this.#items];
   }
 
-  clear(): void {
-    this.#items.length = 0;
-    this.#head = 0;
-    this.#dropped = 0;
+  /** What was added from cursor `since` on. A cursor from before the oldest item, or from the future, gets all. */
+  since(since: number): { items: T[]; nextCursor: number; dropped: number } {
+    const { total } = this;
+    const skip = Math.floor(since) - this.#dropped;
+    const isKnown = skip >= 0 && since <= total;
+    return {
+      items: this.#items.slice(isKnown ? skip : 0),
+      nextCursor: total,
+      dropped: isKnown ? 0 : Math.max(this.#dropped - since, since - total) || 0,
+    };
   }
 }

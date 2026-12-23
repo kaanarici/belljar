@@ -1,363 +1,199 @@
 // SPDX-License-Identifier: Apache-2.0
-import { Database } from "bun:sqlite";
+// One row per create request, so that a retry, at whichever router, finds the session instead of starting
+// another. Every change names the version of the row it was decided on; of two that race, one finds the row
+// changed and looks again. Owner tokens are never stored.
 import { randomUUID } from "node:crypto";
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-import * as Intent from "./intent-rules.ts";
+import { type Db, exclusively, HttpError, type PendingLease, settlesWithin } from "@belljar/contracts";
 
-const SQLITE: Intent.IntentSqlDialect = {
-  principalColumn: "principal_id",
-  credentialColumn: "credential_id",
-  placeholder: () => "?",
-  json: "",
-};
-const KEY_WHERE =
-  "FROM fleet_create_intents WHERE principal_id = ? AND credential_id = ? AND idempotency_key = ?";
-const EXPIRED_DELETE_SQL =
-  "DELETE FROM fleet_create_intents WHERE retain_until_ms > 0 AND retain_until_ms <= ?";
-const mapRow = (row: Record<string, unknown>): Intent.CreateIntentRecord =>
-  Intent.intentRecordFromRow(row, row.principal_id, row.credential_id);
+const COLUMNS = [
+  "tenant_id TEXT NOT NULL",
+  "credential_id TEXT NOT NULL",
+  "idempotency_key TEXT NOT NULL",
+  "body_hash TEXT NOT NULL",
+  "version TEXT NOT NULL",
+  "state TEXT NOT NULL",
+  "node_id TEXT",
+  "boot_id TEXT",
+  "attempt_id TEXT",
+  "tried TEXT NOT NULL",
+  "acquired TEXT",
+  "reason TEXT",
+  "retry_after_ms DOUBLE PRECISION",
+  "updated_at_ms DOUBLE PRECISION NOT NULL",
+  "keep_until_ms DOUBLE PRECISION NOT NULL",
+];
+export const INTENT_TABLES = [
+  `CREATE TABLE IF NOT EXISTS belljar_intents (${COLUMNS.join(", ")},
+    PRIMARY KEY (tenant_id, credential_id, idempotency_key))`,
+  "CREATE INDEX IF NOT EXISTS belljar_intents_keep ON belljar_intents (keep_until_ms)",
+  "CREATE INDEX IF NOT EXISTS belljar_intents_state ON belljar_intents (state, updated_at_ms)",
+  // Fails here, before a router listens, when a table of this name has another shape.
+  `SELECT ${COLUMNS.map((column) => column.split(" ")[0]).join(", ")} FROM belljar_intents LIMIT 0`,
+];
 
-export class SqliteSingleWriterLockError extends Error {
-  readonly code = "SQLITE_SINGLE_WRITER_LOCKED";
-  readonly lockPath: string;
-  readonly ownerPid?: number;
+/** Postgres can stop answering without closing a connection, and nobody should wait for that. */
+const ANSWER_MS = 3_000;
+const KEEP_MS = 24 * 60 * 60_000;
+/** A refused key stays refused for as long as a retry of the same request may still be under way. */
+const KEEP_REFUSED_MS = 60_000;
+/** A create nobody has worked on for this long was abandoned by its router. */
+const ABANDONED_MS = 60_000;
 
-  constructor(message: string, details: { lockPath: string; ownerPid?: number }) {
-    super(message);
-    this.name = "SqliteSingleWriterLockError";
-    this.lockPath = details.lockPath;
-    if (details.ownerPid !== undefined) this.ownerPid = details.ownerPid;
-  }
+export interface IntentKey {
+  readonly tenantId: string;
+  readonly credentialId: string;
+  readonly idempotencyKey: string;
+}
+export interface Intent extends IntentKey {
+  readonly bodyHash: string;
+  readonly version: string;
+  readonly state: "pending" | "accepted" | "refused" | "lost";
+  /** The daemon asked last, and the key it was asked under: it may have started the session. */
+  readonly nodeId?: string;
+  readonly attemptId?: string;
+  readonly bootId?: string;
+  readonly tried: readonly string[];
+  readonly acquired?: PendingLease;
+  readonly reason?: string;
+  readonly retryAfterMs?: number;
+}
+type Change = Partial<Omit<Intent, keyof IntentKey | "bodyHash" | "version">>;
+
+interface IntentRow {
+  tenant_id: string;
+  credential_id: string;
+  idempotency_key: string;
+  body_hash: string;
+  version: string;
+  state: string;
+  node_id?: string | null;
+  attempt_id?: string | null;
+  boot_id?: string | null;
+  tried: string;
+  acquired?: string | null;
+  reason?: string | null;
+  retry_after_ms?: number | null;
+}
+const toIntent = (row: IntentRow): Intent => ({
+  tenantId: row.tenant_id,
+  credentialId: row.credential_id,
+  idempotencyKey: row.idempotency_key,
+  bodyHash: row.body_hash,
+  version: row.version,
+  state: row.state as Intent["state"],
+  nodeId: row.node_id ?? undefined,
+  attemptId: row.attempt_id ?? undefined,
+  bootId: row.boot_id ?? undefined,
+  tried: JSON.parse(row.tried),
+  acquired: row.acquired ? JSON.parse(row.acquired) : undefined,
+  reason: row.reason ?? undefined,
+  retryAfterMs: row.retry_after_ms ?? undefined,
+});
+
+async function find(
+  db: Db,
+  { tenantId, credentialId, idempotencyKey }: IntentKey,
+): Promise<Intent | undefined> {
+  const [row] = await db`SELECT * FROM belljar_intents WHERE tenant_id = ${tenantId}
+    AND credential_id = ${credentialId} AND idempotency_key = ${idempotencyKey} AND keep_until_ms > ${Date.now()}`;
+  return row && toIntent(row);
+}
+/** Those that count against the limits. A refusal started nothing. */
+async function count(db: Db, tenantId?: string): Promise<number> {
+  const [row] = await db`SELECT COUNT(*) AS n FROM belljar_intents WHERE state <> 'refused'
+    ${tenantId === undefined ? db`` : db`AND tenant_id = ${tenantId}`}`;
+  return Number(row.n);
 }
 
-export const DEFAULT_INTENTS_DB_FILENAME = "intents.sqlite";
-
-function isFileBackedPath(dbPath: string): boolean {
-  return Boolean(dbPath && dbPath !== ":memory:" && !dbPath.startsWith("file::memory:"));
+/** Sessions that exist need no database: only creates and readiness suffer when it is down. */
+export async function askStore<T>(opening: Promise<Db>, question: (db: Db) => Promise<T>): Promise<T> {
+  const answer = opening.then(question);
+  const isTimely = await settlesWithin(answer, ANSWER_MS);
+  const down = new HttpError(503, "service_unavailable", "intent_store_unavailable", 1_000, {
+    retryable: true,
+  });
+  if (!isTimely) throw down;
+  return answer.catch((error: unknown) => {
+    throw error instanceof HttpError ? error : down;
+  });
 }
 
-function isSqliteBusyError(error: unknown): boolean {
-  if (!error || typeof error !== "object") return false;
-  const code = (error as { code?: unknown }).code;
-  if (typeof code === "string" && (code === "SQLITE_BUSY" || code.startsWith("SQLITE_BUSY_"))) {
-    return true;
-  }
-  const message = error instanceof Error ? error.message : String(error);
-  return /database is locked|SQLITE_BUSY/i.test(message);
-}
+export class Intents {
+  constructor(
+    private readonly db: Promise<Db>,
+    /** 0 means no limit. */
+    private readonly limits: { readonly total: number; readonly perTenant: number },
+  ) {}
 
-function tryChmod(path: string, mode: number): void {
-  try {
-    chmodSync(path, mode);
-  } catch {
-    // ignore on platforms without posix chmod
-  }
-}
+  #ask = <T>(question: (db: Db) => Promise<T>): Promise<T> => askStore(this.db, question);
 
-function preparePrivateSqlitePath(dbPath: string): void {
-  if (!isFileBackedPath(dbPath)) return;
-  const dir = dirname(dbPath);
-  if (!existsSync(dir)) {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    tryChmod(dir, 0o700);
-  }
-  if (!existsSync(dbPath)) closeSync(openSync(dbPath, "a", 0o600));
-  tryChmod(dbPath, 0o600);
-}
+  find = (key: IntentKey): Promise<Intent | undefined> => this.#ask((db) => find(db, key));
+  count = (): Promise<number> => this.#ask((db) => count(db));
 
-function tightenSqliteFileModes(dbPath: string): void {
-  if (!isFileBackedPath(dbPath)) return;
-  for (const suffix of ["", "-wal", "-shm"]) {
-    if (existsSync(`${dbPath}${suffix}`)) tryChmod(`${dbPath}${suffix}`, 0o600);
-  }
-}
-
-export class SqliteCreateIntentStore implements Intent.CreateIntentStore {
-  private readonly db: Database;
-  private readonly dbPath: string;
-  private readonly limits: Intent.IntentStoreLimits;
-  private closed = false;
-
-  constructor(dbPath: string, options: Intent.CreateIntentStoreOptions = {}) {
-    if (!dbPath || dbPath.trim().length === 0) {
-      throw new Error("SqliteCreateIntentStore requires a non-empty dbPath");
-    }
-    this.dbPath = dbPath;
-    this.limits = Intent.normalizeIntentStoreOptions(options);
-
-    const fileBacked = isFileBackedPath(dbPath);
-    const resolvedDbPath = fileBacked ? resolve(dbPath) : dbPath;
-    if (fileBacked) preparePrivateSqlitePath(resolvedDbPath);
-    this.db = new Database(dbPath, { create: true });
-    try {
-      if (fileBacked) {
-        this.db.exec("PRAGMA busy_timeout = 0;");
-        this.db.exec("PRAGMA locking_mode = EXCLUSIVE;");
-      }
-      this.db.exec("PRAGMA journal_mode = WAL;");
-      this.db.exec("PRAGMA synchronous = NORMAL;");
-      this.db.exec("PRAGMA secure_delete = ON;");
-      const schemaSql = `
-        CREATE TABLE IF NOT EXISTS fleet_create_intents (
-          principal_id TEXT NOT NULL,
-          credential_id TEXT NOT NULL,
-          idempotency_key TEXT NOT NULL,
-          incarnation_id TEXT NOT NULL,
-          body_hash TEXT NOT NULL,
-          state TEXT NOT NULL,
-          attempt_seq INTEGER NOT NULL,
-          attempt_node_id TEXT,
-          attempt_boot_id TEXT,
-          attempt_id TEXT,
-          tried_nodes_json TEXT NOT NULL,
-          accepted_status INTEGER,
-          accepted_meta_json TEXT,
-          refusal_reason TEXT,
-          retry_after_ms INTEGER,
-          created_at_ms INTEGER NOT NULL,
-          updated_at_ms INTEGER NOT NULL,
-          retain_until_ms INTEGER NOT NULL DEFAULT 0,
-          claim_owner TEXT,
-          claim_token TEXT,
-          claim_generation INTEGER NOT NULL DEFAULT 0,
-          claim_expires_at INTEGER,
-          PRIMARY KEY (principal_id, credential_id, idempotency_key)
-        );
-        CREATE INDEX IF NOT EXISTS idx_fleet_intents_updated ON fleet_create_intents (updated_at_ms);
-        CREATE INDEX IF NOT EXISTS idx_fleet_intents_principal ON fleet_create_intents (principal_id, updated_at_ms);
-        CREATE INDEX IF NOT EXISTS idx_fleet_intents_retain ON fleet_create_intents (retain_until_ms);
-      `;
-      if (fileBacked) {
-        this.db.exec("BEGIN EXCLUSIVE;");
-        try {
-          this.db.exec(schemaSql);
-          this.db.exec("COMMIT;");
-        } catch (innerErr) {
-          try {
-            this.db.exec("ROLLBACK;");
-          } catch {
-            // ignore rollback failure
-          }
-          throw innerErr;
-        }
-      } else {
-        this.db.exec(schemaSql);
-      }
-      this.db.exec("PRAGMA busy_timeout = 5000;");
-      tightenSqliteFileModes(dbPath);
-    } catch (error) {
-      try {
-        this.db.close();
-      } catch {
-        // ignore close error on failed init
-      }
-      if (fileBacked && isSqliteBusyError(error)) {
-        throw new SqliteSingleWriterLockError(
-          `SQLite intent store "${dbPath}" is already exclusively locked (${resolvedDbPath}). SQLite is single-host, single-writer only; use PostgresCreateIntentStore for multi-router HA.`,
-          { lockPath: resolvedDbPath },
-        );
-      }
-      throw error;
-    }
-  }
-
-  async isHealthy(): Promise<boolean> {
-    if (this.closed) return false;
-    try {
-      this.db.query("SELECT 1").get();
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  async count(): Promise<number> {
-    return Number(this.one("SELECT COUNT(*) AS cnt FROM fleet_create_intents")?.cnt ?? 0);
-  }
-
-  async compact(nowMs = Date.now()): Promise<number> {
-    return Number(this.db.query(EXPIRED_DELETE_SQL).run(nowMs).changes ?? 0);
-  }
-
-  private one(sql: string, ...values: Intent.SqlValue[]): Record<string, unknown> | null {
-    return this.db.query(sql).get(...values) as Record<string, unknown> | null;
-  }
-
-  private changed(stmt: { sql: string; values: Intent.SqlValue[] }): boolean {
-    return Number(this.db.query(stmt.sql).run(...stmt.values).changes ?? 0) === 1;
-  }
-
-  private overQuota(principalId: string): boolean {
-    const { maxEntries, maxEntriesPerTenant } = this.limits;
-    const count = (where: string, ...values: Intent.SqlValue[]) =>
-      Number(this.one(`SELECT COUNT(*) AS cnt FROM fleet_create_intents${where}`, ...values)?.cnt ?? 0);
-    return (
-      (maxEntries > 0 && count("") >= maxEntries) ||
-      (maxEntriesPerTenant > 0 && count(" WHERE principal_id = ?", principalId) >= maxEntriesPerTenant)
-    );
-  }
-
-  async reserveOrGet(params: Intent.ReserveIntentParams): Promise<Intent.ReserveIntentResult> {
-    const now = params.nowMs ?? Date.now();
-    const key = [params.principalId, params.credentialId, params.idempotencyKey];
-    const tx = this.db.transaction((): Intent.ReserveIntentResult => {
-      const existing = this.one(`SELECT * ${KEY_WHERE}`, ...key);
-      if (existing) {
-        const mapped = mapRow(existing);
-        if (Intent.effectiveRetainUntilMs(mapped, this.limits) > now)
-          return Intent.existingIntentResult(mapped, params.bodyHash);
-        this.db.query(`DELETE ${KEY_WHERE}`).run(...key);
-      }
-      if (this.overQuota(params.principalId)) {
-        this.db.query(EXPIRED_DELETE_SQL).run(now);
-        if (this.overQuota(params.principalId)) return { kind: "quota_exceeded" };
-      }
-      const incarnationId = randomUUID();
-      const retainUntilMs = Intent.retainUntilFor(this.limits, "pending", now, now);
-      this.db
-        .query(
-          `INSERT INTO fleet_create_intents (
-            principal_id, credential_id, idempotency_key, incarnation_id, body_hash, state, attempt_seq, tried_nodes_json, created_at_ms, updated_at_ms, retain_until_ms
-          ) VALUES (?, ?, ?, ?, ?, 'pending', 0, '[]', ?, ?, ?)`,
-        )
-        .run(...key, incarnationId, params.bodyHash, now, now, retainUntilMs);
-      const { principalId, credentialId, idempotencyKey, bodyHash } = params;
-      return {
-        kind: "reserved",
-        record: {
-          principalId,
-          credentialId,
-          idempotencyKey,
-          incarnationId,
-          bodyHash,
-          state: "pending",
-          attemptSeq: 0,
-          triedNodes: [],
-          createdAtMs: now,
-          updatedAtMs: now,
-          retainUntilMs,
-        },
+  /** The row for this key, new or not. */
+  open(key: IntentKey, bodyHash: string): Promise<Intent> {
+    const work = async (tx: Db) => {
+      const known = await find(tx, key);
+      if (known) return known;
+      const now = Date.now();
+      await tx`DELETE FROM belljar_intents WHERE keep_until_ms <= ${now}`;
+      const { total, perTenant } = this.limits;
+      const isFull = (limit: number, count: number) => limit > 0 && count >= limit;
+      if (isFull(perTenant, await count(tx, key.tenantId)) || isFull(total, await count(tx)))
+        throw new HttpError(429, "operation_busy", "intent_store_quota_exceeded", 60_000);
+      const row = {
+        tenant_id: key.tenantId,
+        credential_id: key.credentialId,
+        idempotency_key: key.idempotencyKey,
+        body_hash: bodyHash,
+        version: randomUUID(),
+        state: "pending",
+        tried: "[]",
+        updated_at_ms: now,
+        keep_until_ms: now + KEEP_MS,
       };
+      await tx`INSERT INTO belljar_intents ${tx(row)}`;
+      return toIntent(row);
+    };
+    return this.#ask((db) => exclusively(db, work));
+  }
+
+  /** The changed row, or undefined when it is no longer the version `intent` was read at. */
+  change(intent: Intent, change: Change): Promise<Intent | undefined> {
+    const next = { ...intent, ...change };
+    const { state, nodeId, bootId, attemptId, tried, acquired, reason, retryAfterMs } = next;
+    const now = Date.now();
+    return this.#ask(async (db) => {
+      const [row] = await db`UPDATE belljar_intents SET version = ${randomUUID()}, state = ${state},
+        node_id = ${nodeId ?? null}, boot_id = ${bootId ?? null}, attempt_id = ${attemptId ?? null},
+        tried = ${JSON.stringify(tried)}, acquired = ${acquired ? JSON.stringify(acquired) : null},
+        reason = ${reason ?? null}, retry_after_ms = ${retryAfterMs ?? null}, updated_at_ms = ${now},
+        keep_until_ms = ${now + (state === "refused" ? KEEP_REFUSED_MS : KEEP_MS)}
+      WHERE tenant_id = ${intent.tenantId} AND credential_id = ${intent.credentialId}
+        AND idempotency_key = ${intent.idempotencyKey} AND version = ${intent.version}
+      RETURNING *`;
+      return row && toIntent(row);
     });
-    const result = tx.immediate();
-    tightenSqliteFileModes(this.dbPath);
-    return result;
   }
 
-  /** Reads the row and applies a fenced bind/advance transition inside one IMMEDIATE transaction. */
-  private moveAttempt(
-    params: Intent.BindAttemptParams | Intent.AdvanceAttemptParams,
-  ): Intent.CreateIntentRecord | null {
-    const fence = Intent.parseClaimFence(params.incarnationId, params.expectedClaim);
-    if (!fence) return null;
-    const now = params.nowMs ?? Date.now();
-    return this.db
-      .transaction(() => {
-        const rec = this.getSync(params.principalId, params.credentialId, params.idempotencyKey);
-        const tried = Intent.nextTriedNodes(rec, params);
-        if (!rec || !tried) return null;
-        const retainUntilMs = Intent.retainUntilFor(this.limits, "pending", rec.createdAtMs, now);
-        const { sql, values } = Intent.attemptTransitionSql(
-          SQLITE,
-          params,
-          fence,
-          rec,
-          tried,
-          now,
-          retainUntilMs,
-        );
-        const row = this.one(`${sql} RETURNING *`, ...values);
-        return row ? mapRow(row) : null;
-      })
-      .immediate();
-  }
-
-  async bindAttempt(params: Intent.BindAttemptParams): Promise<Intent.CreateIntentRecord | null> {
-    return this.moveAttempt(params);
-  }
-
-  async advanceAttemptOnRefusal(
-    params: Intent.AdvanceAttemptParams,
-  ): Promise<Intent.CreateIntentRecord | null> {
-    return this.moveAttempt(params);
-  }
-
-  async markAccepted(params: Intent.MarkAcceptedParams): Promise<boolean> {
-    const fence = Intent.parseClaimFence(params.incarnationId, params.expectedClaim);
-    if (!fence) return false;
-    const now = params.nowMs ?? Date.now();
-    const meta = Intent.sanitizeAcceptedMeta(params.meta);
-    const updated = this.db
-      .transaction(() => {
-        const createdAtMs = this.createdAtMs(params, now);
-        const retainUntilMs = Intent.retainUntilFor(this.limits, "accepted", createdAtMs, now, meta);
-        return this.changed(Intent.acceptedTransitionSql(SQLITE, params, fence, meta, now, retainUntilMs));
-      })
-      .immediate();
-    tightenSqliteFileModes(this.dbPath);
-    return updated;
-  }
-
-  async markTerminalRefusal(params: Intent.MarkTerminalRefusalParams): Promise<boolean> {
-    const fence = Intent.parseClaimFence(params.incarnationId, params.expectedClaim);
-    if (!fence || (params.attemptId === undefined && params.expectedAttemptSeq === undefined)) return false;
-    const now = params.nowMs ?? Date.now();
-    const retainUntilMs = Intent.retainUntilFor(this.limits, "refused", now, now);
-    return this.changed(Intent.refusedTransitionSql(SQLITE, params, fence, now, retainUntilMs));
-  }
-
-  async markTerminalLost(params: Intent.MarkTerminalLostParams): Promise<boolean> {
-    const fence = Intent.parseClaimFence(params.incarnationId, params.expectedClaim);
-    if (!fence) return false;
-    const now = params.nowMs ?? Date.now();
-    return this.db
-      .transaction(() => {
-        const retainUntilMs = Intent.retainUntilFor(this.limits, "lost", this.createdAtMs(params, now), now);
-        return this.changed(Intent.lostTransitionSql(SQLITE, params, fence, now, retainUntilMs));
-      })
-      .immediate();
-  }
-
-  private createdAtMs(key: Intent.IntentKey, fallback: number): number {
-    const row = this.one(
-      `SELECT created_at_ms ${KEY_WHERE}`,
-      key.principalId,
-      key.credentialId,
-      key.idempotencyKey,
+  /** Nothing was started and the request itself was refused: its key is free again. */
+  async drop({ tenantId, credentialId, idempotencyKey, version }: Intent): Promise<void> {
+    await this.#ask(
+      (db) => db`DELETE FROM belljar_intents WHERE tenant_id = ${tenantId} AND credential_id = ${credentialId}
+        AND idempotency_key = ${idempotencyKey} AND version = ${version}`,
     );
-    return Number(row?.created_at_ms ?? fallback);
   }
 
-  private getSync(
-    principalId: string,
-    credentialId: string,
-    idempotencyKey: string,
-  ): Intent.CreateIntentRecord | null {
-    const row = this.one(`SELECT * ${KEY_WHERE}`, principalId, credentialId, idempotencyKey);
-    return row ? mapRow(row) : null;
-  }
-
-  async get(
-    principalId: string,
-    credentialId: string,
-    idempotencyKey: string,
-  ): Promise<Intent.CreateIntentRecord | null> {
-    return this.getSync(principalId, credentialId, idempotencyKey);
-  }
-
-  async findLeaseOwner({ nodeId, bootId, leaseId }: Intent.PlacedLease) {
-    const rows = this.db
-      .query(
-        "SELECT * FROM fleet_create_intents WHERE attempt_boot_id = ? AND attempt_node_id = ? AND accepted_meta_json LIKE ?",
-      )
-      .all(bootId, nodeId, `%${leaseId}%`) as Record<string, unknown>[];
-    return rows.map(mapRow).find((r) => r.acceptedMeta?.daemonLeaseId === leaseId) ?? null;
-  }
-
-  async close(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
-    this.db.close();
+  /**
+   * Closes creates whose router went away. If a daemon had been asked, its session may be running, but nobody
+   * was told of it; it ends when its time is up.
+   */
+  async reconcile(): Promise<void> {
+    const db = await this.db;
+    const now = Date.now();
+    await db`UPDATE belljar_intents SET state = CASE WHEN node_id IS NULL THEN 'refused' ELSE 'lost' END,
+        reason = 'router_abandoned', version = ${randomUUID()}, updated_at_ms = ${now},
+        keep_until_ms = CASE WHEN node_id IS NULL THEN ${now + KEEP_REFUSED_MS} ELSE keep_until_ms END
+      WHERE state = 'pending' AND updated_at_ms < ${now - ABANDONED_MS}`;
   }
 }

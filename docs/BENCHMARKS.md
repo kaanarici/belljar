@@ -1,197 +1,96 @@
-# Benchmarks and Measurements
+# Benchmarks
 
-This page backs every number in the [README](../README.md). Belljar keeps three kinds of numbers apart, and you should never quote one as another:
+Belljar, plain Playwright and a self-hosted [Steel](https://github.com/steel-dev/steel-browser) do the same work on the same machine, in turns. Every number on this page has a command that measures it again.
 
-| Kind                 | What it is                                                             | Varies with                                   |
-| -------------------- | ---------------------------------------------------------------------- | --------------------------------------------- |
-| **Local loopback**   | Synthetic fixtures on `127.0.0.1` (`bun run bench`)                    | Your CPU and Chrome build                     |
-| **Linux `/dev/kvm`** | Real Firecracker microVMs on real hardware, targets served on loopback | Host CPU, kernel, page cache, guest image     |
-| **Live public web**  | Third-party detector pages and protected sites over real exits         | Exit IP reputation, time of day, site changes |
+**Rerun it.** On GitHub: Actions, Benchmarks, Run workflow. It also runs every Monday. The tables are in the run's summary and the raw attempts in its artifacts. On your own Linux machine with Chrome, Node 24, Bun, Docker and `sudo`:
 
-**Ground rules.**
+```bash
+sudo ip addr add 1.2.3.4/32 dev lo   # the shop's address, on this machine only
+bun install && bun run bench         # or one part: bun run bench speed | memory | sessions | reading
+```
 
-- The README numbers were measured on pre-release development builds between **2026-12-09 and 2026-12-10 (UTC)**. Raw run artifacts are not published yet.
-- Where an in-repo command produces the number, it's listed. Where the harness was a one-off script against the public SDK or HTTP API, the page says so and describes the steps.
-- Failed and timed-out attempts stay in every denominator.
-- No CAPTCHA, Turnstile or anti-bot challenge was solved, clicked or waited out in any run.
-- Sample sizes are small (often n = 2 to 6). Percentiles are nearest-rank, so at these sizes a "p95" is the slowest sample. Read every number as indicative, not as an SLO.
-- Token counts are estimates: characters divided by 4 (`estimateTokens` in `packages/runtime/src/snapshot.ts`), not a real tokenizer.
+**What takes part.** All of them come as they are, with no options that make them faster. Belljar and Playwright 1.66.1 drive the same Google Chrome 158, headless. Steel is the image its README starts (`ghcr.io/steel-dev/steel-browser`, digest `sha256:024ff01a…`) and brings Chrome 156. Belljar's server is `belljar daemon` with a key and a port. Everything here is self-hosted; it says nothing about anybody's hosted service.
 
-## Environments
+**How to read it.** A cell is `median (lowest to highest)`, or one number when all were the same. A job that fails or never ends stays in the count and in the time. One run is one moment on shared machines: expect other milliseconds, and the same order. The tables below are from [this run](https://github.com/kaanarici/belljar/actions/runs/51235685388), measured on 23 December 2026 on GitHub's free `ubuntu-24.04` runners with 4 cores and 16 GB. Each part had a machine of its own, so compare within a table, not between them.
 
-| Name               | Hardware and OS                                                                                                            | Software                                                                                                                                                                                                                                            |
-| ------------------ | -------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Linux KVM host** | Cloud VM, 8 vCPU (AMD EPYC), 15 GiB RAM, Ubuntu 24.04.4, Linux `6.8.0-117-generic` x86_64, `/dev/kvm` + `/dev/vhost-vsock` | Bun 1.4.4, Node 24.22.1, gcc 13.3.0, Firecracker v1.18.0, nftables 1.0.9, PostgreSQL 16.16. Host Chrome `151.0.7922.108`. Guest Chrome `159.0.8154.58`, guest kernel 6.1 (Firecracker CI build), guest rootfs from `build-rootfs.sh` (Ubuntu 24.04) |
-| **macOS host**     | Apple silicon laptop, macOS 27.0 arm64                                                                                     | Bun 1.4.4, Chrome `158.0.8127.108`, `--headless=new`, 1280×720 viewport, `en-US`                                                                                                                                                                    |
+## The same job
 
-Live public-web runs on the macOS host used a commercial **US residential** HTTP proxy as the primary exit, with static ISP exits as fallback only when the proxy refused a `CONNECT` tunnel.
+Open a session, load a shop page with 400 rows, read it, fill in three fields, send the order, read the answer, close. A job counts when the shop has received that order exactly once. 20 rounds; everybody goes first equally often. `bun run bench speed`, AMD EPYC 7763.
 
-## In-repo commands
+| Milliseconds, n = 20 each                |              Whole job | Time to a session | Load | Read | Fill 3 | Click, read | Close | Failed |
+| ---------------------------------------- | ---------------------: | ----------------: | ---: | ---: | -----: | ----------: | ----: | -----: |
+| **A browser started for each job**       |                        |                   |      |      |        |             |       |        |
+| Belljar                                  |     945 (879 to 1,016) |  247 (231 to 262) |  156 |  137 |     84 |         171 |   135 |      0 |
+| Playwright                               |   **795** (776 to 832) |  249 (232 to 276) |   75 |  226 |     61 |         115 |    71 |      0 |
+| **Kept running**                         |                        |                   |      |      |        |             |       |        |
+| Belljar, a new browser for each session  |   **415** (382 to 447) |        3 (2 to 5) |   73 |  101 |     48 |         119 |    67 |      0 |
+| Playwright, one browser for all sessions |       531 (495 to 553) |     84 (73 to 91) |   65 |  229 |     46 |          98 |     5 |      0 |
+| **Through a server**                     |                        |                   |      |      |        |             |       |        |
+| Belljar, with its SDK                    |   **435** (417 to 721) |    14 (10 to 255) |   74 |  108 |     51 |         130 |    60 |      0 |
+| Belljar, driven by Playwright            |     711 (674 to 1,026) |    21 (16 to 316) |   79 |  358 |     68 |         137 |    48 |      0 |
+| Steel, driven by Playwright              | 3,070 (3,022 to 3,148) |  887 (847 to 924) |  874 |  249 |     83 |         189 |   788 |      0 |
 
-| Command                                                                               | Measures                                                                                                                                                                                                                                                                                                                                                                                           |
-| ------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `bun run doctor`                                                                      | Chrome binary and SHA-256 digest, cold launch, deny-all egress refusal, leaked PIDs                                                                                                                                                                                                                                                                                                                |
-| `bun run bench`                                                                       | Loopback synthetic suite: warm acquire → ready, first navigation, `snapshot()`/`click()`/`fill()`/`type()` latency, lifecycle, batched `run()` under injected RTT, plus the post-runtime oracle and torture suite                                                                                                                                                                                  |
-| `bun run bench:live -- --cohort direct\|isp\|residential --sites N [--flows]`         | Live public-web matrix (30 sites in-repo: docs, pricing pages, directories, news, commerce), full vs asset-stripped loads. `residential` and `isp` read the upstream proxy from `BELLJAR_LIVE_PROXY_URL`                                                                                                                                                                                           |
-| `bun run oracle -- --strict`                                                          | 55-signal diff of a Belljar-driven session against the **same Chrome binary launched without automation** (TLS ClientHello, HTTP/2 settings, headers, `navigator`, UA-CH, WebGL, screen geometry, main-world invariance after `snapshot()` + `run()`). It's a self-check, not an external detector. On GPU-less Linux without Lavapipe, 5 WebGL signals report `unavailable`, leaving 50 compared. |
-| `bun run eval`                                                                        | 16 torture scenarios (Shadow DOM, cross-frame hit-testing, `Runtime.enable` absence, egress policy, generation fencing, downloads, live view, handoff), 0 leaked PIDs                                                                                                                                                                                                                              |
-| `cc -O2 -Wall -Wextra -Werror packages/sandbox/host/prewarm-cache.c -o prewarm-cache` | Builds the page-cache prewarm helper. It prints JSON timings per file.                                                                                                                                                                                                                                                                                                                             |
+A Belljar that is kept running starts the next browser before anybody asks, so its 3 and 14 ms are the time to be handed one. When none is ready, a session takes about 250 ms, which is where the server's slowest one comes from. The steps show medians only. Their spread, and everybody's very first job on the cold machine, which is not in the table, are in the raw results.
 
-### Denominator rules
+[A second run](https://github.com/kaanarici/belljar/actions/runs/51239527388) on a faster machine (Intel Xeon 6975P-C) half an hour later, whole job in the order of the rows: 621, 535, 273, 357, 304, 476 and 1,997 ms, none failed. A third less time for everybody, and the same order.
 
-Enforced by [packages/evals/test/bench-honesty.test.ts](../packages/evals/test/bench-honesty.test.ts):
+## Memory
 
-- Every attempted run is recorded in `attempts[]` with `ok`, `timedOut`, `durationMs` and `error`.
-- Failed or timed-out runs are never dropped from `runsAttempted`, `successRatePct`, percentiles or throughput denominators.
-- Every report stamps `fixtureScope`, Chrome version, the 64-hex `engineDigest`, OS/arch and `leakedPids`. Any leaked PID fails the run.
+What the browsers and the server use together, 5 seconds after an order, with pages that several processes share counted once (PSS). The memory of the program that drives them is left out. `bun run bench memory`, AMD EPYC 9V45.
 
-## Detectors and protocol fidelity
+| Megabytes, n = 3 each                    | No session |          One session |             5 sessions |  Each further one |
+| ---------------------------------------- | ---------: | -------------------: | ---------------------: | ----------------: |
+| Belljar, kept running                    |          0 |     704 (704 to 705) | 1,331 (1,328 to 1,331) |  157 (156 to 157) |
+| Belljar server                           |         45 |     491 (491 to 492) | 1,402 (1,401 to 1,403) |  228 (227 to 228) |
+| Playwright, a browser for each session   |          0 | **446** (445 to 446) | 1,129 (1,128 to 1,129) |  171 (170 to 171) |
+| Playwright, one browser for all sessions |        285 |     447 (445 to 447) |   **753** (751 to 753) | **77** (76 to 77) |
+| Steel server                             |        697 |     777 (777 to 783) |       one session only |                   |
 
-These rows are protocol-fidelity diagnostics. They show that a Belljar session presents the same Chrome a person would run, with no extra automation traces. They are not an anti-bot guarantee: whether a site admits a browser depends far more on its exit IP, history and behaviour than on anything measured here. Belljar does not solve or bypass challenges.
+Belljar's figures include the browsers it keeps ready: two when it runs in your program, and on a server one while sessions keep coming.
 
-| Check                                                                                                                            | Result                                                                                                                                                      | Setup                                                                                                                                             | Date       |
-| -------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
-| [bot.sannysoft.com](https://bot.sannysoft.com/)                                                                                  | **31/31** rows green, 0 red, 0 warn                                                                                                                         | (a) macOS host, local Chrome 158, US residential exit. (b) Linux KVM guest Chrome 159 with Xvfb + Lavapipe, 2 leases                              | 2026-12-09 |
-| [CreepJS](https://abrahamjuliot.github.io/creepjs/)                                                                              | **0%** headless, **0%** stealth, **0** lies. "Like headless" was 25% (macOS) and 38% (KVM), from ordinary desktop-Chrome traits such as `noContactsManager` | Same two setups                                                                                                                                   | 2026-12-09 |
-| WebRTC: in-page `RTCPeerConnection` to `stun:stun.l.google.com:19302` + [BrowserLeaks WebRTC](https://browserleaks.com/webrtc)   | **0** ICE candidates (host, srflx, relay, mDNS); no local or public IP shown                                                                                | macOS host over US residential; Linux KVM guest, 2 leases. Mechanism: `--webrtc-ip-handling-policy=disable_non_proxied_udp`                       | 2026-12-09 |
-| [cloudflare.com/cdn-cgi/trace](https://www.cloudflare.com/cdn-cgi/trace) and [cloudflare-quic.com](https://cloudflare-quic.com/) | **`http=http/3`**, `tls=TLSv1.3`, `kex=X25519MLKEM768`, `nextHopProtocol="h3"`                                                                              | Linux KVM, `egressTransport: "netns_tap"` with `direct_nat` (datacenter exit, not residential), guest Chrome 159 with no `--proxy-server`. 2 runs | 2026-12-10 |
-| [BrowserLeaks WebGL](https://browserleaks.com/webgl)                                                                             | WebGL 1 **true**, WebGL 2 **true**, max texture 16384, renderer `ANGLE (Mesa, Vulkan 1.4.318 (llvmpipe …))`                                                 | Linux KVM guest, GPU-less host, `--fc-xvfb --fc-lavapipe` (both default off)                                                                      | 2026-12-09 |
+## Sessions on one machine
 
-Notes:
+Sessions are opened one after the other, each with an order of its own, until the server says no or the machine has 1 GB of memory left. Then all of them order at the same moment. `bun run bench sessions`, AMD EPYC 7763.
 
-- **HTTP/3 needs `netns_tap`.** In the same two runs, the first request to each origin used `h2` and later requests used `h3` once Chrome learned `alt-svc`, as stock Chrome does. In the same session, a blocked domain was refused at the DNS policy proxy, an in-page `fetch()` to `169.254.169.254` was dropped by a kernel `nftables` counter, `seal_gate` dropped packets after `revokeLease()`, and teardown left no netns, tables or processes.
-- **On the default path you get HTTP/2.** Through the host broker (local Chrome, or Firecracker's `vsock_connect`), HTTPS rides a TCP `CONNECT` tunnel, so origins negotiate `h2`. Chrome's own TLS ClientHello and HTTP/2 settings pass through untouched. On the macOS residential run, the JA4 and Akamai HTTP/2 fingerprint hashes were identical to a direct connection.
-- **WebGL on GPU-less Linux is off by default.** Without Lavapipe, Chrome 159 reports `gl === null`. SwiftShader also enables WebGL, but Sannysoft flags the SwiftShader renderer string.
+| n = 3 each                               | Sessions open at once | What ended it                                      |   Memory each, MB |              Orders that arrived |   Seconds until all had |
+| ---------------------------------------- | --------------------: | -------------------------------------------------- | ----------------: | -------------------------------: | ----------------------: |
+| Belljar server                           |         77 (76 to 77) | It refused the next one, to keep memory in reserve |  161 (158 to 162) |                       230 of 230 | **14.9** (14.0 to 15.3) |
+| Playwright, a browser for each session   |         83 (82 to 85) | 1 GB left                                          |  166 (163 to 167) |                       250 of 250 |     34.8 (33.7 to 35.9) |
+| Playwright, one browser for all sessions |               **200** | The benchmark's own limit                          | **56** (55 to 57) | 584 of 600, the others timed out |     65.4 (63.4 to 66.5) |
+| Belljar, in your program                 |                     8 | Its default limit                                  |  181 (172 to 223) |                         24 of 24 |                     0.8 |
+| Steel server                             |                     1 | A new session ends the one before                  |  403 (317 to 419) |                           3 of 3 |                     1.2 |
 
-**Reproduce.** Open a session with `allow: ["*"]` (or a daemon started with `--backend firecracker --fc-xvfb --fc-lavapipe` for the KVM rows), `goto()` each page, wait for network idle, and read the result table from `snapshot()`. The WebRTC probe is a page script that creates an `RTCPeerConnection` with a STUN server and counts `icecandidate` events until gathering completes. For the HTTP/3 row, configure `FirecrackerLeaseProvider` with `egressTransport: "netns_tap"` and `netnsTap: { upstreamExit: { mode: "direct_nat" }, allowIpOnlyDomainPolicy: true }` (or pass `--fc-egress-transport netns_tap --fc-netns-allow-ip-only-domain-policy` to the daemon), then load the trace page three times in one session.
+"Memory each" is by how much the machine's free memory fell, divided by the sessions. Seconds are for a different number of orders in each row.
 
-## Protected public sites
+## What an agent has to read
 
-These panels are diagnostics for `detectHandoff()` and for how a stock-looking Chrome fares on a residential exit. They are single visits from one exit on one day, so a pass or fail on any one site says little. They are not a claim that Belljar gets past bot protection.
+Characters of the text an agent gets for a public page, two seconds after it loaded: Belljar's `snapshot()` against Playwright's own `ariaSnapshot({ mode: "ai" })`, the text its agent tools use. "Words" is the share of the different words a person sees on the page that are in that text. 3 rounds, no failed visits. `bun run bench reading`, Intel Xeon 6975P-C.
 
-**Method (both panels).** macOS host, local Chrome 158, host broker with the US residential exit described above. `allowPublicInternet: true`, `followOffsiteRedirects: true`, images, fonts and media stripped, 15 s `domcontentloaded` timeout, one cold pass per site. A site counts as **usable** when it returned HTTP 200 with real page content (visible text and snapshot nodes) and no challenge. Each `detectHandoff()` verdict was compared with the observed outcome: status code, page text and vendor headers such as `cf-mitigated`, `x-datadome` or `x-kpsdk-ct`.
+| Characters, n = 3 each           |                   Playwright | Words |                       Belljar |     Words |
+| -------------------------------- | ---------------------------: | ----: | ----------------------------: | --------: |
+| news.ycombinator.com             |                       42,157 | 99.7% |                    **11,112** |     99.7% |
+| en.wikipedia.org, "Web browser"  | 130,577 (130,577 to 133,877) | 99.8% |                    **32,361** | **86.8%** |
+| the same, `maxNodes: 10000`      |                              |       |                    **54,271** |     99.8% |
+| developer.mozilla.org, "HTTP"    |    43,783 (43,781 to 43,871) |  100% | **21,396** (21,364 to 21,438) |      100% |
+| github.com, microsoft/playwright |    73,634 (73,630 to 73,634) | 99.5% |                    **28,870** |     99.7% |
+| books.toscrape.com               |                       31,616 |  100% |                     **9,718** |      100% |
 
-### ComputeSDK protected content targets (2026-12-09)
+## Where Belljar loses
 
-Five URLs from the ComputeSDK protected-sites list:
+- **Starting a browser for every job.** 945 ms against Playwright's 795. Belljar's session is up as fast, but loading takes 81 ms longer, the click 56 and closing 64. Keep `createBrowser()` or a server running.
+- **Memory.** Each session has a browser of its own. A Playwright that shares one browser needs 77 MB for each further session, Belljar 157 to 228.
+- **A click, and closing.** Kept running, a click and reading the answer take 119 ms against 98, closing 67 against 5.
+- **Playwright on a Belljar server.** Reading the page the first time takes 358 ms, against 229 without the server.
+- **Long pages.** A snapshot stops at 500 nodes and says so. On the Wikipedia article 13% of the words were missing until `maxNodes` was raised.
+- **Many sessions.** Plain Playwright fits a few more on the machine (83 against 77), because Belljar stops earlier, and more than twice as many when they share one browser.
+- **In your own program** Belljar stops at 8 sessions unless you say otherwise: `createBrowser({ admission: {} })` goes by the machine instead, as the server does.
 
-| Site                                      | Outcome                                                 | `detectHandoff()`    |
-| ----------------------------------------- | ------------------------------------------------------- | -------------------- |
-| `glassdoor.com` job search                | **Usable** (HTTP 200, Cloudflare passive)               | not needed (correct) |
-| `indeed.com` job search                   | **Usable** (HTTP 200, Cloudflare passive)               | not needed (correct) |
-| `leboncoin.fr`                            | **Usable** (HTTP 200, DataDome `x-datadome: protected`) | not needed (correct) |
-| `zillow.com` search                       | Timeout (counted as a failure)                          | n/a                  |
-| `scrapingcourse.com/cloudflare-challenge` | Challenge (a demo page built to always challenge)       | challenge (correct)  |
+## Other numbers with a command
 
-**3/4 (75%)** of real content sites were usable; **3/5 (60%)** if you count the always-challenge demo. `detectHandoff()` was right on **4/4** completed navigations.
-
-### 15 sites from the BrowserArena stealth panel (2026-12-09)
-
-This uses the site list from the BrowserArena stealth panel with Belljar's own harness. It is **not** BrowserArena's scoring method, and it is a **different list** from the in-repo 30-site `bench:live` matrix.
-
-| Outcome         | Sites                                                                                                |
-| --------------- | ---------------------------------------------------------------------------------------------------- |
-| Usable (8)      | bestbuy.com, target.com, walmart.com, gamestop.com, stockx.com, hotels.com, ups.com, fedex.com       |
-| Challenge (4)   | realtor.com (Kasada), loopnet.com (Akamai sensor shell), yelp.com (DataDome), reddit.com (reCAPTCHA) |
-| Blocked (2)     | adidas.com (Akamai 403), marriott.com (Akamai 403)                                                   |
-| Proxy error (1) | kayak.com (the proxy refused the tunnel, so the site was never reached)                              |
-
-- **8/15 (53.3%)** usable overall, **8/14 (57.1%)** of reachable sites.
-- `detectHandoff()` was right on **14/14** reachable pages: 6 true positives, 8 true negatives, 0 false positives, 0 false negatives.
-- **Caveat: two passes, merged.** The first pass covered all 15 sites. Thirty minutes later, a second pass on a newer build re-ran only the 7 sites that had proxy `CONNECT` errors (bestbuy, target, walmart, kayak) or were misclassified (realtor, loopnet, marriott). The other 8 results carry over from the first pass. Because the classifier was fixed between passes and then re-scored on the sites it had missed, the 14/14 `detectHandoff()` figure is optimistic; pass 1 alone had at least 3 misclassifications (at most 11/14).
-- walmart.com loaded through an ISP exit after the residential proxy returned `CONNECT 522`. That was the only failover.
-- ups.com and fedex.com returned full content but had 0 interactive nodes at `domcontentloaded`. Requiring interactive nodes at that moment gives **6/15 (40%)**.
-
-**Reproduce.** Open each URL once with the settings above and record HTTP status, visible text length, snapshot node count and `session.detectHandoff()`. For a reproducible public-web number you can rerun today, use `bun run bench:live` (30-site matrix, same classification).
-
-## Linux KVM speed and memory
-
-All rows: Linux KVM host, Firecracker microVMs with 2 vCPU, `vsock_connect` (0 NICs), targets served on host loopback.
-
-### Warm lease lifecycle: 160 ms p50
-
-Firecracker daemon with a warm pool of 3 microVMs, Chrome pre-launched inside each, and async reap on. Six back-to-back leases (N=6), each waiting for the pool to refill to 3 plus 250 ms idle so background refill doesn't compete:
-
-| Phase                                      | min       | **p50**       | p95       |
-| ------------------------------------------ | --------- | ------------- | --------- |
-| `create → ready` (pre-attached blank tab)  | 20.35 ms  | **26.58 ms**  | 80.16 ms  |
-| `goto` (`domcontentloaded`, local fixture) | 121.65 ms | **129.14 ms** | 182.92 ms |
-| `DELETE` with async reap                   | 2.66 ms   | **3.19 ms**   | 36.85 ms  |
-| **Total**                                  | 149.69 ms | **160.01 ms** | 295.53 ms |
-
-- With N = 6, the p95 column is the slowest of six samples.
-- **What 3.2 ms means.** It's the time until the daemon returns the provisional `200 { reaping: true }`, after revoking the lease's grants and egress. VM teardown continues in the background. A synchronous `DELETE?sync=1` took **98 ms** p50 (N=3) in the same session.
-- **26.6 ms vs 40 ms.** [SANDBOX.md](SANDBOX.md#multi-vm-packing) reports `ready` p50 = **40.0 ms** at N=1. That earlier run opened a fresh tab with `Target.createTarget` during `ready`. The 26.6 ms run reuses a blank tab attached while the VM was warming (6/6 reused). Both are warm-pool hits on the same hardware.
-- **Under load it's slower.** In the same session, a run without waiting for refill gave `create → ready` p50 = 69.4 ms (p95 163 ms) and a total of 290.5 ms p50 using `waitUntil: "load"`.
-- A cold microVM (no warm pool) takes about **2.3 s** to `ready` with a warm host page cache, and **3.3 s** with a cold one (see SANDBOX.md).
-
-### Idle warm-pool memory: 625 MiB per VM
-
-`N=8` microVMs, 768 MiB each, idle Chrome 159 in the warm pool, all 8 started together: **625.3 MiB** median idle PSS per VM (**5,003.9 MiB** total), `ready` p50 / p95 **88.2 / 145.7 ms**. Every VM is an independent single-use guest; no pages are shared across tenants.
-
-### Host page-cache prewarm: 30.1× and 19.6×
-
-`prewarm-cache` (`MADV_POPULATE_READ`) after `echo 3 > /proc/sys/vm/drop_caches`, then again with the files cached:
-
-| File                   | Size    | Cold cache | Warm cache | Ratio     |
-| ---------------------- | ------- | ---------- | ---------- | --------- |
-| `vmlinux`              | 44.3 MB | 77.8 ms    | 2.59 ms    | **30.1×** |
-| `rootfs.ext4` (sparse) | 2.68 GB | 1,785.1 ms | 90.9 ms    | **19.6×** |
-
-These ratios measure the host page cache itself. Any full read warms it. The helper's job is to do that read at host boot, before the first lease. The user-visible effect is in [SANDBOX.md](SANDBOX.md#cold-host-page-cache-768-mib-guest-drop_caches3): a cold page cache adds about **1.1 s** to a cold microVM start.
-
-**Reproduce:** `sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'; ./prewarm-cache vmlinux rootfs.ext4; ./prewarm-cache vmlinux rootfs.ext4`.
-
-### Tenant-safe checkout from the `base_snapshot` pool
-
-Linux KVM host (15 GiB RAM, 8 vCPU), Firecracker v1.18, guest Chrome 159, `vsock_connect`, measured on the `belljar-guest-v1` image (2026-12-10) with stock `HostAdmissionController` defaults and no env overrides. Guests use `memSizeMib: 768`. The daemon's `--fc-mem-mib` defaults to `2048`, so a daemon on defaults uses more RAM per VM than these rows. The script that produced these rows has since been removed from the repo along with the experimental live-fork code it also measured, so there is no one-command rerun today.
-
-| Metric                                      | Result                                                                                                                                                                             |
-| ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Warm tenant-safe checkout (`base_snapshot`) | **47.0 ms** median / **55.8 ms** max (n = 5, 5/5 pool hits, each on a full pool); fresh kernel CRNG reseed and fresh Chrome. Pool refill takes **~5.5 s** per VM in the background |
-| Clock sync after 15 s pause                 | **`-1 ms`** (`base_snapshot`) against host `CLOCK_REALTIME`                                                                                                                        |
-
-- **Checkout vs refill.** Every checkout sample waited for the pool to refill first, so 47 ms is the pool-hit case. With a pool of 2, a third request in a burst waits for a refill (~5.5 s). A cold microVM start without a pool is about 2.3 s with a warm host page cache (see above).
-- Teardown verified `0` leaked Firecracker/Chrome PIDs and `0` leftover snapshot files.
-
-### Action cost
-
-`act({ op: "click" })` on a local fixture page (one paragraph, one button, one input) issues **7** CDP commands at **98.3 ms** median over 5 runs (macOS host, Chrome 158), down from 13 commands / 158 ms before the action path was reworked. With `returnSnapshot: "diff"` it is 7 commands at 95.2 ms. [packages/runtime/test/action-latency-budget.test.ts](../packages/runtime/test/action-latency-budget.test.ts) enforces the command count and prints the median and the CDP method list on each run. It does not enforce the latency, and real pages with waits, scrolling and re-renders will be slower.
-
-### Snapshot diff token compression
-
-Token counts here are characters / 4, not a tokenizer.
-
-- **99.09% (1,209 → 11 tokens).** Full `snapshot()` vs `snapshot({ diff: true })` after one click on a local fixture page. The same deterministic result came back on all 30 leases of the fleet run below; that is one case repeated, not 30 samples. Diff snapshots use a Myers line diff.
-- **93.9% (330 → 20 tokens).** `act` with `returnSnapshot: "diff"` returns the action result and the diff in **one** HTTP round trip on a local fixture (6/6 leases, warm-lifecycle session above).
-- Real pages are bigger and noisier. Public pages measured 650–8,600 tokens for a full snapshot (median about 4,250). On pages with timers, carousels or live counters a diff can be large, so savings vary by page and change size.
-
-## Fleet and interop
-
-### FleetRouter overhead, spillover and restart (Linux KVM host, 2026-12-09)
-
-Two Firecracker daemons on one host behind one `FleetRouter`, all on loopback:
-
-- **30/30** end-to-end KVM leases through `createBrowser({ endpoint, apiKey })` succeeded (15 per daemon, concurrency 4).
-- **Router overhead: +0.76 ms** p50 (+0.80 ms mean) from 20 paired identical ops on one live lease, router vs direct daemon. Router p50 was 10.77 ms, direct 10.88 ms; the paired per-op difference is the number to use.
-- **Spillover:** with node 1 at its slot limit, it answered `429 capacity_refused` in **1.62 ms**, and the router placed the lease on node 2 (`201` in 130 ms).
-- **Restart:** the router process was killed during a live lease. A new router process with an empty in-memory store accepted the same signed handle and kept serving snapshot, click and delete calls. Handles carry their own routing, so no session table is needed.
-
-**Reproduce:** start two daemons and a router (`--allow-ephemeral-intents` is fine for this), open leases through the router with the SDK, and time the same `snapshot({ diff: true })` call through router and daemon alternately.
-
-### PostgreSQL 16 HA (Linux KVM host, PostgreSQL 16.16)
-
-Live database, shipped `Bun.sql` adapter, two router replicas, a real local-Chrome daemon:
-
-- **10 concurrent creates** with the same `Idempotency-Key`, 5 per router → all 10 got `201`, one lease ID, daemon `acquireCount = 1`, and `COUNT(*) = 1` in the table (2026-12-10).
-- An intent table missing required columns raised `PostgresSchemaMismatchError` before any index was created.
-- **In-repo tests** for this logic run against a mock (`packages/fleet/test/mock-postgres.ts`). They don't replace a live database check.
-
-**Reproduce:** run PostgreSQL 16, start two routers with `--intent-store postgres --database-url-file …`, and fire 10 parallel `POST /v1/leases` with one `Idempotency-Key` split across both.
-
-### Upstream Playwright (Linux KVM host, 2026-12-10)
-
-- Unmodified **`playwright-core@1.65.2`** on Node 24.22.1, installed outside the repo. `chromium.connectOverCDP()` connected through both a direct daemon and a `FleetRouter`. On each path the script ran `goto`, `fill`, `click`, `textContent` and `screenshot`, then closed cleanly (host Chrome 151).
-- It needs a `cdp_owner` grant issued with **`compatibility: "playwright"`**. That mode allows `Runtime.enable`, which Playwright requires and which is a well-known automation signal. **The detector and oracle results above do not apply to Playwright-mode sessions.**
-- In the default `compatibility: "quiet"`, raw `Runtime.enable` returned `-32003` on both paths.
-- `playwright-core` is not a dependency of this repo. Real pinned upstream drivers (`playwright-core@1.66.0`, `playwright==1.66.0`, `puppeteer-core@26.2.0`, `browser-use==1.0.12`, and Stagehand `4.5.0` refusal) are certified through the installed binary via `bench/drivers/run.ts`.
+| Command                                                        | What it shows                                                                                                                                                                                                                                                                            |
+| -------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `bun run oracle -- --strict`                                   | 55 signals a page could notice (TLS, HTTP/2, headers, `navigator`, WebGL, screen) are the same as in that Chrome started without automation; 50 without a GPU. Runs in every CI run. It does not cover sessions driven by Playwright, and says nothing about whether a site lets you in. |
+| `bun run eval`                                                 | 15 awkward jobs pass and leave no process behind. Runs in every CI run.                                                                                                                                                                                                                  |
+| `bun test packages/runtime/test/action-latency-budget.test.ts` | A click costs at most 7 commands to Chrome.                                                                                                                                                                                                                                              |
+| [Self-host check](../.github/workflows/self-host.yml)          | Load, recovery and killed parts on fresh servers installed from [DEPLOYMENT.md](DEPLOYMENT.md).                                                                                                                                                                                          |
+| [Sandbox on KVM](../.github/workflows/sandbox-kvm.yml)         | Browsers in real microVMs. It measures no speed.                                                                                                                                                                                                                                         |

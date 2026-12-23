@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import http from "node:http";
 import type net from "node:net";
-import { branchSession, raceSession, SPECULATIVE_MUTATION_BLOCKED } from "../src/branch.ts";
+import { branchSession, raceSession } from "../src/branch.ts";
 import { type BelljarBrowser, type BrowserSession, createBrowser } from "../src/index.ts";
 
 const SECRET_SID = `sid-${randomBytes(12).toString("hex")}`;
@@ -243,7 +243,6 @@ describe("branchSession / raceSession (real Chrome)", () => {
     expect(allowed.value).toContain('post:{"posted":true}');
     expect(allowed.blockedMutations).toBe(0);
     expect(serverPostCount).toBe(1);
-    expect(SPECULATIVE_MUTATION_BLOCKED).toBe("readonly_egress_blocked");
     await expectOnlyParentAlive(browser, parent);
   }, 90_000);
 

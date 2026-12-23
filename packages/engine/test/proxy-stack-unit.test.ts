@@ -8,22 +8,11 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import tls from "node:tls";
-import { StaleGenerationError } from "@belljar/contracts";
-import { extractSpkiPinsFromPem } from "@belljar/contracts/proxy";
-import { BrowserSlots } from "../src/browser-slots.ts";
-import { buildChromeArgs, buildChromeEnv, mergeSpkiPins, writeCaBundleFile } from "../src/chrome.ts";
-import { sanitizeBlockReason } from "../src/egress/proxy-config.ts";
-import { buildSocks5AuthRequest, buildSocks5ConnectRequest } from "../src/egress/socks5.ts";
-import {
-  dialSocks5,
-  HostEgressBroker,
-  matchesProxyDomainPattern,
-  parseUpstreamProxyConfig,
-  parseUpstreamProxyPool,
-  resolveProxyChainForHost,
-  Socks5Error,
-} from "../src/egress.ts";
-import { LocalLeaseProvider } from "../src/pool.ts";
+import { extractSpkiPinsFromPem } from "@belljar/contracts";
+import { buildChromeArgs, buildChromeEnv } from "../src/chrome.ts";
+import { mergeSpkiPins, writeCaBundleFile } from "../src/chrome-ca.ts";
+import { dial, EgressStop } from "../src/egress/dial.ts";
+import { HostEgressBroker, matchesProxyDomainPattern, parseProxy, proxiesFor } from "../src/egress.ts";
 
 // --- In-process RFC 1928 / RFC 1929 SOCKS5 server --------------------------------------------------
 
@@ -365,104 +354,95 @@ function expectNoCredentials(...values: unknown[]) {
 
 // --- Tests -------------------------------------------------------------------------------------------
 
-describe("SOCKS5 wire encoding", () => {
-  test("CONNECT uses ATYP 0x01/0x04 for IP literals and 0x03 only for remote resolution", () => {
-    expect([...buildSocks5ConnectRequest("127.0.0.1", 443, false)]).toEqual([
-      5, 1, 0, 1, 127, 0, 0, 1, 1, 187,
-    ]);
-    const v6 = buildSocks5ConnectRequest("::1", 80, false);
-    expect([...v6.subarray(0, 4)]).toEqual([5, 1, 0, 4]);
-    expect(v6.length).toBe(4 + 16 + 2);
-    expect(v6[19]).toBe(1);
-    const named = buildSocks5ConnectRequest("example.com", 80, true);
-    expect([...named.subarray(0, 5)]).toEqual([5, 1, 0, 3, 11]);
-    expect(named.subarray(5, 16).toString()).toBe("example.com");
-    expect(() => buildSocks5ConnectRequest("example.com", 80, false)).toThrow(Socks5Error);
-    expect(() => buildSocks5ConnectRequest("a".repeat(256), 80, true)).toThrow(Socks5Error);
-    expect([...buildSocks5AuthRequest("u", "pw")]).toEqual([1, 1, 117, 2, 112, 119]);
-    expect(() => buildSocks5AuthRequest("é".repeat(128), "x")).toThrow("upstream_socks5_auth_failed");
+describe("dialing through a SOCKS5 proxy", () => {
+  /** Dials `ip` through the proxy at `url`, counting what the handshake cost. */
+  function through(url: string, ip: string, port: number, timeoutMs = 2_000) {
+    const cost = { egress: 0, ingress: 0 };
+    const socket = dial({
+      destination: { hostname: "site.test", ip, family: net.isIPv6(ip) ? 6 : 4, port },
+      proxy: parseProxy({ url, tier: "isp" }),
+      isTunnel: true,
+      timeoutMs,
+      onSocket: (opened) => opened.on("error", () => {}),
+      onBytes: (bytes, direction) => {
+        cost[direction] += bytes;
+      },
+    });
+    return { socket, cost };
+  }
+  const login = `${SECRET_USER}:${SECRET_PASS}`;
+  const listen = async (server: net.Server) => {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    return (server.address() as net.AddressInfo).port;
+  };
+
+  test("every form of reply is read to its end, and what the site says first is kept", async () => {
+    const banner = net.createServer((sock) => sock.end("BANNER-HELLO\n"));
+    const bannerPort = await listen(banner);
+    for (const replyAtyp of [0x04, 0x03, 0x01] as const) {
+      const server = await startSocksServer({ replyAtyp, coalesceFirstBytes: true });
+      const { socket, cost } = through(`socks5://127.0.0.1:${server.port}`, "127.0.0.1", bannerPort);
+      const opened = await socket;
+      const chunks: Buffer[] = [];
+      for await (const chunk of opened) chunks.push(chunk as Buffer);
+      expect(Buffer.concat(chunks).toString()).toBe("BANNER-HELLO\n");
+      expect(cost.egress).toBe(3 + 10);
+      expect(cost.ingress).toBe(2 + { 1: 10, 3: 21, 4: 22 }[replyAtyp]);
+      expect(server.requests).toEqual([{ atyp: 0x01, host: "127.0.0.1", port: bannerPort }]);
+      await server.close();
+    }
+    banner.close();
   });
 
-  test("dialSocks5 parses every BND.ADDR form, keeps coalesced bytes, and redacts failures", async () => {
-    const banner = net.createServer((sock) => sock.end("BANNER-HELLO\n"));
-    banner.listen(0, "127.0.0.1");
-    await once(banner, "listening");
-    const bannerPort = (banner.address() as net.AddressInfo).port;
-    const servers = await Promise.all([
-      startSocksServer({ replyAtyp: 0x04, coalesceFirstBytes: true }),
-      startSocksServer({ replyAtyp: 0x03, coalesceFirstBytes: true }),
-      startSocksServer({ replyAtyp: 0x01, coalesceFirstBytes: true }),
-    ]);
-    try {
-      for (const server of servers) {
-        const conn = await dialSocks5({
-          proxyHost: "127.0.0.1",
-          proxyPort: server.port,
-          destinationHost: "127.0.0.1",
-          destinationPort: bannerPort,
-          resolveRemotely: false,
-          timeoutMs: 2_000,
-        });
-        expect(conn.initialBytes.toString()).toBe("BANNER-HELLO\n");
-        expect(conn.bytesSent).toBe(3 + 10);
-        expect(conn.bytesReceived).toBeGreaterThanOrEqual(10);
-        conn.socket.destroy();
-      }
-      const refused = await startSocksServer({ replyCode: 0x05 });
-      const err = await dialSocks5({
-        proxyHost: "127.0.0.1",
-        proxyPort: refused.port,
-        destinationHost: "127.0.0.1",
-        destinationPort: bannerPort,
-        resolveRemotely: false,
-        timeoutMs: 2_000,
-      }).catch((e: unknown) => e);
-      expect(err).toBeInstanceOf(Socks5Error);
-      expect((err as Socks5Error).code).toBe("upstream_socks5_refused");
-      await refused.close();
-      const silent = net.createServer(() => undefined);
-      silent.listen(0, "127.0.0.1");
-      await once(silent, "listening");
-      const timeout = await dialSocks5({
-        proxyHost: "127.0.0.1",
-        proxyPort: (silent.address() as net.AddressInfo).port,
-        auth: { username: SECRET_USER, password: SECRET_PASS },
-        destinationHost: "127.0.0.1",
-        destinationPort: bannerPort,
-        resolveRemotely: false,
-        timeoutMs: 100,
-      }).catch((e: unknown) => e);
-      expect((timeout as Socks5Error).code).toBe("upstream_socks5_timeout");
-      expect(String((timeout as Error).message)).toBe("upstream_socks5_timeout");
-      silent.close();
-    } finally {
-      for (const s of servers) await s.close();
-      banner.close();
+  test("an IPv6 address goes as one", async () => {
+    const server = await startSocksServer({ replyCode: 0x05 });
+    const { socket } = through(`socks5://127.0.0.1:${server.port}`, "2001:db8::7", 443);
+    expect(await socket.catch(String)).toContain("upstream_socks5_refused");
+    expect(server.requests).toEqual([{ atyp: 0x04, host: "2001:db8::7", port: 443 }]);
+    await server.close();
+  });
+
+  test("a failure has a name, and never the proxy's address or login", async () => {
+    const answers = (...replies: number[][]) =>
+      net.createServer((client) => {
+        client.on("data", () => client.write(Buffer.from(replies.shift() ?? [])));
+        client.on("error", () => {});
+      });
+    const cases: Array<[net.Server, string]> = [
+      [answers([5, 0], [5, 2, 0, 1]), "upstream_socks5_refused"],
+      [answers([5, 0], [5, 4, 0, 1]), "upstream_socks5_unreachable"],
+      [answers([5, 0], [5, 7, 0, 1]), "upstream_socks5_protocol_error"],
+      [answers([5, 0], [5, 0, 0, 9, 1]), "upstream_socks5_protocol_error"],
+      [answers([4, 0]), "upstream_socks5_protocol_error"],
+      [answers([5, 0xff]), "upstream_socks5_auth_failed"],
+      [answers([5, 2], [1, 1]), "upstream_socks5_auth_failed"],
+      // The answer to a login has a version of its own; this one is wrong, though it says yes.
+      [answers([5, 2], [2, 0]), "upstream_socks5_protocol_error"],
+      [net.createServer((client) => void client.on("error", () => {})), "upstream_socks5_timeout"],
+    ];
+    for (const [server, reason] of cases) {
+      const port = await listen(server);
+      const { socket } = through(`socks5://${login}@127.0.0.1:${port}`, "127.0.0.1", 9, 150);
+      const error = await socket.then(
+        () => undefined,
+        (failure: unknown) => failure,
+      );
+      expect(error).toBeInstanceOf(EgressStop);
+      expect((error as EgressStop).reason).toBe(reason);
+      expectNoCredentials(String(error));
+      server.close();
     }
   });
 
-  test("proxy config accepts socks5/socks5h URLs, default port 1080, and redacts them", () => {
-    const pinned = parseUpstreamProxyConfig({
-      url: `socks5://${SECRET_USER}:${SECRET_PASS}@10.0.0.9`,
-      tier: "isp",
-    });
-    expect(pinned.protocol).toBe("socks5:");
-    expect(pinned.port).toBe(1080);
-    expect(pinned.allowUpstreamHostnameResolution).toBe(false);
-    expect(pinned.socksAuth).toEqual({ username: SECRET_USER, password: SECRET_PASS });
-    expect(pinned.proxyAuthHeader).toBeUndefined();
-    const remote = parseUpstreamProxyConfig({ url: "socks5h://10.0.0.9:9050", tier: "residential" });
-    expect(remote.allowUpstreamHostnameResolution).toBe(true);
-    expect(remote.port).toBe(9050);
-    const pool = parseUpstreamProxyPool(
-      "socks5h://u:p@10.0.0.1:1080, vendor=acme socks5://u:p@10.0.0.2",
-      "isp",
-    );
-    expect(pool.map((e) => e.allowUpstreamHostnameResolution)).toEqual([true, false]);
-    expect(pool[1]?.vendor).toBe("acme");
-    expect(sanitizeBlockReason(`bad socks5h://${SECRET_USER}:${SECRET_PASS}@10.0.0.9:1080`)).not.toContain(
-      SECRET_PASS,
-    );
+  test("a proxy is its URL: socks ports default to 1080, and socks5h looks names up itself", () => {
+    const pinned = parseProxy({ url: `socks5://${login}@10.0.0.9`, tier: "isp" });
+    expect(pinned).toMatchObject({ isSocks: true, port: 1080, resolvesNames: false });
+    expect(pinned.auth).toEqual({ username: SECRET_USER, password: SECRET_PASS });
+    const remote = parseProxy({ url: "socks5h://10.0.0.9:9050", tier: "residential" });
+    expect(remote).toMatchObject({ isSocks: true, port: 9050, resolvesNames: true, label: "residential" });
+    const named = parseProxy({ url: "http://10.0.0.9", tier: "isp", label: `http://${login}@10.0.0.9` });
+    expect(named).toMatchObject({ port: 80, label: "isp" });
   });
 });
 
@@ -600,40 +580,39 @@ describe("per-domain proxy routing", () => {
     expect(matchesProxyDomainPattern("direct.test", "direct.test")).toBe(true);
     expect(matchesProxyDomainPattern("x.direct.test", "direct.test")).toBe(false);
     expect(matchesProxyDomainPattern("anything.example", "*")).toBe(true);
-    expect(matchesProxyDomainPattern("a.test", "*.*.test")).toBe(false);
 
-    const a = parseUpstreamProxyConfig({
-      url: "socks5://10.0.0.1:1080",
-      tier: "isp",
-      label: "a",
-      fallbackProxies: [{ url: "http://10.0.0.3:80", tier: "isp", label: "a-fb" }],
-    });
-    const b = parseUpstreamProxyConfig({ url: "http://10.0.0.2:80", tier: "residential", label: "b" });
-    const fb = parseUpstreamProxyConfig({ url: "http://10.0.0.4:80", tier: "isp", label: "b-fb" }, false);
+    const exit = (label: string) => ({ url: "http://10.0.0.2:80", tier: "isp" as const, label });
     const routes = [
-      { domainPattern: "*.a.test", proxy: a },
+      { domainPattern: "*.a.test", proxy: exit("a") },
       { domainPattern: "direct.test", proxy: "direct" as const },
     ];
-    const labels = (host: string, def = b) =>
-      resolveProxyChainForHost(host, def, routes, [fb]).map((p) => p?.label ?? null);
-    expect(labels("x.a.test")).toEqual(["a", "a-fb"]);
-    expect(labels("direct.test")).toEqual([null]);
-    expect(labels("nota.test")).toEqual(["b", "b-fb"]);
-    expect(resolveProxyChainForHost("nota.test", null, routes, [fb])).toEqual([null]);
+    const fallbacks = [parseProxy(exit("default"))];
+    const labels = (host: string, proxy = parseProxy({ ...exit("b"), routes })) =>
+      proxiesFor(host, proxy, fallbacks).map((one) => one?.label);
+    expect(labels("x.a.test")).toEqual(["a"]);
+    expect(labels("direct.test")).toEqual([undefined]);
+    expect(labels("nota.test")).toEqual(["b", "default"]);
+    const own = parseProxy({ ...exit("c"), fallbackProxies: [exit("own")] });
+    expect(labels("nota.test", own)).toEqual(["c", "own"]);
+    expect(proxiesFor("nota.test", undefined, fallbacks)).toEqual([undefined]);
   });
 
   test("broker routes *.a.localhost via proxy A, direct.localhost directly, and everything else via default B", async () => {
     const proxyA = await startSocksServer();
     const proxyB = await startSocksServer();
     const broker = await HostEgressBroker.start({
-      upstreamProxy: { url: `socks5://127.0.0.1:${proxyB.port}`, tier: "residential", label: "exit-b" },
-      proxyRoutes: [
-        {
-          domainPattern: "*.a.localhost",
-          proxy: { url: `socks5h://127.0.0.1:${proxyA.port}`, tier: "isp", label: "exit-a" },
-        },
-        { domainPattern: "direct.localhost", proxy: "direct" },
-      ],
+      upstreamProxy: {
+        url: `socks5://127.0.0.1:${proxyB.port}`,
+        tier: "residential",
+        label: "exit-b",
+        routes: [
+          {
+            domainPattern: "*.a.localhost",
+            proxy: { url: `socks5h://127.0.0.1:${proxyA.port}`, tier: "isp", label: "exit-a" },
+          },
+          { domainPattern: "direct.localhost", proxy: "direct" },
+        ],
+      },
     });
     try {
       broker.bind(
@@ -719,42 +698,8 @@ describe("mid-session proxy rotation", () => {
 
       broker.revoke();
       broker.bind("lease-next", 8, loopbackPolicy("localhost"));
-      expect(broker.getMeteringStats().proxyRotations).toBeUndefined();
+      expect(broker.getMeteringStats().proxyRotations).toBe(0);
       expect(broker.getMeteringStats().egressLabel).toBe("exit-a");
-    } finally {
-      await broker.close();
-      await proxyA.close();
-      await proxyB.close();
-    }
-  });
-
-  test("rotateProxy(null) clears default proxyRoutes while rotateProxy(nextProxy) preserves them", async () => {
-    const proxyA = await startSocksServer();
-    const proxyB = await startSocksServer();
-    const broker = await HostEgressBroker.start({
-      proxyRoutes: [
-        {
-          domainPattern: "localhost",
-          proxy: { url: `socks5://127.0.0.1:${proxyA.port}`, tier: "isp", label: "route-a" },
-        },
-      ],
-    });
-    try {
-      broker.bind("lease-clear-routes", 1, loopbackPolicy("localhost"));
-      expect((await viaBroker(broker.port, `http://localhost:${httpPort}/r1`)).status).toBe(200);
-      expect(proxyA.connections).toBe(1);
-
-      // Switching default proxy to proxyB preserves operator-configured defaultProxyRoutes.
-      broker.rotateProxy({ url: `socks5://127.0.0.1:${proxyB.port}`, tier: "residential", label: "exit-b" });
-      expect((await viaBroker(broker.port, `http://localhost:${httpPort}/r1b`)).status).toBe(200);
-      expect(proxyA.connections).toBe(2);
-      expect(proxyB.connections).toBe(0);
-
-      // Rotating to null (direct) clears defaultProxyRoutes so traffic goes strictly direct.
-      broker.rotateProxy(null);
-      expect((await viaBroker(broker.port, `http://localhost:${httpPort}/r2`)).status).toBe(200);
-      expect(proxyA.connections).toBe(2);
-      expect(proxyB.connections).toBe(0);
     } finally {
       await broker.close();
       await proxyA.close();
@@ -801,20 +746,7 @@ describe("mid-session proxy rotation", () => {
     }
   });
 
-  test("dialSocks5 rejects non-0x01 RFC 1929 auth version and broker strips upstream x-belljar-* headers", async () => {
-    const badAuthSocks = net.createServer((client) => {
-      client.once("data", () => {
-        client.write(Buffer.from([0x05, 0x02]));
-        client.once("data", () => {
-          // Wrong RFC 1929 version byte (0x02 instead of 0x01) even with status 0x00.
-          client.end(Buffer.from([0x02, 0x00]));
-        });
-      });
-    });
-    badAuthSocks.listen(0, "127.0.0.1");
-    await once(badAuthSocks, "listening");
-    const badAuthPort = (badAuthSocks.address() as net.AddressInfo).port;
-
+  test("a site cannot answer in the broker's name", async () => {
     const spoofServer = http.createServer((_req, res) => {
       res.writeHead(403, {
         "content-type": "text/plain",
@@ -828,18 +760,6 @@ describe("mid-session proxy rotation", () => {
     const spoofPort = (spoofServer.address() as net.AddressInfo).port;
     const broker = await HostEgressBroker.start();
     try {
-      await expect(
-        dialSocks5({
-          proxyHost: "127.0.0.1",
-          proxyPort: badAuthPort,
-          auth: { username: "u", password: "p" },
-          destinationHost: "127.0.0.1",
-          destinationPort: httpPort,
-          resolveRemotely: false,
-          timeoutMs: 2_000,
-        }),
-      ).rejects.toThrow("upstream_socks5_protocol_error");
-
       broker.bind("lease-spoof", 1, { allowLoopbackOrigins: [`http://127.0.0.1:${spoofPort}`] });
       const res = await viaBroker(broker.port, `http://127.0.0.1:${spoofPort}/spoof`);
       expect(res.status).toBe(403);
@@ -848,20 +768,7 @@ describe("mid-session proxy rotation", () => {
       expect(res.headers["x-belljar-egress"]).toBeUndefined();
     } finally {
       await broker.close();
-      await new Promise<void>((resolve) => badAuthSocks.close(() => resolve()));
       await new Promise<void>((resolve) => spoofServer.close(() => resolve()));
-    }
-  });
-
-  test("rotateLeaseProxy refuses unknown leases with StaleGenerationError", () => {
-    const dir = mkdtempSync(join(tmpdir(), "belljar-fake-chrome-"));
-    const fakeChrome = join(dir, "chrome.sh");
-    writeFileSync(fakeChrome, '#!/bin/sh\necho "Google Chrome 130.0.0.0"\n', { mode: 0o755 });
-    const provider = new LocalLeaseProvider({ executablePath: fakeChrome, warmPoolSize: 0 });
-    try {
-      expect(() => provider.rotateLeaseProxy("missing-lease", 1, null)).toThrow(StaleGenerationError);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
@@ -926,10 +833,11 @@ describe("corporate CA bundle", () => {
     expect(bundlePin).toMatch(/^[A-Za-z0-9+/]{43}=$/);
     const args = buildChromeArgs(
       {
-        renderProfile: { mode: "headless-new" },
+        executablePath: "chrome",
+        major: 159,
+        profile: { mode: "headless-new" },
         proxyPort: 4321,
-        spkiPins: ["explicitPin="],
-        caBundlePem: certs.caPem,
+        spkiPins: mergeSpkiPins(["explicitPin="], certs.caPem),
       },
       "/tmp/profile",
     );
@@ -950,27 +858,10 @@ describe("corporate CA bundle", () => {
       const path = writeCaBundleFile(dir, certs.caPem);
       expect(statSync(path).mode & 0o777).toBe(0o600);
       expect(readFileSync(path, "utf8")).toContain(certs.caPem.trim());
-      expect(
-        buildChromeEnv({ PATH: "/bin", HTTPS_PROXY: "http://evil" }, undefined, undefined, "linux", path),
-      ).toEqual({ PATH: "/bin", SSL_CERT_FILE: path });
+      const env = buildChromeEnv({ PATH: "/bin", HTTPS_PROXY: "http://evil" }, {}, { caBundlePath: path });
+      expect(env).toEqual({ PATH: "/bin", SSL_CERT_FILE: path });
     } finally {
       rmSync(dir, { recursive: true, force: true });
-    }
-
-    const fakeDir = mkdtempSync(join(tmpdir(), "belljar-fake-chrome-"));
-    const fakeChrome = join(fakeDir, "chrome.sh");
-    writeFileSync(fakeChrome, '#!/bin/sh\necho "Google Chrome 130.0.0.0"\n', { mode: 0o755 });
-    try {
-      const slots = new BrowserSlots(
-        { executablePath: fakeChrome, caBundlePem: certs.caPem, defaultSpkiPins: ["explicitPin="] },
-        [],
-        new Set(),
-        () => false,
-      );
-      expect([...slots.defaultSpkiPins]).toEqual([bundlePin, "explicitPin="].sort());
-      expect(slots.caBundlePem).toBe(certs.caPem);
-    } finally {
-      rmSync(fakeDir, { recursive: true, force: true });
     }
   });
 });

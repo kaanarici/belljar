@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect } from "bun:test";
 import { ActionRefusalError, describeSessionCapabilities } from "@belljar/contracts";
-import { type BelljarBrowser, UnsupportedRemoteOperationError } from "@belljar/sdk";
-import { createMcpHandler } from "../src/mcp.ts";
+import type { BelljarBrowser } from "@belljar/sdk";
+import { createMcpHandler } from "../src/mcp-server.ts";
 export const TREE = 'page "Fake"\n  button @e1 "Say \\"hi\\""\n  textbox @e2 "Email"';
 export const DIFF_TREE = '+ status "done"';
 
@@ -20,7 +20,6 @@ interface FakeLog {
   runs: Array<{ session: number; steps: unknown[]; options?: Record<string, unknown> }>;
   tabCalls: string[];
   handoffCalls: string[];
-  endpointClosures: number;
   liveViewClosures: number;
 }
 
@@ -32,6 +31,11 @@ export interface FakeControl {
   failOpen?: boolean;
   liveViewGate?: Promise<void>;
   liveViewCloseFails?: boolean;
+  /** What a snapshot shows, and what a step changed. */
+  tree?: string;
+  changes?: string;
+  /** What the browser says once it has crashed. */
+  gone?: Error;
   /** Set by the fake once a page is shown: the person presses Return control (or Resume) on it. */
   personReturns?: () => void;
 }
@@ -65,6 +69,17 @@ function fakeBrowser(log: FakeLog, opts: FakeOptions = {}): () => BelljarBrowser
         const tabs = [{ targetId: "t1", url: "https://a.test/", title: "Fake", active: true }];
         const apiOrigin = opts.apiOrigin ?? "https://a.test";
         const webMcpTools = () => (ctl.formNames ?? (opts.forms ? ["add_item"] : [])).map(formTool);
+        const shown = (how: unknown) => {
+          const isDiff = how === "diff";
+          const tree = isDiff ? (ctl.changes ?? DIFF_TREE) : (ctl.tree ?? TREE);
+          const page = {
+            snapshotId: 2,
+            diffMode: isDiff ? "diff" : "full",
+            tree,
+            webMcpTools: webMcpTools(),
+          };
+          return how === "none" ? undefined : page;
+        };
         const personaSummary =
           o.persona !== undefined || o.stealth
             ? { id: "fake-desktop:de", preset: "desktop", geo: "DE" }
@@ -82,23 +97,20 @@ function fakeBrowser(log: FakeLog, opts: FakeOptions = {}): () => BelljarBrowser
             await ctl.gotoGate;
             return { url, status: 200, receipt: { outcome: "ok" } };
           },
-          snapshot: async () => ({
+          snapshot: async ({ search, diff }: { search?: string; diff?: boolean } = {}) => ({
+            ...(search && {
+              searchMatch: { matchText: 'button @e1 "Say \\"hi\\""', totalLines: 3, matchedLines: 1 },
+            }),
             snapshotId: 1,
             url: "https://a.test/",
             title: "Fake",
-            diffMode: "full",
+            diffMode: diff ? "diff" : "full",
             nodes: { "@e1": {}, "@e2": {} },
-            tree: TREE,
+            tree: ctl.tree ?? TREE,
             webMcpTools: webMcpTools(),
           }),
-          searchSnapshot: async () => ({
-            matchText: 'button @e1 "Say \\"hi\\""',
-            totalLines: 3,
-            matchedLines: 1,
-          }),
-          armedOneShotDialogGen: () => null,
-          expireOneShotDialog: async () => {},
           run: async (steps: Array<{ op: string }>, options?: Record<string, unknown>) => {
+            if (ctl.gone) throw ctl.gone;
             log.runs.push({ session: index, steps, ...(options ? { options } : {}) });
             return {
               ok: true,
@@ -106,27 +118,24 @@ function fakeBrowser(log: FakeLog, opts: FakeOptions = {}): () => BelljarBrowser
               url: "https://a.test/",
               title: "Fake",
               steps: steps.map((s, i) => ({ index: i, op: s.op, ok: true })),
-              snapshot: { snapshotId: 2, diffMode: "diff", tree: DIFF_TREE, webMcpTools: webMcpTools() },
+              snapshot: shown(options?.returnSnapshot),
             };
           },
           apiExchanges: () => (opts.api ? [{}] : []),
           exportApiSpec: async () => ({
-            endpoints: opts.api
-              ? [
-                  {
-                    method: "GET",
-                    origin: apiOrigin,
-                    urlTemplate: `${apiOrigin}/api/items`,
-                    sampleUrl: `${apiOrigin}/api/items`,
-                    requestHeaders: {},
-                    pathParams: [],
-                    queryParams: {},
-                  },
-                ]
-              : [],
+            endpoints: (opts.api ? ["GET", "POST"] : []).map((method) => ({
+              method,
+              origin: apiOrigin,
+              urlTemplate: `${apiOrigin}/api/${method === "GET" ? "items" : "orders"}`,
+              sampleUrl: `${apiOrigin}/api/items`,
+              requestHeaders: {},
+              pathParams: [],
+              queryParams: {},
+            })),
           }),
           ...handoffTools(log, opts, ctl, index),
           tabs: async () => {
+            if (ctl.gone) throw ctl.gone;
             log.tabCalls.push("list");
             return tabs;
           },
@@ -148,6 +157,7 @@ function fakeBrowser(log: FakeLog, opts: FakeOptions = {}): () => BelljarBrowser
           closeTab: async (id: string) => {
             log.tabCalls.push(`close:${id}`);
           },
+          isOver: async () => false,
           close: async () => ({ outcome: "ok" }),
         };
       },
@@ -161,7 +171,6 @@ export function harness(options: Parameters<typeof createMcpHandler>[0] = {}, fa
     runs: [],
     tabCalls: [],
     handoffCalls: [],
-    endpointClosures: 0,
     liveViewClosures: 0,
   };
   const handler = createMcpHandler({ createBrowser: fakeBrowser(log, fake), ...options });
@@ -182,7 +191,7 @@ export function harness(options: Parameters<typeof createMcpHandler>[0] = {}, fa
   return { log, handler, rpc, call, meta, err, tools };
 }
 
-function handoffTools(log: FakeLog, opts: FakeOptions, ctl: FakeControl, index: number) {
+function handoffTools(log: FakeLog, _opts: FakeOptions, ctl: FakeControl, index: number) {
   let handoffState: "active" | "paused_for_human" = "active";
   // As in the real writer gate: a shown page is the person's to give back.
   let undecided = false;
@@ -217,42 +226,6 @@ function handoffTools(log: FakeLog, opts: FakeOptions, ctl: FakeControl, index: 
         return { state: handoffState };
       },
     }),
-    openHandoffEndpoint: async (ho: { reason?: string; ttlMs?: number; includeViewerUrl?: boolean } = {}) => {
-      if (opts.remote) throw new UnsupportedRemoteOperationError("openHandoffEndpoint");
-      const reason = ho.reason ?? "manual";
-      log.handoffCalls.push(`endpoint:${reason}`);
-      handoffState = "paused_for_human";
-      let closed = false;
-      let status: "paused" | "resumed" | "cancelled" | "expired" = "paused";
-      undecided = true;
-      ctl.personReturns = () => {
-        undecided = false;
-        closed = true;
-        status = "resumed";
-        handoffState = "active";
-      };
-      const baseUrl = `http://127.0.0.1:410${index}`;
-      return {
-        handoffId: `h_${index}`,
-        reason,
-        url: baseUrl,
-        ...(ho.includeViewerUrl ? { viewerUrl: `${baseUrl}/view#token=tok_${index}` } : {}),
-        expiresAtMs: Date.now() + (ho.ttlMs ?? 60_000),
-        get status() {
-          return status;
-        },
-        get isClosed() {
-          return closed;
-        },
-        activeViewers: 0,
-        close: async () => {
-          if (closed) return;
-          closed = true;
-          status = "cancelled";
-          log.endpointClosures += 1;
-        },
-      };
-    },
     openLiveView: async (lv: { mode?: string; ttlMs?: number } = {}) => {
       log.handoffCalls.push(`live_view:${lv.mode ?? "watch"}`);
       await ctl.liveViewGate;

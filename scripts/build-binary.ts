@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
+import { withPageCode } from "./page-code.ts";
 
 export type BinaryTarget = "darwin-arm64" | "linux-arm64" | "linux-x64";
 
@@ -12,12 +13,6 @@ const BUN_TARGETS: Readonly<Record<BinaryTarget, string>> = {
   "darwin-arm64": "bun-darwin-arm64",
   "linux-arm64": "bun-linux-arm64",
   "linux-x64": "bun-linux-x64",
-};
-
-const ZIG_TARGETS: Readonly<Record<BinaryTarget, { triple: string; ext: string }>> = {
-  "darwin-arm64": { triple: "aarch64-macos", ext: "dylib" },
-  "linux-arm64": { triple: "aarch64-linux-gnu.2.17", ext: "so" },
-  "linux-x64": { triple: "x86_64-linux-gnu.2.17", ext: "so" },
 };
 
 const ALL_TARGETS: readonly BinaryTarget[] = ["darwin-arm64", "linux-arm64", "linux-x64"];
@@ -32,10 +27,6 @@ export function hostBinaryTarget(
   throw new Error(`Unsupported binary target: ${platform}-${arch}`);
 }
 
-function isHostTarget(target: BinaryTarget): boolean {
-  return `${process.platform}-${process.arch}` === target;
-}
-
 export interface BuiltBinaryArtifact {
   readonly target: BinaryTarget;
   readonly bunTarget: string;
@@ -47,37 +38,6 @@ export interface BuiltBinaryArtifact {
   readonly sha256: string;
   readonly gzSha256: string;
   readonly fileKind: string;
-  readonly fdpass: {
-    readonly path: string;
-    readonly bytes: number;
-    readonly sha256: string;
-    readonly fileKind: string;
-  };
-}
-
-/**
- * Builds the fd-passing helper for one target with zig cc (for cross-target glibc-2.17 ABI),
- * falling back to native `cc` when building for the current host without zig installed.
- */
-export function buildFdPassLib(target: BinaryTarget, outDir: string, repoRoot: string): string {
-  const { triple, ext } = ZIG_TARGETS[target];
-  const out = join(outDir, `libfdpass-${target}.${ext}`);
-  const src = join(repoRoot, "packages/daemon/native/fdpass.c");
-  // -O0: an -O1/-O2 x86_64 build bus-errors on its first call under Rosetta (I08a); the helper is
-  // only syscall wrappers, so optimization buys nothing.
-  const zigFlags = ["-shared", "-fPIC", "-O0", "-fno-sanitize=all", "-s"];
-  const zig = spawnSync("zig", ["cc", "-target", triple, ...zigFlags, "-o", out, src], {
-    encoding: "utf8",
-  });
-  if (zig.status === 0) return out;
-  if (isHostTarget(target)) {
-    const cc = spawnSync("cc", ["-shared", "-fPIC", "-O0", "-o", out, src], { encoding: "utf8" });
-    if (cc.status === 0) return out;
-    throw new Error(
-      `fdpass helper build failed for ${target}: zig (${(zig.stderr || String(zig.error)).trim()}); cc (${(cc.stderr || String(cc.error)).trim()})`,
-    );
-  }
-  throw new Error(`fdpass helper build failed for ${target}: ${(zig.stderr || String(zig.error)).trim()}`);
 }
 
 function sha256Hex(buf: Buffer): string {
@@ -127,19 +87,11 @@ export async function buildBelljarBinary(
   mkdirSync(outDir, { recursive: true });
   const outfile = join(outDir, `belljar-${target}`);
   const t0 = performance.now();
-  const fdpassPath = buildFdPassLib(target, outDir, repoRoot);
   const result = await Bun.build({
     entrypoints: [join(repoRoot, "packages/cli/src/cli.ts")],
     compile: { target: bunTarget as never, outfile },
     minify: true,
-    plugins: [
-      {
-        name: "belljar-fdpass-lib",
-        setup(build) {
-          build.onResolve({ filter: /^belljar:fdpass-lib$/ }, () => ({ path: fdpassPath }));
-        },
-      },
-    ],
+    plugins: [withPageCode],
   });
   if (!result.success) {
     throw new AggregateError(result.logs, `Belljar compile failed for ${target}`);
@@ -155,7 +107,6 @@ export async function buildBelljarBinary(
   }
   const gzSha256 = sha256Hex(gzBuf);
   const fileKind = (spawnSync("file", ["-b", outfile], { encoding: "utf8" }).stdout ?? "").trim();
-  const fdpassRaw = readFileSync(fdpassPath);
   return {
     target,
     bunTarget,
@@ -167,12 +118,6 @@ export async function buildBelljarBinary(
     sha256,
     gzSha256,
     fileKind,
-    fdpass: {
-      path: fdpassPath,
-      bytes: fdpassRaw.length,
-      sha256: sha256Hex(fdpassRaw),
-      fileKind: (spawnSync("file", ["-b", fdpassPath], { encoding: "utf8" }).stdout ?? "").trim(),
-    },
   };
 }
 

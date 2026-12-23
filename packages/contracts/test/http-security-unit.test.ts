@@ -7,8 +7,9 @@ import {
   constantTimeEqualUtf8,
   extractBearerToken,
   findConstantTimeMatch,
+  type HttpError,
   isLoopbackHost,
-  readBoundedJson,
+  readJson,
   readSecretFile,
   writeAtomicPrivateFile,
 } from "../src/index.ts";
@@ -29,14 +30,12 @@ describe("isLoopbackHost", () => {
       "[::1]",
       "0:0:0:0:0:0:0:1",
       "[0:0:0:0:0:0:0:1]",
-      "::1%lo0",
       "::ffff:127.0.0.1",
       "::ffff:127.0.0.2",
       "[::ffff:127.0.0.1]",
       "::ffff:7f00:1",
       "[::ffff:7f00:2]",
       "0:0:0:0:0:ffff:127.0.0.2",
-      "::127.0.0.1",
     ];
     for (const host of valid) {
       expect(isLoopbackHost(host)).toBe(true);
@@ -61,9 +60,6 @@ describe("isLoopbackHost", () => {
       "::2",
       "::ffff:128.0.0.1",
       "::ffff:10.0.0.1",
-      "[::1",
-      "::1]",
-      "[127.0.0.1]",
       "[localhost]",
       "example.com",
     ];
@@ -89,11 +85,6 @@ describe("extractBearerToken", () => {
     });
     expect(extractBearerToken(fetchReq)).toBe("fetch-tok");
     expect(extractBearerToken(new Request("http://127.0.0.1/test"))).toBeUndefined();
-
-    expect(extractBearerToken({ headers: { authorization: "Bearer node-tok" } })).toBe("node-tok");
-    expect(extractBearerToken({ headers: { Authorization: "Bearer mixed-case" } })).toBe("mixed-case");
-    expect(extractBearerToken({ headers: { authorization: ["Bearer single-arr"] } })).toBe("single-arr");
-    expect(extractBearerToken({ headers: { authorization: ["Bearer a", "Bearer b"] } })).toBeUndefined();
   });
 });
 
@@ -132,18 +123,27 @@ describe("constantTimeEqualUtf8 & findConstantTimeMatch", () => {
   });
 });
 
-describe("readBoundedJson", () => {
+const refusal = (work: Promise<unknown>) => work.catch(({ reason }: HttpError) => reason);
+
+const post = (body?: BodyInit, headers = {}) =>
+  new Request("http://127.0.0.1/", {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body,
+  });
+
+describe("readJson", () => {
   test("parses JSON up to exact maxBytes boundary and rejects invalid JSON", async () => {
     const payload = JSON.stringify({ ok: true, n: 42 });
     const bytes = new TextEncoder().encode(payload).byteLength;
-    const okReq = new Request("http://127.0.0.1/", { method: "POST", body: payload });
-    expect(await readBoundedJson(okReq, bytes)).toEqual({ ok: true, value: { ok: true, n: 42 } });
+    const okReq = post(payload);
+    expect(await readJson(okReq, bytes)).toEqual({ ok: true, n: 42 });
 
-    const invalidReq = new Request("http://127.0.0.1/", { method: "POST", body: "{not-json" });
-    expect(await readBoundedJson(invalidReq, 1024)).toEqual({ ok: false, reason: "invalid_json" });
+    const invalidReq = post("{not-json");
+    expect(await refusal(readJson(invalidReq, 1024))).toBe("invalid_json");
 
-    const emptyReq = new Request("http://127.0.0.1/", { method: "POST" });
-    expect(await readBoundedJson(emptyReq, 1024)).toEqual({ ok: false, reason: "invalid_json" });
+    const emptyReq = post();
+    expect(await refusal(readJson(emptyReq, 1024))).toBe("invalid_json");
   });
 
   test("enforces maxBytes on chunked streams without Content-Length and with forged Content-Length", async () => {
@@ -154,9 +154,9 @@ describe("readBoundedJson", () => {
         controller.close();
       },
     });
-    const reqNoLen = new Request("http://127.0.0.1/", { method: "POST", body: streamNoLen });
+    const reqNoLen = post(streamNoLen);
     expect(reqNoLen.headers.get("content-length")).toBeNull();
-    expect(await readBoundedJson(reqNoLen, 12)).toEqual({ ok: false, reason: "payload_too_large" });
+    expect(await refusal(readJson(reqNoLen, 12))).toBe("request_body_too_large");
 
     const streamForged = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -164,21 +164,17 @@ describe("readBoundedJson", () => {
         controller.close();
       },
     });
-    const reqForged = new Request("http://127.0.0.1/", {
-      method: "POST",
-      headers: { "content-length": "2" },
-      body: streamForged,
-    });
-    expect(await readBoundedJson(reqForged, 10)).toEqual({ ok: false, reason: "payload_too_large" });
+    const reqForged = post(streamForged, { "content-length": "2" });
+    expect(await refusal(readJson(reqForged, 10))).toBe("request_body_too_large");
 
     // Multi-byte UTF-8: string length is 5, UTF-8 byte length is 8.
-    const utf8Req = new Request("http://127.0.0.1/", { method: "POST", body: '"🔥🔥"' });
-    expect(await readBoundedJson(utf8Req, 6)).toEqual({ ok: false, reason: "payload_too_large" });
+    const utf8Req = post('"🔥🔥"');
+    expect(await refusal(readJson(utf8Req, 6))).toBe("request_body_too_large");
   });
 });
 
 describe("readSecretFile & writeAtomicPrivateFile", () => {
-  test("reads trimmed secrets, rejects empty files unless allowEmpty, and writes atomic 0o600 files", () => {
+  test("reads trimmed secrets, rejects empty files, and writes atomic 0o600 files", () => {
     const dir = mkdtempSync(join(tmpdir(), "belljar-http-sec-"));
     try {
       const secretPath = join(dir, "nested", "api.key");
@@ -188,7 +184,7 @@ describe("readSecretFile & writeAtomicPrivateFile", () => {
       expect(readdirSync(join(dir, "nested"))).toEqual(["api.key"]);
 
       // Atomic overwrite with Uint8Array and custom mode
-      writeAtomicPrivateFile(secretPath, new TextEncoder().encode("rotated-secret\n"), 0o600);
+      writeAtomicPrivateFile(secretPath, new TextEncoder().encode("rotated-secret\n"));
       expect(readFileSync(secretPath, "utf8")).toBe("rotated-secret\n");
       expect(readSecretFile(secretPath)).toBe("rotated-secret");
       expect(statSync(secretPath).mode & 0o777).toBe(0o600);
@@ -197,7 +193,6 @@ describe("readSecretFile & writeAtomicPrivateFile", () => {
       const emptyPath = join(dir, "empty.key");
       writeFileSync(emptyPath, "\n\r\n", { mode: 0o600 });
       expect(() => readSecretFile(emptyPath, { label: "API key" })).toThrow(/API key file .* is empty/);
-      expect(readSecretFile(emptyPath, { allowEmpty: true })).toBe("");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

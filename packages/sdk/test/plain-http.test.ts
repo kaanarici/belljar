@@ -19,13 +19,11 @@ const SECURE = "https://shop.example.com";
 const HTTPS_ONLY = "shop.example.dev";
 const ADDRESS = "93.184.215.14";
 const realLookup = dns.lookup;
-mock.module("node:dns/promises", () => ({
-  ...dns,
-  lookup: (host: string, options: { all: true }) =>
-    host === new URL(SITE).hostname || host === HTTPS_ONLY
-      ? Promise.resolve([{ address: ADDRESS, family: 4 }])
-      : realLookup(host, options),
-}));
+const lookup = (host: string, options: { all: true }) =>
+  host === new URL(SITE).hostname || host === HTTPS_ONLY
+    ? Promise.resolve([{ address: ADDRESS, family: 4 }])
+    : realLookup(host, options);
+mock.module("node:dns/promises", () => ({ ...dns, lookup, default: { ...dns, lookup } }));
 
 const dir = mkdtempSync(join(tmpdir(), "belljar-plain-http-"));
 const file = (name: string) => join(dir, name);

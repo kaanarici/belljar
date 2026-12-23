@@ -2,24 +2,22 @@
 from __future__ import annotations
 
 from ._generated import (
-    CATALOG_CLIENT_VERSION,
     CATALOG_ERRORS,
     CATALOG_OP_FIELDS,
     CATALOG_OP_NAMES,
-    CATALOG_VERSION_HEADER,
-    GENERATED_CATALOG_MIN_CLIENT,
-    GENERATED_CATALOG_VERSION,
     CatalogClient,
     CatalogTransport,
 )
-from ._generated.v1_0 import CatalogClientV10
 from .client import Belljar, BrowserSession, create_browser
-from .errors import BelljarHttpError, CatalogOpError, EgressRefusedError
+from .errors import BelljarHttpError, CatalogOpError, SessionsLeftOpenError
+from .refusals import ActionRefusalError, EgressRefusedError
+from .snapshot import Snapshot
 from .transport import stop_local_daemon
 from .types import (
     CdpCompatibility,
     CdpGrant,
     CdpScope,
+    DownloadedFile,
     DownloadEntry,
     HandoffCancelResult,
     HandoffDetection,
@@ -31,32 +29,30 @@ from .types import (
     LiveViewGrant,
     LiveViewMode,
     LoopbackCdpTicket,
+    OpenedProfile,
     ProfileMetadata,
-    ProfileOptions,
     ScreenshotResult,
+    SecretHandle,
     TabInfo,
     UploadReceipt,
 )
 
 __all__ = [
-    "CATALOG_CLIENT_VERSION",
     "CATALOG_ERRORS",
     "CATALOG_OP_FIELDS",
     "CATALOG_OP_NAMES",
-    "CATALOG_VERSION_HEADER",
-    "GENERATED_CATALOG_MIN_CLIENT",
-    "GENERATED_CATALOG_VERSION",
+    "ActionRefusalError",
     "Belljar",
     "BelljarHttpError",
     "BrowserSession",
     "CatalogClient",
-    "CatalogClientV10",
     "CatalogOpError",
     "CatalogTransport",
     "CdpCompatibility",
     "CdpGrant",
     "CdpScope",
     "DownloadEntry",
+    "DownloadedFile",
     "EgressRefusedError",
     "HandoffCancelResult",
     "HandoffDetection",
@@ -68,9 +64,12 @@ __all__ = [
     "LiveViewGrant",
     "LiveViewMode",
     "LoopbackCdpTicket",
+    "OpenedProfile",
     "ProfileMetadata",
-    "ProfileOptions",
     "ScreenshotResult",
+    "SecretHandle",
+    "SessionsLeftOpenError",
+    "Snapshot",
     "TabInfo",
     "UploadReceipt",
     "create_browser",

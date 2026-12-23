@@ -3,10 +3,11 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type * as Contracts from "@belljar/contracts";
+import { HttpError } from "@belljar/contracts";
 import { RecordingExportError, type RecordingExportErrorCode, type RuntimeSession } from "@belljar/runtime";
-import type { DaemonLeaseManager } from "../src/leases.ts";
-import { handleRecordingRoute } from "../src/live-recording.ts";
-import { DaemonHttpError } from "../src/ops.ts";
+import type { LeaseManager } from "../src/leases.ts";
+import { exportRecording, recording } from "../src/live.ts";
+import type { LeaseCall } from "../src/routes.ts";
 
 const META = {
   recordingId: "r1",
@@ -33,7 +34,7 @@ function fakeLease(startRefusal?: RecordingExportErrorCode) {
       return { frames: [] };
     },
     stopRecording: async () => ({ frames: [] }),
-    recordingManifest: () => ({ frames: [] }),
+    recordingStatus: async () => ({ frames: [] }),
     exportRecordingVideo: (path: string, options: { signal?: AbortSignal }) =>
       new Promise((resolve) => {
         pending.push({
@@ -47,22 +48,19 @@ function fakeLease(startRefusal?: RecordingExportErrorCode) {
       }),
   };
   const manager = {
-    access: {
-      authorizeLeaseFiles: (_leaseId: string, token: string | undefined, need: string) => {
-        state.needs.push(need);
-        if (state.revoked) throw new DaemonHttpError(404, "not_found", "lease_not_found");
-        if (need === "full" && token !== "full-token") {
-          throw new DaemonHttpError(403, "forbidden", "capability_requires_full");
-        }
-        return { runtime: runtime as unknown as RuntimeSession };
-      },
+    open: (token: string | undefined, _leaseId: string, _scopes: unknown, needsFull: boolean) => {
+      state.needs.push(needsFull ? "full" : "read");
+      if (state.revoked) throw new HttpError(404, "not_found", "lease_not_found");
+      if (needsFull && token !== "full-token")
+        throw new HttpError(403, "forbidden", "capability_requires_full");
+      return { managed: { principalId: "p" }, runtime: runtime as unknown as RuntimeSession };
     },
-  } as unknown as DaemonLeaseManager;
+  } as unknown as LeaseManager;
   return { manager, pending, state };
 }
 
 function call(
-  manager: DaemonLeaseManager,
+  manager: LeaseManager,
   method: string,
   sub: string,
   token: string,
@@ -74,12 +72,18 @@ function call(
     headers: { authorization: `Bearer ${token}`, ...(body ? { "content-type": "application/json" } : {}) },
     ...(body ? { body: JSON.stringify(body) } : {}),
   });
-  return { req, res: handleRecordingRoute(req, sub, leaseId, manager, "req-1") };
+  const url = new URL(req.url);
+  const lease = { req, url, leaseId, token, manager, requestId: "req-1" } as unknown as LeaseCall;
+  const action = { start: "start", stop: "stop" } as const;
+  const last = sub.split("/").at(-1);
+  const res =
+    last === "export" ? exportRecording(lease) : recording(lease, action[last as "start"] ?? "status");
+  return { req, res };
 }
 
 const refusal = async (p: Promise<Response>) => {
-  const err = (await p.catch((e: unknown) => e)) as DaemonHttpError;
-  expect(err).toBeInstanceOf(DaemonHttpError);
+  const err = (await p.catch((e: unknown) => e)) as HttpError;
+  expect(err).toBeInstanceOf(HttpError);
   return [err.status, err.code, err.reason];
 };
 
@@ -105,7 +109,7 @@ describe("daemon recording routes", () => {
     const { manager } = fakeLease();
     for (const key of ["quality", "maxWidth", "maxHeight", "everyNthFrame"]) {
       const res = call(manager, "POST", "/live/recording/start", "full-token", "L1", { [key]: 10 }).res;
-      expect(await refusal(res)).toEqual([400, "bad_request", `unsupported_field:${key}`]);
+      expect(await refusal(res)).toEqual([400, "bad_request", `unknown_field:${key}`]);
     }
   });
 

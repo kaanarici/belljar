@@ -40,19 +40,14 @@ export const SINGLE_OWNER_PRIMITIVES: ReadonlyArray<{
   {
     label: "screencast",
     methods: new Set(["Page.startScreencast", "Page.stopScreencast", "Page.screencastFrameAck"]),
-    owners: new Set(["packages/engine/src/screencast-hub.ts"]),
-    repair: "Subscribe to the session's shared ScreencastHub instead of driving the screencast directly.",
+    owners: new Set(["packages/engine/src/screencast.ts"]),
+    repair: "Watch the session's shared Screencast instead of driving the screencast directly.",
   },
   {
     label: "human input",
     methods: new Set(["Input.dispatchMouseEvent", "Input.dispatchKeyEvent"]),
-    owners: new Set([
-      "packages/engine/src/human-input.ts",
-      "packages/runtime/src/executor/ops.ts",
-      "packages/runtime/src/executor/humanize.ts",
-    ]),
-    repair:
-      "Dispatch input through @belljar/engine human-input (handoff) or the runtime executor ops/humanize owners.",
+    owners: new Set(["packages/engine/src/human-input.ts", "packages/runtime/src/executor/hand.ts"]),
+    repair: "Dispatch input through @belljar/engine human-input (handoff) or the runtime executor's Hand.",
   },
 ];
 

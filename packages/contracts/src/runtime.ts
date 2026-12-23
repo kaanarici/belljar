@@ -20,7 +20,10 @@ export interface SnapshotNode {
   ref: string;
   role: string;
   tag: string;
+  /** What a person reads on it, or for a field its label. The words that snapshots print and targets take. */
   name?: string;
+  /** What the page calls it besides, when that differs. Printed in brackets, and taken as a name too. */
+  label?: string;
   signature?: string;
   value?: string;
   placeholder?: string;
@@ -42,7 +45,8 @@ export interface SnapshotNodeQuery {
   caseSensitive?: boolean;
 }
 
-export interface PageSnapshot {
+/** What a snapshot says on every surface; the SDK adds `find` and `findAll`. */
+export interface SnapshotCatalogResult {
   snapshotId: number;
   url: string;
   title: string;
@@ -57,26 +61,34 @@ export interface PageSnapshot {
   snapshotMs: number;
   capturedAtMs: number;
   cursor?: number;
-  /** The page or token limit left part of the page out. */
+  /** Something of the page is left out, because of `maxNodes` or `budgetTokens`. */
   truncated?: boolean;
-  searchMatch?: {
-    readonly matchText: string;
-    readonly totalLines: number;
-    readonly matchedLines: number;
-    readonly truncated: boolean;
-  };
-  provenance?: {
-    readonly origin: string;
-    readonly frameCount: number;
-    readonly linkCount: number;
-    readonly refCount: number;
-  };
+  searchMatch?: SnapshotSearchMatchWire;
+  provenance?: SnapshotProvenanceSummary;
+}
+
+export interface SnapshotSearchMatchWire {
+  readonly matchText: string;
+  readonly totalLines: number;
+  readonly matchedLines: number;
+  /** The page goes on after what was read, or not every match fits. The last line says which. */
+  readonly truncated: boolean;
+}
+
+export interface SnapshotProvenanceSummary {
+  readonly origin: string;
+  readonly frameCount: number;
+  readonly linkCount: number;
+  readonly refCount: number;
+}
+
+export interface PageSnapshot extends SnapshotCatalogResult {
   find(query: SnapshotNodeQuery): SnapshotNode | undefined;
   findAll(query: SnapshotNodeQuery): SnapshotNode[];
 }
 
 export interface SnapshotOptions {
-  /** Nodes to read: 500 by default, up to 10,000. With `query` the default is 10,000. */
+  /** 500 unless there is a `query`, which reads up to 10,000. */
   maxNodes?: number;
   maxTextLength?: number;
   includeText?: boolean;
@@ -111,8 +123,12 @@ export type ActionRefusalReason =
   | "idempotency_conflict"
   | "idempotency_ledger_full"
   | "unsupported_op"
-  /** A `press` named a key no keyboard has; nothing was pressed. */
+  /** A `press` of a key that no keyboard has. */
   | "unknown_key"
+  /** A field of the step is missing, unknown or of the wrong type. Nothing ran, also none of the other steps. */
+  | "invalid_step"
+  /** `goto` did not get to a page. */
+  | "navigation_failed"
   | "expect_unmet"
   | "server_rejected"
   | "hook_denied"
@@ -120,8 +136,10 @@ export type ActionRefusalReason =
   /** The caller's expected writer turn is no longer current: another writer acted or a handoff began. */
   | "stale_turn"
   | "secret_origin_refused"
-  /** An `upload` file is outside every allowed upload root, traverses with `..`, or is not a regular file. */
-  | "upload_path_refused";
+  /** An `upload` file is not one of the session's own: those it was given with `uploadFile`, and its downloads. */
+  | "upload_path_refused"
+  /** Why the network policy refused, or what went wrong. */
+  | (string & {});
 
 /** Viewport CSS pixel coordinates of the top-level page; dispatched as-is, with no element resolution. */
 export interface ActionPointTarget {
@@ -131,9 +149,10 @@ export interface ActionPointTarget {
 }
 
 /**
- * A semantic target resolved against the session's latest snapshot: exactly one interactive node must
- * match (`target_not_found` when none, `ambiguous_ref` when several). `name` matches case-insensitively,
- * as a substring unless `exact` is set.
+ * The one control on the page, as it is now, that has this role and name: `{ role: "button", name: "Send" }`.
+ * Some whole words of the name are enough, in any case, unless `exact` is set: "Delete" finds "Delete account",
+ * "OK" does not find "Book now". One whose whole name it is wins, and is waited for briefly before a part counts. Several are refused (`ambiguous_ref`), and none is once `timeoutMs` is over
+ * (`target_not_found`).
  */
 export interface ActionQueryTarget {
   role?: string;
@@ -142,6 +161,7 @@ export interface ActionQueryTarget {
   ref?: never;
 }
 
+/** A control by role and name, a ref of the newest snapshot (`@e7`), a CSS selector, or a point. */
 export type ActionTarget = string | SnapshotNode | ActionPointTarget | ActionQueryTarget;
 
 export interface ActionRequestExpectation {
@@ -176,15 +196,20 @@ export interface ActionEvidence {
   domMutated?: boolean;
   focusChanged?: boolean;
   requestMatched?: ObservedActionRequest;
-  /** The input's own handlers raised an `alert`; the receipt's `dialogs` has its text. */
+  /** The page answered the input with an `alert`. Its text is among the receipt's `dialogs`. */
   alertRaised?: boolean;
   serverRejected?: ObservedActionRequest;
   expectMiss?: {
     expected: string;
     closestRequest?: { method: string; url: string; status?: number };
   };
+  /** What was at the point a step was given, such as `button "Send"`; for a drag from where to where. */
+  hit?: string;
   reason?: string;
 }
+
+/** `ControlOrMeta` is Meta (Cmd) when Chrome runs on a Mac and Control elsewhere. On a Mac Control+click is a right click. */
+export type KeyModifier = "Alt" | "Control" | "ControlOrMeta" | "Meta" | "Shift";
 
 /**
  * Literal text, or `secret`: the name of a vault secret resolved to plaintext only for the page's
@@ -199,10 +224,26 @@ export type ActionStep =
   | {
       op: "click";
       target: ActionTarget;
+      /** Default: left. The right one opens the page's own menu. */
+      button?: "left" | "right" | "middle";
+      /** 2 is a double click, 3 selects a paragraph. */
+      count?: number;
+      /** Keys held down meanwhile. */
+      modifiers?: KeyModifier[];
       snapshotId?: number;
       timeoutMs?: number;
       expect?: ActionExpectation;
     }
+  | {
+      /** Takes hold of `target`, moves to `to` and lets go there. Works for what the browser drags and what follows the mouse. */
+      op: "drag";
+      target: ActionTarget;
+      to: ActionTarget;
+      snapshotId?: number;
+      timeoutMs?: number;
+      expect?: ActionExpectation;
+    }
+  | { op: "reload"; waitUntil?: "commit" | "domcontentloaded" | "load"; timeoutMs?: number }
   | {
       op: "hover";
       target: ActionTarget;
@@ -213,7 +254,7 @@ export type ActionStep =
   | {
       op: "upload";
       target: ActionTarget;
-      /** Absolute paths inside an allowed upload root; `..` segments are refused. */
+      /** What `uploadFile` returned as `path`. Other files of the machine are refused. */
       files: string[];
       snapshotId?: number;
       timeoutMs?: number;
@@ -228,7 +269,8 @@ export type ActionStep =
     } & SecretOrLiteral<"value">)
   | ({
       op: "type";
-      target: ActionTarget;
+      /** Without one the text goes to whatever has the focus. A `secret` needs one. */
+      target?: ActionTarget;
       delayMs?: number;
       snapshotId?: number;
       timeoutMs?: number;
@@ -236,6 +278,7 @@ export type ActionStep =
     } & SecretOrLiteral<"text">)
   | {
       op: "press";
+      /** One key, or several held together: `Control+a`, `Shift+Tab`. */
       key: string;
       target?: ActionTarget;
       snapshotId?: number;
@@ -245,16 +288,19 @@ export type ActionStep =
   | {
       op: "select";
       target: ActionTarget;
-      value: string;
+      /** Values or labels. A list leaves exactly these selected in a `<select multiple>`. */
+      value: string | string[];
       snapshotId?: number;
       timeoutMs?: number;
       expect?: ActionExpectation;
     }
   | {
       op: "scroll";
+      /** At a point the wheel turns there. */
       target?: ActionTarget;
       y?: number;
       deltaY?: number;
+      deltaX?: number;
       snapshotId?: number;
       timeoutMs?: number;
     }
@@ -268,6 +314,14 @@ export type ActionStep =
     }
   | { op: "extract"; selector?: string; schema?: Record<string, ExtractFieldSpec>; all?: boolean }
   | { op: "eval"; fn: string };
+
+export interface TabInfo {
+  targetId: string;
+  url: string;
+  title: string;
+  active: boolean;
+  openerId?: string;
+}
 
 export interface StepReceipt {
   index: number;
@@ -284,6 +338,7 @@ export interface StepReceipt {
   rerenderSurvived?: boolean;
   value?: unknown;
   error?: string;
+  openedTab?: TabInfo;
 }
 
 export type ReturnSnapshotMode = "none" | "diff" | "full";
@@ -328,6 +383,11 @@ interface ActionRunOptions {
   /** Writer turn the caller observed; a newer turn (anyone else wrote, paused or took back) refuses before input. */
   expectedTurn?: number;
   idempotencyKey?: string;
+  /**
+   * Default true: a step that was refused or failed throws `ActionRefusalError`, or `EgressRefusedError` for a site
+   * the session may not reach. The error has the `receipt`. A step that may have worked returns it. Pass `false` to
+   * get every receipt back, for a model to read.
+   */
   throwOnRefusal?: boolean;
   /**
    * Speculatively push a post-settle snapshot (`"diff"` Myers diff or `"full"`) inline
@@ -365,6 +425,8 @@ export interface ActReceipt {
   title: string;
   value?: unknown;
   error?: string;
+  /** The tab this step opened. The session stays on its own until `switchTab(openedTab.targetId)`. */
+  openedTab?: TabInfo;
   handoff?: HandoffDetection;
   snapshot?: PageSnapshot;
   /** Session hook decisions that shaped this action (`session.use()`). */
@@ -401,46 +463,6 @@ export interface BatchActionReceipt extends ActionReceipt {
   hooks?: HookAuditEntry[];
   /** Native JS dialogs answered while the batch ran (omitted when none fired). */
   dialogs?: JavaScriptDialogEvent[];
-}
-
-export function attachSnapshotHelpers<T extends Omit<PageSnapshot, "find" | "findAll">>(
-  base: T,
-): T & Pick<PageSnapshot, "find" | "findAll"> {
-  if (!base || typeof base !== "object" || !base.nodes || typeof base.nodes !== "object")
-    return base as T & Pick<PageSnapshot, "find" | "findAll">;
-  const norm = (v: unknown, ci = true): string => {
-    const s = String(v ?? "")
-      .trim()
-      .replace(/\s+/g, " ");
-    return ci ? s.toLowerCase() : s;
-  };
-  const findAll = (q: SnapshotNodeQuery): SnapshotNode[] => {
-    const ci = !q?.caseSensitive;
-    const role = q?.role !== undefined ? norm(q.role) : undefined;
-    const tag = q?.tag !== undefined ? norm(q.tag) : undefined;
-    const re =
-      q?.name instanceof RegExp ? new RegExp(q.name.source, q.name.flags.replace(/[gy]/g, "")) : null;
-    const needle = q?.name !== undefined && !re ? norm(q.name, ci) : undefined;
-    return Object.values(base.nodes).filter((node) => {
-      if (!node || typeof node !== "object") return false;
-      if (role !== undefined && norm(node.role) !== role) return false;
-      if (tag !== undefined && norm(node.tag) !== tag) return false;
-      if (re) return re.test(norm(node.name, false));
-      if (needle === undefined) return true;
-      const label = norm(node.name, ci);
-      return q.exact ? label === needle : label.includes(needle);
-    });
-  };
-  const find = (q: SnapshotNodeQuery): SnapshotNode | undefined => {
-    const matches = findAll(q);
-    if (matches.length <= 1 || !q || typeof q.name !== "string" || q.exact) return matches[0];
-    return findAll({ ...q, exact: true })[0] ?? matches[0];
-  };
-  Object.defineProperties(base, {
-    find: { value: find, enumerable: false, configurable: true, writable: false },
-    findAll: { value: findAll, enumerable: false, configurable: true, writable: false },
-  });
-  return base as T & Pick<PageSnapshot, "find" | "findAll">;
 }
 
 export interface ForkSessionOptions {

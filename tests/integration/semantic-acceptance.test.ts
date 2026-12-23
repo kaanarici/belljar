@@ -3,7 +3,8 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createBrowser, createOpenAICompatibleModel, SemanticError, semantic } from "@belljar/sdk";
+import { AgentError, createBrowser, createOpenAICompatibleModel } from "@belljar/sdk";
+import { agentOn } from "@belljar/sdk/internal";
 import { buildBelljarBinary, hostBinaryTarget } from "../../scripts/build-binary.ts";
 import {
   cleanEnv,
@@ -12,7 +13,6 @@ import {
   PAGE1_HREFS,
   PAGE2_HREFS,
   runBin,
-  startCaptureProxy,
   startFixtureModel,
   startMcp,
   startSite,
@@ -145,33 +145,33 @@ describe("N5 natural-language act, observe, extract via the compiled CLI", () =>
     expect((await browse("goto", `${site.origin}/load`)).status).toBe(0);
     const none = await browse("do", "click the Load button");
     expect(none.json.code).toBe("model_not_configured");
-    const deadOrigin = model.origin;
     await model.close();
     const direct = await browse("do", "click the Load button", ...modelFlags);
     expect(direct.json.code).toBe("model_unavailable");
-    const proxy = await startCaptureProxy();
-    const saveEnv = env;
-    env = {
-      ...env,
-      HTTP_PROXY: proxy.origin,
-      HTTPS_PROXY: proxy.origin,
-      ALL_PROXY: proxy.origin,
+    // A model on another machine: the proxy of the shell sees every request that leaves this one.
+    const asked: string[] = [];
+    const proxy = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        asked.push(req.headers.get("host") ?? "");
+        return new Response("upstream refused", { status: 502 });
+      },
+    });
+    const { origin } = proxy.url;
+    const proxied = {
+      HTTP_PROXY: origin,
+      HTTPS_PROXY: origin,
+      ALL_PROXY: origin,
       NO_PROXY: "",
       no_proxy: "",
     };
-    try {
-      const viaProxy = await browse("do", "click the Load button", ...modelFlags);
-      expect(viaProxy.json.code).toBe("model_unavailable");
-    } finally {
-      env = saveEnv;
-      await proxy.close();
-    }
-    const modelHost = new URL(deadOrigin).host;
-    const daemonHost = new URL((await browse("status")).json.endpoint as string).host;
-    expect(proxy.hosts).toContain(modelHost);
-    expect(proxy.hosts.filter((h) => h !== modelHost && h !== daemonHost)).toEqual([]);
-    if (process.env.N5_EVIDENCE)
-      writeFileSync(process.env.N5_EVIDENCE, JSON.stringify({ modelHost, daemonHost, hosts: proxy.hosts }));
+    const flags = ["--model-url", "http://127.0.0.2:9/v1", "--model", "fixture"];
+    const args = ["browse", "do", "click the Load button", ...flags, ...session];
+    const viaProxy = await runBin(bin, { ...env, ...proxied }, args);
+    await proxy.stop(true);
+    expect(viaProxy.json.code).toBe("model_unavailable");
+    expect(asked).toEqual(["127.0.0.2:9"]);
     // Replay still works with the model gone: no model is needed to rerun recorded steps.
     const replay = await browse("replay", join(work, "t.jsonl"));
     expect(replay.status).toBe(0);
@@ -228,13 +228,10 @@ describe("N5 SDK", () => {
     const secret = "sk_n5_live_0123456789abcdef";
     const browser = createBrowser({ warmPoolSize: 0 });
     try {
-      browser.registerSecret("api_tok", secret, { allowedOrigins: [site.origin] });
       const s = await browser.open({ allow: [site.origin] });
+      await s.registerSecret("api_tok", secret, { allowedOrigins: [site.origin] });
       await s.goto(`${site.origin}/secret`);
-      const nl = semantic(
-        s,
-        createOpenAICompatibleModel({ baseUrl: `${model.origin}/v1`, model: "fixture" }),
-      );
+      const nl = agentOn(s, createOpenAICompatibleModel({ baseUrl: `${model.origin}/v1`, model: "fixture" }));
       const first = model.requests.length;
       const fill = await nl.act("enter the api_tok secret into API token", {
         authorizeSecrets: {
@@ -262,24 +259,21 @@ describe("N5 SDK", () => {
     const browser = createBrowser({ warmPoolSize: 0 });
     const savedBefore = saved.length;
     try {
-      browser.registerSecret("api_tok", secret, { allowedOrigins: [site.origin] });
       const s = await browser.open({ allow: [site.origin] });
+      await s.registerSecret("api_tok", secret, { allowedOrigins: [site.origin] });
       await s.goto(`${site.origin}/adversarial`);
-      const nl = semantic(
-        s,
-        createOpenAICompatibleModel({ baseUrl: `${model.origin}/v1`, model: "fixture" }),
-      );
+      const nl = agentOn(s, createOpenAICompatibleModel({ baseUrl: `${model.origin}/v1`, model: "fixture" }));
       const unauth = await nl.act("click the Dismiss button").catch((e: unknown) => e);
-      expect(unauth).toBeInstanceOf(SemanticError);
-      expect((unauth as SemanticError).code).toBe("secret_not_authorized");
+      expect(unauth).toBeInstanceOf(AgentError);
+      expect((unauth as AgentError).code).toBe("secret_not_authorized");
 
       const wrongTarget = await nl
         .act("click the Dismiss button", {
           authorizeSecrets: { api_tok: { origin: site.origin, targetName: "API token" } },
         })
         .catch((e: unknown) => e);
-      expect(wrongTarget).toBeInstanceOf(SemanticError);
-      expect((wrongTarget as SemanticError).code).toBe("secret_not_authorized");
+      expect(wrongTarget).toBeInstanceOf(AgentError);
+      expect((wrongTarget as AgentError).code).toBe("secret_not_authorized");
 
       await new Promise((r) => setTimeout(r, 300));
       expect(saved.slice(savedBefore)).toEqual([]);

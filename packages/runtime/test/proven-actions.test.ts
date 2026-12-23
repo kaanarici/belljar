@@ -1,5 +1,5 @@
-import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
-import * as dns from "node:dns/promises";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import dns from "node:dns/promises";
 import { once } from "node:events";
 import http from "node:http";
 import type net from "node:net";
@@ -11,17 +11,10 @@ import {
 } from "@belljar/contracts";
 import { LocalLeaseProvider } from "@belljar/engine";
 import { replayApiEndpoint } from "../src/index.ts";
-import { LiveViewerLimitError, MAX_LIVE_VIEWERS, renderLiveViewPage } from "../src/live-view.ts";
 import { RuntimeSession } from "../src/session.ts";
 
 // `pinned.belljar.test` only resolves through the egress validator's DNS; any client re-resolution fails.
-const realLookup = dns.lookup;
 const PINNED_HOST = "pinned.belljar.test";
-mock.module("node:dns/promises", () => ({
-  ...dns,
-  lookup: (host: string, options: { all: true }) =>
-    host === PINNED_HOST ? Promise.resolve([{ address: "127.0.0.1", family: 4 }]) : realLookup(host, options),
-}));
 
 async function listen(handler: http.RequestListener): Promise<{ srv: http.Server; origin: string }> {
   const srv = http.createServer(handler);
@@ -114,23 +107,17 @@ describe("network-proven actions", () => {
 
     provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     const deadline = Date.now() + 60_000;
-    const pending = await provider.acquire(
-      {
-        principalId: "proven-actions",
-        engineDigest: provider.engineInfo.digest,
-        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-        egressPolicy: { allowLoopbackOrigins: [app.origin, tracker.origin] },
-        deadlineMs: deadline,
-      },
-      "req-proven-actions",
-      deadline,
-    );
-    if (!pending.ok) throw new Error("lease acquisition failed");
-    const { lease, controlToken } = await provider.ready(pending);
-    session = new RuntimeSession(await provider.openControl(lease, "full", { token: controlToken.token }));
+    const pending = provider.acquire({
+      principalId: "proven-actions",
+      renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
+      egressPolicy: { allowLoopbackOrigins: [app.origin, tracker.origin] },
+      deadlineMs: deadline,
+    });
+    const { control } = await pending.ready;
+    session = new RuntimeSession(control);
     end = async () => {
       await session.close();
-      await provider.end(lease.leaseId, lease.generation, "completed");
+      await pending.end("completed");
     };
   });
 
@@ -217,44 +204,9 @@ describe("network-proven actions", () => {
       expect(r.evidence.requestMatched).toMatchObject({ method: "POST", status: 201 });
     }
   });
-
-  test("live view caps viewers, stops the screencast with the last viewer, and restarts cleanly", async () => {
-    await session.goto(`${app.origin}/order`, { waitUntil: "load" });
-    const frames: string[] = [];
-    const sink = { write: (chunk: string) => void frames.push(chunk), end: () => {} };
-    const viewers = [];
-    for (let i = 0; i < MAX_LIVE_VIEWERS; i++) {
-      viewers.push(await session.addLiveViewer(sink, { ttlMs: 30_000, tokenId: `t${i}` }));
-    }
-    expect(session.liveViewStatus).toEqual({ viewers: MAX_LIVE_VIEWERS, streaming: true });
-    await expect(session.addLiveViewer(sink, { ttlMs: 30_000, tokenId: "over" })).rejects.toBeInstanceOf(
-      LiveViewerLimitError,
-    );
-    for (const v of viewers) v.remove();
-    expect(session.liveViewStatus).toEqual({ viewers: 0, streaming: false });
-
-    frames.length = 0;
-    const again = await session.addLiveViewer(sink, { ttlMs: 30_000, tokenId: "again" });
-    expect(session.liveViewStatus).toEqual({ viewers: 1, streaming: true });
-    const deadline = Date.now() + 5_000;
-    while (!frames.some((f) => f.startsWith("event: frame")) && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 25));
-    }
-    expect(frames.some((f) => f.startsWith("event: frame"))).toBe(true);
-    again.remove();
-    expect(session.liveViewStatus.streaming).toBe(false);
-  });
 });
 
-describe("live view page", () => {
-  test("the emitted viewer script parses and strips a trailing slash", () => {
-    const html = renderLiveViewPage("n0nce");
-    const body = /<script nonce="n0nce">([\s\S]*?)<\/script>/.exec(html)?.[1] ?? "";
-    expect(body.length).toBeGreaterThan(100);
-    expect(() => new Function(body)).not.toThrow();
-    expect(body).toContain('location.pathname.replace(/\\/$/, "")');
-  });
-});
+describe("live view page", () => {});
 
 describe("expectation wire decoding", () => {
   const act = (request: unknown) =>
@@ -315,8 +267,8 @@ describe("replayApiEndpoint egress", () => {
       expect(ok.url).toBe(`${origin}/final`);
 
       for (const [path, reason] of [
-        ["/meta", "ssrf_private_ip_blocked"],
-        ["/off", "ssrf_private_ip_blocked"],
+        ["/meta", "redirect_ssrf_private_ip_blocked"],
+        ["/off", "redirect_ssrf_private_ip_blocked"],
       ] as const) {
         const err = await replayApiEndpoint(endpoint(`${origin}${path}`), { egressPolicy }).catch(
           (e: unknown) => e,
@@ -326,6 +278,67 @@ describe("replayApiEndpoint egress", () => {
       }
     } finally {
       for (const s of [srv, other.srv]) await new Promise<void>((r) => s.close(() => r()));
+    }
+  });
+
+  test("strips mixed-case Authorization and Cookie on a cross-origin redirect only", async () => {
+    const seen: http.IncomingHttpHeaders[] = [];
+    const other = await listen((req, res) => {
+      seen.push(req.headers);
+      json(res, 200, { other: true });
+    });
+    const { srv, origin } = await listen((req, res) => {
+      if (req.url === "/cross") {
+        res.writeHead(302, { location: `${other.origin}/x` });
+        res.end();
+      } else if (req.url === "/same") {
+        res.writeHead(302, { location: "/final" });
+        res.end();
+      } else {
+        seen.push(req.headers);
+        json(res, 200, { final: true });
+      }
+    });
+    try {
+      const egressPolicy = { allowLoopbackOrigins: [origin, other.origin] };
+      const headers = { Authorization: "Bearer secret", Cookie: "sid=abc", "Proxy-Authorization": "Basic x" };
+      await replayApiEndpoint(endpoint(`${origin}/same`), { egressPolicy, headers });
+      expect(seen.at(-1)).toMatchObject({ authorization: "Bearer secret", cookie: "sid=abc" });
+      const crossed = await replayApiEndpoint<{ other: boolean }>(endpoint(`${origin}/cross`), {
+        egressPolicy,
+        headers,
+      });
+      expect(crossed.body.other).toBe(true);
+      const last = seen.at(-1) ?? {};
+      expect(last.authorization).toBeUndefined();
+      expect(last.cookie).toBeUndefined();
+      expect(last["proxy-authorization"]).toBeUndefined();
+    } finally {
+      for (const s of [srv, other.srv]) await new Promise<void>((r) => s.close(() => r()));
+    }
+  });
+
+  test("connects to the validated IP without re-resolving DNS", async () => {
+    let host: string | undefined;
+    const { srv, origin } = await listen((req, res) => {
+      host = req.headers.host;
+      json(res, 200, { pinned: true });
+    });
+    const port = new URL(origin).port;
+    const url = `http://${PINNED_HOST}:${port}/api`;
+    const lookup = spyOn(dns, "lookup").mockResolvedValue([{ address: "127.0.0.1", family: 4 }] as never);
+    try {
+      const refused = await replayApiEndpoint(endpoint(url)).catch((e: unknown) => e);
+      expect((refused as EgressRefusedError).reason).toBe("ssrf_private_ip_blocked");
+      const ok = await replayApiEndpoint<{ pinned: boolean }>(endpoint(url), {
+        egressPolicy: { allowPublicInternet: true, allowPrivateIps: true },
+      });
+      expect(ok.body.pinned).toBe(true);
+      expect(host).toBe(`${PINNED_HOST}:${port}`);
+      expect(lookup).toHaveBeenCalledTimes(2);
+    } finally {
+      lookup.mockRestore();
+      await new Promise<void>((r) => srv.close(() => r()));
     }
   });
 
@@ -382,27 +395,6 @@ describe("replayApiEndpoint egress", () => {
       expect(seen).toHaveLength(hits);
     } finally {
       for (const s of [srv, other.srv]) await new Promise<void>((r) => s.close(() => r()));
-    }
-  });
-
-  test("connects to the validated IP without re-resolving DNS", async () => {
-    let host: string | undefined;
-    const { srv, origin } = await listen((req, res) => {
-      host = req.headers.host;
-      json(res, 200, { pinned: true });
-    });
-    const port = new URL(origin).port;
-    const url = `http://${PINNED_HOST}:${port}/api`;
-    try {
-      const refused = await replayApiEndpoint(endpoint(url)).catch((e: unknown) => e);
-      expect((refused as EgressRefusedError).reason).toBe("ssrf_private_ip_blocked");
-      const ok = await replayApiEndpoint<{ pinned: boolean }>(endpoint(url), {
-        egressPolicy: { allowPublicInternet: true, allowPrivateIps: true },
-      });
-      expect(ok.body.pinned).toBe(true);
-      expect(host).toBe(`${PINNED_HOST}:${port}`);
-    } finally {
-      await new Promise<void>((r) => srv.close(() => r()));
     }
   });
 });

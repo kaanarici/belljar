@@ -14,10 +14,10 @@ Needs Bun 1.4.4+ and Google Chrome (auto-detected, or set `BELLJAR_CHROME_PATH`)
 ```bash
 git clone https://github.com/kaanarici/belljar.git && cd belljar
 bun install
-bun run belljar browse --help
+bun run belljar open https://news.ycombinator.com
 ```
 
-From the clone, use `bun run belljar` wherever this guide says `belljar`. `bun run doctor` launches Chrome; help does not.
+From the clone, use `bun run belljar` wherever this guide says `belljar`. Each command has its own `--help`.
 
 ## Pick a surface
 
@@ -28,37 +28,50 @@ From the clone, use `bun run belljar` wherever this guide says `belljar`. `bun r
 ## Core loop: observe, act, read the diff
 
 1. Open with an explicit allow-list. Nothing else is reachable, by redirect either: list `https://www.example.com` too if `https://example.com` sends you there.
-2. Snapshot. Every interactive node gets a ref: `@e7` in the page, `@f1e3` inside cross-origin iframe 1.
-3. Act on a ref, ask for `returnSnapshot: "diff"`, and read only what changed.
-4. Re-snapshot after navigation or when an action is refused with `stale_snapshot` or `target_not_found`.
+2. Snapshot: the page as text, in reading order. Every control has a ref, `@e7` in the page, `@f1e3` inside cross-origin iframe 1. In a sentence it reads `[its words @e7 /address]`, on a line of its own `button @e7 "its words"`. An address without a site is on this one. Open popups come first. `\@e7` is text of the page, not a ref.
+   A line `... (cut at 500 nodes. Not shown: ...)` or `[+900 characters]` means there is more: search for it, or raise `maxNodes` or `maxTextLength`.
+3. Act on a ref, or on a name you know: `{ role: "button", name: "Send" }`, in the shell `--name Send --role button`. A name is looked up on the page as it is now, so it needs no snapshot. Ask for `returnSnapshot: "diff"`, and read only what changed.
+4. Re-snapshot after navigation, or when an action is refused with `stale_snapshot`, `ambiguous_ref` or `target_not_found`.
 
 ```bash
-belljar browse open https://news.ycombinator.com --allow https://news.ycombinator.com
-belljar browse open https://news.ycombinator.com --allow https://news.ycombinator.com --read-only
-belljar browse snapshot                 # full tree with @eN refs
+belljar open https://news.ycombinator.com             # one page, in one go
+belljar browse open https://news.ycombinator.com      # keep it open; --read-only lets no write out
+belljar browse snapshot                 # the whole page with @eN refs
+belljar browse snapshot --search refund # only lines with this text, from the whole page
 belljar browse snapshot --interactive   # controls with context on long pages
-belljar browse click @e12               # prints the effect
+belljar browse click @e12               # prints the effect, and the tab if it opened one
+belljar browse click --name Send --role button   # by what the page calls it; no snapshot needed
+belljar browse fill --name Email ada@example.com
+belljar browse text h1                  # the text of the page, or of what a selector matches
+belljar browse eval document.title      # the value of any JavaScript
+belljar browse fill --name Password --secret pw   # see "Secrets and TOTP"
 belljar browse snapshot --diff          # only lines that changed
 belljar browse fill @e4 --stdin < value.txt   # value never echoed
 belljar browse hover @e9
+belljar browse click @e9 --button right   # or --count 2, --modifiers Shift,ControlOrMeta
+belljar browse drag @e3 @e8               # or --name Write --to-name Done; both ends can be a point: 120,80
+belljar browse select @e5 Ham Cheese      # several, where the list takes them
+belljar browse press ControlOrMeta+a
+belljar browse reload
 belljar browse back
 belljar browse scroll 600
 belljar browse dialog accept            # accept the NEXT dialog only, then dismiss (--persist keeps accepting, --text fills a prompt)
 belljar browse dialogs                  # list auto-handled dialogs
-belljar browse status                   # lease, readOnly, handoff state, tabs, unsupported features
-belljar browse capabilities             # transport, role, readOnly, and which features browse can invoke
+belljar browse status                   # address, time left, tabs, secrets, and whether it is paused
 belljar browse close
 ```
 
-Use `interactive: true` on MCP `browser_open` or `browser_snapshot`, or on SDK `session.snapshot()`, to find controls. Omit it to verify page text after acting. Each view tracks its own changes.
+Use `interactive: true` on MCP `browser_snapshot` or SDK `session.snapshot()` to find controls. Omit it to verify page text after acting. Each view tracks its own changes.
 
 Rules that keep you out of trouble:
 
-- **Say which sites you need.** `--allow https://site` (repeatable). `*` opens the public web but private, loopback and cloud-metadata addresses stay blocked. Without it, `browse open <url>` allows only that URL's own origin, the SDK allows nothing (`goto` throws `EgressRefusedError`), and MCP `browser_open` refuses to open unless the operator set a list.
-- **Use refs, not CSS selectors,** and use the newest snapshot's refs. Refs from an old snapshot are refused rather than clicking the wrong thing.
-- **Read receipts.** `effect` tells you what happened (`confirmed`, `partial`, `unverifiable`, `suspected_noop`, `refused`). A refusal names its reason (`evidence.reason` in the SDK, `refusalReason` in MCP `browser_act`, for example `stale_snapshot`, `ambiguous_ref` or `controller_busy`); fix the cause instead of retrying blindly.
-- **A long page is cut at 500 nodes.** The snapshot then has `truncated: true` and ends with `... (page cut at 500 nodes; ...)`. Before you conclude something is not there, search: `browse snapshot --search "text"`, MCP `browser_snapshot` with `search`, or `session.searchSnapshot("text")`. A search reads up to 10,000 nodes, answers with at most 25,000 tokens (`--budget-tokens` for less), and its last line says when either cut something.
-- **A page gets 30 s to load.** After that the outcome is `action_unknown_after_dispatch` with "navigation timed out after 30 s", and MCP answers `ok: false`. `belljar browse open` then closes its session, so open again. Every other command, MCP and the SDK keep the session: look at the page or try again.
+- **Say which sites the session may reach.** `--allow https://site` (repeatable), or `allow` in MCP and the SDK. `*` opens the public web but private, loopback and cloud-metadata addresses stay blocked. `browse open <url>` without it allows that one site; in the SDK every `goto` is then refused (`EgressRefusedError`), and MCP needs it. The list cannot be widened later.
+- **Use refs or names, not CSS selectors,** and use the newest snapshot's refs. Refs from an old snapshot are refused rather than clicking the wrong thing, and a name that fits several controls is refused with all of them listed, each with its ref. Whole words of a name are enough ("Delete" finds "Delete account"); a control with exactly that name wins.
+- **Nothing hangs.** A page held by an endless script is refused with `page_not_responding`; go to a page again to get away from it.
+- **A refused or failed step is an error.** The SDK throws, `browse` exits with 1 and MCP answers `isError`. The message says what to do next.
+- **Read receipts.** `effect` tells you what happened (`confirmed`, `partial`, `unverifiable`, `suspected_noop`, `refused`). `unverifiable` and `suspected_noop` are no errors: the step was sent, and nothing shows that it worked, so look at the page before you repeat it. A click that opens a tab names it in `openedTab`; go there with `switchTab`. A refusal names its reason (`evidence.reason` in the SDK, `refusalReason` in MCP `browser_act`, for example `stale_snapshot`, `ambiguous_ref` or `controller_busy`); fix the cause instead of retrying blindly.
+- **A long page is cut at 500 nodes.** The snapshot then has `truncated: true` and a line that names what is missing. Before you conclude something is not there, search: `browse snapshot --search "text"`, MCP `browser_snapshot` with `search`, or `session.searchSnapshot("text")`. A search reads up to 10,000 nodes, answers with at most 25,000 tokens (`--budget-tokens` for less), and its last line says when either cut something.
+- **A page gets 30 s to load.** After that, one that can be used comes back with `isLoading: true`. When nothing came it is an error, "navigation timed out after 30 s". `belljar browse open` then closes its session, so open again. Every other command, MCP and the SDK keep the session: look at the page or try again.
 - **A session lasts 5 minutes** unless you ask for more (`--ttl-ms`, `ttlMs`; at most 24 hours). However long you ask for, it ends after 30 minutes in which nobody used it (`idle_expired`): open a new one.
 - **Keep snapshots small.** Prefer diffs. In code, `applySnapshotTokenBudget(snap, 3000)` trims static text but keeps every interactive ref.
 
@@ -71,41 +84,53 @@ await using browser = createBrowser();
 await using session = await browser.open({ allow: ["https://news.ycombinator.com"] });
 await session.goto("https://news.ycombinator.com");
 
-const snap = await session.snapshot();
-const more = snap.find({ role: "link", name: "More" });
-if (!more) throw new Error("More link not found");
+const more = { role: "link", name: "More" };
 const receipt = await session.act({ op: "click", target: more }, { returnSnapshot: "diff" });
 console.log(receipt.effect, receipt.snapshot?.tree);
 ```
 
-Steps for `act()`: `goto`, `click`, `hover`, `fill`, `type`, `select`, `press`, `scroll`, `back`, `forward`, `upload`, `waitFor`, `extract`, `eval`. `session.run([...steps])` runs a batch with one receipt.
+Steps for `act()`, with their fields: `goto` (`url`), `click` (`target`, `button?`: `"right"` or `"middle"`, `count?`: 2 for a double click, `modifiers?`: a list of `Alt`, `Control`, `ControlOrMeta`, `Meta`, `Shift`), `drag` (`target`, `to`), `hover` (`target`), `fill` (`target`, and `value` or `secret`), `type` (`text`, or `secret` with a `target`; without a `target` it goes to what has the focus), `select` (`target`, `value`: one, or a list for several), `press` (`key`, also several together such as `Control+a`, `target?`), `scroll` (`deltaY`, `deltaX` or `y`, `target?`), `back`, `forward`, `reload`, `upload` (`target`, `files`), `waitFor` (`selector`, `text` or `networkIdle`), `extract` (`selector?`, `all?`, `schema?`) and `eval` (`fn`). A wrong field is refused by name before anything runs. For `click`, `drag`, `hover` and `scroll` a target can also be a point `{ x, y }` in the screenshot; `evidence.hit` says what was there. To write at a point, click it and then `type` without a target. `session.run([...steps])` runs a batch with one receipt and stops at the first step that fails.
 
-`session.capabilities()` reports transport (`local` or `remote`), role, capability and `readOnly`, plus whether each feature (`watch`, recordings, downloads, uploads, dialogs, cookies, raw CDP, Playwright mode, live view, handoff, profiles, tabs, fork, humanize, request hooks, secrets) works on this session and the reason when it does not. Check it before reaching for a local-only feature on a remote session. `belljar browse capabilities` and MCP `browser_capabilities` list only features that surface can invoke (dialogs, tabs, handoff, humanize); others read `not_exposed_on_surface`. Local sessions on Node 24 report raw CDP and Playwright mode as `bun_runtime_required`.
+`act()`, `run()` and `goto()` throw for a refused or failed step, with `reason` and `receipt` on the error. In a loop that hands results to a model, pass `{ throwOnRefusal: false }` and read `receipt.ok` and `receipt.error`.
 
-Errors are typed: `EgressRefusedError`, `ActionRefusalError` (with `reason`), `LeaseRefusedError` (`outcome`, `reason`, `retryAfterMs`), `SessionClosedError` (`reason`, for example `gate_ended`).
+`session.capabilities()` reports transport (`local` or `remote`), role, capability and `readOnly`, plus whether each feature (`watch`, recordings, downloads, uploads, dialogs, cookies, raw CDP, Playwright mode, live view, handoff, profiles, tabs, fork, humanize, request hooks, secrets) works on this session and the reason when it does not. Check it before reaching for a local-only feature on a remote session. `belljar browse capabilities` and MCP `browser_sessions` with a `sessionId` list only features that surface can invoke; others read `not_exposed_on_surface`. Local sessions on Node 24 report raw CDP and Playwright mode as `bun_runtime_required`.
+
+Errors are typed: `ActionRefusalError` (with `reason` and `receipt`), its subclass `EgressRefusedError` (with `url`), `LeaseRefusedError` (`outcome`, `reason`, `retryAfterMs`), `SessionClosedError` (`reason`, for example `gate_ended`), `ActionUnknownAfterDispatchError` (it may have happened: look at the page, do not repeat it), `SessionsLeftOpenError` (`leaseIds`; call `browser.close()` again).
 
 ## Secrets and TOTP
 
 Never type a password or one-time code yourself. Register it once; fill it by name.
 
+In the shell and over MCP the person lists them in a file only they can read (`chmod 600`). Ask for one if you need a login and have no secret for it:
+
+```json
+{ "secrets": [{ "name": "app_pw", "env": "APP_PW", "allowedOrigins": ["https://app.example.com"] }] }
+```
+
+- Shell: `belljar browse open <url> --secrets-file secrets.json`, then `belljar browse fill --name Password --secret app_pw`.
+- MCP: `belljar mcp --secrets-file secrets.json`. `browser_open` answers with the names, and `browser_fill_secret` fills one: `{"sessionId":"...","target":{"name":"Password"},"secret":"app_pw","submit":true}`.
+
+`"type": "totp"` makes a base32 seed fill the code of the moment. In the SDK:
+
 ```ts
-browser.registerSecret("app_pw", process.env.APP_PW ?? "", { allowedOrigins: ["https://app.example.com"] });
-browser.registerSecret("app_totp", process.env.APP_TOTP_SEED ?? "", {
+await session.registerSecret("app_pw", process.env.APP_PW, { allowedOrigins: ["https://app.example.com"] });
+await session.registerSecret("app_totp", process.env.APP_TOTP_SEED, {
   allowedOrigins: ["https://app.example.com"],
   type: "totp", // base32 seed; each fill resolves the current 6-digit code
 });
-await session.act({ op: "fill", target: "@e7", secret: "app_pw" });
-await session.act({ op: "fill", target: "@e9", secret: "app_totp" });
+await session.act({ op: "fill", target: { name: "Password" }, secret: "app_pw" });
+await session.act({ op: "fill", target: { name: "Code" }, secret: "app_totp" });
 ```
 
-The value is resolved only on its allowed origins, redacted from receipts, snapshots and traces, and requests carrying it (or common encodings of it) to any other origin are blocked. On a remote session, register it on the session: `await session.registerSecret("app_pw", value, { allowedOrigins })`.
+The value is resolved only on its allowed origins, redacted from receipts, snapshots and traces, and requests carrying it (or common encodings of it) to any other origin are blocked.
+
+In a screenshot a striped box covers every line and field where a registered secret can be read. The box means the value is there, not that the field is empty or broken. While the page holds a secret, its canvases are striped too, because a canvas can't be searched. If covering fails there is no picture and the error gives the reason: `secret_search_failed`, `secret_cover_failed` and `picture_timed_out` (try again, or use `snapshot`), or `secret_needs_png` (ask raw CDP for a PNG). Recordings leave out the moments when a secret can be read, or when the page does not say in time whether one can; `gaps` in the manifest lists them. A PDF, a live view, and a secret inside an image or video are not covered: don't open those to look for one.
 
 ## Native dialogs, uploads, cookies
 
 - `alert`/`confirm`/`prompt` dialogs are auto-handled by policy instead of hanging and reported on action receipts when they fire. A click whose only effect is an `alert` is `confirmed` with `evidence.alertRaised`, so do not click again. A `confirm` or `prompt` is a question, and the default answer is no: the click is then `unverifiable` and what it asked about has not happened. If you want it to happen, accept the next dialog (`belljar browse dialog accept`, MCP `browser_dialog` with `action: "accept"`, or `session.setDialogPolicy({ accept: true, once: true })`) and click again. Default is dismiss (and accept `beforeunload`). A policy applies only to **future** dialogs: arm it before the step that opens one. Use `await session.setDialogPolicy("accept")`, `await session.setDialogPolicy({ accept: true, promptText: "Ada", once: true })` (next dialog only, then dismiss), or a local handler `(d) => ({ accept: true, promptText: "Ada" })`. `belljar browse dialog accept [--text "Ada"]` and MCP `browser_dialog` `action: "accept"` are one-shot by default; add `--persist` or `persist: true` to keep accepting. A one-shot accept (`once: true`) disarms back to dismiss when the next action or batch ends, even if no dialog fired. It also disarms when that action is denied before it runs: a refusal (for example `stale_snapshot` or `controller_busy`), a `beforeAction` hook deny or fault, or an MCP `browser_act` rejected on its arguments. Only that unspent one-shot accept disarms; a persistent accept or a newer policy stays. Arm it right before the step that opens the dialog. Read what happened with `await session.dialogs()` or `belljar browse dialogs`.
-- Migration: `dialogs()` and `setDialogPolicy()` are async. Before: `session.setDialogPolicy("accept"); session.dialogs()`. After: `await session.setDialogPolicy("accept"); await session.dialogs()`.
-- Uploads read only from allowed roots: `browser.open({ allow, uploadRoots: ["/abs/dir"] })`. Paths outside them, or with `..`, are refused. From the CLI or MCP, send the file first and use the path you get back: `belljar browse upload ./resume.pdf` prints it, then `belljar browse act '{"op":"upload","target":"input[type=file]","files":["<path>"]}'`. Over MCP that is `browser_upload`, then an `upload` step in `browser_act`. `session.uploadFile()` does the same in the SDK, up to 100 MiB.
-- Downloads: `belljar browse downloads` lists them and `belljar browse download <filename> --out <folder>` saves one under the name the page gave it. It never replaces a file.
+- An `upload` step takes only files the session was given, by the path that returns: SDK `session.uploadFile(path)`, `belljar browse upload <path>` or MCP `browser_upload`. `await session.waitForDownload()` returns the next download, and `session.downloadFile(file.filename, dest)` fetches it.
+- To stay signed in between runs, open with a name and save once signed in. Shell: `belljar browse open <url> --profile acct`, then `belljar browse save-profile`. MCP: `browser_open` with `profile`, then `browser_save_profile`. SDK: `browser.open({ allow, profile: "acct" })`, then `session.saveProfile()`. The first time it is empty, and the answer says so (`isNew`). The name works in all three.
 - `session.cookieHeader(url)` returns the `Cookie` header the browser would send (for credentialed replay).
 
 ## Login walls and humans
@@ -137,11 +162,28 @@ Replay matches by role and name and fails closed when the page drifts. Inspect a
 
 ## MCP
 
-```json
-{ "mcpServers": { "belljar": { "command": "bun", "args": ["/abs/path/to/belljar/packages/cli/src/cli.ts", "mcp"] } } }
+```bash
+claude mcp add belljar -- bun "$PWD/packages/cli/src/cli.ts" mcp   # in the clone
+belljar mcp --print-config                                         # JSON for any other client
 ```
 
-Tools: `browser_open` (pass `allow`, optional `readOnly`), `browser_snapshot`, `browser_act`, `browser_dialog` (one-shot accept by default, `persist: true` to keep accepting, dismiss, or list handled dialogs), `browser_screenshot`, `browser_tabs`, `browser_network_requests`, `browser_network_request`, `browser_detect_handoff`, `browser_yield` (human review: give the person `viewerUrl`; `resume` answers `waiting_for_person` until they press Return control there), `browser_call` (discovered tools), `browser_sessions`, `browser_capabilities`, `browser_close`.
+Answers are short unless you ask for more. `browser_open` gives the address, title and status, `browser_act` and `browser_fill_secret` what changed; `snapshot: true` on any of them adds the whole page.
+
+- `browser_open` (`url`, `allow`, `profile`): a new session. `readOnly: true` lets no write out.
+- `browser_snapshot`: the page as text with refs. On a long page use `search`, or `interactive` for controls only.
+- `browser_act`: `steps`, with the fields listed above, after `gotoUrl` if given. `eval` needs a server started with `--allow-eval`.
+- `browser_fill_secret`: a password or one-time code by name.
+- `browser_save_profile`: after signing in, keeps the login for the next `browser_open` with the same `profile`.
+- `browser_screenshot`, `browser_pdf`, `browser_tabs`, `browser_watch` (wait for the page to change).
+- `browser_dialog`: answer the next alert, confirm or prompt; arm it before the step that opens one.
+- `browser_download`: list downloads, or save one with `filename`. `browser_upload`: send a file, whose path an `upload` step takes.
+- `browser_network_requests`: what the page loaded; with `requestId` and `part`, headers or body.
+- `browser_yield`: give the person `viewerUrl` for a CAPTCHA, login or payment. `resume` answers `waiting_for_person` until they press Return control there. `detect` tells whether the page needs a person.
+- `browser_fetch`: a page as markdown without a browser, 20,000 characters at a time.
+- `browser_call`: a tool the site brought along, named in `dynamicTools`.
+- `browser_trace`: record a run, and `replay` it without a model.
+- `browser_sessions`: open sessions, or one with its features and secrets. `browser_close` ends one.
+- With a model of the operator's (`--model-url`): `browser_nl_act`, `browser_nl_observe`, `browser_nl_extract`, `browser_nl_replay` and `browser_agent_run`.
 
 ## Playwright escape hatch
 
@@ -151,7 +193,7 @@ When you must run existing Playwright code against a Belljar session:
 const { wsEndpoint, headers, release } = await session.attach({ compatibility: "playwright" });
 const pw = await chromium.connectOverCDP(wsEndpoint, { headers });
 // ...Playwright work...; goto/act/run on the session refuse with controller_busy until release()
-await release();
+await release(); // control is back; returns the page as Playwright left it
 ```
 
 `compatibility: "playwright"` enables raw `Runtime.enable`, which pages can detect. Use it only when you need it; the default `quiet` mode keeps Belljar matching plain Chrome on the 55-signal self-check.

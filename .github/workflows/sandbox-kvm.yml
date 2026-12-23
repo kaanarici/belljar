@@ -1,0 +1,64 @@
+# Real Firecracker machines: builds an image with the repository's own script and opens browsers in it.
+# Not part of default CI: run it by hand, or change the files it covers.
+name: Sandbox on KVM
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [experiment/half]
+    paths: &paths
+      - "packages/sandbox/**"
+      # What machines are made of besides, and what starts them.
+      - "packages/engine/**"
+      - "packages/daemon/**"
+      - "packages/contracts/**"
+      - ".github/workflows/sandbox-kvm.yml"
+  pull_request:
+    paths: *paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sandbox-kvm-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FIRECRACKER: v1.18.0
+  KERNEL: firecracker-ci/v1.15/x86_64/vmlinux-6.1.155
+
+jobs:
+  kvm:
+    name: Browsers in real microVMs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - run: bun install --frozen-lockfile
+
+      - name: Firecracker, a guest kernel and the tools of the host
+        run: |
+          ls -la /dev/kvm
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq debootstrap nftables wireguard-tools
+          release=firecracker-$FIRECRACKER-x86_64
+          cd "$RUNNER_TEMP"
+          for file in $release.tgz $release.tgz.sha256.txt; do
+            curl -fsSLO "https://github.com/firecracker-microvm/firecracker/releases/download/$FIRECRACKER/$file"
+          done
+          sha256sum -c $release.tgz.sha256.txt
+          tar -xzf $release.tgz
+          sudo install -m 0755 release-$FIRECRACKER-x86_64/$release /usr/local/bin/firecracker
+          curl -fsSL "https://s3.amazonaws.com/spec.ccfc.min/$KERNEL" -o vmlinux
+
+      - name: Build and sign the image
+        run: |
+          sudo env "PATH=$PATH" packages/sandbox/rootfs/build-rootfs.sh --out-dir "$RUNNER_TEMP/image" \
+            --kernel-path "$RUNNER_TEMP/vmlinux" --generate-keys
+
+      - name: Open browsers in it
+        run: |
+          sudo env "PATH=$PATH" "BELLJAR_KVM_IMAGE=$RUNNER_TEMP/image" bun test packages/sandbox/test/kvm.test.ts

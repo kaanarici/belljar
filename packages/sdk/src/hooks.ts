@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
+// The caller's own code around each step. Hooks run in the order they were added, each for a limited time.
 import type * as Contracts from "@belljar/contracts";
 import {
+  defined,
   GATE_HOOK_DEFAULT_TIMEOUT_MS,
   GATE_HOOK_MAX_TIMEOUT_MS,
   HOOK_DEFAULT_TIMEOUT_MS,
@@ -8,269 +10,217 @@ import {
   REFUSAL_HOOK_REASONS,
 } from "@belljar/contracts";
 
-const REFUSAL_REASONS: ReadonlySet<string> = new Set(REFUSAL_HOOK_REASONS);
-
-const isRefusalHookReason = (reason: string | undefined): reason is Contracts.RefusalHookReason =>
-  reason !== undefined && REFUSAL_REASONS.has(reason);
-
-/** Refusals plus `expect_unmet` (a dispatched action whose expected request never showed up). */
-export function refusalHookReason(receipt: Contracts.ActReceipt): Contracts.RefusalHookReason | null {
-  const reason = receipt.evidence.reason;
-  if (reason === "expect_unmet") return reason;
-  return receipt.effect === "refused" && isRefusalHookReason(reason) ? reason : null;
+/** Why `onRefusal` hooks hear of this receipt, if they do. */
+export function refusalHookReason({
+  effect,
+  evidence,
+}: Contracts.ActReceipt): Contracts.RefusalHookReason | undefined {
+  const reason = REFUSAL_HOOK_REASONS.find((known) => known === evidence.reason);
+  // Sent, but the request it was expected to cause never showed up.
+  return effect === "refused" || reason === "expect_unmet" ? reason : undefined;
 }
 
-/** Same step aimed at `target`; refs from a fresh snapshot must not be pinned to the old one. */
+/** The step aimed elsewhere, or undefined for one that aims at nothing. */
 export function withTarget(
   step: Contracts.ActionStep,
   target: Contracts.ActionTarget,
-): Contracts.ActionStep | null {
-  switch (step.op) {
-    case "click":
-    case "fill":
-    case "type":
-    case "press":
-    case "select":
-    case "scroll":
-      return { ...step, target, snapshotId: undefined };
-    default:
-      return null;
-  }
+): Contracts.ActionStep | undefined {
+  const { op } = step;
+  const isAimed =
+    op === "click" || op === "fill" || op === "type" || op === "press" || op === "select" || op === "scroll";
+  // The new target may be a ref of a newer snapshot than the one the step named.
+  return isAimed ? { ...step, target, snapshotId: undefined } : undefined;
 }
 
-interface Registration {
-  index: number;
-  hooks: Contracts.SessionHooks;
-  timeoutMs: number;
-  gateTimeoutMs: number;
+export interface Registration {
+  readonly hooks: Contracts.SessionHooks;
+  readonly options: Contracts.SessionHookOptions;
+}
+interface Decision {
+  readonly kind: string;
+  readonly reason?: string;
+}
+interface Fault {
+  readonly kind: Contracts.HookFault;
+  readonly reason: string;
 }
 
-const clampMs = (value: number, max: number): number => Math.max(1, Math.min(max, value));
+/** What a hook can answer. Each kind of hook is offered its own. */
+const verbs = {
+  allow: () => ({ kind: "allow" }) as const,
+  deny: (reason: string) => ({ kind: "deny", reason }) as const,
+  replace: (step: Contracts.ActionStep) => ({ kind: "replace", step }) as const,
+  ok: () => ({ kind: "ok" }) as const,
+  retry: (step?: Contracts.ActionStep) => ({ kind: "retry", step }) as const,
+  retryAt: (target: Contracts.ActionTarget) => ({ kind: "retryAt", target }) as const,
+  giveUp: () => ({ kind: "giveUp" }) as const,
+  continue: () => ({ kind: "continue" }) as const,
+  end: () => ({ kind: "end" }) as const,
+  block: (reason?: string) => ({ kind: "block", reason }) as const,
+  setHeaders: (headers: Record<string, string>) => ({ kind: "setHeaders", headers }) as const,
+  fulfill: (response: Contracts.FulfillRequestInit) => ({ kind: "fulfill", ...response }) as const,
+};
+export const NEUTRAL = {
+  beforeAction: "allow",
+  afterAction: "ok",
+  onRefusal: "giveUp",
+  onGate: "continue",
+  onRequest: "continue",
+} as const satisfies Record<Contracts.HookName, string>;
 
-type Outcome<D> = { decision: D | undefined } | { fault: Contracts.HookFault; reason: string };
-
-const kindOf = (d: { kind: string } | undefined, neutral: string): string => d?.kind ?? neutral;
-
-/**
- * Ordered hook chains with bounded, close-linked deadlines. Validating hooks (`beforeAction`,
- * `onRequest`) fail closed on timeout/error; observing hooks fall through.
- */
 export class HookBus {
-  readonly #registrations: Registration[] = [];
+  /** By the number it was added as, which audit entries name. */
+  readonly #registered = new Map<number, Registration>();
   readonly #closed = new AbortController();
-  #nextIndex = 0;
+  #count = 0;
 
-  get closeSignal(): AbortSignal {
-    return this.#closed.signal;
+  get registrations(): Registration[] {
+    return [...this.#registered.values()];
+  }
+  get isEmpty(): boolean {
+    return this.#registered.size === 0;
+  }
+  has(name: Contracts.HookName): boolean {
+    return this.registrations.some(({ hooks }) => hooks[name]);
   }
 
   use(hooks: Contracts.SessionHooks, options: Contracts.SessionHookOptions = {}): () => void {
-    const registration: Registration = {
-      index: this.#nextIndex++,
-      hooks: { ...hooks },
-      timeoutMs: clampMs(options.timeoutMs ?? HOOK_DEFAULT_TIMEOUT_MS, HOOK_MAX_TIMEOUT_MS),
-      gateTimeoutMs: clampMs(options.gateTimeoutMs ?? GATE_HOOK_DEFAULT_TIMEOUT_MS, GATE_HOOK_MAX_TIMEOUT_MS),
-    };
-    this.#registrations.push(registration);
-    return () => {
-      const at = this.#registrations.indexOf(registration);
-      if (at !== -1) this.#registrations.splice(at, 1);
-    };
+    const index = this.#count++;
+    this.#registered.set(index, { hooks: { ...hooks }, options });
+    return () => void this.#registered.delete(index);
   }
 
-  has(name: Contracts.HookName): boolean {
-    return this.#registrations.some((r) => r.hooks[name] !== undefined);
-  }
-
-  get isEmpty(): boolean {
-    return this.#registrations.length === 0;
-  }
-
-  /** Cancels every pending hook; later dispatches see an aborted signal and settle immediately. */
+  /** Whatever runs is told to stop, and nothing it still answers counts. */
   close(): void {
     this.#closed.abort(new Error("session_closed"));
   }
 
-  async #invoke<D>(
+  async #ask<D extends Decision>(
+    call: (signal: AbortSignal) => Contracts.HookResult<D> | undefined,
     timeoutMs: number,
-    call: (signal: AbortSignal) => Contracts.HookResult<D>,
-  ): Promise<Outcome<D>> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error("hook_timeout")), timeoutMs);
-    const onClose = (): void => controller.abort(new Error("session_closed"));
-    if (this.#closed.signal.aborted) onClose();
-    else this.#closed.signal.addEventListener("abort", onClose, { once: true });
+  ): Promise<D | Fault | undefined> {
+    const signal = AbortSignal.any([this.#closed.signal, AbortSignal.timeout(timeoutMs)]);
+    const stopped = Promise.withResolvers<never>();
+    const stop = () => stopped.reject(signal.reason);
+    signal.addEventListener("abort", stop, { once: true });
+    if (signal.aborted) stop();
     try {
-      const pending = Promise.resolve().then(() => call(controller.signal));
-      const aborted = new Promise<never>((_, reject) => {
-        if (controller.signal.aborted) reject(controller.signal.reason);
-        controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
-      });
-      aborted.catch(() => {});
-      return { decision: await Promise.race([pending, aborted]) };
+      return await Promise.race([Promise.resolve().then(() => call(signal)), stopped.promise]);
     } catch (error) {
-      if (this.#closed.signal.aborted) return { fault: "aborted", reason: "session_closed" };
-      if (controller.signal.aborted) return { fault: "timeout", reason: "hook_timeout" };
-      return {
-        fault: "error",
-        reason: `hook_error: ${error instanceof Error ? error.message : String(error)}`,
-      };
+      if (this.#closed.signal.aborted) return { kind: "aborted", reason: "session_closed" };
+      if (signal.aborted) return { kind: "timeout", reason: "hook_timeout" };
+      return { kind: "error", reason: `hook_error: ${error instanceof Error ? error.message : error}` };
     } finally {
-      clearTimeout(timer);
-      this.#closed.signal.removeEventListener("abort", onClose);
+      signal.removeEventListener("abort", stop);
     }
   }
 
-  /** Runs each registered `name` hook in order until `stop` returns true for a decision. */
-  async #chain<N extends Contracts.HookName, D extends { kind: string }>(
-    name: N,
-    neutral: D["kind"],
+  /** Asks each hook of one kind until an answer settles the matter, and returns that answer. */
+  async #askAll<D extends Decision>(
+    name: Contracts.HookName,
     audit: Contracts.HookAuditEntry[],
     call: (hooks: Contracts.SessionHooks, signal: AbortSignal) => Contracts.HookResult<D> | undefined,
-    stop: (outcome: Outcome<D>) => boolean,
-  ): Promise<Outcome<D> | null> {
-    for (const r of [...this.#registrations]) {
-      if (r.hooks[name] === undefined) continue;
-      const started = performance.now();
-      const timeoutMs = name === "onGate" ? r.gateTimeoutMs : r.timeoutMs;
-      const outcome = await this.#invoke(timeoutMs, (signal) => call(r.hooks, signal));
+    settles: (answer: D | Fault) => boolean,
+  ): Promise<D | Fault | undefined> {
+    for (const [index, { hooks, options }] of [...this.#registered]) {
+      if (!hooks[name]) continue;
+      const startedAtMs = performance.now();
+      const [chosen, most] =
+        name === "onGate"
+          ? [options.gateTimeoutMs ?? GATE_HOOK_DEFAULT_TIMEOUT_MS, GATE_HOOK_MAX_TIMEOUT_MS]
+          : [options.timeoutMs ?? HOOK_DEFAULT_TIMEOUT_MS, HOOK_MAX_TIMEOUT_MS];
+      const timeoutMs = Math.max(1, Math.min(most, chosen));
+      const answer = await this.#ask((signal) => call(hooks, signal), timeoutMs);
       const entry = {
         hook: name,
-        index: r.index,
-        decision: "fault" in outcome ? outcome.fault : kindOf(outcome.decision, neutral),
-        durationMs: Math.round(performance.now() - started),
-        ...("fault" in outcome ? { reason: outcome.reason } : reasonOf(outcome.decision)),
-      };
-      audit.push(entry as Contracts.HookAuditEntry);
-      if (stop(outcome)) return outcome;
+        index,
+        decision: answer?.kind ?? NEUTRAL[name],
+        reason: answer?.reason,
+        durationMs: Math.round(performance.now() - startedAtMs),
+      } as Contracts.HookAuditEntry;
+      audit.push(defined(entry));
+      if (answer && settles(answer)) return answer;
     }
-    return null;
+    return undefined;
   }
 
+  /** The step to take, or why not to. A hook that fails has not allowed it. */
   async beforeAction(
     step: Contracts.ActionStep,
     audit: Contracts.HookAuditEntry[],
-  ): Promise<{ kind: "allow"; step: Contracts.ActionStep } | { kind: "deny"; reason: string }> {
+  ): Promise<{ readonly step: Contracts.ActionStep; readonly denied?: string }> {
     let current = step;
-    const stopped = await this.#chain<"beforeAction", Contracts.BeforeActionHookDecision>(
+    const settled = await this.#askAll<Contracts.BeforeActionHookDecision>(
       "beforeAction",
-      "allow",
       audit,
-      (hooks, signal) =>
-        hooks.beforeAction?.({
-          step: current,
-          signal,
-          allow: () => ({ kind: "allow" }),
-          deny: (reason) => ({ kind: "deny", reason }),
-          replace: (next) => ({ kind: "replace", step: next }),
-        }),
-      (outcome) => {
-        if ("fault" in outcome) return true;
-        if (outcome.decision?.kind === "replace") current = outcome.decision.step;
-        return outcome.decision?.kind === "deny";
+      (hooks, signal) => hooks.beforeAction?.({ ...verbs, step: current, signal }),
+      (answer) => {
+        if (answer.kind === "replace") current = answer.step;
+        return answer.kind !== "replace" && answer.kind !== "allow";
       },
     );
-    if (stopped && "fault" in stopped) return { kind: "deny", reason: stopped.reason };
-    if (stopped?.decision?.kind === "deny") return { kind: "deny", reason: stopped.decision.reason };
-    return { kind: "allow", step: current };
+    return { step: current, denied: settled && "reason" in settled ? settled.reason : undefined };
   }
 
+  /** The step to take once more, if a hook wants that. */
   async afterAction(
     step: Contracts.ActionStep,
     receipt: Contracts.ActReceipt,
     audit: Contracts.HookAuditEntry[],
-  ): Promise<Contracts.ActionStep | null> {
-    const stopped = await this.#chain<"afterAction", Contracts.AfterActionHookDecision>(
+  ): Promise<Contracts.ActionStep | undefined> {
+    const settled = await this.#askAll<Contracts.AfterActionHookDecision>(
       "afterAction",
-      "ok",
       audit,
-      (hooks, signal) =>
-        hooks.afterAction?.({
-          step,
-          receipt,
-          signal,
-          ok: () => ({ kind: "ok" }),
-          retry: (next) => (next ? { kind: "retry", step: next } : { kind: "retry" }),
-        }),
-      (outcome) => "decision" in outcome && outcome.decision?.kind === "retry",
+      (hooks, signal) => hooks.afterAction?.({ ...verbs, step, receipt, signal }),
+      ({ kind }) => kind === "retry",
     );
-    return stopped && "decision" in stopped && stopped.decision?.kind === "retry"
-      ? (stopped.decision.step ?? step)
-      : null;
+    return settled?.kind === "retry" ? (settled.step ?? step) : undefined;
   }
 
   async onRefusal(
-    ctx: Omit<Contracts.RefusalHookContext, "signal" | "retryAt" | "giveUp">,
+    refusal: Omit<Contracts.RefusalHookContext, "signal" | "retryAt" | "giveUp">,
     audit: Contracts.HookAuditEntry[],
-  ): Promise<Contracts.ActionTarget | null> {
-    const stopped = await this.#chain<"onRefusal", Contracts.RefusalHookDecision>(
+  ): Promise<Contracts.ActionTarget | undefined> {
+    const settled = await this.#askAll<Contracts.RefusalHookDecision>(
       "onRefusal",
-      "giveUp",
       audit,
-      (hooks, signal) =>
-        hooks.onRefusal?.({
-          ...ctx,
-          signal,
-          retryAt: (target) => ({ kind: "retryAt", target }),
-          giveUp: () => ({ kind: "giveUp" }),
-        }),
-      (outcome) => "decision" in outcome && outcome.decision?.kind === "retryAt",
+      (hooks, signal) => hooks.onRefusal?.({ ...verbs, ...refusal, signal }),
+      ({ kind }) => kind === "retryAt",
     );
-    return stopped && "decision" in stopped && stopped.decision?.kind === "retryAt"
-      ? stopped.decision.target
-      : null;
+    return settled?.kind === "retryAt" ? settled.target : undefined;
   }
 
+  /** Whether a hook gave the session up. */
   async onGate(
-    ctx: Omit<Contracts.GateHookContext, "signal" | "continue" | "end">,
+    gate: Omit<Contracts.GateHookContext, "signal" | "continue" | "end">,
     audit: Contracts.HookAuditEntry[],
-  ): Promise<Contracts.GateHookDecision["kind"]> {
-    const stopped = await this.#chain<"onGate", Contracts.GateHookDecision>(
+  ): Promise<boolean> {
+    const settled = await this.#askAll<Contracts.GateHookDecision>(
       "onGate",
-      "continue",
       audit,
-      (hooks, signal) =>
-        hooks.onGate?.({
-          ...ctx,
-          signal,
-          continue: () => ({ kind: "continue" }),
-          end: () => ({ kind: "end" }),
-        }),
-      (outcome) => "decision" in outcome && outcome.decision?.kind === "end",
+      (hooks, signal) => hooks.onGate?.({ ...verbs, ...gate, signal }),
+      ({ kind }) => kind === "end",
     );
-    return stopped ? "end" : "continue";
+    return settled !== undefined;
   }
 
-  /** Composes `onRequest` hooks: first block/fulfill wins, `setHeaders` merge; faults block. */
-  async onRequest(request: Contracts.InterceptedRequest): Promise<Contracts.RequestHookDecision> {
-    let headers: Record<string, string> | null = null;
-    const stopped = await this.#chain<"onRequest", Contracts.RequestHookDecision>(
+  /** The first to block or answer a request wins, and headers add up. A hook that fails has blocked it. */
+  onRequest = async (request: Contracts.InterceptedRequest): Promise<Contracts.RequestHookDecision> => {
+    let headers: Record<string, string> | undefined;
+    const settled = await this.#askAll<Contracts.RequestHookDecision>(
       "onRequest",
-      "continue",
       [],
       (hooks, signal) =>
-        hooks.onRequest?.({
-          ...request,
-          headers: { ...request.headers, ...headers },
-          signal,
-          continue: () => ({ kind: "continue" }),
-          block: (reason) => (reason ? { kind: "block", reason } : { kind: "block" }),
-          setHeaders: (next) => ({ kind: "setHeaders", headers: next }),
-          fulfill: (response) => ({ kind: "fulfill", ...response }),
-        }),
-      (outcome) => {
-        if ("fault" in outcome) return true;
-        const d = outcome.decision;
-        if (d?.kind === "setHeaders") headers = { ...headers, ...d.headers };
-        return d?.kind === "block" || d?.kind === "fulfill";
+        hooks.onRequest?.({ ...verbs, ...request, headers: { ...request.headers, ...headers }, signal }),
+      (answer) => {
+        if (answer.kind === "setHeaders") headers = { ...headers, ...answer.headers };
+        return answer.kind !== "setHeaders" && answer.kind !== "continue";
       },
     );
-    if (stopped && "fault" in stopped) return { kind: "block", reason: stopped.reason };
-    if (stopped?.decision) return stopped.decision;
-    return headers ? { kind: "setHeaders", headers } : { kind: "continue" };
-  }
-}
-
-function reasonOf(decision: { kind: string; reason?: string } | undefined): { reason?: string } {
-  return decision?.reason !== undefined ? { reason: decision.reason } : {};
+    if (settled)
+      return settled.kind === "fulfill"
+        ? settled
+        : verbs.block("reason" in settled ? settled.reason : undefined);
+    return headers ? verbs.setHeaders(headers) : verbs.continue();
+  };
 }

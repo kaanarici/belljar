@@ -8,6 +8,8 @@ import os
 import secrets
 import shutil
 import signal
+import socket
+import ssl
 import subprocess
 import threading
 import time
@@ -15,29 +17,29 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO, Literal
 
 from ._generated import (
     CATALOG_ERRORS,
-    CATALOG_VERSION_HEADER,
     DAEMON_DEFAULT_IDLE_SHUTDOWN_MS,
     DAEMON_HEALTH_PATH,
     DAEMON_JOURNAL_FILE,
     DAEMON_KEY_FILE,
     DAEMON_LOCATOR_FILE,
     DAEMON_LOCK_TIMEOUT_S,
+    DAEMON_LOG_FILE,
     DAEMON_STARTUP_POLL_S,
     DAEMON_STARTUP_TIMEOUT_S,
     DAEMON_STOP_TIMEOUT_S,
-    ENV_ALLOW_LOOPBACK_EGRESS,
     ENV_BIN,
     ENV_HOME,
     ENV_IDLE_SHUTDOWN_MS,
     ENV_RUNTIME_DIR,
     ENV_XDG_RUNTIME_DIR,
-    GENERATED_CATALOG_VERSION,
     MAX_RESPONSE_BYTES,
     STATE_HEADER,
     STATE_HEADER_NONE,
@@ -62,10 +64,14 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         )
 
 
-def _connection_lost(exc: Exception) -> BelljarHttpError:
-    return BelljarHttpError(
-        status=0, code="network_error", retryable=True, reason=f"connection lost: {exc or type(exc).__name__}"
-    )
+@contextmanager
+def _network_errors(server: str = "") -> Iterator[None]:
+    try:
+        yield
+    except (OSError, http.client.HTTPException) as exc:
+        reason = str(getattr(exc, "reason", None) or exc) or type(exc).__name__
+        words = f"The Belljar server at {server} does not answer" if server and not _may_be_sent(exc) else None
+        raise BelljarHttpError(status=0, code="network_error", retryable=True, reason=reason, message=words) from exc
 
 
 class _EarlyReply:
@@ -216,7 +222,7 @@ class HttpClient:
             data = json.dumps(body, separators=(",", ":")).encode("utf-8")
         if headers:
             req_headers.update(headers)
-        with self._open(method, path, data, req_headers, timeout) as res:
+        with self._open(method, path, data, req_headers, timeout) as res, _network_errors():
             return res.status, _read_bounded(res, max_bytes=max_bytes), res.headers
 
     def _open(
@@ -224,36 +230,26 @@ class HttpClient:
     ) -> Any:
         """The open response; any failure or non-2xx reply is raised as ``BelljarHttpError``."""
         req = urllib.request.Request(f"{self.origin}{path}", data=data, headers=headers, method=method)
-        try:
-            return self._opener.open(req, timeout=timeout)
-        except urllib.error.HTTPError as exc:
+        with _network_errors(self.origin):
             try:
-                raw = _read_bounded(exc)
-                retry_after = exc.headers.get("retry-after") if exc.headers else None
-                status_code = exc.code
-            finally:
-                exc.close()
-            _raise_http_error(status_code, raw, retry_after)
-            raise  # unreachable
-        except urllib.error.URLError as exc:
-            raise BelljarHttpError(
-                status=0,
-                code="network_error",
-                retryable=True,
-                reason=str(exc.reason),
-            ) from None
-        except (ConnectionError, http.client.HTTPException) as exc:
-            raise _connection_lost(exc) from None
+                return self._opener.open(req, timeout=timeout)
+            except urllib.error.HTTPError as exc:
+                try:
+                    raw = _read_bounded(exc)
+                    retry_after = exc.headers.get("retry-after") if exc.headers else None
+                    status_code = exc.code
+                finally:
+                    exc.close()
+                _raise_http_error(status_code, raw, retry_after)
+                raise  # unreachable
 
     def download(self, path: str, out: BinaryIO, *, bearer: str) -> None:
         with self._open("GET", path, None, {"authorization": f"Bearer {bearer}"}, 60.0) as res:
             expected = res.headers.get("content-length")
             received = 0
             while True:
-                try:
+                with _network_errors():
                     chunk = res.read(1024 * 1024)
-                except (ConnectionError, http.client.HTTPException) as exc:
-                    raise _connection_lost(exc) from None
                 if not chunk:
                     break
                 out.write(chunk)
@@ -272,7 +268,7 @@ class HttpClient:
             "content-type": "application/octet-stream",
             "content-length": str(size),
         }
-        with self._open("POST", path, source, headers, 60.0) as res:
+        with self._open("POST", path, source, headers, 60.0) as res, _network_errors():
             return json.loads(_read_bounded(res).decode("utf-8"))
 
     def request_json(
@@ -296,7 +292,23 @@ class HttpClient:
         )
         if status == 204 or not raw:
             return status, None, resp_headers
-        return status, json.loads(raw.decode("utf-8")), resp_headers
+        try:
+            return status, json.loads(raw.decode("utf-8")), resp_headers
+        except ValueError as exc:
+            # Cut off on the way.
+            raise BelljarHttpError(status=0, code="network_error", retryable=True, reason=str(exc)) from exc
+
+
+def _may_be_sent(error: BaseException | None) -> bool:
+    return not isinstance(getattr(error, "reason", None), (ConnectionRefusedError, socket.gaierror, ssl.SSLError))
+
+
+def is_unanswered(error: BelljarHttpError) -> bool:
+    """Whether the server may have done what it was asked: it was sent, and nothing came back."""
+    if error.status:
+        # A router's word for it: its daemon did not answer.
+        return error.code == "owner_unreachable"
+    return _may_be_sent(error.__cause__)
 
 
 def _write_private_file(path: Path, content: str) -> None:
@@ -327,24 +339,33 @@ def resolve_runtime_dir(override: str | os.PathLike[str] | None = None) -> Path:
     return Path.home() / ".belljar" / "run"
 
 
-def resolve_binary_path(override: str | os.PathLike[str] | None = None) -> str:
+def resolve_command(override: str | os.PathLike[str] | None = None) -> list[str]:
+    """How to run ``belljar``: what was named, this clone of the repository, or the one on ``PATH``."""
     if override is not None and str(override).strip():
         path = Path(override)
         if not path.is_file():
             raise FileNotFoundError(f"Belljar binary not found: {path}")
-        return str(path)
+        return [str(path)]
     env_bin = os.environ.get(ENV_BIN, "").strip()
     if env_bin:
         path = Path(env_bin)
         if not path.is_file():
             raise FileNotFoundError(f"BELLJAR_BIN not found: {path}")
-        return str(path)
+        return [str(path)]
+    here = Path(__file__).resolve().parent
+    cli = here / "../../../../packages/cli/src/cli.ts"
+    is_clone = here.match("sdks/python/src/belljar") and cli.is_file()
+    bun = shutil.which("bun")
+    if bun and is_clone:
+        return [bun, str(cli.resolve())]
     found = shutil.which("belljar")
     if not found:
+        needs = "Bun, which runs this clone of Belljar" if is_clone else "the `belljar` program on PATH"
         raise FileNotFoundError(
-            "Could not find installed `belljar` binary on PATH; install belljar or pass binary_path= / BELLJAR_BIN"
+            f"A browser on this machine needs {needs}. Install it, name the program in BELLJAR_BIN, "
+            "or set BELLJAR_ENDPOINT and BELLJAR_API_KEY to use a server"
         )
-    return found
+    return [found]
 
 
 def _resolve_idle_shutdown_ms(override: int | None) -> int:
@@ -409,7 +430,6 @@ def resolve_or_start_local_daemon(
     *,
     binary_path: str | os.PathLike[str] | None = None,
     runtime_dir: str | os.PathLike[str] | None = None,
-    allow_loopback_egress: bool = False,
     idle_shutdown_ms: int | None = None,
     startup_timeout_s: float = DAEMON_STARTUP_TIMEOUT_S,
 ) -> ResolvedEndpoint:
@@ -442,34 +462,35 @@ def resolve_or_start_local_daemon(
             except Exception:
                 pass
 
-        binary = resolve_binary_path(binary_path)
+        command = resolve_command(binary_path)
         api_key = f"belljar_local_{secrets.token_urlsafe(24)}"
         _write_private_file(key_path, f"{api_key}\n")
         locator_path.unlink(missing_ok=True)
 
-        allow_loopback = allow_loopback_egress or os.environ.get(ENV_ALLOW_LOOPBACK_EGRESS) == "1"
         cmd = build_daemon_start_args(
-            binary,
+            command,
             idle_shutdown_ms=idle_ms,
             key_path=key_path,
             locator_path=locator_path,
             journal_path=journal_path,
-            allow_loopback_egress=allow_loopback,
         )
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-            env=_clean_local_env(),
-        )
+        log_path = rt_dir / DAEMON_LOG_FILE
+        with open(os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as log:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=log,
+                start_new_session=True,
+                env=_clean_local_env(),
+            )
 
         deadline = time.monotonic() + startup_timeout_s
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 locator_path.unlink(missing_ok=True)
-                raise RuntimeError(f"Local belljar daemon exited early with code {proc.returncode}")
+                said = log_path.read_text("utf-8", errors="replace").strip()[-2_000:]
+                raise RuntimeError(f"The local Belljar daemon ended at once, with code {proc.returncode}. {said}")
             if locator_path.is_file():
                 try:
                     locator = json.loads(locator_path.read_text("utf-8"))
@@ -488,7 +509,7 @@ def resolve_or_start_local_daemon(
                             daemon_pid=pid,
                             locator_path=locator_path,
                             runtime_dir=rt_dir,
-                            binary_path=binary,
+                            binary_path=explicit_bin,
                             started_by_us=True,
                         )
                 except Exception:
@@ -515,12 +536,15 @@ def stop_local_daemon(
     timeout_s: float = DAEMON_STOP_TIMEOUT_S,
 ) -> dict[str, Any]:
     rt_dir = resolve_runtime_dir(runtime_dir)
-    binary = resolve_binary_path(binary_path)
-    result = run_cli_daemon_stop(binary, rt_dir, env=_clean_local_env(), timeout_s=timeout_s)
+    result = run_cli_daemon_stop(resolve_command(binary_path), rt_dir, env=_clean_local_env(), timeout_s=timeout_s)
     stopped_pid = pid or (int(result["pid"]) if isinstance(result.get("pid"), int) else None)
     if stopped_pid:
         _reap_if_child(stopped_pid)
     return result
+
+
+# How long a caller who gave up waits to hear whether it had begun.
+_CALL_OFF_S = 2.0
 
 
 class HttpSessionTransport:
@@ -554,29 +578,45 @@ class HttpSessionTransport:
         args: dict[str, Any],
         *,
         idempotency_key: str | None = None,
-        catalog_version: str | None = None,
         timeout: float = 35.0,
     ) -> tuple[Any, dict[str, Any]]:
         self._ensure_open()
+        attempt = str(uuid.uuid4())
         headers: dict[str, str] = {
+            "x-belljar-attempt": attempt,
             "if-match": format_generation_etag(self.generation),
             STATE_HEADER: STATE_HEADER_NONE,
         }
         if idempotency_key is not None:
             headers["idempotency-key"] = idempotency_key
-        if catalog_version is not None:
-            headers[CATALOG_VERSION_HEADER] = catalog_version
-        _, data, _ = self._http.request_json(
-            "POST",
-            self._lease_path("/ops"),
-            bearer=self._grant_token,
-            headers=headers,
-            body={"op": op, "args": args},
-            timeout=timeout,
-        )
+        try:
+            _, data, _ = self._http.request_json(
+                "POST",
+                self._lease_path("/ops"),
+                bearer=self._grant_token,
+                headers=headers,
+                body={"op": op, "args": args},
+                timeout=timeout,
+            )
+        except BelljarHttpError as exc:
+            # A look at the page can be repeated. Everything else that has a key may have happened.
+            if idempotency_key is None or op == "snapshot" or not is_unanswered(exc) or self._call_off(attempt):
+                raise
+            raise BelljarHttpError(
+                status=0, code="action_unknown_after_dispatch", retryable=False, reason=exc.reason
+            ) from exc
         meta = data.get("meta") if isinstance(data, dict) and isinstance(data.get("meta"), dict) else {}
         value = data["value"] if isinstance(data, dict) else None
         return value, meta
+
+    def _call_off(self, attempt: str) -> bool:
+        """Has the server leave a request undone that nobody got an answer to. False when it had begun, or may have."""
+        try:
+            path = self._lease_path(f"/ops/{attempt}")
+            _, said, _ = self._http.request_json("DELETE", path, bearer=self._grant_token, timeout=_CALL_OFF_S)
+        except BelljarHttpError:
+            return False
+        return isinstance(said, dict) and said.get("begun") is False
 
     def call_op(
         self,
@@ -584,14 +624,12 @@ class HttpSessionTransport:
         args: dict[str, Any],
         *,
         idempotency_key: str | None = None,
-        catalog_version: str | None = None,
         timeout: float = 35.0,
     ) -> Any:
         value, _ = self.call_op_envelope(
             op,
             args,
             idempotency_key=idempotency_key,
-            catalog_version=catalog_version,
             timeout=timeout,
         )
         return value
@@ -670,8 +708,6 @@ class HttpSessionTransport:
         self,
         op: str,
         args: dict[str, Any],
-        *,
-        client_version: str | None = None,
     ) -> dict[str, Any]:
         wait_ms = args.get("waitMs", 0)
         timeout = max(35.0, (float(wait_ms) / 1000.0) + 15.0) if isinstance(wait_ms, (int, float)) else 35.0
@@ -680,6 +716,5 @@ class HttpSessionTransport:
             op,
             args,
             idempotency_key=idem,
-            catalog_version=client_version or GENERATED_CATALOG_VERSION,
             timeout=timeout,
         )

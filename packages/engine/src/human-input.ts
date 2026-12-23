@@ -1,118 +1,86 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { HandoffInputEvent } from "@belljar/contracts";
-import type { GuardedControlBridge } from "./control.ts";
+// What a person does in a live view, sent to the page as their writes.
+import { type HandoffInputEvent, inTurn } from "@belljar/contracts";
+import type { QuietBrowserControl } from "./control.ts";
 import { CDP_MODIFIER_SHIFT, resolveKeyDescriptor } from "./keyboard.ts";
 
-export interface HumanInputDispatchOptions {
-  /** Runs before every CDP command; `false` stops the gesture there (e.g. token revoked, handoff resumed). */
-  beforeEachStep?: () => boolean | Promise<boolean>;
-  /** Viewport used to centre a `scroll` without coordinates (default 1280x720). */
-  viewportSize?: () => { width: number; height: number };
-}
-
-export interface HumanInputDispatchResult {
-  /** False only when `beforeEachStep` vetoed a step; the remaining CDP commands were not sent. */
-  dispatched: boolean;
-}
-
 type Step = readonly [method: string, params: Record<string, unknown>];
+type Ask = <T extends Record<string, unknown>>(...step: Step) => Promise<T>;
 
-const MOUSE = "Input.dispatchMouseEvent";
-const KEY = "Input.dispatchKeyEvent";
-const BUTTONS = { left: 1, right: 2, middle: 4 } as const;
-const gestureQueues = new WeakMap<object, Promise<void>>();
+const mouse = (params: Record<string, unknown>): Step => ["Input.dispatchMouseEvent", params];
+const insert = (text: string): Step => ["Input.insertText", { text }];
+export const BUTTONS = { left: 1, right: 2, middle: 4 } as const;
 
-function serializeGesture<T>(bridge: object, fn: () => Promise<T>): Promise<T> {
-  const prev = gestureQueues.get(bridge);
-  const done = Promise.withResolvers<void>();
-  const tail = done.promise;
-  gestureQueues.set(bridge, tail);
-  const run = (): Promise<T> => {
-    const cleanup = () => {
-      if (gestureQueues.get(bridge) === tail) gestureQueues.delete(bridge);
-      done.resolve();
-    };
-    try {
-      return fn().finally(cleanup);
-    } catch (error) {
-      cleanup();
-      return Promise.reject(error);
+async function stepsOf(
+  event: HandoffInputEvent,
+  { size }: QuietBrowserControl["screencast"],
+  ask: Ask,
+): Promise<Step[]> {
+  switch (event.type) {
+    case "click": {
+      const { x, y, button = "left", clickCount = 1 } = event;
+      const at = { x, y, button, clickCount };
+      return [
+        mouse({ type: "mouseMoved", x, y, buttons: 0 }),
+        mouse({ type: "mousePressed", ...at, buttons: BUTTONS[button] }),
+        mouse({ type: "mouseReleased", ...at, buttons: 0 }),
+      ];
     }
-  };
-  return prev ? prev.then(run) : run();
+    case "move":
+      return [mouse({ type: "mouseMoved", x: event.x, y: event.y, buttons: 0 })];
+    case "scroll": {
+      const { x = Math.round(size.width / 2), y = Math.round(size.height / 2), deltaX = 0, deltaY } = event;
+      return [mouse({ type: "mouseWheel", x, y, deltaX, deltaY })];
+    }
+    case "type":
+      return [insert(event.text)];
+    case "key": {
+      const { key, code, keyCode, shift, text, unmodifiedText, insertTextOnly } = resolveKeyDescriptor(
+        event.key,
+      );
+      if (insertTextOnly && text) return [insert(text)];
+      const pressed = {
+        key,
+        code,
+        windowsVirtualKeyCode: keyCode,
+        modifiers: shift ? CDP_MODIFIER_SHIFT : 0,
+      };
+      const typed = text ? { type: "keyDown", text, unmodifiedText: unmodifiedText ?? text } : undefined;
+      return [
+        ["Input.dispatchKeyEvent", { type: "rawKeyDown", ...pressed, ...typed }],
+        ["Input.dispatchKeyEvent", { type: "keyUp", ...pressed }],
+      ];
+    }
+    case "navigate": {
+      if (event.action === "reload") return [["Page.reload", {}]];
+      const { currentIndex, entries } = await ask<{ currentIndex: number; entries: { id: number }[] }>(
+        "Page.getNavigationHistory",
+        {},
+      );
+      const entry = entries[currentIndex + (event.action === "back" ? -1 : 1)];
+      return entry ? [["Page.navigateToHistoryEntry", { entryId: entry.id }]] : [];
+    }
+  }
 }
 
-/** Forwards one human input event to the bridge's active tab, one gated CDP command at a time. */
-export function dispatchHumanInput(
-  bridge: Pick<GuardedControlBridge, "sessionId" | "dispatchGuardedCdp">,
+/** One gesture at a time. It stops where someone else takes control. */
+export function sendHumanInput(
+  control: QuietBrowserControl,
   event: HandoffInputEvent,
-  options: HumanInputDispatchOptions = {},
-): Promise<HumanInputDispatchResult> {
-  // One gesture targets the tab that was active when it arrived.
-  const target = { scope: "session" as const, sessionId: bridge.sessionId };
-  return serializeGesture(bridge, async () => {
-    const allowed = async () => !options.beforeEachStep || (await options.beforeEachStep());
-    const run = async (...steps: Step[]): Promise<HumanInputDispatchResult> => {
-      for (const [method, params] of steps) {
-        if (!(await allowed())) return { dispatched: false };
-        await bridge.dispatchGuardedCdp(method, params, target);
+  person: { readonly id: string; readonly turn?: number },
+): Promise<{ turn: number }> {
+  // The tab they were looking at.
+  const { sessionId } = control;
+  const ask: Ask = (method, params) => control.send(method, params, { sessionId });
+  return inTurn(control, async () => {
+    control.assertOpen("liveInput");
+    using ticket = control.writers.enter({ kind: "human", id: person.id }, person.turn);
+    await ticket.run(async () => {
+      for (const step of await stepsOf(event, control.screencast, ask)) {
+        ticket.wrote();
+        await ask(...step);
       }
-      return { dispatched: true };
-    };
-
-    switch (event.type) {
-      case "click": {
-        const { x, y } = event;
-        const button = event.button ?? "left";
-        const clickCount = event.clickCount ?? 1;
-        return run(
-          [MOUSE, { type: "mouseMoved", x, y, buttons: 0 }],
-          [MOUSE, { type: "mousePressed", x, y, button, buttons: BUTTONS[button], clickCount }],
-          [MOUSE, { type: "mouseReleased", x, y, button, buttons: 0, clickCount }],
-        );
-      }
-      case "move":
-        return run([MOUSE, { type: "mouseMoved", x: event.x, y: event.y, buttons: 0 }]);
-      case "scroll": {
-        const { width, height } = options.viewportSize?.() ?? { width: 1280, height: 720 };
-        return run([
-          MOUSE,
-          {
-            type: "mouseWheel",
-            x: event.x ?? Math.round(width / 2),
-            y: event.y ?? Math.round(height / 2),
-            deltaX: event.deltaX ?? 0,
-            deltaY: event.deltaY,
-          },
-        ]);
-      }
-      case "type":
-        return run(["Input.insertText", { text: event.text }]);
-      case "key": {
-        const desc = resolveKeyDescriptor(event.key);
-        if (desc.insertTextOnly && desc.text) return run(["Input.insertText", { text: desc.text }]);
-        const key = { key: desc.key, code: desc.code, windowsVirtualKeyCode: desc.keyCode };
-        const modifiers = desc.shift ? CDP_MODIFIER_SHIFT : 0;
-        const text = desc.text ? { text: desc.text, unmodifiedText: desc.unmodifiedText ?? desc.text } : {};
-        return run(
-          [KEY, { type: desc.text ? "keyDown" : "rawKeyDown", ...key, modifiers, ...text }],
-          [KEY, { type: "keyUp", ...key, modifiers }],
-        );
-      }
-      case "navigate": {
-        if (event.action === "reload") return run(["Page.reload", {}]);
-        if (!(await allowed())) return { dispatched: false };
-        const history = await bridge.dispatchGuardedCdp<{
-          currentIndex?: number;
-          entries?: Array<{ id?: number }>;
-        }>("Page.getNavigationHistory", {}, target);
-        const idx = typeof history.currentIndex === "number" ? history.currentIndex : -1;
-        const entries = Array.isArray(history.entries) ? history.entries : [];
-        const entry = entries[event.action === "back" ? idx - 1 : idx + 1];
-        // No history entry in that direction: nothing to send, the input is a no-op.
-        if (typeof entry?.id !== "number") return { dispatched: true };
-        return run(["Page.navigateToHistoryEntry", { entryId: entry.id }]);
-      }
-    }
+    });
+    return { turn: ticket.turn };
   });
 }

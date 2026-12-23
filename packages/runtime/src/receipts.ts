@@ -1,54 +1,22 @@
-import { createHash, generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
+// SPDX-License-Identifier: Apache-2.0
+// Signed evidence of where data came from. It only calls a page clean if the page's own API calls went well too.
+import { generateKeyPairSync, randomUUID, sign, verify } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
-import { BelljarError } from "@belljar/contracts";
-import { sanitizeJsonValue } from "./network-capture.ts";
+import { BelljarError, canonicalWireJson, defined, isPlainObject, sha256Hex } from "@belljar/contracts";
+import { shownUrl, withoutCredentials } from "./redaction.ts";
 
 export class ReceiptCleanCertificationError extends BelljarError {
   readonly code = "RECEIPT_NOT_CLEAN";
-  readonly outcome: Contracts.TerminalOutcome;
-  readonly backingFailures: readonly Contracts.ReceiptBackingFailure[];
 
   constructor(
-    outcome: Contracts.TerminalOutcome,
-    backingFailures: readonly Contracts.ReceiptBackingFailure[],
+    readonly outcome: Contracts.TerminalOutcome,
+    readonly backingFailures: readonly Contracts.ReceiptBackingFailure[],
   ) {
     super(
       `Refusing clean "ok" receipt certification: honest outcome is "${outcome}" (${backingFailures.length} backing API failure(s))`,
     );
     this.name = "ReceiptCleanCertificationError";
-    this.outcome = outcome;
-    this.backingFailures = [...backingFailures];
   }
-}
-
-export function canonicalJsonStringify(value: unknown): string {
-  if (value === null || typeof value !== "object") {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    const parts: string[] = [];
-    for (let i = 0; i < value.length; i++) {
-      const item = value[i];
-      parts.push(
-        item === undefined || typeof item === "function" || typeof item === "symbol"
-          ? "null"
-          : canonicalJsonStringify(item),
-      );
-    }
-    return `[${parts.join(",")}]`;
-  }
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj)
-    .filter((k) => {
-      const v = obj[k];
-      return v !== undefined && typeof v !== "function" && typeof v !== "symbol";
-    })
-    .sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJsonStringify(obj[k])}`).join(",")}}`;
-}
-
-function sha256Hex(input: string): string {
-  return createHash("sha256").update(input, "utf8").digest("hex");
 }
 
 export function generateReceiptSigningKeyPair(): { publicKeyPem: string; privateKeyPem: string } {
@@ -59,328 +27,165 @@ export function generateReceiptSigningKeyPair(): { publicKeyPem: string; private
   return { publicKeyPem: publicKey, privateKeyPem: privateKey };
 }
 
-function sanitizeUrlForReceipt(rawUrl: string): string {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.username || parsed.password) {
-      parsed.username = "";
-      parsed.password = "";
-    }
-    const params = new URLSearchParams();
-    for (const [k, v] of parsed.searchParams.entries()) {
-      if (
-        /(?:password|passwd|secret|token|api[-_]?key|auth|cookie|session|credential)|^(?:key|sig|signature|code|state|id_token|access_token|refresh_token|client_secret)$/i.test(
-          k,
-        )
-      ) {
-        params.append(k, "[REDACTED]");
-      } else {
-        params.append(k, v);
-      }
-    }
-    const qs = params.toString();
-    return `${parsed.origin}${parsed.pathname}${qs ? `?${qs}` : ""}`;
-  } catch {
-    return rawUrl;
-  }
+const hashOf = (value: unknown) => sha256Hex(canonicalWireJson(value));
+const urlOf = (url: string) => shownUrl(url, new Set()).url;
+
+interface Observed {
+  readonly documentStatus?: number;
+  readonly networkReceipts: readonly Contracts.ReceiptNetworkEntry[];
+  readonly apiExchanges?: readonly Contracts.CapturedApiExchange[];
+  /** API calls nobody had answered yet. */
+  readonly pendingApiRequests?: readonly { readonly method: string; readonly url: string }[];
+  readonly traceOutcome?: Contracts.TerminalOutcome;
 }
 
-function evaluateHonestReceiptOutcome(params: {
-  documentStatus?: number;
-  networkReceipts: readonly Contracts.ReceiptNetworkEntry[];
-  apiExchanges?: readonly Contracts.CapturedApiExchange[];
-  pendingApiRequests?: ReadonlyArray<{ method: string; url: string }>;
-  traceOutcome?: Contracts.TerminalOutcome;
-}): {
-  outcome: Contracts.TerminalOutcome;
-  certifiedClean: boolean;
-  backingFailures: Contracts.ReceiptBackingFailure[];
-} {
+const REASONS = new Map([
+  [401, "backing_api_401_unauthorized"],
+  [403, "backing_api_403_forbidden"],
+  [429, "backing_api_429_rate_limited"],
+]);
+
+/** What a page is worth, going by the calls behind it. They outrank how the document and the session look. */
+function judge({ documentStatus = 200, traceOutcome = "ok", ...observed }: Observed) {
+  const { networkReceipts, apiExchanges = [], pendingApiRequests = [] } = observed;
   const seen = new Set<string>();
-  const authFailures: Contracts.ReceiptBackingFailure[] = [];
-  const rateLimitFailures: Contracts.ReceiptBackingFailure[] = [];
-  const otherFailures: Contracts.ReceiptBackingFailure[] = [];
-  let okDataCalls = 0;
-
-  function observe(
-    method: string,
-    url: string,
-    status: number | undefined,
-    allowed: boolean,
-    blockedReason?: string,
-  ) {
-    const key = `${method}|${url}|${status ?? ""}|${allowed}`;
-    if (seen.has(key)) return;
-    seen.add(key);
-    const call = { method, url, ...(status !== undefined ? { status } : {}) };
-    if (status === 401 || status === 403) {
-      authFailures.push({
-        ...call,
-        reason: status === 401 ? "backing_api_401_unauthorized" : "backing_api_403_forbidden",
-      });
-    } else if (status === 429) {
-      rateLimitFailures.push({ ...call, reason: "backing_api_429_rate_limited" });
-    } else if (!allowed) {
-      otherFailures.push({
-        ...call,
-        reason:
-          blockedReason === "response_incomplete"
-            ? "backing_api_incomplete_response"
-            : `backing_api_blocked:${blockedReason || "failed"}`,
-      });
-    } else if (status !== undefined && status >= 400) {
-      otherFailures.push({
-        ...call,
-        reason: `backing_api_${status}_${status >= 500 ? "server" : "client"}_error`,
-      });
-    } else if (status !== undefined && status >= 200 && status < 300) {
-      okDataCalls++;
-    }
+  const failures: Contracts.ReceiptBackingFailure[] = [];
+  let answers = 0;
+  const note = (method: string, url: string, status = 0, stopped?: string) => {
+    const call = JSON.stringify([method, url, status, stopped === undefined]);
+    if (seen.has(call)) return;
+    seen.add(call);
+    const wrong = status >= 400 && `backing_api_${status}_${status >= 500 ? "server" : "client"}_error`;
+    const reason = REASONS.get(status) ?? stopped ?? wrong;
+    if (reason) failures.push({ method, url, reason, ...(status && { status }) });
+    else if (status >= 200 && status < 300) answers += 1;
+  };
+  for (const { method, url, status, resourceType, allowed, blockedReason: why } of networkReceipts) {
+    if (resourceType !== "xhr" && resourceType !== "fetch") continue;
+    const isCut = why === "response_incomplete";
+    const stopped = isCut ? "backing_api_incomplete_response" : `backing_api_blocked:${why || "failed"}`;
+    note(method, url, status, allowed ? undefined : stopped);
   }
+  for (const { method, url, status } of apiExchanges) note(method, urlOf(url), status);
+  for (const { method, url } of pendingApiRequests)
+    failures.push({ method, url: urlOf(url), reason: "backing_api_incomplete_in_flight" });
 
-  for (const r of params.networkReceipts) {
-    if (r.resourceType === "xhr" || r.resourceType === "fetch")
-      observe(r.method, r.url, r.status, r.allowed, r.blockedReason);
-  }
-  for (const ex of params.apiExchanges ?? [])
-    observe(ex.method, sanitizeUrlForReceipt(ex.url), ex.status, true);
-
-  for (const pending of params.pendingApiRequests ?? []) {
-    otherFailures.push({
-      method: pending.method,
-      url: sanitizeUrlForReceipt(pending.url),
-      reason: "backing_api_incomplete_in_flight",
-    });
-  }
-
-  const backingFailures = [...authFailures, ...rateLimitFailures, ...otherFailures];
-
-  const { documentStatus, traceOutcome } = params;
-  // Backing calls outrank trace and document status. Preserve the same order in the signed evidence.
-  let outcome: Contracts.TerminalOutcome = "ok";
-  if (authFailures.length) outcome = okDataCalls ? "source_partial" : "not_authorized";
-  else if (rateLimitFailures.length) outcome = okDataCalls ? "source_partial" : "source_blocked";
-  else if (otherFailures.length) outcome = "source_partial";
-  else if (traceOutcome && traceOutcome !== "ok") outcome = traceOutcome;
-  else if (documentStatus === 401 || documentStatus === 403) outcome = "not_authorized";
-  else if (documentStatus === 429) outcome = "source_blocked";
-  else if (documentStatus !== undefined && documentStatus >= 400) outcome = "source_partial";
-  return { outcome, certifiedClean: outcome === "ok", backingFailures };
+  const isDenied = (status?: number) => status === 401 || status === 403;
+  const denied = failures.filter(({ status }) => isDenied(status));
+  const limited = failures.filter(({ status }) => status === 429);
+  const others = failures.filter((failure) => !denied.includes(failure) && !limited.includes(failure));
+  let outcome = traceOutcome;
+  if (denied.length || limited.length)
+    outcome = answers ? "source_partial" : denied.length ? "not_authorized" : "source_blocked";
+  else if (others.length) outcome = "source_partial";
+  else if (traceOutcome === "ok" && documentStatus >= 400)
+    outcome = isDenied(documentStatus)
+      ? "not_authorized"
+      : documentStatus === 429
+        ? "source_blocked"
+        : "source_partial";
+  return { outcome, certifiedClean: outcome === "ok", backingFailures: [...denied, ...limited, ...others] };
 }
 
-export interface PrepareReceiptEvidenceInput {
-  leaseId: string;
-  generation: number;
-  principalId: string;
-  engineVersion: string;
-  engineDigest: string;
-  sourceUrl: string;
-  documentStatus?: number;
-  traceOutcome?: Contracts.TerminalOutcome;
-  networkReceipts: readonly Contracts.NetworkReceipt[];
-  apiExchanges?: readonly Contracts.CapturedApiExchange[];
-  pendingApiRequests?: ReadonlyArray<{ method: string; url: string }>;
-  redactedFields?: readonly string[];
-  recording?: Contracts.RecordingManifest;
+export interface ReceiptFacts extends Observed {
+  readonly leaseId: string;
+  readonly generation: number;
+  readonly principalId: string;
+  readonly engineVersion: string;
+  readonly engineDigest: string;
+  readonly sourceUrl: string;
+  readonly redactedFields?: readonly string[];
+  readonly recording?: Contracts.RecordingManifest;
 }
 
-export interface SignPreparedReceiptOptions {
-  records: readonly unknown[];
-  privateKeyPem: string;
-  keyId?: string;
-  manifestDigest?: string;
-  redactedFields?: readonly string[];
-  requireClean?: boolean;
-}
-
-export interface SignEvidenceReceiptInput extends PrepareReceiptEvidenceInput {
-  manifestDigest?: string;
-  records: readonly unknown[];
-  privateKeyPem: string;
-  keyId?: string;
-  requireClean?: boolean;
-}
-
-export function prepareReceiptEvidence(
-  input: PrepareReceiptEvidenceInput,
-): Contracts.PreparedReceiptEvidence {
-  const redactedSet = new Set<string>(input.redactedFields ?? []);
-  const summarizedNetwork: Contracts.ReceiptNetworkEntry[] = input.networkReceipts.map((r) => ({
-    method: r.method,
-    url: sanitizeUrlForReceipt(r.url),
-    resourceType: r.resourceType,
-    ...(r.status !== undefined ? { status: r.status } : {}),
-    allowed: r.allowed,
-    ...(r.blockedReason ? { blockedReason: r.blockedReason } : {}),
-    bytesReceived: r.bytesReceived,
-  }));
-
-  let finalOrigin = "";
-  try {
-    finalOrigin = new URL(input.sourceUrl).origin;
-  } catch {
-    finalOrigin = "";
-  }
-
-  const resolvedDocStatus =
-    input.documentStatus ??
-    [...input.networkReceipts].reverse().find((r) => r.resourceType === "document" && r.status !== undefined)
-      ?.status;
-
-  const honest = evaluateHonestReceiptOutcome({
-    ...(resolvedDocStatus !== undefined ? { documentStatus: resolvedDocStatus } : {}),
-    networkReceipts: summarizedNetwork,
-    ...(input.apiExchanges ? { apiExchanges: input.apiExchanges } : {}),
-    ...(input.pendingApiRequests ? { pendingApiRequests: input.pendingApiRequests } : {}),
-    ...(input.traceOutcome ? { traceOutcome: input.traceOutcome } : {}),
-  });
-
+/** Everything a receipt says, apart from the records and the signature. */
+export function prepareReceiptEvidence(facts: ReceiptFacts): Contracts.PreparedReceiptEvidence {
+  const { leaseId, generation, principalId, engineVersion, engineDigest, sourceUrl, recording } = facts;
+  const networkReceipts = facts.networkReceipts.map(
+    ({ method, url, resourceType, status, allowed, blockedReason, bytesReceived }) =>
+      defined({ method, url: urlOf(url), resourceType, status, allowed, blockedReason, bytesReceived }),
+  );
+  const isDocument = ({ resourceType, status }: Contracts.ReceiptNetworkEntry) =>
+    resourceType === "document" && status !== undefined;
+  const documentStatus = facts.documentStatus ?? networkReceipts.findLast(isDocument)?.status;
+  const { recordingId = "", frameCount = 0, totalBytes = 0, manifestSha256 = "" } = recording ?? {};
   return {
     schemaVersion: "1.0",
-    leaseId: input.leaseId,
-    generation: input.generation,
-    principalId: input.principalId,
-    engineVersion: input.engineVersion,
-    engineDigest: input.engineDigest,
-    sourceUrl: sanitizeUrlForReceipt(input.sourceUrl),
-    finalOrigin,
-    ...(resolvedDocStatus !== undefined ? { documentStatus: resolvedDocStatus } : {}),
-    outcome: honest.outcome,
-    certifiedClean: honest.certifiedClean,
-    backingFailures: honest.backingFailures,
     redactionVersion: "1.0",
-    redactedFields: [...redactedSet].sort(),
-    networkReceipts: summarizedNetwork,
-    ...(input.recording
-      ? {
-          recording: {
-            recordingId: input.recording.recordingId,
-            frameCount: input.recording.frameCount,
-            totalBytes: input.recording.totalBytes,
-            manifestSha256: input.recording.manifestSha256,
-          },
-        }
-      : {}),
+    leaseId,
+    generation,
+    principalId,
+    engineVersion,
+    engineDigest,
+    documentStatus,
+    networkReceipts,
+    ...judge({ ...facts, documentStatus, networkReceipts }),
+    sourceUrl: urlOf(sourceUrl),
+    finalOrigin: URL.parse(sourceUrl)?.origin ?? "",
+    redactedFields: [...new Set(facts.redactedFields)].sort(),
+    recording: recording && { recordingId, frameCount, totalBytes, manifestSha256 },
   };
+}
+
+export interface ReceiptSigning {
+  readonly records: readonly unknown[];
+  readonly privateKeyPem: string;
+  readonly keyId?: string;
+  readonly manifestDigest?: string;
+  /** Refuse unless the page and everything behind it went well. */
+  readonly requireClean?: boolean;
 }
 
 export function signPreparedReceiptEvidence(
   prepared: Contracts.PreparedReceiptEvidence,
-  options: SignPreparedReceiptOptions,
+  signing: ReceiptSigning,
 ): Contracts.SignedEvidenceReceipt {
-  if (options.requireClean && (!prepared.certifiedClean || prepared.outcome !== "ok")) {
+  const { records: given, privateKeyPem, keyId = "belljar-receipt-key-1", manifestDigest } = signing;
+  if (signing.requireClean && !(prepared.certifiedClean && prepared.outcome === "ok"))
     throw new ReceiptCleanCertificationError(prepared.outcome, prepared.backingFailures);
-  }
-
-  const redactedSet = new Set<string>([...prepared.redactedFields, ...(options.redactedFields ?? [])]);
-  const signedRecords: Contracts.SignedRecordEntry[] = options.records.map((raw, idx) => {
-    const sanitized = sanitizeJsonValue(raw, redactedSet);
-    const idCandidate =
-      sanitized && typeof sanitized === "object" && "id" in (sanitized as Record<string, unknown>)
-        ? String((sanitized as Record<string, unknown>).id)
-        : `rec-${idx + 1}`;
-    return {
-      recordId: idCandidate,
-      sha256: sha256Hex(canonicalJsonStringify(sanitized)),
-      data: sanitized,
-    };
+  const left = new Set(prepared.redactedFields);
+  const records = given.map((record, i) => {
+    const data = withoutCredentials(record, left);
+    const recordId = isPlainObject(data) && "id" in data ? String(data.id) : `rec-${i + 1}`;
+    return { recordId, sha256: hashOf(data), data };
   });
-
-  const recordsManifestSha256 = sha256Hex(canonicalJsonStringify(signedRecords));
-
-  const payload: Contracts.EvidenceReceiptPayload = {
+  const payload: Contracts.EvidenceReceiptPayload = defined({
     ...prepared,
     receiptId: randomUUID(),
     issuedAt: new Date().toISOString(),
-    ...(options.manifestDigest ? { manifestDigest: options.manifestDigest } : {}),
-    redactedFields: [...redactedSet].sort(),
-    records: signedRecords,
-    recordsManifestSha256,
-  };
-
-  const canonical = canonicalJsonStringify(payload);
-  const payloadSha256 = sha256Hex(canonical);
-  const signature = sign(null, Buffer.from(canonical, "utf8"), options.privateKeyPem).toString("base64");
-
-  return {
-    payload,
-    payloadSha256,
-    keyId: options.keyId ?? "belljar-receipt-key-1",
-    algorithm: "Ed25519",
-    signature,
-  };
-}
-
-export function signEvidenceReceipt(input: SignEvidenceReceiptInput): Contracts.SignedEvidenceReceipt {
-  const prepared = prepareReceiptEvidence(input);
-  return signPreparedReceiptEvidence(prepared, {
-    records: input.records,
-    privateKeyPem: input.privateKeyPem,
-    ...(input.keyId ? { keyId: input.keyId } : {}),
-    ...(input.manifestDigest ? { manifestDigest: input.manifestDigest } : {}),
-    ...(input.redactedFields ? { redactedFields: input.redactedFields } : {}),
-    ...(input.requireClean !== undefined ? { requireClean: input.requireClean } : {}),
+    manifestDigest,
+    records,
+    redactedFields: [...left].sort(),
+    recordsManifestSha256: hashOf(records),
   });
+  const signature = sign(null, Buffer.from(canonicalWireJson(payload)), privateKeyPem).toString("base64");
+  return { payload, payloadSha256: hashOf(payload), keyId, algorithm: "Ed25519", signature };
 }
 
 export function verifyReceipt(
-  receipt: Contracts.SignedEvidenceReceipt,
+  { payload, payloadSha256, algorithm, signature }: Contracts.SignedEvidenceReceipt,
   publicKeyPem: string,
 ): Contracts.ReceiptVerificationResult {
   const errors: string[] = [];
-
-  if (receipt.algorithm !== "Ed25519") {
-    errors.push(`unsupported signature algorithm: ${String(receipt.algorithm)}`);
-  }
-
-  const canonical = canonicalJsonStringify(receipt.payload);
-  const computedPayloadSha = sha256Hex(canonical);
-  if (computedPayloadSha !== receipt.payloadSha256) {
-    errors.push(`payloadSha256 mismatch (expected ${receipt.payloadSha256}, computed ${computedPayloadSha})`);
-  }
-
-  for (const record of receipt.payload.records) {
-    const computedRecordSha = sha256Hex(canonicalJsonStringify(record.data));
-    if (computedRecordSha !== record.sha256) {
-      errors.push(`record ${record.recordId} sha256 mismatch`);
+  const check = (isTrue: boolean, error: string) => void (isTrue || errors.push(error));
+  const isSigned = () => {
+    try {
+      const signed = Buffer.from(canonicalWireJson(payload));
+      return verify(null, signed, publicKeyPem, Buffer.from(signature, "base64"));
+    } catch {
+      return false;
     }
-  }
-
-  const computedRecordsManifest = sha256Hex(canonicalJsonStringify(receipt.payload.records));
-  if (computedRecordsManifest !== receipt.payload.recordsManifestSha256) {
-    errors.push("recordsManifestSha256 mismatch");
-  }
-
-  let sigValid = false;
-  try {
-    sigValid = verify(
-      null,
-      Buffer.from(canonical, "utf8"),
-      publicKeyPem,
-      Buffer.from(receipt.signature, "base64"),
-    );
-  } catch {
-    sigValid = false;
-  }
-  if (!sigValid) {
-    errors.push("invalid Ed25519 signature");
-  }
-
-  // Honest-outcome cross-check: a 200 HTML shell with 401/403/5xx backing XHR/fetch MUST NOT certify ok!
-  const reEvaluated = evaluateHonestReceiptOutcome({
-    ...(receipt.payload.documentStatus !== undefined
-      ? { documentStatus: receipt.payload.documentStatus }
-      : {}),
-    networkReceipts: receipt.payload.networkReceipts,
-  });
-  if (!reEvaluated.certifiedClean && (receipt.payload.certifiedClean || receipt.payload.outcome === "ok")) {
-    errors.push(
-      `dishonest clean certification: backing API failures require "${reEvaluated.outcome}", not "${receipt.payload.outcome}"`,
-    );
-  }
-
-  return {
-    valid: errors.length === 0,
-    errors,
   };
+  check(algorithm === "Ed25519", `unsupported signature algorithm: ${algorithm}`);
+  check(hashOf(payload) === payloadSha256, "payloadSha256 mismatch");
+  for (const { recordId, sha256, data } of payload.records)
+    check(hashOf(data) === sha256, `record ${recordId} sha256 mismatch`);
+  check(hashOf(payload.records) === payload.recordsManifestSha256, "recordsManifestSha256 mismatch");
+  check(isSigned(), "invalid Ed25519 signature");
+  const { outcome, certifiedClean } = judge({ ...payload });
+  check(
+    certifiedClean || !(payload.certifiedClean || payload.outcome === "ok"),
+    `dishonest clean certification: backing API failures require "${outcome}", not "${payload.outcome}"`,
+  );
+  return { valid: errors.length === 0, errors };
 }

@@ -46,21 +46,13 @@ describe("DOM snapshot container traversal and prose preservation", () => {
     const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     try {
       const deadline = Date.now() + 30_000;
-      const pending = await provider.acquire(
-        {
-          principalId: "container-prose-test",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 800 } },
-          egressPolicy: { allowLoopbackOrigins: [origin] },
-          deadlineMs: deadline,
-        },
-        "container-prose-1",
-        deadline,
-      );
-      expect(pending.ok).toBe(true);
-      if (!pending.ok) return;
-      const { lease, controlToken } = await provider.ready(pending);
-      const control = await provider.openControl(lease, "full", { token: controlToken.token });
+      const pending = provider.acquire({
+        principalId: "container-prose-test",
+        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 800 } },
+        egressPolicy: { allowLoopbackOrigins: [origin] },
+        deadlineMs: deadline,
+      });
+      const { control } = await pending.ready;
       const session = new RuntimeSession(control);
       try {
         await session.goto(`${origin}/`, { waitUntil: "load" });
@@ -86,7 +78,7 @@ describe("DOM snapshot container traversal and prose preservation", () => {
         expect(tight.tree).not.toContain("Transformer");
       } finally {
         await session.close();
-        await provider.end(lease.leaseId, lease.generation, "completed");
+        await pending.end("completed");
       }
     } finally {
       await provider.close();

@@ -3,12 +3,12 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { once } from "node:events";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import https from "node:https";
 import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createBrowser, type EgressPolicy } from "../src/index.ts";
+import { createBrowser } from "../src/index.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "belljar-worker-"));
 const [key, cert] = [join(dir, "key"), join(dir, "cert")];
@@ -42,9 +42,16 @@ const pages: Record<string, () => string> = {
 
 async function serve(): Promise<string> {
   const server = https.createServer({ key: readFileSync(key), cert: readFileSync(cert) }, (req, res) => {
-    req.resume();
     const path = req.url ?? "/";
-    if (path === "/first") arrived.push(`${req.method} ${path}`);
+    let body = "";
+    req
+      .on("data", (chunk) => (body += chunk))
+      .on("end", () => {
+        if (path !== "/first") return;
+        arrived.push(
+          [req.method, path, body.includes(encodeURIComponent(SECRET)) ? "leaked" : []].flat().join(" "),
+        );
+      });
     const type = path === "/worker.js" ? "text/javascript" : "text/html";
     res.writeHead(200, { "content-type": type, "access-control-allow-origin": "*" });
     res.end(path === "/worker.js" ? worker() : (pages[path]?.() ?? "ok"));
@@ -78,12 +85,11 @@ async function visit(mode: "secret" | "read-only" | "filter", path: string) {
   arrived.length = 0;
   const browser = createBrowser({ warmPoolSize: 0, caBundlePem: readFileSync(cert, "utf8") });
   try {
-    if (mode === "secret") browser.registerSecret("pw", SECRET, { allowedOrigins: [home] });
     const readOnly = mode === "read-only" ? { egressPolicy: { readOnly: true } } : {};
     const session = await browser.open({ allow: [home, other], ...readOnly });
+    if (mode === "secret") await session.registerSecret("pw", SECRET, { allowedOrigins: [home] });
     if (mode === "filter") {
       session.use({ onRequest: (ctx) => (ctx.url.endsWith("/first") ? ctx.block("mine") : undefined) });
-      await session.whenHooksReady();
     }
     await session.goto(`${home}${path}`);
     const title = async () => (await session.act({ op: "eval", fn: "() => document.title" })).value;
@@ -121,11 +127,11 @@ describe.each(["secret", "filter"] as const)("a late %s", (mode) => {
       const session = await browser.open({ allow: [home, other] });
       await session.goto(`${home}/busy`);
       if (mode === "secret") {
-        browser.registerSecret("pw", SECRET, { allowedOrigins: [home] });
+        await session.registerSecret("pw", SECRET, { allowedOrigins: [home] });
         await session.act({ op: "eval", fn: "() => 1" });
       } else {
         session.use({ onRequest: (ctx) => (ctx.url.endsWith("/first") ? ctx.block("mine") : undefined) });
-        await session.whenHooksReady();
+        await session.act({ op: "eval", fn: "() => 1" });
       }
       // One that was already on its way may still land.
       await Bun.sleep(50);
@@ -140,43 +146,36 @@ describe.each(["secret", "filter"] as const)("a late %s", (mode) => {
   }, 60_000);
 });
 
-test.each(["filter", "read-only"] as const)(
-  "a browser kept for the same principal hands nothing of a session with a %s to the next one",
-  async (mode) => {
-    const browser = createBrowser({ warmPoolSize: 0, caBundlePem: readFileSync(cert, "utf8") });
-    const open = (policy: EgressPolicy) =>
-      browser.open({
-        principalId: "same",
-        reusePrincipalSlot: true,
-        egressPolicy: { allowLoopbackOrigins: [home, other], ...policy },
-      });
-    try {
-      const first = await open(mode === "read-only" ? { readOnly: true } : {});
-      if (mode === "filter") {
-        // Never decides, so the worker's request is still paused when the session ends.
-        first.use({ onRequest: (ctx) => (ctx.url.endsWith("/first") ? new Promise(() => {}) : undefined) });
-        await first.whenHooksReady();
-      }
-      await first.goto(`${home}/file`);
-      await Bun.sleep(150);
-      await first.close();
-
-      // Without a rule of its own, this session answers no pause.
-      const second = await open({ followOffsiteRedirects: true });
-      expect(second.flightTrace().readiness?.bootMode).toBe("same_principal_reuse");
-      arrived.length = 0;
-      await second.goto(`${home}/file`, { timeoutMs: 5_000 });
-      const title = async () => (await second.act({ op: "eval", fn: "() => document.title" })).value;
-      for (let i = 0; i < 100 && (await title()) === "waiting"; i++) await Bun.sleep(50);
-      expect(await title()).toBe("runs");
-      expect(arrived).toContain("POST /first");
-      expect(second.receipts().filter((r) => !r.allowed && r.host === "127.0.0.1")).toEqual([]);
-    } finally {
-      await browser.close();
-    }
-  },
-  60_000,
-);
+test("an extension that runs already is watched from the first secret on, and goes on", async () => {
+  const extension = join(dir, "extension");
+  mkdirSync(extension, { recursive: true });
+  const manifest = {
+    ...{ manifest_version: 3, name: "busy", version: "1.0.0" },
+    ...{ host_permissions: ["https://*/*"], background: { service_worker: "sw.js" } },
+  };
+  writeFileSync(join(extension, "manifest.json"), JSON.stringify(manifest));
+  const send = (body: string) =>
+    `fetch("${other}/first", { method: "POST", body: "${body}" }).catch(() => {});`;
+  writeFileSync(
+    join(extension, "sw.js"),
+    `setInterval(() => { ${send(`p=${encodeURIComponent(SECRET)}`)} ${send("harmless")} }, 50);`,
+  );
+  const browser = createBrowser({ warmPoolSize: 0, caBundlePem: readFileSync(cert, "utf8") });
+  try {
+    const session = await browser.open({ allow: [home, other], extensions: [extension] });
+    await session.goto(home);
+    for (let i = 0; i < 100 && !arrived.includes("POST /first leaked"); i++) await Bun.sleep(50);
+    expect(arrived).toContain("POST /first leaked");
+    await session.registerSecret("pw", SECRET, { allowedOrigins: [home] });
+    await session.act({ op: "eval", fn: "() => 1" });
+    await Bun.sleep(100);
+    arrived.length = 0;
+    await Bun.sleep(500);
+    expect(new Set(arrived)).toEqual(new Set(["POST /first"]));
+  } finally {
+    await browser.close();
+  }
+}, 60_000);
 
 test.each(["secret", "read-only"] as const)(
   "%s: a page hears that its service worker was refused",

@@ -65,14 +65,14 @@ test("a write that makes no progress fails and leaves no file", async () => {
 test("saveAtomically publishes the complete content despite short writes", async () => {
   shortWrites(2);
   const dest = join(dir, "nested", "file.txt");
-  await saveAtomically(dest, chunks("abc", "defg"), 1024, { exclusive: true });
+  await saveAtomically(dest, chunks("abc", "defg"), 1024, { isNew: true });
   expect(readFileSync(dest, "utf8")).toBe("abcdefg");
   expect(readdirSync(join(dir, "nested"))).toEqual(["file.txt"]);
 });
 
 test("a name as long as a filesystem allows is saved", async () => {
   const dest = join(dir, `${"n".repeat(236)}.csv`);
-  await saveAtomically(dest, chunks("abc"), 1024, { exclusive: true });
+  await saveAtomically(dest, chunks("abc"), 1024, { isNew: true });
   expect(readFileSync(dest, "utf8")).toBe("abc");
 });
 
@@ -87,12 +87,12 @@ test.if(process.platform === "darwin")(
     hdiutil("attach", image, "-nobrowse", "-mountpoint", mount);
     try {
       const dest = join(mount, "report.csv");
-      await saveAtomically(dest, chunks("mine"), 1024, { exclusive: true });
+      await saveAtomically(dest, chunks("mine"), 1024, { isNew: true });
       // A file over half the drive: there is only ever one copy of it, finished before it gets its name.
       const large = join(mount, "large.bin");
-      await saveAtomically(large, new Uint8Array(4.5 * 1024 * 1024), 8 * 1024 * 1024, { exclusive: true });
+      await saveAtomically(large, new Uint8Array(4.5 * 1024 * 1024), 8 * 1024 * 1024, { isNew: true });
       expect(statSync(large).size).toBe(4.5 * 1024 * 1024);
-      const again = saveAtomically(dest, chunks("other"), 1024, { exclusive: true });
+      const again = saveAtomically(dest, chunks("other"), 1024, { isNew: true });
       await expect(again).rejects.toMatchObject({ code: "EEXIST" });
       expect(readFileSync(dest, "utf8")).toBe("mine");
       expect(readdirSync(mount).filter((name) => name.endsWith(".partial"))).toEqual([]);

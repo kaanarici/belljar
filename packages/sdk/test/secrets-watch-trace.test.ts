@@ -1,17 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import http from "node:http";
 import type net from "node:net";
-import { LocalLeaseProvider } from "@belljar/engine";
-import {
-  createBrowser,
-  type ExfilAttemptEvent,
-  parseAndVerifyTrace,
-  SecretVault,
-  SecretVaultError,
-  TraceRecorder,
-} from "../src/index.ts";
+import type { ExfilAttemptEvent } from "@belljar/contracts";
+import { createBrowser, parseAndVerifyTrace } from "../src/index.ts";
 
 let appServer!: http.Server;
 let attackerServer!: http.Server;
@@ -22,6 +15,7 @@ let appReceived: string[] = [];
 let attackerSockets: string[] = [];
 let appSockets: string[] = [];
 const upgradedSockets = new Set<net.Socket>();
+const IN_ADDRESS = "in_the_address_5566";
 
 function acceptWebSocket(req: http.IncomingMessage, socket: net.Socket, log: string[]): void {
   log.push(`upgrade ${req.url}`);
@@ -51,7 +45,10 @@ beforeAll(async () => {
       });
       return;
     }
+    if (url === "/redirects") return res.writeHead(302, { location: `/told?for=${IN_ADDRESS}` }).end();
     res.writeHead(200, { "content-type": "text/html" });
+    if (url.startsWith("/told"))
+      return res.end(`<title>For ${IN_ADDRESS}</title><a href="/file?for=${IN_ADDRESS}" download>File</a>`);
     res.end(`<!doctype html><html><body>
       <h1>Vault Login</h1>
       <input id="pw" aria-label="Password" type="password" />
@@ -100,8 +97,8 @@ describe("SDK: secret handles, outbound exfil tripwire, read-only watch, redacte
     const browser = createBrowser({ warmPoolSize: 0, onExfilAttempt: (event) => events.push(event) });
     try {
       // Its base64 holds `+`, `/` and `=`, the characters URLs, forms and JSON escape.
-      browser.registerSecret("pw", "p?>~~~?>A1", { allowedOrigins: [appOrigin] });
       const session = await browser.open({ allow: [appOrigin, attackerOrigin] });
+      await session.registerSecret("pw", "p?>~~~?>A1", { allowedOrigins: [appOrigin] });
       await session.goto(`${appOrigin}/`);
       const snap = await session.snapshot();
       const pw = snap.find({ role: "textbox", name: "Password" });
@@ -130,13 +127,12 @@ describe("SDK: secret handles, outbound exfil tripwire, read-only watch, redacte
     });
 
     try {
-      const handle = browser.registerSecret("prod_pw", secretValue, { allowedOrigins: [appOrigin] });
-      expect(handle).toEqual({ name: "prod_pw", allowedOrigins: [appOrigin] });
-      expect(JSON.stringify(handle)).not.toContain(secretValue);
-
       const session = await browser.open({
         allow: [appOrigin, attackerOrigin],
       });
+      const handle = await session.registerSecret("prod_pw", secretValue, { allowedOrigins: [appOrigin] });
+      expect(handle).toMatchObject({ name: "prod_pw", allowedOrigins: [appOrigin] });
+      expect(JSON.stringify(handle)).not.toContain(secretValue);
       await session.goto(`${appOrigin}/`);
 
       const snap = await session.snapshot({ budgetTokens: 500 });
@@ -194,17 +190,13 @@ describe("SDK: secret handles, outbound exfil tripwire, read-only watch, redacte
       expect(events).toEqual(["initial", "diff"]);
       expect(session.latestSnapshotId).toBe(snapIdBeforeWatch);
 
-      // Redacted TraceRecorder never leaks secret value in signed trace.
-      const recorder = new TraceRecorder({
-        principalId: session.lease.principalId,
-        startUrl: `${appOrigin}/?leak=${secretValue}`,
-        redact: (text) => text.replaceAll(secretValue, "[REDACTED:prod_pw]"),
-      });
-      recorder.recordAction({ op: "fill", target: "@e1", secret: "prod_pw" }, fillReceipt);
-      const signed = recorder.finalize();
+      // What the session records about it is redacted too.
+      const recording = session.startTraceRecording();
+      await session.act({ op: "fill", target: "#pw", secret: "prod_pw" });
+      const signed = await recording.stop();
+      expect(signed.ndjson).toContain("prod_pw");
       expect(signed.ndjson).not.toContain(secretValue);
-      const verified = parseAndVerifyTrace(signed.ndjson, signed.publicKeyPem);
-      expect(verified.keyPinned).toBe(true);
+      expect(parseAndVerifyTrace(signed.ndjson, signed.publicKeyPem).keyPinned).toBe(true);
 
       await session.close();
     } finally {
@@ -220,8 +212,8 @@ describe("SDK: secret handles, outbound exfil tripwire, read-only watch, redacte
     const browser = createBrowser({ warmPoolSize: 0, onExfilAttempt: (event) => exfilEvents.push(event) });
     const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
     try {
-      browser.registerSecret("tok", secretValue, { allowedOrigins: [appOrigin] });
       const session = await browser.open({ allow: [appOrigin, attackerOrigin] });
+      await session.registerSecret("tok", secretValue, { allowedOrigins: [appOrigin] });
       await session.goto(`${appOrigin}/`);
       const snap = await session.snapshot({ diff: false });
       const tok = snap.find({ role: "textbox", name: "Token" });
@@ -294,8 +286,8 @@ describe("SDK: secret handles, outbound exfil tripwire, read-only watch, redacte
     const attackerPort = new URL(attackerOrigin).port;
     const browser = createBrowser({ warmPoolSize: 0 });
     try {
-      browser.registerSecret("tok", secretValue, { allowedOrigins: [appOrigin] });
       const session = await browser.open({ allow: [appOrigin, attackerOrigin] });
+      await session.registerSecret("tok", secretValue, { allowedOrigins: [appOrigin] });
       await session.goto(`${appOrigin}/`);
       const snap = await session.snapshot({ diff: false });
       const tok = snap.find({ role: "textbox", name: "Token" });
@@ -324,64 +316,48 @@ describe("SDK: secret handles, outbound exfil tripwire, read-only watch, redacte
     }
   }, 30_000);
 
-  test("real Chrome: a principal-scoped secret cannot be filled by another tenant on its allowed origin", async () => {
-    const secretValue = "tenant_A_only_pw_778899";
-    const browser = createBrowser({ warmPoolSize: 0 });
-    try {
-      browser.registerSecret("a_pw", secretValue, { allowedOrigins: [appOrigin], principalId: "tenant-a" });
-      for (const [principalId, effect] of [
-        ["tenant-b", "refused"],
-        ["tenant-a", "confirmed"],
-      ] as const) {
-        const session = await browser.open({ principalId, allow: [appOrigin] });
-        await session.goto(`${appOrigin}/`);
-        const snap = await session.snapshot({ diff: false });
-        const pw = snap.find({ role: "textbox", name: "Password" });
-        if (!pw) throw new Error("Password textbox not found");
-        const receipt = await session.act({ op: "fill", target: pw, secret: "a_pw" });
-        expect(receipt.effect).toBe(effect);
-        if (effect === "refused") expect(receipt.evidence.reason).toBe("secret_origin_refused");
-        await session.close();
-      }
-    } finally {
-      await browser.close();
-    }
+  test("a session says no secret that a redirect put into its page's address and the page into its title", async () => {
+    await using browser = createBrowser({ warmPoolSize: 0 });
+    await using session = await browser.open({ allow: [appOrigin] });
+    await session.registerSecret("pw", IN_ADDRESS, { allowedOrigins: [appOrigin] });
+    const page = `${appOrigin}/redirects`;
+    const goto = await session.goto(page);
+    const { privateKey } = generateKeyPairSync("ed25519");
+    const signing = { privateKeyPem: `${privateKey.export({ type: "pkcs8", format: "pem" })}`, records: [] };
+    const signed = await session.issueSignedReceipt(signing);
+    const shown = `${appOrigin}/told?for=[REDACTED:pw]`;
+    expect([goto.finalUrl, goto.receipt.url]).toEqual([shown, shown]);
+    const tabs = await session.tabs();
+    expect(tabs).toMatchObject([{ url: shown, title: "For [REDACTED:pw]" }]);
+    const newTab = await session.newTab(page);
+    const switchTab = await session.switchTab(tabs[0]?.targetId ?? "");
+    await session.act({ op: "click", target: { role: "link", name: "File" } });
+    const said = {
+      ...{ goto, signed, tabs, newTab, switchTab },
+      act: await session.act({ op: "reload" }),
+      snapshot: await session.snapshot(),
+      handoff: await session.detectHandoff(),
+      apiSpec: await session.exportApiSpec(),
+      receipts: session.receipts(),
+      download: await session.waitForDownload(),
+      downloads: await session.listDownloads(),
+    };
+    expect(said.download.url).toBe(`${appOrigin}/file?for=[REDACTED:pw]`);
+    const telling = Object.entries(said).filter(([, answer]) => JSON.stringify(answer).includes(IN_ADDRESS));
+    expect(telling.map(([what]) => what)).toEqual([]);
   }, 60_000);
 
-  test("registerSecret fails closed when no tripwire scans with this browser's vault", async () => {
-    const codeOf = (fn: () => unknown): string => {
-      try {
-        fn();
-      } catch (error) {
-        if (error instanceof SecretVaultError) return error.code;
-        throw error;
-      }
-      return "no_error";
-    };
-    const scope = { allowedOrigins: ["https://app.example.com"] };
-
-    const custom = createBrowser({ provider: new LocalLeaseProvider({ warmPoolSize: 0 }) });
-    expect(codeOf(() => custom.registerSecret("k", "custom-provider-secret", scope))).toBe(
-      "tripwire_unavailable",
+  test("a secret belongs to its session, and one that is not set is refused by its name", async () => {
+    await using browser = createBrowser({ warmPoolSize: 0 });
+    await using mine = await browser.open({ allow: [appOrigin] });
+    await using other = await browser.open({ allow: [appOrigin] });
+    await expect(mine.registerSecret("pw", undefined, { allowedOrigins: [appOrigin] })).rejects.toThrow(
+      "pw is empty",
     );
-    await custom.close();
-
-    const remote = createBrowser({ endpoint: "http://127.0.0.1:9", apiKey: "test" });
-    expect(codeOf(() => remote.registerSecret("k", "remote-mode-secret", scope))).toBe(
-      "tripwire_unavailable",
-    );
-    await remote.close();
-    expect(() =>
-      createBrowser({ endpoint: "http://127.0.0.1:9", apiKey: "test", secretVault: new SecretVault() }),
-    ).toThrow(/secretVault/);
-
-    const vault = new SecretVault();
-    const wired = createBrowser({
-      provider: new LocalLeaseProvider({ warmPoolSize: 0, secretVault: vault }),
-      secretVault: vault,
-    });
-    expect(codeOf(() => wired.registerSecret("k", "wired-provider-secret", scope))).toBe("no_error");
-    expect(vault.size).toBe(1);
-    await wired.close();
-  });
+    await mine.registerSecret("pw", "only_in_mine_778899", { allowedOrigins: [appOrigin] });
+    expect(await other.listSecrets()).toEqual([]);
+    await other.goto(`${appOrigin}/`);
+    const step = { op: "fill", target: { name: "Password" }, secret: "pw" } as const;
+    await expect(other.act(step)).rejects.toMatchObject({ reason: "secret_origin_refused" });
+  }, 60_000);
 });

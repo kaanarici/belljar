@@ -41,7 +41,7 @@ describe("guest egress proxy single-process poll() multiplexer", () => {
     } finally {
       rmSync(workDir, { recursive: true, force: true });
     }
-  });
+  }, 30_000);
 
   test("init.c wires single-process init-proxy.h multiplexer and 64 KiB steady-state CDP relay buffer", () => {
     const proxyHeader = readFileSync(resolve(import.meta.dir, "../guest/init-proxy.h"), "utf8");

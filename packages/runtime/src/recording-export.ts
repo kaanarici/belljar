@@ -52,20 +52,17 @@ export interface EncodeRecordingVideoInput {
 }
 
 const FPS = 25;
-/** A recording can span its whole session. The encode's time follows the number of frames, which is capped. */
+/** Longer spans are refused up front: an encode must finish well inside one request. */
 export const MAX_EXPORT_DURATION_MS = WIRE_LIMITS.MAX_REVIEWED_SESSION_MS;
-const quote = (path: string): string => `'${path.replaceAll("'", "'\\''")}'`;
 
 /** Pixel size from a JPEG's start-of-frame marker, or undefined when the bytes are not a JPEG. */
 export function jpegSize(bytes: Uint8Array): { width: number; height: number } | undefined {
-  for (let i = 2; i + 9 < bytes.length && bytes[i] === 0xff; ) {
+  const word = (at: number) => ((bytes[at] ?? 0) << 8) | (bytes[at + 1] ?? 0);
+  for (let i = 2; i + 9 < bytes.length && bytes[i] === 0xff; i += 2 + word(i + 2)) {
     const marker = bytes[i + 1] ?? 0;
-    const length = ((bytes[i + 2] ?? 0) << 8) | (bytes[i + 3] ?? 0);
-    if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
-      const height = ((bytes[i + 5] ?? 0) << 8) | (bytes[i + 6] ?? 0);
-      return { width: ((bytes[i + 7] ?? 0) << 8) | (bytes[i + 8] ?? 0), height };
-    }
-    i += 2 + length;
+    // The others in this range hold tables.
+    if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker))
+      return { width: word(i + 7), height: word(i + 5) };
   }
   return undefined;
 }
@@ -78,44 +75,33 @@ export function concatList(
   frames: readonly Pick<RecordedVideoFrame, "filePath" | "capturedAtMs">[],
   endAtMs: number,
 ): { list: string; slots: number } {
-  if (frames.some((f) => /[\r\n]/.test(f.filePath))) {
-    throw new Error("Recording frame path contains a line break");
-  }
-  const t0 = frames[0]?.capturedAtMs ?? endAtMs;
-  const slotOf = (ms: number) => Math.round(((ms - t0) * FPS) / 1000);
+  const startMs = frames[0]?.capturedAtMs ?? endAtMs;
+  const slotOf = (ms: number) => Math.round(((ms - startMs) * FPS) / 1000);
   const slots = Math.max(1, slotOf(endAtMs));
-  const runs: Array<{ filePath: string; slots: number }> = [];
-  frames.forEach((frame, i) => {
-    const from = Math.min(slotOf(frame.capturedAtMs), slots - 1);
-    const until = Math.min(slots, i + 1 < frames.length ? slotOf(frames[i + 1]?.capturedAtMs ?? 0) : slots);
-    const last = runs.at(-1);
-    if (until <= from && i + 1 < frames.length) return;
-    const n = Math.max(1, until - from);
-    if (last && last.filePath === frame.filePath) last.slots += n;
-    else runs.push({ filePath: frame.filePath, slots: n });
+  const starts = frames.map(({ capturedAtMs }) => Math.min(slotOf(capturedAtMs), slots - 1));
+  const lines = frames.flatMap(({ filePath }, i) => {
+    if (/[\r\n]/.test(filePath)) throw new Error("Recording frame path contains a line break");
+    const held = (starts[i + 1] ?? slots) - (starts[i] ?? 0);
+    const entry = (count: number) => [
+      `file '${filePath.replaceAll("'", "'\\''")}'`,
+      `duration ${(count / FPS).toFixed(3)}`,
+    ];
+    if (i < frames.length - 1) return held ? entry(held) : [];
+    return held > 1 ? [...entry(held - 1), ...entry(1)] : entry(1);
   });
-  const tail = runs.at(-1);
-  if (tail && tail.slots > 1) {
-    tail.slots -= 1;
-    runs.push({ filePath: tail.filePath, slots: 1 });
-  }
-  const lines = ["ffconcat version 1.0"];
-  for (const run of runs)
-    lines.push(`file ${quote(run.filePath)}`, `duration ${(run.slots / FPS).toFixed(3)}`);
-  return { list: `${lines.join("\n")}\n`, slots };
+  return { list: `${["ffconcat version 1.0", ...lines].join("\n")}\n`, slots };
 }
 
 function runFfmpeg(ffmpeg: string, args: string[], timeoutMs: number, signal?: AbortSignal): Promise<void> {
-  return new Promise<void>((done, reject) => {
-    execFile(ffmpeg, args, { timeout: timeoutMs, signal }, (error, _stdout, stderr) => {
-      if (!error) return done();
-      if (signal?.aborted) {
-        return reject(new RecordingExportError("recording_export_aborted", "The export was cancelled"));
-      }
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-        return reject(new RecordingExportError("ffmpeg_unavailable", `ffmpeg not found (${ffmpeg})`));
-      }
-      reject(new RecordingExportError("ffmpeg_failed", String(stderr).trim().slice(-500) || error.message));
+  return new Promise((resolve, reject) => {
+    execFile(ffmpeg, args, { timeout: timeoutMs, signal, killSignal: "SIGKILL" }, (error, _, stderr) => {
+      const fail = (code: RecordingExportErrorCode, message: string) =>
+        reject(new RecordingExportError(code, message));
+      if (!error) resolve();
+      else if (signal?.aborted) fail("recording_export_aborted", "The export was cancelled");
+      else if ((error as NodeJS.ErrnoException).code === "ENOENT")
+        fail("ffmpeg_unavailable", `ffmpeg not found (${ffmpeg})`);
+      else fail("ffmpeg_failed", String(stderr).trim().slice(-500) || error.message);
     });
   });
 }
@@ -127,46 +113,44 @@ function runFfmpeg(ffmpeg: string, args: string[], timeoutMs: number, signal?: A
  * sizes (headless viewports are often odd-height) and a mid-stream size change would otherwise end the
  * video early.
  */
-export async function encodeRecordingVideo(
-  input: EncodeRecordingVideoInput,
-): Promise<{ bytes: number; durationMs: number }> {
-  if (input.frames.length === 0) {
-    throw new RecordingExportError("recording_empty", "The recording has no frames to export");
-  }
-  const spanMs = input.endAtMs - (input.frames[0]?.capturedAtMs ?? input.endAtMs);
-  if (spanMs > MAX_EXPORT_DURATION_MS) {
+export async function encodeRecordingVideo({
+  frames,
+  endAtMs,
+  outPath,
+  ffmpegPath = process.env.BELLJAR_FFMPEG ?? "ffmpeg",
+  timeoutMs = 120_000,
+  signal,
+}: EncodeRecordingVideoInput): Promise<{ bytes: number; durationMs: number }> {
+  const [first] = frames;
+  if (!first) throw new RecordingExportError("recording_empty", "The recording has no frames to export");
+  const spanMs = endAtMs - first.capturedAtMs;
+  if (spanMs > MAX_EXPORT_DURATION_MS)
     throw new RecordingExportError(
       "recording_too_long",
       `The span is ${Math.round(spanMs / 1000)} s; exports are limited to ${durationText(MAX_EXPORT_DURATION_MS)}`,
     );
-  }
-  let width = 2;
-  let height = 2;
-  for (const frame of input.frames) {
-    width = Math.max(width, Math.ceil(frame.width / 2) * 2);
-    height = Math.max(height, Math.ceil(frame.height / 2) * 2);
-  }
-  const { list, slots } = concatList(input.frames, input.endAtMs);
+  const largest = (side: "width" | "height") =>
+    2 * frames.reduce((most, frame) => Math.max(most, Math.ceil(frame[side] / 2)), 1);
+  const { list, slots } = concatList(frames, endAtMs);
   // Absolute, and `file:` below, so a name like `-x.mp4` or `tcp://…` is never an ffmpeg option or URL.
-  const outPath = resolve(input.outPath);
-  mkdirSync(dirname(outPath), { recursive: true });
-  const partial = `${outPath}.${randomUUID()}.partial`;
+  const path = resolve(outPath);
+  mkdirSync(dirname(path), { recursive: true });
+  const partial = `${path}.${randomUUID()}.partial`;
   const listPath = `${partial}.ffconcat`;
   writeFileSync(listPath, list, { mode: 0o600 });
-  const ffmpeg = input.ffmpegPath ?? process.env.BELLJAR_FFMPEG ?? "ffmpeg";
+  const pad = `pad=${largest("width")}:${largest("height")}:0:0,scale=out_range=tv,format=yuv420p`;
   const args = [
     ...["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-f", "concat", "-safe", "0", "-i", listPath],
-    ...["-vf", `pad=${width}:${height}:0:0,scale=out_range=tv,format=yuv420p`, "-fps_mode", "vfr"],
+    ...["-vf", pad, "-fps_mode", "vfr"],
     // No B-frames: with reordering the MP4 muxer drops the held tail from the stream duration.
     ...["-enc_time_base", `1/${FPS}`, "-bf", "0", "-c:v", "libx264", "-preset", "veryfast"],
     ...["-movflags", "+faststart", "-f", "mp4", `file:${partial}`],
   ];
   try {
-    await runFfmpeg(ffmpeg, args, input.timeoutMs ?? 120_000, input.signal);
-    renameSync(partial, outPath);
+    await runFfmpeg(ffmpegPath, args, timeoutMs, signal);
+    renameSync(partial, path);
   } finally {
-    rmSync(listPath, { force: true });
-    rmSync(partial, { force: true });
+    for (const file of [listPath, partial]) rmSync(file, { force: true });
   }
-  return { bytes: statSync(outPath).size, durationMs: (slots * 1000) / FPS };
+  return { bytes: statSync(path).size, durationMs: (slots * 1000) / FPS };
 }

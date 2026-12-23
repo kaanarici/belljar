@@ -1,28 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-import { randomBytes } from "node:crypto";
-export function liveViewPageHeaders(nonce: string): Record<string, string> {
-  return {
-    "content-type": "text/html; charset=utf-8",
-    "cache-control": "no-store",
-    "referrer-policy": "no-referrer",
-    "x-content-type-options": "nosniff",
-    "content-security-policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'`,
-  };
-}
-
-export function createLiveViewNonce(): string {
-  return randomBytes(16).toString("base64");
-}
-
 /**
  * Self-contained viewer: reads the token from the URL fragment (never sent to servers), streams
  * `<page>/stream` frames, and forwards pointer/keyboard input to `<page>/input` when the stream's
- * `x-belljar-live-view` header says `interactive` (the server enforces the mode either way).
+ * `live-view-mode` header says `interactive` (the server enforces the mode either way).
  */
-export function renderLiveViewPage(nonce: string): string {
+export function renderLiveViewPage(nonce: string, returnLabel = "Return control"): string {
   return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Live view</title>
 <style nonce="${nonce}">html,body{margin:0;height:100%;background:#111;color:#ccc;font:13px system-ui,sans-serif}body{display:flex;flex-direction:column;overflow:hidden}#bar{display:none;align-items:center;gap:6px;padding:6px 10px;background:#1a1a1a;border-bottom:1px solid #2b2b2b;flex-shrink:0}body[data-mode=interactive][data-controls=on] #bar{display:flex}#bar button{background:#262626;color:#e5e5e5;border:1px solid #3a3a3a;border-radius:5px;padding:3px 9px;font:12px system-ui,sans-serif;cursor:pointer}#bar button:hover{background:#333}#bar .sp{flex:1}#stage{flex:1;min-height:0;display:grid;place-items:center;position:relative}img{display:block;max-width:100%;max-height:100%;outline:none}body[data-mode=interactive] img{cursor:pointer}#s{position:fixed;top:8px;left:8px;font-size:12px;color:#aaa}body[data-mode=interactive][data-controls=on] #s{position:static;margin-left:6px}</style></head>
-<body data-controls="on"><div id="bar"><button id="bk" type="button" title="Back">&#8592;</button><button id="fw" type="button" title="Forward">&#8594;</button><button id="rl" type="button" title="Reload">&#8635;</button><span class="sp"></span><span id="s" role="status">Connecting…</span><button id="rt" type="button" title="Let the agent continue">Return control</button></div><div id="stage"><img id="v" alt="Live browser view" tabindex="0"></div>
+<body data-controls="on"><div id="bar"><button id="bk" type="button" title="Back">&#8592;</button><button id="fw" type="button" title="Forward">&#8594;</button><button id="rl" type="button" title="Reload">&#8635;</button><span class="sp"></span><span id="s" role="status">Connecting…</span><button id="rt" type="button">${returnLabel}</button></div><div id="stage"><img id="v" alt="Live browser view" tabindex="0"></div>
 <script nonce="${nonce}">
 const token = new URLSearchParams(location.hash.slice(1)).get("token") || "";
 const q = new URLSearchParams(location.search);
@@ -39,6 +24,7 @@ document.getElementById("rl").addEventListener("click", () => send({ type: "navi
 let done = false;
 document.getElementById("rt").addEventListener("click", async () => {
   const res = await fetch(base + "/return", { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: "{}" }).catch(() => undefined);
+  await res?.text();
   if (!res?.ok) { st.textContent = "Could not return control"; return; }
   done = true; mode = "watch"; document.body.dataset.mode = "watch"; document.body.dataset.controls = "off"; document.getElementById("stage").replaceChildren(st);
   st.textContent = "Control returned. You can close this page.";
@@ -51,7 +37,7 @@ addEventListener("keydown", (ev) => { if (mode !== "interactive" || ev.metaKey |
 (async () => {
   const res = await fetch(base + "/stream", { headers: auth, cache: "no-store" });
   if (!res.ok || !res.body) { st.textContent = "Live view unavailable (" + res.status + ")"; return; }
-  mode = res.headers.get("x-belljar-live-view") === "interactive" ? "interactive" : "watch";
+  mode = res.headers.get("live-view-mode") === "interactive" ? "interactive" : "watch";
   document.body.dataset.mode = mode;
   if (mode === "watch" || document.body.dataset.controls === "off") document.getElementById("stage").appendChild(st);
   const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();

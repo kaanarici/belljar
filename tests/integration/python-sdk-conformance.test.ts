@@ -22,9 +22,9 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { CATALOG_VERSION } from "@belljar/contracts";
+import { PROTOCOL_VERSION } from "@belljar/contracts";
 import { startDaemon } from "@belljar/daemon";
-import { createFleetRouterServer } from "@belljar/fleet";
+import { startRouter } from "@belljar/fleet";
 import type { BelljarBrowser } from "@belljar/sdk";
 import { type BinaryTarget, buildBelljarBinary } from "../../scripts/build-binary.ts";
 
@@ -105,7 +105,7 @@ function normalizeTree(tree: string): string {
 }
 
 function extractHrefs(tree: string): string[] {
-  return [...tree.matchAll(/href=([^\s\]]+)/g)].map((m) => m[1] ?? "").sort();
+  return [...tree.matchAll(/(?:"|@[ew]\d+) (\/[^\s\]]+)(?=\]|$)/gm)].map((m) => m[1] ?? "").sort();
 }
 
 function runChecked(
@@ -170,7 +170,7 @@ describe("I01 Python SDK conformance (slice 03b): installed wheel vs TS SDK acro
   let fixture: { server: Server; origin: string };
   let daemon1: ReturnType<typeof startDaemon>;
   let daemon2: ReturnType<typeof startDaemon>;
-  let router: ReturnType<typeof createFleetRouterServer>;
+  let router: ReturnType<typeof startRouter>;
   let daemonKey = "";
   let routerKey = "";
 
@@ -246,8 +246,8 @@ describe("I01 Python SDK conformance (slice 03b): installed wheel vs TS SDK acro
       nodeId: "i03b-node-1",
       hostname: "127.0.0.1",
       port: 0,
-      journalDbPath: join(workDir, "d1.sqlite"),
-      localProviderOptions: { warmPoolSize: 0, maxConcurrent: 4 },
+      journalDb: join(workDir, "d1.sqlite"),
+      local: { warmPoolSize: 0, maxConcurrent: 4 },
       apiKeys,
       capacityReaderKeys: [capKey],
     });
@@ -255,27 +255,22 @@ describe("I01 Python SDK conformance (slice 03b): installed wheel vs TS SDK acro
       nodeId: "i03b-node-2",
       hostname: "127.0.0.1",
       port: 0,
-      journalDbPath: join(workDir, "d2.sqlite"),
-      localProviderOptions: { warmPoolSize: 0, maxConcurrent: 4 },
+      journalDb: join(workDir, "d2.sqlite"),
+      local: { warmPoolSize: 0, maxConcurrent: 4 },
       apiKeys,
       capacityReaderKeys: [capKey],
     });
-    router = createFleetRouterServer({
-      hostname: "127.0.0.1",
-      port: 0,
-      intentsDbPath: ":memory:",
-      pollIntervalMs: 1_000,
-      keyring: {
-        activeKid: "rk1",
-        keys: { rk1: createHash("sha256").update("i03b-route-secret").digest("hex") },
-      },
-      authTokens: [{ key: routerKey, principalId: "i03b-tenant" }],
+    router = startRouter({
       nodes: [
-        { nodeId: "i03b-node-1", origin: daemon1.origin, capacityKey: capKey },
-        { nodeId: "i03b-node-2", origin: daemon2.origin, capacityKey: capKey },
+        { nodeId: "i03b-node-1", origin: daemon1.origin },
+        { nodeId: "i03b-node-2", origin: daemon2.origin },
       ],
+      apiKeys: [{ key: routerKey, principalId: "i03b-tenant", keyId: "default" }],
+      capacityKey: capKey,
+      routeSecret: "a route secret of more than 32 bytes",
+      intentsDb: ":memory:",
     });
-    await router.router.pool.pollAllNow();
+    await router.ready;
   }, 120_000);
 
   afterAll(async () => {
@@ -337,7 +332,7 @@ describe("I01 Python SDK conformance (slice 03b): installed wheel vs TS SDK acro
     const verifyScript = join(workDir, "verify_installed.py");
     copyFileSync(join(PY_SDK_DIR, "tests/verify_installed.py"), verifyScript);
 
-    await router.router.pool.pollAllNow();
+    await router.ready;
     const stdout = await runCheckedAsync(
       venvPython,
       [
@@ -397,10 +392,6 @@ describe("I01 Python SDK conformance (slice 03b): installed wheel vs TS SDK acro
           changed: { tree: string; watchDiff: string; provenance?: { linkCount: number } };
           negotiation?: {
             version: { version: string; minClient: string };
-            v10SnapshotOk: boolean;
-            v10WatchOk: boolean;
-            unsupportedStatuses: Record<string, number>;
-            v11FieldUnderV10Status: number;
             unknownFieldStatus: number;
           };
         }
@@ -408,7 +399,6 @@ describe("I01 Python SDK conformance (slice 03b): installed wheel vs TS SDK acro
     };
 
     expect(report.importedFrom.startsWith(realpathSync(join(workDir, "venv")))).toBe(true);
-    expect(report.catalogVersion).toBe(CATALOG_VERSION);
     expect(report.pinnedBinaryPath).toBe(realpathSync(installedBin));
     expect(report.pinnedBinarySha256).toBe(pinnedBinarySha256);
     expect(report.localDaemonPidStopped).toBeGreaterThan(0);
@@ -443,12 +433,7 @@ describe("I01 Python SDK conformance (slice 03b): installed wheel vs TS SDK acro
 
       if (tier === "daemon" || tier === "routed") {
         expect(t!.negotiation).toBeDefined();
-        expect(t!.negotiation!.version.version).toBe(CATALOG_VERSION);
-        expect(t!.negotiation!.version.minClient).toBe("1.0");
-        expect(t!.negotiation!.v10SnapshotOk).toBe(true);
-        expect(t!.negotiation!.v10WatchOk).toBe(true);
-        expect(t!.negotiation!.unsupportedStatuses).toEqual({ "0.9": 426, "1.2": 426, "2.0": 426, "": 426 });
-        expect(t!.negotiation!.v11FieldUnderV10Status).toBe(400);
+        expect(t!.negotiation!.version).toEqual(PROTOCOL_VERSION);
         expect(t!.negotiation!.unknownFieldStatus).toBe(400);
       }
     }

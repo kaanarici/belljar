@@ -1,15 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+// What Chrome and its proxy saw is one stream that only grows at its end.
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import http from "node:http";
-import type * as Contracts from "@belljar/contracts";
-import type { QuietCdpClient } from "../src/cdp.ts";
-import { QuietBrowserControl } from "../src/control.ts";
+import type { NetworkReceipt } from "@belljar/contracts";
+import type { QuietBrowserControl } from "../src/control.ts";
 import { HostEgressBroker, MAX_RECEIPTS_PER_LEASE } from "../src/egress.ts";
+import { FakeChrome } from "./fake-chrome.ts";
 
-const LEASE = "lease-stream";
-const POLICY: Contracts.EgressPolicy = {
-  allowedOrigins: ["http://allowed-only.invalid"],
-  allowPublicInternet: false,
-};
+const LEASE = "lease-1";
+const POLICY = { allowedOrigins: ["http://allowed-only.invalid"], allowPublicInternet: false };
 
 let broker: HostEgressBroker;
 const controls: QuietBrowserControl[] = [];
@@ -18,170 +17,116 @@ beforeEach(async () => {
   broker = await HostEgressBroker.start();
   broker.bind(LEASE, 1, POLICY);
 });
-
 afterEach(async () => {
   for (const control of controls.splice(0)) await control.close();
   await broker.close();
 });
 
-/** One refused proxy request, so the broker records exactly one receipt. */
-function brokerRequest(tag: string): Promise<number> {
+/** One request the proxy refuses, so it writes exactly one receipt. */
+function askProxy(tag: string): Promise<number> {
   return new Promise((resolve, reject) => {
-    const req = http.request(
-      {
-        host: "127.0.0.1",
-        port: broker.port,
-        method: "GET",
-        path: `http://127.0.0.1:9/${tag}`,
-        agent: false,
-      },
-      (res) => {
+    const path = `http://127.0.0.1:9/${tag}`;
+    http
+      .get({ host: "127.0.0.1", port: broker.port, path, agent: false }, (res) => {
         res.resume();
         res.on("end", () => resolve(res.statusCode ?? 0));
-      },
-    );
-    req.on("error", reject);
-    req.end();
+      })
+      .on("error", reject);
   });
 }
 
-async function attach(sessionId: string, role: Contracts.ControlRole = "owner") {
-  const handlers = new Map<string, Set<(params: Record<string, unknown>, sessionId?: string) => void>>();
-  const cdp = {
-    isClosed: false,
-    browserVersion: "test",
-    on(method: string, handler: (params: Record<string, unknown>, sessionId?: string) => void) {
-      const set = handlers.get(method) ?? new Set();
-      handlers.set(method, set);
-      set.add(handler);
-      return () => set.delete(handler);
-    },
-    async send() {
-      return {};
-    },
-    async getMainFrameId() {
-      return "frame-main";
-    },
-  } as unknown as QuietCdpClient;
-  const control = await QuietBrowserControl.attach({
-    leaseId: LEASE,
-    principalId: "tenant",
-    generation: 1,
-    capability: "read",
-    role,
-    deadlineMs: Date.now() + 60_000,
-    cdp,
-    sessionId,
-    preEnabled: true,
-    initialMainFrameId: "frame-main",
-    broker,
-    egressPolicy: { followOffsiteRedirects: true },
-    readiness: { engineVersion: "test" } as Parameters<typeof QuietBrowserControl.attach>[0]["readiness"],
-    assertActive: () => {},
-  });
+async function attach() {
+  const chrome = new FakeChrome();
+  const control = await chrome.control({ broker });
   controls.push(control);
-  const emit = (method: string, params: Record<string, unknown>) => {
-    for (const fn of handlers.get(method) ?? []) fn(params, sessionId);
-  };
-  const cdpReceipt = (requestId: string) => {
-    emit("Network.requestWillBeSent", {
-      requestId,
-      type: "Fetch",
-      request: { url: `https://example.invalid/${requestId}`, method: "GET", headers: {} },
-    });
-    emit("Network.loadingFinished", { requestId, encodedDataLength: 10 });
-  };
-  return { control, cdpReceipt };
+  return { chrome, control, load: (id: string) => chrome.request(id, `https://example.invalid/${id}`).all() };
 }
+const urls = (receipts: readonly NetworkReceipt[]) => receipts.map((receipt) => receipt.url);
+const asked = (...tags: string[]) => tags.map((tag) => `http://127.0.0.1:9/${tag}`);
 
-const urls = (receipts: readonly Contracts.NetworkReceipt[]) => receipts.map((r) => r.url);
-
-test("interleaved CDP and broker receipts form one append-only stream that keeps object identity", async () => {
-  const { control, cdpReceipt } = await attach("sess-a");
+test("receipts of both keep their place and are never made anew", async () => {
+  const { control, load } = await attach();
   let held = control.networkReceipts();
-  for (let act = 0; act < 20; act++) {
-    cdpReceipt(`cdp-${act}`);
-    expect(await brokerRequest(`broker-${act}`)).toBe(403);
-    cdpReceipt(`cdp-${act}-late`);
+  for (let i = 0; i < 20; i++) {
+    load(`page-${i}`);
+    expect(await askProxy(`proxy-${i}`)).toBe(403);
+    load(`page-${i}-late`);
     const now = control.networkReceipts();
     expect(now.length).toBe(held.length + 3);
-    for (let i = 0; i < held.length; i++) expect(now[i]).toBe(held[i] as Contracts.NetworkReceipt);
-    expect(now.at(-2)?.url).toBe(`http://127.0.0.1:9/broker-${act}`);
+    expect(held.every((receipt, at) => now[at] === receipt)).toBe(true);
     held = now;
   }
-  expect(held.length).toBe(60);
-  expect(control.droppedReceipts).toBe(0);
-  expect(new Set(held).size).toBe(held.length);
-  const brokerReceipts = broker.getReceipts();
-  expect(brokerReceipts.length).toBe(20);
-  expect(held.filter((r) => brokerReceipts.includes(r))).toEqual(brokerReceipts);
+  expect(control.log.dropped).toBe(0);
+  expect(held.filter((receipt) => broker.getReceipts().includes(receipt))).toEqual(broker.getReceipts());
   expect(control.flightTrace().network).toEqual(held);
 });
 
-test("a control attaching mid-lease sees earlier broker receipts once, then every later one", async () => {
-  await brokerRequest("before-1");
-  await brokerRequest("before-2");
-  const owner = await attach("sess-owner");
-  const observer = await attach("sess-observer", "observer");
-  await brokerRequest("after-1");
-  const expected = ["before-1", "before-2", "after-1"].map((tag) => `http://127.0.0.1:9/${tag}`);
-  expect(urls(owner.control.networkReceipts())).toEqual(expected);
-  expect(urls(observer.control.networkReceipts())).toEqual(expected);
-  expect(urls(broker.getReceipts())).toEqual(expected);
+test("a control that comes later has what the proxy saw before, once", async () => {
+  await askProxy("before-1");
+  await askProxy("before-2");
+  const { control } = await attach();
+  await askProxy("after");
+  expect(urls(control.networkReceipts())).toEqual(asked("before-1", "before-2", "after"));
 });
 
-test("closing a control stops broker receipts from a reused slot leaking into its stream", async () => {
-  const { control } = await attach("sess-closed");
-  await brokerRequest("kept");
+test("a closed control hears nothing of the next lease", async () => {
+  const { control } = await attach();
+  await askProxy("kept");
   await control.close();
   broker.revoke();
   broker.bind(LEASE, 1, POLICY);
-  await brokerRequest("after-close");
-  expect(urls(control.networkReceipts())).toEqual(["http://127.0.0.1:9/kept"]);
-  expect(urls(broker.getReceipts())).toEqual(["http://127.0.0.1:9/after-close"]);
+  await askProxy("after-close");
+  expect(urls(control.networkReceipts())).toEqual(asked("kept"));
+  expect(urls(broker.getReceipts())).toEqual(asked("after-close"));
 });
 
-test("broker onReceipt unsubscribe is idempotent and per subscription", async () => {
+test("two listeners on the proxy stop one by one", async () => {
   const seen: string[] = [];
-  const listener = (r: Contracts.NetworkReceipt) => seen.push(r.url);
-  const off = broker.onReceipt(listener);
-  const offTwin = broker.onReceipt(listener);
-  await brokerRequest("both");
+  const listener = ({ url }: NetworkReceipt) => seen.push(url);
+  const [off, offTwin] = [broker.onReceipt(listener), broker.onReceipt(listener)];
+  await askProxy("both");
   off();
   off();
-  await brokerRequest("twin-only");
+  await askProxy("twin-only");
   offTwin();
-  await brokerRequest("none");
-  expect(seen).toEqual(["both", "both", "twin-only"].map((tag) => `http://127.0.0.1:9/${tag}`));
-  expect(broker.getReceipts().length).toBe(3);
+  await askProxy("none");
+  expect(seen).toEqual(asked("both", "both", "twin-only"));
 });
 
-test("the unified ring stays bounded at twice the per-lease cap and counts evictions", async () => {
-  const { control, cdpReceipt } = await attach("sess-cap");
-  const capacity = MAX_RECEIPTS_PER_LEASE * 2;
-  const total = capacity + 7;
-  for (let i = 0; i < total; i++) cdpReceipt(`cap-${i}`);
+test("the oldest receipts make room, and it says how many did", async () => {
+  const { control, load } = await attach();
+  const room = MAX_RECEIPTS_PER_LEASE * 2;
+  for (let i = 0; i < room + 7; i++) load(`cap-${i}`);
   const receipts = control.networkReceipts();
-  expect(receipts.length).toBe(capacity);
+  expect(receipts.length).toBe(room);
   expect(receipts[0]?.url).toBe("https://example.invalid/cap-7");
-  expect(receipts.at(-1)?.url).toBe(`https://example.invalid/cap-${total - 1}`);
-  expect(control.droppedReceipts).toBe(7);
   expect(control.egressMeteringStats().droppedReceipts).toBe(7);
+  expect(control.log.receipts.since(3)).toMatchObject({ dropped: 4, nextCursor: room + 7 });
+  expect(control.log.receipts.since(room).items).toHaveLength(7);
 });
 
-test("broker receipts evicted before attach count as dropped exactly once", async () => {
-  const total = MAX_RECEIPTS_PER_LEASE + 5;
+test("a request that takes long is not forgotten while a thousand others start", async () => {
+  const { chrome, control } = await attach();
+  const slow = chrome.request("slow", "https://example.invalid/slow", { bytes: 4_321 });
+  slow.start();
+  for (let i = 0; i < MAX_RECEIPTS_PER_LEASE + 50; i++)
+    chrome.request(`other-${i}`, `https://example.invalid/${i}`).start();
+  slow.answer();
+  slow.finish();
+  expect(control.networkReceipts().at(-1)).toMatchObject({ requestId: "slow", bytesReceived: 4_321 });
+  expect(control.bytesByResourceType().fetch).toBe(4_321);
+});
+
+test("what the proxy forgot before a control came counts as dropped, once", async () => {
   let next = 0;
-  await Promise.all(
-    Array.from({ length: 25 }, async () => {
-      for (let i = next++; i < total; i = next++) await brokerRequest(`pre-${i}`);
-    }),
-  );
-  expect(broker.droppedReceipts).toBe(5);
-  const { control } = await attach("sess-late");
+  const total = MAX_RECEIPTS_PER_LEASE + 5;
+  const ask = async () => {
+    for (let i = next++; i < total; i = next++) await askProxy(`pre-${i}`);
+  };
+  await Promise.all(Array.from({ length: 25 }, ask));
+  const { control } = await attach();
   expect(control.networkReceipts().length).toBe(MAX_RECEIPTS_PER_LEASE);
-  await brokerRequest("post");
-  expect(broker.droppedReceipts).toBe(6);
+  await askProxy("post");
   expect(control.networkReceipts().length).toBe(MAX_RECEIPTS_PER_LEASE + 1);
-  expect(control.droppedReceipts).toBe(5);
+  expect(control.log.dropped).toBe(5);
 });

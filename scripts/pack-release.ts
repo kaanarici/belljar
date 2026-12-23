@@ -16,6 +16,7 @@ import { isBuiltin } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { withPageCode } from "./page-code.ts";
 
 const root = join(import.meta.dir, "..");
 const { values: args } = parseArgs({ options: { out: { type: "string" } } });
@@ -37,7 +38,8 @@ function writePackage(dir: string, fields: Record<string, unknown>): void {
 
 /** Fails when a bundle imports anything other than a runtime builtin. */
 function assertSelfContained(file: string): void {
-  const text = readFileSync(file, "utf8");
+  // The scanner does not take the line that names the program, though JavaScript does.
+  const text = readFileSync(file, "utf8").replace(/^#!.*/, "");
   const transpiler = new Bun.Transpiler({ loader: "js" });
   const bare = transpiler
     .scanImports(text)
@@ -80,32 +82,14 @@ const cliBuild = await Bun.build({
   naming: "cli.js",
   target: "bun",
   format: "esm",
-  plugins: [
-    {
-      // Only compiled binaries embed a prebuilt helper; the tarball builds it from native/fdpass.c instead.
-      name: "belljar-fdpass-lib-stub",
-      setup(build) {
-        build.onResolve({ filter: /^belljar:fdpass-lib$/ }, () => ({
-          path: "stub",
-          namespace: "fdpass-lib",
-        }));
-        build.onLoad({ filter: /.*/, namespace: "fdpass-lib" }, () => ({
-          contents: "export default undefined;",
-          loader: "js",
-        }));
-      },
-    },
-  ],
+  plugins: [withPageCode],
 });
 if (!cliBuild.success) {
   for (const log of cliBuild.logs) console.error(log);
   process.exit(1);
 }
 assertSelfContained(join(cliDir, "dist/cli.js"));
-cpSync(join(root, "packages/bridge/src/handoff-ui.html"), join(cliDir, "dist/handoff-ui.html"));
 cpSync(join(root, "skills/belljar/SKILL.md"), join(cliDir, "skills/belljar/SKILL.md"));
-// fdpass.ts resolves native/ beside dist/, so the bundled dist/cli.js finds it at the package root.
-cpSync(join(root, "packages/daemon/native/fdpass.c"), join(cliDir, "native/fdpass.c"));
 mkdirSync(join(cliDir, "bin"));
 writeFileSync(
   join(cliDir, "bin/belljar"),
@@ -116,7 +100,7 @@ writePackage(cliDir, {
   name: "belljar",
   description: rootPkg.description,
   bin: { belljar: "bin/belljar" },
-  files: ["bin", "dist", "native", "skills", "NOTICE"],
+  files: ["bin", "dist", "skills", "NOTICE"],
   engines: { bun: ">=1.4.4" },
 });
 

@@ -1,12 +1,12 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, setSystemTime, test } from "bun:test";
 import { once } from "node:events";
 import http from "node:http";
 import net from "node:net";
 import { type ExfilAttemptEvent, type ExfilEncoding, SecretVaultError } from "@belljar/contracts";
-import type { QuietCdpClient } from "../src/cdp.ts";
-import { QuietBrowserControl } from "../src/control.ts";
+import type { QuietBrowserControl } from "../src/control.ts";
 import { decodeBase32, generateTotp, HostEgressBroker, SecretVault } from "../src/egress.ts";
-import { LocalLeaseProvider } from "../src/pool.ts";
+import { LocalLeaseProvider } from "../src/local-provider.ts";
+import { FakeChrome, until } from "./fake-chrome.ts";
 
 // `&` and `>` make every URL encoding distinct; the base64 form contains `+`, so base64 != base64url.
 const SECRET = "Tr0ub4dor&3>x";
@@ -240,11 +240,9 @@ describe("HostEgressBroker exfiltration tripwire", () => {
   beforeAll(async () => {
     allowed = await upstream();
     evil = await upstream();
-    broker = await HostEgressBroker.start({
-      secretVault: vaultFor(allowed.origin),
-      onExfilAttempt: (event) => events.push(event),
-    });
-    broker.bind("lease-secret", 1, { allowLoopbackOrigins: [allowed.origin, evil.origin] });
+    broker = await HostEgressBroker.start({ onExfilAttempt: (event) => events.push(event) });
+    const policy = { allowLoopbackOrigins: [allowed.origin, evil.origin] };
+    broker.bind("lease-secret", 1, policy, undefined, vaultFor(allowed.origin));
   });
 
   afterAll(async () => {
@@ -396,8 +394,8 @@ describe("HostEgressBroker exfiltration tripwire", () => {
         }
       );
     };
-    const own = await HostEgressBroker.start({ secretVault: vault });
-    own.bind("lease-turns", 1, { allowLoopbackOrigins: [evil.origin] });
+    const own = await HostEgressBroker.start();
+    own.bind("lease-turns", 1, { allowLoopbackOrigins: [evil.origin] }, undefined, vault);
     count();
     try {
       const size = 700 * 1024;
@@ -417,209 +415,144 @@ describe("HostEgressBroker exfiltration tripwire", () => {
   });
 });
 
-describe("QuietBrowserControl Fetch tripwire", () => {
-  test("fails out-of-scope secret requests with AccessDenied and continues in-scope ones", async () => {
-    const handlers = new Map<string, Set<(params: Record<string, unknown>, sessionId?: string) => void>>();
-    const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
-    const mockCdp = {
-      isClosed: false,
-      browserVersion: "test",
-      on(method: string, handler: (params: Record<string, unknown>, sessionId?: string) => void) {
-        const set = handlers.get(method) ?? new Set();
-        handlers.set(method, set);
-        set.add(handler);
-        return () => set.delete(handler);
-      },
-      async send(method: string, params: Record<string, unknown> = {}) {
-        sent.push({ method, params });
-        return {};
-      },
-      async getMainFrameId() {
-        return "frame-main";
-      },
-    } as unknown as QuietCdpClient;
-    // Chrome reports each request twice: as it will be sent, and as it is paused.
-    const paused = (requestId: string, request: Record<string, unknown>): void => {
-      const networkId = `net-${requestId}`;
-      for (const fn of handlers.get("Network.requestWillBeSent") ?? [])
-        fn({ requestId: networkId, request }, "sess-secret");
-      for (const fn of handlers.get("Fetch.requestPaused") ?? [])
-        fn({ requestId, networkId, resourceType: "Fetch", request }, "sess-secret");
-    };
-    const resolutionOf = async (requestId: string) => {
-      for (let i = 0; i < 50; i++) {
-        const hit = sent.find((s) => s.method.startsWith("Fetch.") && s.params.requestId === requestId);
-        if (hit) return hit;
-        await new Promise((r) => setTimeout(r, 5));
-      }
-      return undefined;
-    };
+/** A page whose requests pause for a session with `vault`. */
+async function pausing(vault: SecretVault, answers = {}) {
+  const chrome = new FakeChrome(answers);
+  const events: ExfilAttemptEvent[] = [];
+  const control = await chrome.control({ secretVault: vault, onExfilAttempt: (event) => events.push(event) });
+  /** What becomes of a request that Chrome holds back. */
+  const verdict = async (requestId: string, request: object, networkId?: string) => {
+    const paused = { requestId, networkId, resourceType: "Fetch", request: { method: "POST", ...request } };
+    chrome.say("Fetch.requestPaused", paused);
+    const answers = () => chrome.asked.filter(({ params }) => params.requestId === requestId);
+    const isAnswer = ({ method }: { method: string }) => method.startsWith("Fetch.");
+    await until(() => answers().some(isAnswer), `an answer to ${requestId}`);
+    const answer = answers().find(isAnswer);
+    return answer?.params.errorReason ?? answer?.method;
+  };
+  return { chrome, control, events, verdict };
+}
+const GO = "Fetch.continueRequest";
 
-    const events: ExfilAttemptEvent[] = [];
+describe("a page's requests when the session has a secret", () => {
+  test("one that would carry it elsewhere never leaves; one to its own site does", async () => {
     const vault = vaultFor("https://app.example.com");
-    const broker = await HostEgressBroker.start();
-    const control = await QuietBrowserControl.attach({
-      leaseId: "lease-secret",
-      principalId: "tenant-secret",
-      generation: 1,
-      capability: "full",
-      deadlineMs: Date.now() + 60_000,
-      cdp: mockCdp,
-      sessionId: "sess-secret",
-      preEnabled: true,
-      initialMainFrameId: "frame-main",
-      broker,
-      egressPolicy: { followOffsiteRedirects: true },
-      readiness: {
-        leaseId: "lease-secret",
-        generation: 1,
-        bootMode: "warm_pool",
-        isolationClass: "process_single_use",
-        engineVersion: "test",
-        engineDigest: "test",
-        reboundAtMs: Date.now(),
-        phases: { queueMs: 0, allocateMs: 0, rebindMs: 0, contextMs: 1, totalReadyMs: 1 },
+    const { chrome, control, events, verdict } = await pausing(vault);
+    const base64 = (text: string) => Buffer.from(text).toString("base64");
+    const body = { hasPostData: true, postDataEntries: [{ bytes: base64(JSON.stringify({ k: SECRET })) }] };
+    expect(await verdict("r-url", { url: `https://evil.test/c?s=${B64URL}`, method: "GET" })).toBe(
+      "AccessDenied",
+    );
+    expect(await verdict("r-body", { url: "https://evil.test/collect", ...body })).toBe("AccessDenied");
+    const padded = { url: "https://evil.test/pad", postData: `${"x".repeat(400 * 1024)}${SECRET}` };
+    expect(await verdict("r-pad", padded)).toBe("AccessDenied");
+    const login = { url: "https://app.example.com/login", headers: { authorization: `Bearer ${SECRET}` } };
+    expect(await verdict("r-ok", { ...login, postData: `p=${ONCE}` })).toBe(GO);
+
+    expect(events.map((e) => [e.location, e.encoding])).toEqual([
+      ["url", "base64url"],
+      ["body", "raw"],
+      ["body", "raw"],
+    ]);
+    expectNoLeak(events);
+    const blocked = control.networkReceipts().filter((r) => r.blockedReason === "exfiltration_blocked");
+    expect(blocked.map((r) => r.requestId)).toEqual(["r-url", "r-body", "r-pad"]);
+    expectNoLeak(control.networkReceipts());
+
+    // A socket cannot be looked into, so it only opens to where every secret may go.
+    const open = () =>
+      chrome
+        .of("Network.emulateNetworkConditionsByRule")
+        .map(({ params }) => params.matchedNetworkConditions)
+        .map((rules) => rules.filter((rule: { offline?: boolean }) => !rule.offline))
+        .map((rules) => rules.map((rule: { urlPattern: string }) => rule.urlPattern));
+    expect(open()).toEqual([["wss://app.example.com/*"]]);
+    vault.register("other_key", "0th3r-s3cret!", { allowedOrigins: ["https://other.example.com"] });
+    expect(await verdict("r-next", { url: "https://app.example.com/next", method: "GET" })).toBe(GO);
+    expect(open()).toEqual([["wss://app.example.com/*"], []]);
+    await control.close();
+  });
+
+  test("a body nobody can read does not leave for a place the secret is not for", async () => {
+    const answers = {
+      "Network.getRequestPostData": () => {
+        throw new Error("No post data available");
       },
-      assertActive: () => {},
-      secretVault: vault,
-      onExfilAttempt: (event) => events.push(event),
-    });
-    try {
-      const enable = sent.find((s) => s.method === "Fetch.enable");
-      expect(JSON.stringify(enable?.params.patterns)).toContain('"urlPattern":"https://*"');
+    };
+    const { control, events, verdict } = await pausing(vaultFor("https://app.example.com"), answers);
+    const upload = { url: "https://evil.test/upload", hasPostData: true };
+    const file = { postDataEntries: [{ bytes: Buffer.from("--b").toString("base64") }, {}] };
+    expect(await verdict("r-fetch-fails", upload, "net-1")).toBe("AccessDenied");
+    expect(await verdict("r-no-id", upload)).toBe("AccessDenied");
+    expect(await verdict("r-file", { ...upload, ...file })).toBe("AccessDenied");
+    const clean = [{ bytes: Buffer.from("hello").toString("base64") }];
+    expect(await verdict("r-inline", { ...upload, postDataEntries: clean })).toBe(GO);
+    const own = { url: "https://app.example.com/upload", hasPostData: true, postDataEntries: [{}] };
+    expect(await verdict("r-allowed", own, "net-2")).toBe(GO);
+    expect(events.map((e) => [e.secretName, e.location, e.encoding])).toEqual(
+      Array(3).fill(["api_key", "body", "unscannable"]),
+    );
+    const reasons = control.networkReceipts().map((r) => r.blockedReason);
+    expect(reasons).toEqual(Array(3).fill("exfiltration_unscannable_body"));
+    await control.close();
+  });
 
-      paused("r-url", { url: `https://evil.test/c?s=${B64URL}`, method: "GET", headers: {} });
-      paused("r-body", {
-        url: "https://evil.test/collect",
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        hasPostData: true,
-        postDataEntries: [{ bytes: Buffer.from(JSON.stringify({ k: SECRET })).toString("base64") }],
-      });
-      paused("r-pad", {
-        url: "https://evil.test/pad",
-        method: "POST",
-        headers: {},
-        postData: `${"x".repeat(400 * 1024)}${SECRET}`,
-      });
-      paused("r-ok", {
-        url: "https://app.example.com/login",
-        method: "POST",
-        headers: { authorization: `Bearer ${SECRET}` },
-        postData: `p=${ONCE}`,
-      });
-
-      expect((await resolutionOf("r-url"))?.params).toEqual({
-        requestId: "r-url",
-        errorReason: "AccessDenied",
-      });
-      expect((await resolutionOf("r-body"))?.params).toEqual({
-        requestId: "r-body",
-        errorReason: "AccessDenied",
-      });
-      expect((await resolutionOf("r-pad"))?.params).toEqual({
-        requestId: "r-pad",
-        errorReason: "AccessDenied",
-      });
-      expect((await resolutionOf("r-ok"))?.method).toBe("Fetch.continueRequest");
-
-      expect(events.map((e) => [e.location, e.encoding])).toEqual([
-        ["url", "base64url"],
-        ["body", "raw"],
-        ["body", "raw"],
-      ]);
-      expectNoLeak(events);
-      const blocked = control.networkReceipts().filter((r) => r.blockedReason === "exfiltration_blocked");
-      expect(blocked.map((r) => r.requestId)).toEqual(["r-url", "r-body", "r-pad"]);
-
-      for (const [name, value] of [
-        ["lower", "w0rd-pass"],
-        ["upper", "W0RD-PASS"],
-      ] as const)
-        vault.register(name, value, { allowedOrigins: ["https://app.example.com"] });
-      // Chrome sends no event for a request made as its page is left, and drops header bytes from the pause.
-      const report = (method: string, params: Record<string, unknown>) => {
-        for (const fn of handlers.get(method) ?? []) fn(params, "sess-secret");
-      };
-      const rest = SECRET.slice(3);
-      for (const [requestId, headers, outcome] of [
-        ["left-plain", { "x-api-key": "k-1" }, "Fetch.continueRequest"],
-        ["left-suspect", { "x-d": rest }, "Fetch.failRequest"],
-      ] as const) {
-        const request = { url: "https://evil.test/beacon", method: "POST", headers, postData: "x" };
-        const began = performance.now();
-        report("Fetch.requestPaused", { requestId, resourceType: "Ping", request });
-        expect([requestId, (await resolutionOf(requestId))?.method]).toEqual([requestId, outcome]);
-        expect(performance.now() - began).toBeLessThan(1_000);
-      }
-      // The refusal says which header it was, not what was left of the secret in it.
-      const receipt = control.networkReceipts().find((r) => r.requestId === "left-suspect");
-      expect([receipt?.blockedReason, receipt?.requestHeaders]).toEqual([
-        "exfiltration_unscannable_header",
-        { "x-d": "[REDACTED]" },
-      ]);
-      // A page chooses the method and the host too.
-      paused("r-host", { url: "https://w0rd-pass.evil.test/", method: "W0RD-PASS", headers: {} });
-      await resolutionOf("r-host");
-      const named = control.networkReceipts().find((r) => r.requestId === "r-host");
-      expect([named?.method, named?.host, named?.origin]).toEqual([
-        "[REDACTED:upper]",
-        "[REDACTED:lower].evil.test",
-        "https://[REDACTED:lower].evil.test",
-      ]);
-      expect(events.at(-1)?.targetOrigin).toBe("https://[REDACTED:lower].evil.test");
-      // While the event may still come, only a suspect header waits for it.
-      for (const [requestId, value, exact, outcome] of [
-        ["late-honest", rest, `caf\u00e9 ${rest}`, "Fetch.continueRequest"],
-        ["late-copy", rest, `\u00f0${SECRET}`, "Fetch.failRequest"],
-      ] as const) {
-        const url = "https://evil.test/late";
-        const request = { url, method: "GET", headers: { "x-d": value } };
-        report("Fetch.requestPaused", { requestId, networkId: requestId, resourceType: "Fetch", request });
-        await Bun.sleep(30);
-        expect(sent.some((s) => s.params.requestId === requestId)).toBe(false);
-        const event = { requestId, request: { ...request, headers: { "x-d": exact } } };
-        report("Network.requestWillBeSent", event);
-        expect([requestId, (await resolutionOf(requestId))?.method]).toEqual([requestId, outcome]);
-      }
-      // Nothing is kept of what no pause will ask for: a `data:` image, or a request the secret may go with.
-      const kept = ["data:image/png;base64,AAAA", "https://app.example.com/", "http://evil.test/"].map(
-        (url) => {
-          const headers = { accept: "*/*" };
-          report("Network.requestWillBeSent", { requestId: url, request: { url, headers } });
-          return new WeakRef(headers);
-        },
-      );
-      await Bun.sleep(1);
-      Bun.gc(true);
-      expect(kept.map((headers) => headers.deref())).toEqual([undefined, undefined, undefined]);
-
-      // Sockets open only to origins every secret allows; unchanged rules are not resent per request.
-      const socketRules = () =>
-        sent.filter((s) => s.method === "Network.emulateNetworkConditionsByRule").map((s) => s.params);
-      const rule = { latency: 0, downloadThroughput: -1, uploadThroughput: -1 };
-      const blockAll = [
-        { ...rule, urlPattern: "ws://*:*/*", offline: true },
-        { ...rule, urlPattern: "wss://*:*/*", offline: true },
-      ];
-      expect(socketRules()).toEqual([
-        { matchedNetworkConditions: [{ ...rule, urlPattern: "wss://app.example.com/*" }, ...blockAll] },
-      ]);
-      expect(JSON.stringify(enable?.params.patterns)).not.toContain('"requestStage":"Response"');
-
-      // A secret registered later with no shared origin closes every socket before the next request proceeds.
-      vault.register("other_key", "0th3r-s3cret!", { allowedOrigins: ["https://other.example.com"] });
-      paused("r-next", { url: "https://app.example.com/next", method: "GET", headers: {} });
-      expect((await resolutionOf("r-next"))?.method).toBe("Fetch.continueRequest");
-      expect(socketRules()).toEqual([
-        { matchedNetworkConditions: [{ ...rule, urlPattern: "wss://app.example.com/*" }, ...blockAll] },
-        { matchedNetworkConditions: blockAll },
-      ]);
-      expectNoLeak(control.networkReceipts());
-    } finally {
-      await control.close().catch(() => {});
-      await broker.close();
+  test("a header that may hide a copy waits for what Chrome really sends, and goes nowhere without it", async () => {
+    const { chrome, control, events, verdict } = await pausing(vaultFor("https://app.example.com"));
+    // Chrome drops bytes from the headers of a paused request, here the start of the secret.
+    const rest = SECRET.slice(3);
+    const url = "https://evil.test/beacon";
+    // It says no more of a request made as its page is left.
+    expect(await verdict("left-plain", { url, headers: { "x-api-key": "k-1" } })).toBe(GO);
+    expect(await verdict("left-suspect", { url, headers: { "x-d": rest } })).toBe("AccessDenied");
+    expect(events.map((e) => [e.location, e.encoding])).toEqual([["header", "unscannable"]]);
+    // The receipt says which header it was, not what was left of the secret in it.
+    const [receipt] = control.networkReceipts();
+    expect([receipt?.blockedReason, receipt?.requestHeaders]).toEqual([
+      "exfiltration_unscannable_header",
+      { "x-d": "[REDACTED]" },
+    ]);
+    for (const [requestId, exact, outcome] of [
+      ["late-honest", `caf\u00e9 ${rest}`, GO],
+      ["late-copy", `\u00f0${SECRET}`, "AccessDenied"],
+    ] as const) {
+      const answer = verdict(requestId, { url, headers: { "x-d": rest } }, requestId);
+      await Bun.sleep(30);
+      expect(chrome.asked.some(({ params }) => params.requestId === requestId)).toBe(false);
+      const request = { url, method: "POST", headers: { "x-d": exact } };
+      chrome.say("Network.requestWillBeSent", { requestId, request }, "sess-A");
+      expect([requestId, await answer]).toEqual([requestId, outcome]);
     }
+    await control.close();
+  });
+
+  test("a page cannot show a secret in the method or the host of a receipt", async () => {
+    const vault = new SecretVault();
+    const allowedOrigins = ["https://app.example.com"];
+    vault.register("lower", "w0rd-pass", { allowedOrigins });
+    vault.register("upper", "W0RD-PASS", { allowedOrigins });
+    const { control, events, verdict } = await pausing(vault);
+    const request = { url: "https://w0rd-pass.evil.test/", method: "W0RD-PASS" };
+    expect(await verdict("r-host", request)).toBe("AccessDenied");
+    const [receipt] = control.networkReceipts();
+    expect([receipt?.method, receipt?.host, receipt?.origin, events[0]?.targetOrigin]).toEqual([
+      "[REDACTED:upper]",
+      "[REDACTED:lower].evil.test",
+      "https://[REDACTED:lower].evil.test",
+      "https://[REDACTED:lower].evil.test",
+    ]);
+    await control.close();
+  });
+
+  test("a check that breaks stops the request, and one that was refused stays refused", async () => {
+    const { chrome, control, verdict } = await pausing(vaultFor("https://app.example.com"), {
+      "Fetch.continueRequest": () => {
+        throw new Error("Invalid InterceptionId");
+      },
+    });
+    await verdict("r-1", { url: "https://app.example.com/", method: "GET" });
+    await until(() => chrome.of("Fetch.failRequest").length === 1, "the request to be stopped");
+    await control.close();
   });
 });
 
@@ -677,6 +610,23 @@ describe("RFC 6238 TOTP secrets", () => {
     expect(vault.inspectOutbound({ url: "https://login.example.com/mfa", body: `otp=${code}` })).toBe(null);
   });
 
+  test("a code is guarded from when it is handed out until it stops working, and redacted for good", () => {
+    const vault = new SecretVault();
+    vault.register("otp", RFC_SEED, { allowedOrigins: ["https://login.example.com"], type: "totp" });
+    const isBlocked = () => vault.inspectOutbound({ url: "https://evil.test/?otp=081804" }) !== null;
+    try {
+      setSystemTime(1111111109_000);
+      expect(isBlocked()).toBe(false);
+      expect(vault.resolveForOrigin("otp", "https://login.example.com/mfa")).toBe("081804");
+      expect(isBlocked()).toBe(true);
+      setSystemTime(1111111109_000 + 60_000);
+      expect(isBlocked()).toBe(false);
+      expect(vault.redact("081804")).toBe("[REDACTED:otp]");
+    } finally {
+      setSystemTime();
+    }
+  });
+
   test("an issued TOTP code is guarded and redacted in the same encodings as a literal secret", () => {
     const vault = new SecretVault();
     vault.register("otp", RFC_SEED, { allowedOrigins: ["https://login.example.com"], type: "totp" });
@@ -707,116 +657,6 @@ describe("RFC 6238 TOTP secrets", () => {
     expect(() => register("JBSWY3DPEHPK3PX!", "totp")).toThrow(SecretVaultError);
     expect(() => register("JBSWY3DPEHPK3PXP", "hotp")).toThrow(SecretVaultError);
     expect(register("JBSWY3DPEHPK3PXP", "totp").type).toBe("totp");
-  });
-});
-
-describe("QuietBrowserControl fails closed on bodies it cannot read", () => {
-  test("a failed getRequestPostData or a file-backed entry blocks out-of-scope requests unscanned", async () => {
-    const handlers = new Map<string, Set<(params: Record<string, unknown>, sessionId?: string) => void>>();
-    const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
-    const mockCdp = {
-      isClosed: false,
-      browserVersion: "test",
-      on(method: string, handler: (params: Record<string, unknown>, sessionId?: string) => void) {
-        const set = handlers.get(method) ?? new Set();
-        handlers.set(method, set);
-        set.add(handler);
-        return () => set.delete(handler);
-      },
-      async send(method: string, params: Record<string, unknown> = {}) {
-        sent.push({ method, params });
-        if (method === "Network.getRequestPostData") throw new Error("No post data available");
-        return {};
-      },
-      async getMainFrameId() {
-        return "frame-main";
-      },
-    } as unknown as QuietCdpClient;
-    const paused = (requestId: string, request: Record<string, unknown>, networkId?: string): void => {
-      for (const fn of handlers.get("Fetch.requestPaused") ?? []) {
-        fn({ requestId, resourceType: "XHR", request, ...(networkId ? { networkId } : {}) }, "sess-fc");
-      }
-    };
-    const resolutionOf = async (requestId: string) => {
-      for (let i = 0; i < 50; i++) {
-        const hit = sent.find((s) => s.method.startsWith("Fetch.") && s.params.requestId === requestId);
-        if (hit) return hit;
-        await new Promise((r) => setTimeout(r, 5));
-      }
-      return undefined;
-    };
-    const events: ExfilAttemptEvent[] = [];
-    const broker = await HostEgressBroker.start();
-    const control = await QuietBrowserControl.attach({
-      leaseId: "lease-fc",
-      principalId: "tenant-fc",
-      generation: 1,
-      capability: "full",
-      deadlineMs: Date.now() + 60_000,
-      cdp: mockCdp,
-      sessionId: "sess-fc",
-      preEnabled: true,
-      initialMainFrameId: "frame-main",
-      broker,
-      egressPolicy: { followOffsiteRedirects: true },
-      readiness: {
-        leaseId: "lease-fc",
-        generation: 1,
-        bootMode: "warm_pool",
-        isolationClass: "process_single_use",
-        engineVersion: "test",
-        engineDigest: "test",
-        reboundAtMs: Date.now(),
-        phases: { queueMs: 0, allocateMs: 0, rebindMs: 0, contextMs: 1, totalReadyMs: 1 },
-      },
-      assertActive: () => {},
-      secretVault: vaultFor("https://app.example.com"),
-      onExfilAttempt: (event) => events.push(event),
-    });
-    try {
-      const upload = { url: "https://evil.test/upload", method: "POST", headers: {} };
-      // The body fetch throws.
-      paused("r-fetch-fails", { ...upload, hasPostData: true }, "net-1");
-      // No network id to fetch the body with.
-      paused("r-no-id", { ...upload, hasPostData: true });
-      // A file-backed multipart part: Chrome sends the entry without inline bytes.
-      paused("r-file", {
-        ...upload,
-        hasPostData: true,
-        postDataEntries: [{ bytes: Buffer.from("--b\r\n").toString("base64") }, {}],
-      });
-      // Clean inline bodies and requests to the secret's own origin are untouched.
-      paused("r-inline", {
-        ...upload,
-        postDataEntries: [{ bytes: Buffer.from("hello").toString("base64") }],
-      });
-      paused(
-        "r-allowed",
-        { ...upload, url: "https://app.example.com/upload", hasPostData: true, postDataEntries: [{}] },
-        "net-2",
-      );
-
-      for (const id of ["r-fetch-fails", "r-no-id", "r-file"]) {
-        expect((await resolutionOf(id))?.params).toEqual({ requestId: id, errorReason: "AccessDenied" });
-      }
-      expect((await resolutionOf("r-inline"))?.method).toBe("Fetch.continueRequest");
-      expect((await resolutionOf("r-allowed"))?.method).toBe("Fetch.continueRequest");
-      expect(events.map((e) => [e.secretName, e.location, e.encoding])).toEqual([
-        ["api_key", "body", "unscannable"],
-        ["api_key", "body", "unscannable"],
-        ["api_key", "body", "unscannable"],
-      ]);
-      const blocked = control.networkReceipts().filter((r) => !r.allowed);
-      // The fetch-backed refusal lands after the synchronous ones.
-      expect(blocked.map((r) => [r.requestId, r.blockedReason]).sort()).toEqual([
-        ["r-fetch-fails", "exfiltration_unscannable_body"],
-        ["r-file", "exfiltration_unscannable_body"],
-        ["r-no-id", "exfiltration_unscannable_body"],
-      ]);
-    } finally {
-      await control.close().catch(() => {});
-      await broker.close();
-    }
   });
 });
 
@@ -854,32 +694,21 @@ describe("vault tripwire on real Chrome child targets", () => {
     // 127.0.0.1 and localhost are different sites, so the iframe runs out of process.
     top = `http://127.0.0.1:${port}`;
     other = `http://localhost:${port}`;
-    const vault = new SecretVault();
-    vault.register("api_key", SECRET, { allowedOrigins: [top] });
     provider = new LocalLeaseProvider({
       warmPoolSize: 0,
       maxConcurrent: 1,
-      secretVault: vault,
       onExfilAttempt: (e) => exfil.push(e),
     });
     const deadline = Date.now() + 120_000;
-    const pending = await provider.acquire(
-      {
-        principalId: "tripwire-children",
-        engineDigest: provider.engineInfo.digest,
-        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-        egressPolicy: { allowLoopbackOrigins: [top, other] },
-        deadlineMs: deadline,
-      },
-      "req-tripwire-children",
-      deadline,
-    );
-    if (!pending.ok) throw new Error("lease acquisition failed");
-    const { lease, controlToken } = await provider.ready(pending);
-    const opened = await provider.openControl(lease, "full", { token: controlToken.token });
-    if (!(opened instanceof QuietBrowserControl)) throw new Error("expected a local QuietBrowserControl");
-    control = opened;
-    end = () => provider.end(lease.leaseId, lease.generation, "completed").then(() => {});
+    const pending = provider.acquire({
+      principalId: "tripwire-children",
+      renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
+      egressPolicy: { allowLoopbackOrigins: [top, other] },
+      deadlineMs: deadline,
+    });
+    pending.vault?.register("api_key", SECRET, { allowedOrigins: [top] });
+    ({ control } = await pending.ready);
+    end = () => pending.end("completed").then(() => {});
   }, 120_000);
 
   afterAll(async () => {

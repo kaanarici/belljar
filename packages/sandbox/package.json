@@ -4,8 +4,7 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./src/index.ts",
-    "./testing": "./src/mock-vmm.ts"
+    ".": "./src/index.ts"
   },
   "dependencies": {
     "@belljar/contracts": "workspace:*",

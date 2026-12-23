@@ -8,8 +8,6 @@ import https from "node:https";
 import net, { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { MemoryArtifactStore } from "@belljar/contracts";
-import { HostEgressBroker } from "@belljar/engine";
 import {
   EncryptedProfileStore,
   FetchPolicyError,
@@ -304,7 +302,7 @@ describe("fetchPage proxy routing, corporate CA bundle, and async ArtifactStore 
     expect(okStr.status).toBe(200);
     expect(okStr.title).toBe("Corp TLS");
     expect(okStr.content).toContain("Corporate CA ok");
-    expect(okStr.egressMeteringStats).toBeUndefined();
+    expect(okStr.egressMeteringStats.tier).toBe("direct");
 
     const okArr = await fetchPage(`${httpsOrigin}/`, {
       allowLoopbackOrigins: [httpsOrigin],
@@ -320,7 +318,7 @@ describe("fetchPage proxy routing, corporate CA bundle, and async ArtifactStore 
       }),
       "fetch_failed",
     );
-    expect(badPemErr.detail).toBe("invalid_ca_bundle");
+    expect(badPemErr.message).toContain("no valid PEM");
     expect(httpsHits).toBe(hitsBefore);
   });
 
@@ -389,12 +387,11 @@ describe("fetchPage proxy routing, corporate CA bundle, and async ArtifactStore 
     expect(badAuthErr.detail).toBe("upstream_proxy_connect_407");
   });
 
-  test("useEgressBroker enforces policy/maxBytes/readOnly and caller-owned broker is reused without closing", async () => {
+  test("size, redirects and read-only are held to", async () => {
     const directRes = await fetchPage(`${httpsOrigin}/small`, {
       allowLoopbackOrigins: [httpsOrigin],
       format: "text",
       caBundlePem: certs.caPem,
-      useEgressBroker: true,
       maxBytes: 100,
     });
     expect(directRes.status).toBe(200);
@@ -407,7 +404,6 @@ describe("fetchPage proxy routing, corporate CA bundle, and async ArtifactStore 
         allowLoopbackOrigins: [httpsOrigin],
         format: "text",
         caBundlePem: certs.caPem,
-        useEgressBroker: true,
         maxBytes: 100,
       }),
       "response_too_large",
@@ -416,7 +412,6 @@ describe("fetchPage proxy routing, corporate CA bundle, and async ArtifactStore 
     await expectFetchError(
       fetchPage(`${originA}/cross-redir`, {
         allowLoopbackOrigins: [originA],
-        useEgressBroker: true,
       }),
       "redirect_blocked",
     );
@@ -426,63 +421,14 @@ describe("fetchPage proxy routing, corporate CA bundle, and async ArtifactStore 
         allowLoopbackOrigins: [originA],
         method: "POST",
         readOnly: true,
-        useEgressBroker: true,
       }),
       "read_only_blocked",
     );
-
-    // Caller-owned broker is NOT closed by fetchPage and accumulates metering across calls.
-    const broker = await HostEgressBroker.start();
-    try {
-      broker.bind("caller-lease", 1, {
-        allowLoopbackOrigins: [originA, httpsOrigin],
-        allowPublicInternet: false,
-      });
-      const r1 = await fetchPage(`${originA}/`, {
-        allowLoopbackOrigins: [originA],
-        broker,
-      });
-      const bytesAfterFirst = r1.egressMeteringStats?.totalBilledBytes ?? 0;
-      expect(bytesAfterFirst).toBeGreaterThan(0);
-
-      const r2 = await fetchPage(`${httpsOrigin}/`, {
-        allowLoopbackOrigins: [httpsOrigin],
-        caBundlePem: certs.caPem,
-        broker,
-      });
-      expect(r2.status).toBe(200);
-      expect(broker.port).toBeGreaterThan(0);
-      expect(r2.egressMeteringStats?.totalBilledBytes ?? 0).toBeGreaterThan(bytesAfterFirst);
-
-      // Broker refusal on HTTPS CONNECT maps X-Belljar-Egress to origin_not_allowed / ssrf_blocked.
-      await expectFetchError(
-        fetchPage(`${originB.replace("http://", "https://")}/`, {
-          allowLoopbackOrigins: [originB.replace("http://", "https://")],
-          broker,
-        }),
-        "ssrf_blocked",
-      );
-    } finally {
-      await broker.close();
-    }
-
-    // Unstarted/non-listening broker fails closed.
-    await expectFetchError(
-      fetchPage(`${originA}/`, {
-        allowLoopbackOrigins: [originA],
-        broker: { port: 0 } as unknown as HostEgressBroker,
-      }),
-      "fetch_failed",
-    );
   });
 
-  test("loadAsync injects cookies from ArtifactStore-backed EncryptedProfileStore only on allowedOrigins", async () => {
+  test("a saved login's cookies go only to its own origins", async () => {
     const nowMs = Date.now();
-    const artifactStore = new MemoryArtifactStore();
-    const store = new EncryptedProfileStore({
-      masterKey: generateProfileMasterKey(),
-      artifactStore,
-    });
+    const store = new EncryptedProfileStore({ masterKey: generateProfileMasterKey() });
     await store.saveAsync({
       principalId: "tenant-s3",
       profileId: "corp-profile",
@@ -495,7 +441,7 @@ describe("fetchPage proxy routing, corporate CA bundle, and async ArtifactStore 
       nowMs,
     });
 
-    const profile = { store, profileId: "corp-profile", principalId: "tenant-s3", nowMs };
+    const profile = { store, profileId: "corp-profile", principalId: "tenant-s3" };
     const directEcho = await fetchPage(`${originA}/echo`, {
       allowLoopbackOrigins: [originA],
       format: "json",
@@ -507,11 +453,10 @@ describe("fetchPage proxy routing, corporate CA bundle, and async ArtifactStore 
       allowLoopbackOrigins: [originA],
       format: "json",
       profile,
-      useEgressBroker: true,
     });
     expect(sameRedir.redirectCount).toBe(1);
     expect((sameRedir.json as Record<string, unknown>).cookie).toBe(
-      "flow=same-origin-val; sid=async-cookie-val",
+      "sid=async-cookie-val; flow=same-origin-val",
     );
     expect(sameRedir.egressMeteringStats?.totalBilledBytes).toBeGreaterThan(0);
 
@@ -520,7 +465,6 @@ describe("fetchPage proxy routing, corporate CA bundle, and async ArtifactStore 
       headers: { authorization: "Bearer should-strip" },
       format: "json",
       profile,
-      useEgressBroker: true,
     });
     expect(crossRedir.redirectCount).toBe(1);
     expect(crossRedir.finalUrl).toBe(`${originB}/land`);
@@ -534,17 +478,17 @@ describe("fetchPage proxy routing, corporate CA bundle, and async ArtifactStore 
     await expectFetchError(
       fetchPage(`${originA}/echo`, {
         allowLoopbackOrigins: [originA],
-        profile: { store, profileId: "missing", principalId: "tenant-s3", nowMs },
+        profile: { store, profileId: "missing", principalId: "tenant-s3" },
       }),
       "fetch_failed",
     );
 
-    await store.revokeAsync("tenant-s3", "corp-profile", nowMs + 1);
+    store.revoke("tenant-s3", "corp-profile", nowMs + 1);
     let revokedErr: unknown;
     try {
       await fetchPage(`${originA}/echo`, {
         allowLoopbackOrigins: [originA],
-        profile: { store, profileId: "corp-profile", principalId: "tenant-s3", nowMs: nowMs + 2 },
+        profile: { store, profileId: "corp-profile", principalId: "tenant-s3" },
       });
     } catch (err) {
       revokedErr = err;
@@ -640,7 +584,6 @@ describe("fetchPage proxy routing, corporate CA bundle, and async ArtifactStore 
       // Valid IPv6 SAN passes through 127.0.0.1 HostEgressBroker.
       const v6Res = await fetchPage(`${v6GoodOrigin}/ok`, {
         allowLoopbackOrigins: [v6GoodOrigin],
-        useEgressBroker: true,
         caBundlePem: v6CaPem,
         format: "json",
       });
@@ -651,7 +594,6 @@ describe("fetchPage proxy routing, corporate CA bundle, and async ArtifactStore 
       await expectFetchError(
         fetchPage(`${v6WrongOrigin}/bad`, {
           allowLoopbackOrigins: [v6WrongOrigin],
-          useEgressBroker: true,
           caBundlePem: certs.caPem,
         }),
         "fetch_failed",
@@ -673,7 +615,6 @@ describe("fetchPage proxy routing, corporate CA bundle, and async ArtifactStore 
         for (let i = 0; i < 20; i++) bigHeaders[`x-big-${i}`] = "a".repeat(3800);
         const bigRes = await fetchPage(`${bigHdrOrigin}/big`, {
           allowLoopbackOrigins: [bigHdrOrigin],
-          useEgressBroker: true,
           caBundlePem: certs.caPem,
           headers: bigHeaders,
           maxBytes: 64,
@@ -690,7 +631,6 @@ describe("fetchPage proxy routing, corporate CA bundle, and async ArtifactStore 
       await expectFetchError(
         fetchPage(`${httpsOrigin}/secure`, {
           allowLoopbackOrigins: [httpsOrigin],
-          useEgressBroker: true,
           caBundlePem: certs.caPem,
           headers: { "x-bad": "a\u0001b" },
         }),
@@ -707,12 +647,10 @@ describe("fetchPage proxy routing, corporate CA bundle, and async ArtifactStore 
       const spoofOrigin = `http://127.0.0.1:${(spoofHttpServer.address() as AddressInfo).port}`;
       const spoofRes = await fetchPage(`${spoofOrigin}/`, {
         allowLoopbackOrigins: [spoofOrigin],
-        useEgressBroker: true,
         format: "text",
       });
       expect(spoofRes.status).toBe(403);
       expect(spoofRes.content).toBe("genuine 403");
-      expect(spoofRes.headers["x-belljar-egress"]).toBeUndefined();
     } finally {
       if (v6GoodServer) await new Promise<void>((r) => v6GoodServer!.close(() => r()));
       if (v6WrongCertServer) await new Promise<void>((r) => v6WrongCertServer!.close(() => r()));

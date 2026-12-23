@@ -1,20 +1,13 @@
+// SPDX-License-Identifier: Apache-2.0
+// Which raw CDP commands a driver may send to a lease's browser, and which of those are writes.
 import { existsSync, realpathSync } from "node:fs";
 import { dirname, resolve, sep } from "node:path";
-import type { ControlRole } from "@belljar/contracts";
+import { type ControlRole, record } from "@belljar/contracts";
 
-export const CDP_FORBIDDEN_ERROR_CODE = -32003;
+export type Params = Readonly<Record<string, unknown>>;
 
-export interface CdpMethodPolicyOptions {
-  role: ControlRole;
-  allowRawRuntimeEnable?: boolean;
-  allowedDownloadDir?: string;
-}
-
-export type CdpPolicyDecision =
-  | { allowed: true; targetScope: "browser" | "session" }
-  | { allowed: false; code: number; reason: string };
-
-const OBSERVER_READ_ONLY_METHODS = new Set<string>([
+/** Nothing a page or its server can notice. */
+const OBSERVER_COMMANDS = new Set([
   "Browser.getVersion",
   "Target.getTargets",
   "Target.getTargetInfo",
@@ -38,77 +31,28 @@ const OBSERVER_READ_ONLY_METHODS = new Set<string>([
   "Network.getResponseBody",
   "Network.getRequestPostData",
 ]);
-
-/** Owner commands that change nothing a page or destination can see; every other owner command is a write. */
-export const DRIVER_READS: ReadonlySet<string> = new Set([
-  ...OBSERVER_READ_ONLY_METHODS,
+/** Everything else an owner sends counts as a write. */
+export const READS: ReadonlySet<string> = new Set([
+  ...OBSERVER_COMMANDS,
   "Target.setAutoAttach",
   "Target.attachToTarget",
   "Target.detachFromTarget",
 ]);
-
-const BROWSER_SCOPE_DOMAINS = new Set<string>(["Browser", "Target"]);
-
-const BLOCKED_DOMAINS = new Set<string>([
-  "SystemInfo",
-  "IO",
-  "FileSystem",
-  "Tracing",
-  "Memory",
-  "HeapProfiler",
-  "Tethering",
-  "HeadlessExperimental",
-  "DeviceAccess",
-  "BluetoothEmulation",
-  "PWA",
-  "Extensions",
-  "Cast",
-  "BackgroundService",
-  "FedCm",
-  "WebAuthn",
-  "Fetch",
-  "Audits",
-  "Profiler",
-  "Debugger",
-]);
-
-const BLOCKED_METHODS = new Set<string>([
-  "Browser.close",
-  "Browser.crash",
-  "Browser.crashGpuProcess",
-  "Browser.executeBrowserCommand",
-  "Browser.getBrowserCommandLine",
-  "Browser.getHistogram",
-  "Browser.getHistograms",
-  "Browser.setDockTile",
-  "Target.exposeDevToolsProtocol",
-  "Target.setRemoteLocations",
-  "Target.createBrowserContext",
-  "Target.disposeBrowserContext",
-  "Page.addCompilationCache",
-  "Page.handleFileChooser",
-  "Input.setInterceptDrags",
-  "DOM.getFileInfo",
-  "Network.setRequestInterception",
-  "Network.continueInterceptedRequest",
-]);
-
-const OWNER_ALLOWED_BROWSER_METHODS = new Set<string>(["Browser.getVersion", "Browser.setDownloadBehavior"]);
-
-const OWNER_ALLOWED_TARGET_METHODS = new Set<string>([
+const OWNER_BROWSER_COMMANDS = new Set([
+  "Browser.getVersion",
+  "Browser.setDownloadBehavior",
   "Target.getTargets",
   "Target.getTargetInfo",
   "Target.getBrowserContexts",
   "Target.setDiscoverTargets",
+  "Target.setAutoAttach",
   "Target.attachToTarget",
   "Target.detachFromTarget",
-  "Target.setAutoAttach",
   "Target.activateTarget",
   "Target.createTarget",
   "Target.closeTarget",
 ]);
-
-const OWNER_ALLOWED_SESSION_DOMAINS = new Set<string>([
+const OWNER_DOMAINS = new Set([
   "Page",
   "DOM",
   "Runtime",
@@ -124,202 +68,108 @@ const OWNER_ALLOWED_SESSION_DOMAINS = new Set<string>([
   "Security",
   "Storage",
 ]);
+/** They reach the host's files, or requests that Belljar itself has to see. */
+const NEVER = new Set([
+  "Page.addCompilationCache",
+  "Page.handleFileChooser",
+  "Input.setInterceptDrags",
+  "DOM.getFileInfo",
+  "Network.setRequestInterception",
+  "Network.continueInterceptedRequest",
+  "Network.loadNetworkResource",
+]);
+/** Playwright sends these, and pages can tell. */
+const PLAYWRIGHT_ONLY = new Set(["Runtime.enable", "Audits.enable", "Performance.enable"]);
 
-function isPathWithinDirectory(candidatePath: string, allowedDir: string): boolean {
-  if (candidatePath.includes("\0") || allowedDir.includes("\0")) return false;
-  const base = resolve(allowedDir);
-  const target = resolve(candidatePath);
-  if (target !== base && !target.startsWith(`${base}${sep}`)) return false;
-  if (!existsSync(base)) return true;
-  const realBase = realpathSync(base);
-  let probe = target;
-  while (!existsSync(probe)) {
-    const parent = dirname(probe);
-    if (parent === probe) return false;
-    probe = parent;
-  }
-  const realProbe = realpathSync(probe);
-  return realProbe === realBase || realProbe.startsWith(`${realBase}${sep}`);
+export class CommandRefused extends Error {}
+const refuse = (reason: string): never => {
+  throw new CommandRefused(reason);
+};
+
+function isInside(dir: string, path: string): boolean {
+  if (path.includes("\0")) return false;
+  const target = resolve(path);
+  let existing = target;
+  while (!existsSync(existing)) existing = dirname(existing);
+  const isUnder = (root: string, candidate: string) =>
+    candidate === root || candidate.startsWith(`${root}${sep}`);
+  return isUnder(resolve(dir), target) && isUnder(realpathSync(dir), realpathSync(existing));
 }
 
-function evaluateDragEventPolicy(params: Record<string, unknown> | undefined): CdpPolicyDecision {
-  const data = params?.data;
-  if (!data || typeof data !== "object" || Array.isArray(data)) {
-    return deny('CDP method "Input.dispatchDragEvent" requires a drag data object');
-  }
-  const dragData = data as Record<string, unknown>;
-  if (dragData.files !== undefined) {
-    if (!Array.isArray(dragData.files) || dragData.files.length > 0) {
-      return deny('CDP method "Input.dispatchDragEvent" cannot attach host files via data.files');
-    }
-  }
-  if (dragData.items !== undefined) {
-    if (!Array.isArray(dragData.items)) {
-      return deny('CDP method "Input.dispatchDragEvent" requires data.items to be an array');
-    }
-    for (const item of dragData.items) {
-      if (!item || typeof item !== "object" || Array.isArray(item)) {
-        return deny('CDP method "Input.dispatchDragEvent" contains an invalid drag item');
-      }
-      const rec = item as Record<string, unknown>;
-      const baseUrl = typeof rec.baseURL === "string" ? rec.baseURL.trim() : "";
-      const mime = typeof rec.mimeType === "string" ? rec.mimeType.toLowerCase() : "";
-      const itemData = typeof rec.data === "string" ? rec.data : "";
-      if (
-        /^file:/i.test(baseUrl) ||
-        ((mime.includes("uri-list") || mime.includes("moz-url")) && /(?:^|\r?\n)\s*file:/i.test(itemData))
-      ) {
-        return deny('CDP method "Input.dispatchDragEvent" cannot reference file: URIs');
-      }
-    }
-  }
-  return { allowed: true, targetScope: "session" };
+const isPageUrl = (url: unknown) =>
+  url === "about:blank" || /^https?:$/.test(URL.parse(String(url))?.protocol ?? "");
+
+/** A dragged file would be read from this machine. */
+function carriesFiles(drag: Params | undefined): boolean {
+  const { files = [], items = [] } = drag ?? {};
+  if (!drag || !Array.isArray(files) || files.length || !Array.isArray(items)) return true;
+  return items.some((item) => {
+    const { baseURL, mimeType, data } = record(item) ?? {};
+    const isLinkList = /uri-list|moz-url/i.test(String(mimeType));
+    return /^\s*file:/i.test(String(baseURL)) || (isLinkList && /(?:^|\n)\s*file:/i.test(String(data)));
+  });
 }
 
-function isAllowedNavigationUrl(rawUrl: unknown): boolean {
-  if (typeof rawUrl !== "string" || rawUrl.trim().length === 0) return false;
-  if (rawUrl === "about:blank") return true;
-  try {
-    const parsed = new URL(rawUrl);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
-  } catch {
-    return false;
-  }
+export interface PolicyOptions {
+  readonly role: ControlRole;
+  readonly allowRawRuntimeEnable?: boolean;
+  /** Where the lease's downloads and uploads are. */
+  readonly allowedDownloadDir?: string;
 }
 
-function deny(reason: string): CdpPolicyDecision {
-  return { allowed: false, code: CDP_FORBIDDEN_ERROR_CODE, reason };
-}
-
-export function evaluateCdpPolicy(
+/** The command as the browser gets it. Throws when this driver may not send it. */
+export function vetCommand(
   method: string,
-  params: Record<string, unknown> | undefined,
-  options: CdpMethodPolicyOptions,
-): CdpPolicyDecision {
-  const dotIdx = method.indexOf(".");
-  if (dotIdx <= 0 || dotIdx === method.length - 1) {
-    return deny(`Invalid CDP method "${method}"`);
-  }
-  const domain = method.slice(0, dotIdx);
-
-  if (options.role === "observer") {
-    if (!OBSERVER_READ_ONLY_METHODS.has(method)) {
-      return deny(`CDP method "${method}" is forbidden for observer role`);
+  params: Params,
+  { role, allowRawRuntimeEnable, allowedDownloadDir }: PolicyOptions,
+): { readonly method: string; readonly params: Params } {
+  const command = { method, params };
+  if (role === "observer")
+    return OBSERVER_COMMANDS.has(method)
+      ? command
+      : refuse(`CDP method "${method}" is forbidden for observer role`);
+  const [domain = ""] = method.split(".", 1);
+  if (domain === "Extensions")
+    refuse(`extension_confinement_unavailable: "${method}" requires confined extension mode`);
+  if (PLAYWRIGHT_ONLY.has(method))
+    return allowRawRuntimeEnable
+      ? command
+      : refuse(`CDP method "${method}" is disabled on a quiet endpoint; ask for compatibility "playwright"`);
+  if (!OWNER_BROWSER_COMMANDS.has(method) && (!OWNER_DOMAINS.has(domain) || NEVER.has(method)))
+    refuse(`CDP method "${method}" is blocked by host-isolation policy`);
+  switch (method) {
+    case "Browser.setDownloadBehavior":
+    case "Page.setDownloadBehavior": {
+      const { behavior, downloadPath: _ownPath, ...rest } = params;
+      if (behavior !== "allow" && behavior !== "allowAndName")
+        return { method, params: { behavior, ...rest } };
+      // `allow` and the page's own command save under the site's file name: a second download of that name
+      // would replace the first, and a half-written file would look finished.
+      const named = { behavior: "allowAndName", eventsEnabled: true, downloadPath: allowedDownloadDir };
+      if (allowedDownloadDir) return { method: "Browser.setDownloadBehavior", params: { ...rest, ...named } };
+      // Playwright asks before anything else, and cannot connect when that is refused.
+      if (allowRawRuntimeEnable) return { method, params: { ...rest, behavior: "deny" } };
+      return refuse(`CDP method "${method}" needs the session's download folder: enable downloads first`);
     }
-    return {
-      allowed: true,
-      targetScope: BROWSER_SCOPE_DOMAINS.has(domain) ? "browser" : "session",
-    };
-  }
-
-  if (method === "Runtime.enable" && !options.allowRawRuntimeEnable) {
-    return deny(
-      'CDP method "Runtime.enable" is disabled on this quiet CDP bridge (set allowRawRuntimeEnable: true to opt in)',
-    );
-  }
-
-  if (method === "Audits.enable" || method === "Performance.enable") {
-    if (options.allowRawRuntimeEnable) {
-      return { allowed: true, targetScope: "session" };
+    case "DOM.setFileInputFiles": {
+      const { files } = params;
+      const areInside =
+        allowedDownloadDir &&
+        Array.isArray(files) &&
+        files.every((file) => typeof file === "string" && isInside(allowedDownloadDir, file));
+      if (!areInside) refuse('CDP method "DOM.setFileInputFiles" path escapes lease directory');
+      return command;
     }
-    return deny(`CDP method "${method}" is disabled on this quiet CDP bridge (requires compat mode)`);
+    case "Input.dispatchDragEvent":
+      if (carriesFiles(record(params.data)))
+        refuse('CDP method "Input.dispatchDragEvent" cannot carry host files');
+      return command;
+    case "Page.navigate":
+    case "Target.createTarget":
+      if (!isPageUrl(params.url ?? (method === "Page.navigate" ? "" : "about:blank")))
+        refuse(`CDP method "${method}" only permits http(s) and about:blank URLs`);
   }
-
-  if (domain === "Extensions") {
-    return deny(`extension_confinement_unavailable: CDP method "${method}" requires confined extension mode`);
-  }
-
-  if (BLOCKED_DOMAINS.has(domain) || BLOCKED_METHODS.has(method)) {
-    return deny(`CDP method "${method}" is blocked by host-isolation policy`);
-  }
-
-  if (method === "Browser.setDownloadBehavior" || method === "Page.setDownloadBehavior") {
-    const behavior = typeof params?.behavior === "string" ? params.behavior : "";
-    const downloadPath = typeof params?.downloadPath === "string" ? params.downloadPath : undefined;
-    if (behavior === "deny" || (behavior === "default" && !downloadPath)) {
-      return {
-        allowed: true,
-        targetScope: domain === "Browser" ? "browser" : "session",
-      };
-    }
-    if (!options.allowedDownloadDir || !downloadPath) {
-      return deny(`CDP method "${method}" requires a downloadPath inside the lease download directory`);
-    }
-    if (!isPathWithinDirectory(downloadPath, options.allowedDownloadDir)) {
-      return deny(`CDP method "${method}" downloadPath escapes lease download directory`);
-    }
-    return {
-      allowed: true,
-      targetScope: domain === "Browser" ? "browser" : "session",
-    };
-  }
-
-  if (method === "DOM.setFileInputFiles") {
-    const files = Array.isArray(params?.files) ? params.files : null;
-    if (!options.allowedDownloadDir || !files) {
-      return deny('CDP method "DOM.setFileInputFiles" is blocked outside lease directory');
-    }
-    for (const file of files) {
-      if (typeof file !== "string" || !isPathWithinDirectory(file, options.allowedDownloadDir)) {
-        return deny('CDP method "DOM.setFileInputFiles" path escapes lease directory');
-      }
-    }
-    return { allowed: true, targetScope: "session" };
-  }
-
-  if (method === "Input.dispatchDragEvent") {
-    return evaluateDragEventPolicy(params);
-  }
-
-  if (method === "Page.navigate" || method === "Target.createTarget") {
-    const targetUrl = params?.url;
-    if (method === "Page.navigate" || targetUrl !== undefined) {
-      if (!isAllowedNavigationUrl(targetUrl)) {
-        return deny(`CDP method "${method}" only permits http(s) and about:blank URLs`);
-      }
-    }
-  }
-
-  if (domain === "Browser") {
-    if (!OWNER_ALLOWED_BROWSER_METHODS.has(method)) {
-      return deny(`CDP method "${method}" is blocked by host-isolation policy`);
-    }
-    return { allowed: true, targetScope: "browser" };
-  }
-
-  if (domain === "Target") {
-    if (!OWNER_ALLOWED_TARGET_METHODS.has(method)) {
-      return deny(`CDP method "${method}" is blocked by host-isolation policy`);
-    }
-    return { allowed: true, targetScope: "browser" };
-  }
-
-  if (OWNER_ALLOWED_SESSION_DOMAINS.has(domain)) {
-    return { allowed: true, targetScope: "session" };
-  }
-
-  return deny(`CDP domain "${domain}" is not permitted on this bridge`);
+  return command;
 }
 
-export function isObserverAllowedEvent(method: string): boolean {
-  return method.startsWith("Page.") || method.startsWith("DOM.") || method.startsWith("CSS.");
-}
-
-export function redactBridgeUrl(rawUrl: string): string {
-  try {
-    const parsed = new URL(rawUrl, "http://127.0.0.1");
-    for (const key of ["token", "ticket", "access_token", "auth", "key", "secret"]) {
-      if (parsed.searchParams.has(key)) {
-        parsed.searchParams.set(key, "[REDACTED]");
-      }
-    }
-    return rawUrl.startsWith("http://") ||
-      rawUrl.startsWith("https://") ||
-      rawUrl.startsWith("ws://") ||
-      rawUrl.startsWith("wss://")
-      ? parsed.toString()
-      : `${parsed.pathname}${parsed.search}`;
-  } catch {
-    return rawUrl.replace(/([?&](?:token|ticket|access_token|auth|key|secret)=)[^&#]*/gi, "$1[REDACTED]");
-  }
-}
+export const isObserverEvent = (method: string): boolean => /^(?:Page|DOM|CSS)\./.test(method);

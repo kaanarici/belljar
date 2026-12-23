@@ -1,51 +1,16 @@
 # Firecracker `/dev/kvm` sandbox
 
-> **Experimental.** The Linux checks in [CONTRIBUTING.md](../CONTRIBUTING.md) compile `guest/init.c` and the host C helpers, syntax-check `rootfs/build-rootfs.sh`, and run `FirecrackerLeaseProvider` tests against an in-process mock VMM (`packages/sandbox/src/mock-vmm.ts`). No automated run uses real `/dev/kvm`. Measured numbers and how to rerun them are in [BENCHMARKS.md](BENCHMARKS.md#linux-kvm-speed-and-memory).
+> **Experimental.** The Linux checks in [CONTRIBUTING.md](../CONTRIBUTING.md) compile `guest/init.c` and the host C helpers, syntax-check `rootfs/build-rootfs.sh`, and run `FirecrackerLeaseProvider` tests against an in-process fake VMM (`packages/sandbox/test/fake-vmm.ts`). The network of `netns_tap` runs on the real Linux kernel, with a stand-in for the guest. [A workflow of its own](../.github/workflows/sandbox-kvm.yml) builds an image and opens browsers in real microVMs whenever the sandbox, the engine, the daemon or their contracts change. It also kills a daemon and looks at what stays.
 
 `@belljar/sandbox` runs single-use Firecracker microVMs on Linux x86_64 hosts with `/dev/kvm`. By default (`vsock_connect`) the VM has no NIC: guest browser traffic exits over vsock port `5002` into `HostEgressBroker` on the host, and control runs on vsock port `5001`. The opt-in `netns_tap` transport is described below.
 
 ## Guest requirements and RAM floor
 
-Measured on Linux `6.8.0-117-generic` (x86_64, 8 vCPU, 15 GiB RAM) with:
+A guest gets at least 768 MiB (`MIN_FIRECRACKER_MEM_SIZE_MIB`; the daemon's `--fc-mem-mib` defaults to 2048). With 512 MiB the kernel killed Chrome 159 for lack of memory. Every VM is an independent single-use guest; Belljar shares no guest memory pages across tenants.
 
-- Google Chrome: `159.0.8154.58` (`sha256:092687bd554ab5982cee5f63fb2c3b447463591401fa182a7e31b4a130013c99`)
-- Firecracker: `v1.18.0`
-- Guest kernel: `vmlinux-6.1.188` (`sha256:ac04d058115f86026dc74018f3c9593eb05a0344f5c25c88e445b2e72b937832`)
-- Guest rootfs: Ubuntu 24.04 (`noble`), `326` font files / `227` families, `2,560 MiB` virtual / `1.1 GiB` sparse ext4
+A pool of started VMs (`bootStrategy: "warm_vm_pool"`, `warmChrome: true`) is what makes a session quick: the check on KVM requires one from the pool within a second. No speed or memory per VM is quoted here, because no command in this repository measures them.
 
-| Guest `memSizeMib` | vCPU | Outcome      | Idle RSS (`smaps_rollup`) | Idle PSS (`smaps_rollup`) | Notes                                                                       |
-| -----------------: | ---: | ------------ | ------------------------: | ------------------------: | --------------------------------------------------------------------------- |
-|          `512 MiB` |    2 | Fail (OOM)   |                       n/a |                       n/a | Chrome 159 OOM-killed under tmpfs `/dev/shm` + `/tmp` + fontconfig          |
-|      **`768 MiB`** |    2 | Pass (floor) |               `627.4 MiB` |           **`627.4 MiB`** | `MIN_FIRECRACKER_MEM_SIZE_MIB = 768` enforced by `FirecrackerLeaseProvider` |
-|         `1024 MiB` |    2 | Pass         |               `630.5 MiB` |               `630.5 MiB` | Idle working set stays ~625–630 MiB                                         |
-
-## Multi-VM packing
-
-Measured on the same 8-vCPU host (`bootStrategy: "warm_vm_pool"`, `warmChrome: true`, `memSizeMib: 768`, `vcpuCount: 2`, simultaneous `Promise.all` across all `N` microVMs, verified HTTP 200 over split vsock port `5002`, `0` orphan Firecracker PIDs):
-
-| Concurrency (`N`) |  Pass | Per-VM PSS (med) |     Total PSS |     `ready` p50 / p95 | `nav` (HTTP 200) p50 / p95 | Orphan PIDs |
-| ----------------: | ----: | ---------------: | ------------: | --------------------: | -------------------------: | ----------: |
-|           `N = 1` | `1/1` |      `626.4 MiB` |   `626.4 MiB` |      `40.0 / 40.0 ms` |           `69.8 / 69.8 ms` |         `0` |
-|           `N = 2` | `2/2` |      `625.5 MiB` | `1,251.7 MiB` |      `42.5 / 55.9 ms` |           `66.8 / 71.4 ms` |         `0` |
-|           `N = 4` | `4/4` |      `625.3 MiB` | `2,502.1 MiB` |      `62.3 / 73.0 ms` |          `90.1 / 154.7 ms` |         `0` |
-|           `N = 8` | `8/8` |      `625.3 MiB` | `5,003.9 MiB` | **`88.2 / 145.7 ms`** |         `215.5 / 246.0 ms` |         `0` |
-
-Every VM is an independent single-use guest; Belljar shares no guest memory pages across tenants.
-
-**`ready` here vs the 26.6 ms in BENCHMARKS.md.** In this run, `ready` included opening a fresh tab (`Target.createTarget`), giving 40.0 ms p50 at `N = 1`. A later build attaches a blank tab while the VM warms and reuses it at `ready`. That measured 26.6 ms p50 (N=6) on the same hardware. See [BENCHMARKS.md](BENCHMARKS.md#warm-lease-lifecycle-160-ms-p50).
-
-## Cold host page cache (`768 MiB` guest, `drop_caches=3`)
-
-| Metric                                        | Cold Host Page-Cache | Warm Host Page-Cache |       Cold-Cache Delta |
-| --------------------------------------------- | -------------------: | -------------------: | ---------------------: |
-| `cold_vm` `vsockReadyMs` (kernel + init)      |             `748 ms` |             `735 ms` |               `+13 ms` |
-| `cold_vm` `rebindMs` (Chrome 159 cold launch) |           `2,356 ms` |           `1,382 ms` |              `+974 ms` |
-| `cold_vm` total `readyWallMs`                 |           `3,320 ms` |           `2,274 ms` | **`+1,046 ms` (+46%)** |
-| `warm_vm_pool` (`warmChrome: true`) replenish |           `3,278 ms` |           `2,097 ms` | **`+1,182 ms` (+56%)** |
-
-Pre-warming `vmlinux` and `rootfs.ext4` into host page cache on host boot eliminates ~1.1 s of cold-host tail latency.
-
-### Prewarm the page cache at host boot (`MADV_POPULATE_READ`)
+## Prewarm the page cache at host boot (`MADV_POPULATE_READ`)
 
 `packages/sandbox/host/prewarm-cache.c` synchronously populates cohort artifacts (`vmlinux`, `rootfs.ext4`, optional snapshot files) into the host page cache using Linux 5.14+ `madvise(addr, len, MADV_POPULATE_READ)` (`22`), falling back to `MADV_WILLNEED` + a volatile page-stride read when older kernels return `EINVAL`/`ENOSYS`.
 
@@ -57,7 +22,7 @@ cc -O2 -Wall -Wextra -Werror packages/sandbox/host/prewarm-cache.c -o packages/s
 ./packages/sandbox/host/prewarm-cache /path/to/vmlinux /path/to/rootfs.ext4
 ```
 
-From TypeScript, call `prewarmSandboxAssets(paths, options)` or enable `prewarmPageCache: true` (or invoke `provider.prewarm()`) on `FirecrackerLeaseProvider`. When the native `prewarm-cache` binary is not built, `prewarmSandboxAssets()` falls back automatically to bounded-concurrency chunked JS reads with a hard timeout.
+From TypeScript, call `prewarmSandboxAssets(paths, options)` or enable `prewarmPageCache: true` (or invoke `provider.prewarm()`) on `FirecrackerLeaseProvider`. When the native `prewarm-cache` binary is not built, `prewarmSandboxAssets()` reads the files itself. `timeoutMs` bounds both.
 
 ## Opt-in per-VM `netns_tap` egress (native HTTP/3 and QUIC)
 
@@ -69,31 +34,32 @@ From TypeScript, call `prewarmSandboxAssets(paths, options)` or enable `prewarmP
 
 1. **Per-VM network namespace, `/30` subnets and transit veth.** Each microVM receives a dedicated Linux network namespace (`belljar-vm-<slot>`), a single Firecracker virtio-net TAP (`ptap<slot>`, `PUT /network-interfaces/eth0`, `10.200.<hi>.<lo>/30`: gateway `.1`, guest `.2`, MTU `1280` so 1200-byte QUIC Initial packets never fragment), and a per-slot transit veth pair (`pvh<slot>` `10.201.<hi>.<lo+1>/30` in host root netns <-> `pvn<slot>` `10.201.<hi>.<lo+2>/30` inside `belljar-vm-<slot>`) in all three upstream modes (`direct_nat`, `wireguard`, `socks5_tunnel`).
 2. **`nftables` rules and `seal_gate` (`inet belljar_vm_<slot>`).**
-   - All `nft` batches are written to unique `0600` temp files, executed via `nft -f <path>`, and unlinked in `finally` (never `nft -f -`, which fails under Bun's Unix socketpair stdin on `nftables v1.0.9`).
-   - `chain seal_gate` (`type filter hook forward priority -10`) runs before `chain forward` (`priority 0`) and before `ct state established,related accept`. `seal()` synchronously bumps `sealGeneration`, seals DNS, and atomically installs `seal_gate drop` while flushing `@allowed_v4` / `@allowed_v6` so active and new flows terminate immediately in kernel space. `unseal()` atomically flushes both IP sets and `seal_gate` before reopening DNS.
+   - All `nft` batches are written to unique `0600` files in the VM's private folder, run via `nft -f <path>`, and removed at once (never `nft -f -`, which fails under Bun's Unix socketpair stdin on `nftables v1.0.9`).
+   - `chain seal_gate` (`type filter hook forward priority -10`) runs before `chain forward` (`priority 0`) and before `ct state established,related accept`. It starts out as `drop`. Binding a lease empties it, once. When the lease ends, names are refused at once and the drop comes back in one atomic batch that also flushes `@allowed`, so active and new flows stop in kernel space. After that it cannot be opened again.
    - `input` and `forward` chains default to `policy drop`.
-   - `prerouting` DNATs guest DNS (`<gatewayIp>:53` -> `<transitHostIp>:53`) with `postrouting` masquerade on `pvn<slot>` and an explicit `forward` allow strictly to `<transitHostIp>:53`; all other forwarded TCP/UDP traffic to ports `53` and `853` is dropped.
+   - `prerouting` DNATs guest DNS (`<gatewayIp>:53` -> `<transitHostIp>:53`) with `postrouting` masquerade and an explicit `forward` allow strictly to `<transitHostIp>:53`; all other forwarded TCP/UDP traffic to ports `53` and `853` is dropped.
    - Unconditionally drops every private, loopback, CGNAT, link-local, cloud metadata (`169.254.0.0/16`), multicast, reserved, NAT64 (`64:ff9b::/96`), 6to4 (`2002::/16`), and Teredo (`2001::/32`) CIDR before any accept rule.
-   - Outbound guest forwarding to `@allowed_v4` / `@allowed_v6` (`flags timeout`) is limited to `tcp dport { 80, 443 }` and `udp dport 443`.
+   - Outbound guest forwarding to `@allowed` (`flags timeout`) is limited to `tcp dport { 80, 443 }` and `udp dport 443`.
 3. **Host DNS policy proxy (`DnsPolicyProxy`).**
    - Zero-dependency RFC 1035 UDP server (`Bun.udpSocket`) bound in the host root netns directly on `10.201.<slot>.1:53` (`pvh<slot>`, always local to the host netns, no relay processes).
-   - Enforces Belljar's `EgressPolicy` (`allowedHosts`, `allowedOrigins`, and `allowPublicInternet`) using the same `hostMatchesPattern` matcher as `HostEgressBroker`. An empty policy (`{}`) denies everything; raw IP literals, `localhost`, `.local`, `.internal`, `.localdomain`, `home.arpa`, and malformed names are always rejected.
-   - Strips every resolved IP matching `isPrivateOrReservedIp` or `isLoopbackIp` (from `@belljar/engine`); if all resolved IPs are private/reserved, responds with `REFUSED`.
-   - Atomically inserts approved public IPs into `nftables` `@allowed_v4` / `@allowed_v6` (`onAllowIps`) before replying to guest Chrome; if `nft` insertion fails, fails closed with `SERVFAIL`.
-   - Captures `sealGeneration` before upstream resolution and fences both pre-insert and post-insert (triggering an immediate set re-flush and returning `REFUSED` if sealed mid-flight).
-   - Optional upstream UDP resolver uses cryptographic 16-bit TxIDs (`crypto.randomBytes`), connected UDP sockets with sender IP/port verification, and strict `QR=1` / `QNAME` / `QTYPE` / `QCLASS=IN` / `CLASS=IN` / CNAME-chain ownership validation (ignoring forged or unrelated packets).
+   - Enforces Belljar's `EgressPolicy` (`allowedHosts`, `allowedOrigins`, and `allowPublicInternet`) with the same check as `HostEgressBroker`. An empty policy (`{}`) denies everything; raw IP literals, `localhost`, `.local`, `.internal`, `.localdomain`, `home.arpa`, and malformed names are always rejected.
+   - Strips every resolved IP that `isPrivateOrReservedIp` knows; if all resolved IPs are private or reserved, responds with `REFUSED`.
+   - Inserts approved public IPs into `nftables` `@allowed` before replying to guest Chrome; if `nft` fails, answers `SERVFAIL`.
+   - Looks again whether the lease is still open after the lookup and after the insert, and answers `REFUSED` if it is not.
+   - Asks the host's resolvers, or the one named by `netnsTap.upstreamDns`, through the runtime's own DNS client.
 4. **Per-slot host table (`inet belljar_host_<slot>`) and upstream exit modes.**
    - Enables host-wide `net.ipv4.ip_forward=1` if it is off, and leaves it on after teardown. On a host whose own `FORWARD` policy is accept, that lets the host route other traffic too; set a drop policy if that matters.
-   - Installs an atomic per-slot host table `table inet belljar_host_<slot>`, deleted on `destroy()`.
-   - **Hosts with a `policy drop` `table ip filter` (UFW, Docker).** At setup Belljar lists `table ip filter`. Only if `INPUT` or `FORWARD` has `policy drop` does it insert narrow accept rules for this slot's veth: DNS to the host proxy, forwarding for the slot, and the upstream peer when it is on the host. Each rule is tagged `comment "belljar-vm-<slot>"`, and Belljar records the handle `nft --echo --handle` returns. On `destroy()` it runs `nft -a list chain ip filter <chain>` and deletes only tracked handles that still carry this slot's tag, so a ruleset flush plus handle reuse can't delete an unrelated host rule. If `nft` doesn't echo a handle, that rule isn't tracked; remove leftovers by searching for the tag.
+   - Installs an atomic per-slot host table `table inet belljar_host_<slot>`, deleted when the VM ends.
+   - **Hosts with a `policy drop` `table ip filter` (UFW, Docker).** At setup Belljar lists `table ip filter`. Only if `INPUT` or `FORWARD` has `policy drop` does it insert narrow accept rules for this slot's veth: DNS to the host proxy, forwarding for the slot, and the upstream peer when it is on the host. Each rule is tagged `comment "belljar-vm-<slot>"`. When the VM ends, Belljar lists the table again and deletes exactly the rules that carry this slot's tag.
    - The transit and guest ranges `10.201.0.0/16` and `10.200.0.0/16` are fixed. Avoid hosts whose own networks use them.
    - `"direct_nat"`: host `belljar_host_<slot>` forwards & masquerades `10.201.<slot>.2` (with defense-in-depth private-CIDR drops on host forward too).
-   - `"wireguard"`: adds a constrained `/32` host route inside `belljar-vm-<slot>` for only the resolved WireGuard endpoint IP via `10.201.<slot>.1`, routes `0.0.0.0/0` through `pwg<slot>`, restricts host `belljar_host_<slot>` forward/masquerade strictly to `<wgPeerIp>:<wgPort>/udp`, and pipes config via stdin (`wg setconf <iface> /dev/stdin`) so private keys never appear in argv.
-   - `"socks5_tunnel"`: adds a constrained `/32` host route inside `belljar-vm-<slot>` for only the resolved SOCKS5 proxy IP via `10.201.<slot>.1`, routes `0.0.0.0/0` through `ptun<slot>`, restricts host `belljar_host_<slot>` forward/masquerade strictly to `<proxyIp>` (`tcp/udp dport <proxyPort>` plus `udp dport 1024-65535` for RFC 1928 same-host ephemeral UDP relays; distinct-IP UDP relays require a custom host underlay or WireGuard mode), and spawns `hev-socks5-tunnel` or `tun2proxy` with a `0600` temp config recorded before write and zero-wiped + unlinked on teardown.
+   - `"wireguard"`: adds a constrained `/32` host route inside `belljar-vm-<slot>` for only the resolved WireGuard endpoint IP via `10.201.<slot>.1`, routes `0.0.0.0/0` through the tunnel, restricts host `belljar_host_<slot>` forward/masquerade strictly to `<wgPeerIp>:<wgPort>/udp`, and hands the config to `wg setconf` through a pipe, so private keys are neither on disk nor in argv.
+   - `"socks5_tunnel"`: adds a constrained `/32` host route inside `belljar-vm-<slot>` for only the resolved SOCKS5 proxy IP via `10.201.<slot>.1`, routes `0.0.0.0/0` through the tunnel, restricts host `belljar_host_<slot>` forward/masquerade strictly to `<proxyIp>` (`tcp/udp dport <proxyPort>` plus `udp dport 1024-65535` for RFC 1928 same-host ephemeral UDP relays; distinct-IP UDP relays require a custom host underlay or WireGuard mode), and spawns `hev-socks5-tunnel` or `tun2proxy` with a `0600` config file that is zero-wiped and removed on teardown.
 5. **Guest `init.c`.**
-   - When `belljar.netns_tap=1 belljar.guest_ip=<ip> belljar.gw_ip=<gw> belljar.mtu=1280` is passed on kernel cmdline, guest PID 1 configures `eth0` in pure C via Linux `AF_INET` ioctls (`SIOCSIFADDR`, `SIOCSIFNETMASK`, `SIOCSIFMTU`, `SIOCSIFFLAGS`, `SIOCADDRT`), writes `/etc/resolv.conf` (bind-mounting from `/tmp` on read-only ext4), enforces `nicCount === 1` (`eth0` only; anything else fails closed), and launches Chrome without `--proxy-server` and with `--disable-features=DnsOverHttps` (preserving `--webrtc-ip-handling-policy=disable_non_proxied_udp`). When inspecting `/sys/class/net`, `guest/init.c` counts only device-backed Ethernet (`ARPHRD_ETHER`, type `1`) NICs, ignoring virtual kernel interfaces such as `sit0`, `tunl0`, `ip6tnl0`, `gre0`, `gretap0`, `erspan0`, and `bonding_masters`.
-6. **Live coverage.** `direct_nat` has been exercised end to end on real `/dev/kvm` (native HTTP/3, DNS refusal, kernel SSRF drop, `seal_gate`, clean teardown on a `policy drop` host). `wireguard` and `socks5_tunnel` are covered by unit tests with a mocked system adapter only.
-7. **Retryable teardown.** `NetnsTapSession.destroy()` tracks cleanup per resource (DNS proxy close, confirmed tunnel exit, zero-wiped `0600` temp config, host `belljar_host_<slot>` table delete, veth/TAP delete, and `ip netns del`), never swallows errors, throws `NetnsTeardownError` and keeps the slot reserved if any step fails, and retries only remaining uncleaned steps on subsequent `destroy()` calls until every step succeeds. `FirecrackerLeaseProvider` awaits `netnsSession.seal()` and `netnsSession.destroy()` during teardown and keeps the slot and its admission budget reserved on failure.
+   - When `belljar.netns_tap=1 belljar.guest_ip=<ip> belljar.gw_ip=<gw> belljar.mtu=1280` is passed on kernel cmdline, guest PID 1 configures `eth0` in pure C via Linux `AF_INET` ioctls (`SIOCSIFADDR`, `SIOCSIFNETMASK`, `SIOCSIFMTU`, `SIOCSIFFLAGS`, `SIOCADDRT`), turns IPv6 off on it (nothing outside has a route for it), writes `/etc/resolv.conf` (bind-mounting from `/tmp` on read-only ext4), enforces `nicCount === 1` (`eth0` only; anything else fails closed), and launches Chrome without `--proxy-server` and with `--disable-features=DnsOverHttps` (preserving `--webrtc-ip-handling-policy=disable_non_proxied_udp`). When inspecting `/sys/class/net`, `guest/init.c` counts only device-backed Ethernet (`ARPHRD_ETHER`, type `1`) NICs, ignoring virtual kernel interfaces such as `sit0`, `tunl0`, `ip6tnl0`, `gre0`, `gretap0`, `erspan0`, and `bonding_masters`.
+6. **Live coverage.** `direct_nat` has been exercised end to end on real `/dev/kvm` (native HTTP/3, DNS refusal, kernel SSRF drop, `seal_gate`, clean teardown on a `policy drop` host). `wireguard` runs on the real kernel in the tests, with a stand-in for the guest. `socks5_tunnel` is covered by unit tests only.
+7. **Teardown that can be repeated.** When a VM ends, Belljar takes its network down piece by piece: DNS proxy, tunnel process, tunnel config, tagged host rules, host table, veth pair, network namespace. What is already gone is no failure. If anything else stays, it throws `NetnsTeardownError`, keeps the slot and the VM's place on the host reserved, and tries again until everything is gone.
+8. **When a daemon is killed.** The kernel ends its VMs and tunnels at once (`setpriv --pdeathsig KILL`, of util-linux, in both transports). Networks stay until the next daemon with `netns_tap` starts: it holds the lock that only one daemon per host can have, so every `belljar-vm-<slot>` it finds is left over, and it removes them all before it starts a VM. At its start each Firecracker daemon also ends VMs whose own daemon is gone, which it tells by the process named in the VM's folder. VMs of a living daemon are left alone.
 
 ## Building the guest binary and rootfs
 

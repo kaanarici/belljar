@@ -7,24 +7,7 @@ import http from "node:http";
 import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import {
-  BUILT_IN_BLOCK_LISTS,
-  BUILTIN_NAVIGATION_POLICIES,
-  createDefaultNavigationPolicyRegistry,
-  decodeHtmlEntities,
-  EncryptedProfileStore,
-  evaluateNavigationPolicy,
-  extractHtmlDocument,
-  FetchPolicyError,
-  FileProfileStorage,
-  fetchPage,
-  generateProfileMasterKey,
-  hostMatchesDomain,
-  htmlToMarkdown,
-  htmlToText,
-  NavigationPolicyRegistry,
-  selectCookiesForRequest,
-} from "@belljar/sdk";
+import { EncryptedProfileStore, FileProfileStorage, generateProfileMasterKey } from "@belljar/sdk/internal";
 
 const CLI_ENTRY = resolve(import.meta.dir, "../src/cli.ts");
 
@@ -94,21 +77,7 @@ describe("CLI belljar fetch command", () => {
     if (scratchDir) rmSync(scratchDir, { recursive: true, force: true });
   });
 
-  test("belljar --help advertises fetch, belljar fetch --help prints options, and @belljar/sdk exports all fetch APIs", async () => {
-    expect(typeof fetchPage).toBe("function");
-    expect(typeof FetchPolicyError).toBe("function");
-    expect(typeof NavigationPolicyRegistry).toBe("function");
-    expect(typeof createDefaultNavigationPolicyRegistry).toBe("function");
-    expect(typeof evaluateNavigationPolicy).toBe("function");
-    expect(typeof hostMatchesDomain).toBe("function");
-    expect(typeof htmlToMarkdown).toBe("function");
-    expect(typeof htmlToText).toBe("function");
-    expect(typeof extractHtmlDocument).toBe("function");
-    expect(typeof decodeHtmlEntities).toBe("function");
-    expect(typeof selectCookiesForRequest).toBe("function");
-    expect(BUILT_IN_BLOCK_LISTS.social.length).toBeGreaterThan(0);
-    expect(BUILTIN_NAVIGATION_POLICIES.length).toBeGreaterThan(0);
-
+  test("the help names fetch and its options", async () => {
     const mainHelp = await runBelljarCli(["--help"]);
     expect(mainHelp.status).toBe(0);
     expect(mainHelp.stdout).toContain("fetch <url> --allow <o>");
@@ -116,9 +85,7 @@ describe("CLI belljar fetch command", () => {
     const fetchHelp = await runBelljarCli(["fetch", "--help"]);
     expect(fetchHelp.status).toBe(0);
     expect(fetchHelp.stdout).toContain("--format");
-    expect(fetchHelp.stdout).toContain("--policy");
-    expect(fetchHelp.stdout).toContain("--block-host");
-    expect(fetchHelp.stdout).toContain("--block-category");
+    expect(fetchHelp.stdout).toContain("--read-only");
     expect(fetchHelp.stdout).toContain("--profile");
     expect(fetchHelp.stdout).toContain("--profile-dir");
     expect(fetchHelp.stdout).toContain("--profile-key-file");
@@ -126,7 +93,7 @@ describe("CLI belljar fetch command", () => {
     expect(fetchHelp.stdout).toContain("--json");
   });
 
-  test("fetches markdown, text, html, json, enforces deny-by-default, policies, and max-bytes without Chrome", async () => {
+  test("fetches markdown, text, html, json, and refuses by default, on writes and on size, without Chrome", async () => {
     // Markdown default
     const mdRes = await runBelljarCli(["fetch", `${origin}/article`, "--allow", origin]);
     expect(mdRes.status).toBe(0);
@@ -172,68 +139,11 @@ describe("CLI belljar fetch command", () => {
     expect(deniedJson.ok).toBe(false);
     expect(deniedJson.code).toBe("ssrf_blocked");
 
-    // Built-in category block overrides --allow "*"
-    const socialBlocked = await runBelljarCli([
-      "fetch",
-      "https://x.com/home",
-      "--allow",
-      "*",
-      "--block-category",
-      "social",
-      "--json",
-    ]);
-    expect(socialBlocked.status).toBe(1);
-    expect((JSON.parse(socialBlocked.stdout) as { code: string }).code).toBe("policy_blocked");
-
-    // Explicit --block-host overrides --allow
-    const hostBlocked = await runBelljarCli([
-      "fetch",
-      `${origin}/article`,
-      "--allow",
-      origin,
-      "--block-host",
-      "127.0.0.1",
-      "--json",
-    ]);
-    expect(hostBlocked.status).toBe(1);
-    expect((JSON.parse(hostBlocked.stdout) as { code: string }).code).toBe("policy_blocked");
-
-    // Built-in named policy strict-read-only blocks POST
-    const roBlocked = await runBelljarCli([
-      "fetch",
-      `${origin}/submit`,
-      "--allow",
-      origin,
-      "--policy",
-      "strict-read-only",
-      "--method",
-      "POST",
-      "--json",
-    ]);
-    expect(roBlocked.status).toBe(1);
-    expect((JSON.parse(roBlocked.stdout) as { code: string }).code).toBe("read_only_blocked");
-
-    // Custom --policy-file
-    const policyFile = join(scratchDir, "policies.json");
-    writeFileSync(
-      policyFile,
-      JSON.stringify({
-        name: "custom-deny",
-        allowLoopbackOrigins: [origin],
-        blockedPatterns: ["/blocked/*"],
-      }),
-    );
-    const patBlocked = await runBelljarCli([
-      "fetch",
-      `${origin}/blocked/item`,
-      "--policy",
-      "custom-deny",
-      "--policy-file",
-      policyFile,
-      "--json",
-    ]);
-    expect(patBlocked.status).toBe(1);
-    expect((JSON.parse(patBlocked.stdout) as { code: string }).code).toBe("policy_blocked");
+    // Reading only refuses what may write
+    const args = ["--allow", origin, "--read-only", "--method", "POST", "--json"];
+    const written = await runBelljarCli(["fetch", `${origin}/submit`, ...args]);
+    expect(written.status).toBe(1);
+    expect((JSON.parse(written.stdout) as { code: string }).code).toBe("read_only_blocked");
 
     // --max-bytes enforcement
     const tooBig = await runBelljarCli([

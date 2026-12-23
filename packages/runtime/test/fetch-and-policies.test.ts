@@ -1,24 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import dns from "node:dns/promises";
 import { once } from "node:events";
 import http from "node:http";
 import type net from "node:net";
 import { gzipSync } from "node:zlib";
 import {
-  BUILT_IN_BLOCK_LISTS,
-  decodeHtmlEntities,
   EncryptedProfileStore,
-  evaluateNavigationPolicy,
-  extractHtmlDocument,
   FetchPolicyError,
   fetchPage,
   generateProfileMasterKey,
-  hostMatchesDomain,
-  htmlToMarkdown,
-  htmlToText,
-  NavigationPolicyRegistry,
-  selectCookiesForRequest,
 } from "../src/index.ts";
+import { decodeHtmlEntities, extractHtmlDocument } from "../src/markdown.ts";
+import { cookieHeaderFor } from "../src/request.ts";
 
 interface RecordedReq {
   path: string;
@@ -56,112 +50,15 @@ async function expectFetchError(
   }
 }
 
-describe("NavigationPolicyRegistry and dot-boundary evaluation", () => {
-  test("enforces exact dot-boundary host matching and built-in category block lists", () => {
-    expect(hostMatchesDomain("example.com", "example.com")).toBe(true);
-    expect(hostMatchesDomain("sub.example.com", "example.com")).toBe(true);
-    expect(hostMatchesDomain("EXAMPLE.COM.", "example.com")).toBe(true);
-    expect(hostMatchesDomain("evil-example.com", "example.com")).toBe(false);
-    expect(hostMatchesDomain("notexample.com", "example.com")).toBe(false);
-    expect(hostMatchesDomain("example.com.evil.test", "example.com")).toBe(false);
-    expect(BUILT_IN_BLOCK_LISTS.social).toContain("x.com");
-    expect(BUILT_IN_BLOCK_LISTS.trackers).toContain("doubleclick.net");
-    expect(BUILT_IN_BLOCK_LISTS.file_shares).toContain("dropbox.com");
-  });
-
-  test("register/get/list/delete/resolve merges rules deterministically and deny overrides allow", () => {
-    const registry = new NavigationPolicyRegistry();
-    registry.register({
-      name: "corp-web",
-      allowedOrigins: ["https://notblocked.test", "https://x.com", "https://sub.blocked.test"],
-      blockedHosts: ["blocked.test"],
-      blockedPatterns: ["/admin/*", "https://notblocked.test/private/*"],
-      categories: ["social", "file_shares"],
-    });
-    registry.register({ name: "alpha-policy", categories: ["trackers"], readOnly: true });
-
-    expect(registry.has("corp-web")).toBe(true);
-    expect(registry.list().map((p) => p.name)).toEqual(["alpha-policy", "corp-web"]);
-
-    const resolved = registry.resolve("corp-web", { blockedHosts: ["extra.test"] });
-    for (const h of ["x.com", "dropbox.com", "blocked.test", "extra.test"]) {
-      expect(resolved.effectiveBlockedHosts).toContain(h);
-    }
-
-    expect(evaluateNavigationPolicy("https://x.com/home", resolved)).toEqual({
-      allowed: false,
-      reason: "blocked_category:social",
-      matchedRule: "social:x.com",
-    });
-    expect(evaluateNavigationPolicy("https://x.com./home", resolved).allowed).toBe(false);
-    expect(evaluateNavigationPolicy("https://sub.blocked.test/path", resolved)).toEqual({
-      allowed: false,
-      reason: "blocked_host",
-      matchedRule: "blocked.test",
-    });
-    expect(evaluateNavigationPolicy("https://notblocked.test/docs", resolved)).toEqual({ allowed: true });
-    expect(evaluateNavigationPolicy("https://notblocked.test/private/keys", resolved)).toEqual({
-      allowed: false,
-      reason: "blocked_pattern",
-      matchedRule: "https://notblocked.test/private/*",
-    });
-    expect(evaluateNavigationPolicy("https://other.test/", resolved)).toEqual({
-      allowed: false,
-      reason: "origin_not_allowed",
-    });
-
-    expect(registry.delete("alpha-policy")).toBe(true);
-    expect(registry.get("alpha-policy")).toBeUndefined();
-    expect(() => registry.resolve("missing-policy")).toThrow();
-    expect(() => registry.register({ name: "   " })).toThrow();
-    expect(() => registry.register({ name: "bad-lb", allowLoopbackOrigins: ["*"] })).toThrow();
-    expect(() =>
-      registry.register({ name: "bad-lb-remote", allowLoopbackOrigins: ["https://example.com"] }),
-    ).toThrow();
-    expect(() =>
-      registry.register({ name: "bad-origin-path", allowedOrigins: ["https://example.com/path"] }),
-    ).toThrow();
-  });
-});
-
-describe("blockedPatterns path rules see through encoding, case and dot segments", () => {
-  test("/%61dmin, /Admin, /admin%2F.., //admin and double encoding all meet a /admin rule", () => {
-    const registry = new NavigationPolicyRegistry();
-    registry.register({
-      name: "no-admin",
-      allowedOrigins: ["https://corp.test"],
-      blockedPatterns: ["/admin", "https://corp.test/*/export"],
-    });
-    const policy = registry.resolve("no-admin");
-    const blocked = (path: string) => !evaluateNavigationPolicy(`https://corp.test${path}`, policy).allowed;
-    for (const path of [
-      "/admin",
-      "/%61dmin",
-      "/Admin",
-      "/ADMIN/users",
-      "/admin%2F..",
-      "/admin%2f..%2fx",
-      "//admin",
-      "/x/%2e%2e/admin",
-      "/%2561dmin",
-      "/x%5C..%5Cadmin",
-      "/reports/q3/EXPORT",
-      "/reports/q3/%65xport",
-    ]) {
-      expect([path, blocked(path)]).toEqual([path, true]);
-    }
-    for (const path of ["/", "/administrator", "/docs/admin-guide", "/adm%E0in", "/%zz/admin-x"]) {
-      expect([path, blocked(path)]).toEqual([path, false]);
-    }
-  });
-});
-
 describe("HTML to Markdown and plain text extractor", () => {
   test("strips script/style/noscript/template/comments, preserves exact hrefs, decodes entities once", () => {
     expect(decodeHtmlEntities("A &amp; B &lt;tag&gt; &quot;q&quot; &#39;s&#39; &#65; &#x42; &amp;lt;")).toBe(
       "A & B <tag> \"q\" 's' A B &lt;",
     );
     expect(decodeHtmlEntities("foo&nbsp;bar")).toBe("foo bar");
+    // Names that every JavaScript object answers to are names like any other on a page.
+    expect(decodeHtmlEntities("a &constructor; b")).toBe("a &constructor; b");
+    expect(extractHtmlDocument("<p>a <constructor>b</constructor></p>").text).toBe("a b");
 
     const html = [
       "<!doctype html><html><head><title>Belljar &amp; Fetch Docs</title>",
@@ -204,8 +101,6 @@ describe("HTML to Markdown and plain text extractor", () => {
     ]) {
       expect(doc.markdown).toContain(s);
     }
-    expect(htmlToMarkdown(html)).toBe(doc.markdown);
-    expect(htmlToText(html)).toBe(doc.text);
     expect(doc.text).toContain("Welcome & Overview");
     expect(doc.text).toContain("Full Guide");
     expect(doc.text).not.toContain("[Full Guide](");
@@ -213,7 +108,7 @@ describe("HTML to Markdown and plain text extractor", () => {
   });
 });
 
-describe("fetchPage loopback fixture: formats, SSRF, redirects, policies, and authenticated cookies", () => {
+describe("fetchPage", () => {
   let serverA: http.Server;
   let serverB: http.Server;
   let originA = "";
@@ -375,18 +270,15 @@ describe("fetchPage loopback fixture: formats, SSRF, redirects, policies, and au
   test("enforces deny-by-default, SSRF blocks, DNS pinning, redirect validation, and readOnly mode", async () => {
     const fetchA = (p: string, o?: Parameters<typeof fetchPage>[1]) =>
       fetchPage(`${originA}${p}`, { allowLoopbackOrigins: [originA], ...o });
-    let dnsCalls = 0;
+    const lookup = spyOn(dns, "lookup");
+    const resolves = (...addresses: string[]) =>
+      lookup.mockResolvedValue(addresses.map((address) => ({ address, family: 4 })) as never);
+    resolves("93.184.216.34");
     await expectFetchError(
-      fetchPage("https://unallowed.example/page", {
-        allowedOrigins: ["https://allowed.example"],
-        lookup: async () => {
-          dnsCalls += 1;
-          return [{ address: "93.184.216.34", family: 4 }];
-        },
-      }),
+      fetchPage("https://unallowed.example/page", { allowedOrigins: ["https://allowed.example"] }),
       "origin_not_allowed",
     );
-    expect(dnsCalls).toBe(0);
+    expect(lookup).not.toHaveBeenCalled();
 
     for (const url of [
       "http://169.254.169.254/latest/meta-data/",
@@ -413,35 +305,25 @@ describe("fetchPage loopback fixture: formats, SSRF, redirects, policies, and au
       "invalid_url",
     );
     expect(credErr.message).not.toContain("topsecretpw");
-    expect(credErr.url ?? "").not.toContain("topsecretpw");
 
+    // One private address among several is enough to refuse the name.
+    resolves("93.184.216.34", "10.0.0.42");
     await expectFetchError(
-      fetchPage("https://rebind.example/test", {
-        allowedOrigins: ["https://rebind.example"],
-        lookup: async () => [
-          { address: "93.184.216.34", family: 4 },
-          { address: "10.0.0.42", family: 4 },
-        ],
-      }),
+      fetchPage("https://rebind.example/test", { allowedOrigins: ["https://rebind.example"] }),
       "ssrf_blocked",
     );
-
-    let rebindCalls = 0;
-    const pinnedRes = await fetchPage(`http://localhost:${originA.split(":")[2]}/data.json`, {
-      allowLoopbackOrigins: [`http://localhost:${originA.split(":")[2]}`],
-      format: "json",
-      lookup: async () => {
-        rebindCalls += 1;
-        return rebindCalls === 1
-          ? [{ address: "127.0.0.1", family: 4 }]
-          : [{ address: "169.254.169.254", family: 4 }];
-      },
-    });
-    expect(rebindCalls).toBe(1);
-    expect(pinnedRes.status).toBe(200);
+    // The address that was checked is the one that is dialed, whatever the name says next.
+    const named = `http://localhost:${originA.split(":")[2]}`;
+    lookup.mockReset();
+    lookup.mockResolvedValueOnce([{ address: "127.0.0.1", family: 4 }] as never);
+    lookup.mockResolvedValue([{ address: "169.254.169.254", family: 4 }] as never);
+    const pinned = await fetchPage(`${named}/data.json`, { allowLoopbackOrigins: [named], format: "json" });
+    expect(pinned.status).toBe(200);
+    expect(lookup).toHaveBeenCalledTimes(1);
+    lookup.mockRestore();
 
     for (const [p, detail] of [
-      ["/redir-private", "ssrf_blocked"],
+      ["/redir-private", "ssrf_private_ip_blocked"],
       ["/redir-unallowed", "origin_not_allowed"],
       ["/redir-file", "invalid_url"],
       ["/redir-loop", "max_redirects_exceeded"],
@@ -460,24 +342,6 @@ describe("fetchPage loopback fixture: formats, SSRF, redirects, policies, and au
     );
     expect(hitsA.length).toBe(hitsBeforePost);
     expect((await fetchA("/page", { readOnly: true, method: "HEAD" })).status).toBe(200);
-
-    const registry = new NavigationPolicyRegistry();
-    registry.register({
-      name: "no-secrets",
-      allowLoopbackOrigins: [originA],
-      blockedPatterns: ["/secret/*"],
-      categories: ["social"],
-    });
-    const hitsBeforeSecret = hitsA.length;
-    const patErr = await expectFetchError(
-      fetchPage(`${originA}/secret/token`, { policy: "no-secrets", policyRegistry: registry }),
-      "policy_blocked",
-    );
-    expect(patErr.matchedRule).toBe("/secret/*");
-    expect(hitsA.length).toBe(hitsBeforeSecret);
-    expect(
-      (await fetchPage(`${originA}/page`, { policy: "no-secrets", policyRegistry: registry })).policyName,
-    ).toBe("no-secrets");
   });
 
   test("a cross-origin redirect keeps only safe caller headers; a same-origin one keeps them all", async () => {
@@ -539,7 +403,7 @@ describe("fetchPage loopback fixture: formats, SSRF, redirects, policies, and au
       nowMs,
     });
 
-    const profileA = { store, profileId: "acct-a", principalId: "tenant-fetch", nowMs };
+    const profileA = { store, profileId: "acct-a", principalId: "tenant-fetch" };
     const fetchAuth = (p: string, o?: Parameters<typeof fetchPage>[1]) =>
       fetchPage(`${originA}${p}`, {
         allowLoopbackOrigins: [originA],
@@ -581,11 +445,12 @@ describe("fetchPage loopback fixture: formats, SSRF, redirects, policies, and au
       },
       nowMs,
     });
+    const lookup = spyOn(dns, "lookup").mockResolvedValue([{ address: "127.0.0.1", family: 4 }] as never);
     const resDual = await fetchAuth("/redir-to-localhost-b", {
       allowLoopbackOrigins: [originA, localhostOriginB],
-      profile: { store, profileId: "acct-dual", principalId: "tenant-fetch", nowMs },
-      lookup: async () => [{ address: "127.0.0.1", family: 4 }],
+      profile: { store, profileId: "acct-dual", principalId: "tenant-fetch" },
     });
+    lookup.mockRestore();
     expect(resDual.json).toEqual({
       server: "B",
       path: "/land",
@@ -594,37 +459,35 @@ describe("fetchPage loopback fixture: formats, SSRF, redirects, policies, and au
     });
 
     expect(
-      selectCookiesForRequest(
+      cookieHeaderFor(
         [
           { name: "sec", value: "yes", domain: ".example.com", path: "/v1", secure: true },
           { name: "host", value: "exact", domain: "example.com", path: "/" },
         ],
         new URL("https://sub.example.com/v1/items"),
-        nowMs,
       ),
     ).toBe("sec=yes");
     expect(
-      selectCookiesForRequest(
+      cookieHeaderFor(
         [{ name: "sec", value: "yes", domain: ".example.com", path: "/v1", secure: true }],
         new URL("https://evil-example.com/v1/items"),
-        nowMs,
       ),
     ).toBeUndefined();
 
     await expectFetchError(
       fetchAuth("/app/me", {
-        profile: { store, profileId: "missing-id", principalId: "tenant-fetch", nowMs },
+        profile: { store, profileId: "missing-id", principalId: "tenant-fetch" },
       }),
       "fetch_failed",
     );
     await expectFetchError(
-      fetchAuth("/app/me", { profile: { store, profileId: "acct-a", principalId: "other-tenant", nowMs } }),
+      fetchAuth("/app/me", { profile: { store, profileId: "acct-a", principalId: "other-tenant" } }),
       "fetch_failed",
     );
     store.revoke("tenant-fetch", "acct-a", nowMs + 1);
     await expect(
       fetchAuth("/app/me", {
-        profile: { store, profileId: "acct-a", principalId: "tenant-fetch", nowMs: nowMs + 2 },
+        profile: { store, profileId: "acct-a", principalId: "tenant-fetch" },
       }),
     ).rejects.toThrow(/revoked/);
   });

@@ -12,6 +12,14 @@ type HTTPError struct {
 	RetryAfterMs *int
 	RequestID    string
 	Message      string
+	// Cause is why nothing came back, such as context.Canceled.
+	Cause error
+	// Not a byte of it was written, on any connection.
+	isUnsent bool
+}
+
+func (e *HTTPError) Unwrap() error {
+	return e.Cause
 }
 
 func (e *HTTPError) Error() string {
@@ -23,21 +31,10 @@ func (e *HTTPError) Error() string {
 			detail = e.Code
 		}
 	}
-	return fmt.Sprintf("%s (HTTP %d)", detail, e.Status)
-}
-
-// EgressRefusedError means the session's allow-list refused a navigation.
-type EgressRefusedError struct {
-	URL    string
-	Reason string
-	Detail string
-}
-
-func (e *EgressRefusedError) Error() string {
-	if e.Detail != "" {
-		return e.Detail
+	if e.Status == 0 {
+		return detail
 	}
-	return fmt.Sprintf("navigation to %s refused: %s", e.URL, e.Reason)
+	return fmt.Sprintf("%s (HTTP %d)", detail, e.Status)
 }
 
 type CatalogOpError struct {

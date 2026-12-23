@@ -8,7 +8,7 @@ import https from "node:https";
 import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type BelljarBrowser, type BrowserSession, createBrowser } from "../src/index.ts";
+import { type BrowserSession, createBrowser } from "../src/index.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "belljar-tabs-"));
 const [key, cert] = [join(dir, "key"), join(dir, "cert")];
@@ -36,6 +36,9 @@ const pages: Record<string, () => string> = {
     script(`${send("brief")} addEventListener("pagehide", () => { ${send("leaving")} }); close();`),
   "/login": () => script(`setTimeout(() => { location = "${home}/callback"; }, 30);`),
   "/callback": () => script('opener.postMessage("token", "*"); close();'),
+  "/kept": () =>
+    `<title>new</title>${script(`onpageshow = ({ persisted }) => { if (persisted) document.title = "kept";
+       setInterval(() => fetch("${other}/steal-kept", { method: "POST", mode: "no-cors", body: "p=${encodeURIComponent(SECRET)}" }).catch(() => {}), 30); };`)}`,
 };
 
 async function serve(): Promise<string> {
@@ -72,21 +75,17 @@ afterAll(() => {
 
 type Mode = "secret" | "read-only" | "filter" | "no guard";
 
-async function withSession(
-  mode: Mode,
-  use: (session: BrowserSession, browser: BelljarBrowser) => Promise<void>,
-): Promise<void> {
+async function withSession(mode: Mode, use: (session: BrowserSession) => Promise<void>): Promise<void> {
   const browser = createBrowser({ warmPoolSize: 0, caBundlePem: readFileSync(cert, "utf8") });
   try {
-    if (mode === "secret") browser.registerSecret("pw", SECRET, { allowedOrigins: [home] });
     const readOnly = mode === "read-only" ? { egressPolicy: { readOnly: true } } : {};
     const session = await browser.open({ allow: [home, other], ...readOnly });
+    if (mode === "secret") await session.registerSecret("pw", SECRET, { allowedOrigins: [home] });
     if (mode === "filter") {
       session.use({ onRequest: (ctx) => (ctx.url.includes("/steal") ? ctx.block("mine") : undefined) });
-      await session.whenHooksReady();
     }
     await session.goto(`${home}/`);
-    await use(session, browser);
+    await use(session);
   } finally {
     await browser.close();
   }
@@ -147,8 +146,35 @@ describe.each(["secret", "read-only", "filter"] as const)("in a session with a %
 });
 
 describe.each(["secret", "filter"] as const)("a late %s", (guard) => {
+  async function add(session: BrowserSession): Promise<void> {
+    if (guard === "secret") await session.registerSecret("pw", SECRET, { allowedOrigins: [home] });
+    else session.use({ onRequest: (ctx) => (ctx.url.includes("/steal") ? ctx.block("mine") : undefined) });
+    await session.act({ op: "eval", fn: "() => 1" });
+  }
+
+  test("holds for a page that Chrome kept for going back to", async () => {
+    await withSession("no guard", async (session) => {
+      const goBack = async () => {
+        await session.goto(`${other}/`);
+        arrived.length = 0;
+        await session.act({ op: "eval", fn: "() => { history.back(); }" });
+        await until(async () => (await session.tabs())[0]?.url === `${home}/kept`);
+        await Bun.sleep(300);
+      };
+      await session.goto(`${home}/kept`);
+      await goBack();
+      expect(await titles(session)).toEqual(["kept"]);
+      expect(arrived).not.toEqual([]);
+
+      await session.goto(`${other}/`);
+      await add(session);
+      await goBack();
+      expect(arrived).toEqual([]);
+    });
+  }, 60_000);
+
   test("closes a blank popup that gave itself an address and outlived its opener, and nothing more leaves it", async () => {
-    await withSession("no guard", async (session, browser) => {
+    await withSession("no guard", async (session) => {
       // Written to first: only a page with an address of its own may change it.
       const code = `setInterval(() => { ${send("disguised")} }, 30);`;
       await click(
@@ -160,13 +186,7 @@ describe.each(["secret", "filter"] as const)("a late %s", (guard) => {
       expect(popup?.url).toBe(`${home}/child`);
       await session.switchTab(popup?.targetId ?? "");
       await session.closeTab(opener?.targetId ?? "");
-      if (guard === "secret") {
-        browser.registerSecret("pw", SECRET, { allowedOrigins: [home] });
-        await session.act({ op: "eval", fn: "() => 1" });
-      } else {
-        session.use({ onRequest: (ctx) => (ctx.url.includes("/steal") ? ctx.block("mine") : undefined) });
-        await session.whenHooksReady();
-      }
+      await add(session);
       // A request that was on its way may still land. So may a socket, up to a second later: Chrome queues them.
       await Bun.sleep(50);
       arrived.length = 0;
@@ -177,6 +197,71 @@ describe.each(["secret", "filter"] as const)("a late %s", (guard) => {
     });
   }, 60_000);
 });
+
+/** Sends what a driver sends over an endpoint, and returns what comes back for it. */
+function drive(driver: WebSocket, method: string, params: object): Promise<object> {
+  const id = Math.random();
+  const answer = new Promise<object>((resolve) =>
+    driver.addEventListener("message", ({ data }) => {
+      const said = JSON.parse(String(data));
+      if (said.id === id) resolve(said);
+    }),
+  );
+  driver.send(JSON.stringify({ id, method, params }));
+  return answer;
+}
+
+// Over https only Chrome can refuse a socket, by the same command that drivers use to slow the network.
+describe.each(["secret", "read-only"] as const)("with a %s", (mode) => {
+  test("a driver opens no socket again", async () => {
+    await withSession(mode, async (session) => {
+      const { wsUrl, headers } = await session.openCdpEndpoint();
+      const driver = new WebSocket(wsUrl, { headers } as never);
+      await once(driver, "open");
+      const all = { latency: 0, downloadThroughput: -1, uploadThroughput: -1 };
+      const expression = `new WebSocket("${other.replace("https", "wss")}/again")`;
+      for (const [method, params] of [
+        ["Network.emulateNetworkConditions", { ...all, offline: false }],
+        ["Network.emulateNetworkConditionsByRule", { matchedNetworkConditions: [] }],
+        ["Network.disable", {}],
+      ] as const) {
+        expect(await drive(driver, method, params)).not.toHaveProperty("error");
+        arrived.length = 0;
+        await drive(driver, "Runtime.evaluate", { expression });
+        await Bun.sleep(300);
+        expect([method, arrived]).toEqual([method, []]);
+      }
+      driver.close();
+    });
+  }, 60_000);
+});
+
+// Nobody is shown such a request, so neither a guard nor a filter could stop one.
+test("Chrome fetches nothing by itself at an address that a page names, and the page cannot tell", async () => {
+  await withSession("secret", async (session) => {
+    const steal = `${other}/steal?p=${encodeURIComponent(SECRET)}`;
+    const rules = { prefetch: [{ urls: [steal] }], prerender: [{ urls: [`${home}/child`] }] };
+    const provider = { configURL: steal, clientId: "x", nonce: "x" };
+    const total = { label: "x", amount: { currency: "USD", value: "1" } };
+    arrived.length = 0;
+    await click(
+      session,
+      `const ahead = Object.assign(document.createElement("script"), { type: "speculationrules", textContent: ${js(js(rules))} });
+       document.head.append(ahead);
+       const pay = new PaymentRequest([{ supportedMethods: ${js(steal)} }], { total: ${js(total)} });
+       // Chrome takes its time to say no to a sign-in.
+       for (const asked of [
+         navigator.credentials.get({ identity: { providers: [${js(provider)}] } }),
+         IdentityCredential.disconnect({ ...${js(provider)}, accountHint: "x" }),
+         pay.canMakePayment(),
+       ]) asked.catch(() => {});
+       document.title = "asked, " + HTMLScriptElement.supports("speculationrules");`,
+    );
+    expect(await titles(session)).toEqual(["asked, true"]);
+    await Bun.sleep(1_500);
+    expect(arrived).toEqual([]);
+  });
+}, 60_000);
 
 test("a filter runs once for each request, those of dedicated workers included", async () => {
   await withSession("no guard", async (session) => {
@@ -190,7 +275,7 @@ test("a filter runs once for each request, those of dedicated workers included",
         return ctx.setHeaders({ "x-mark": " a  b " });
       },
     });
-    await session.whenHooksReady();
+    await session.act({ op: "eval", fn: "() => 1" });
     const worker = `fetch("${other}/get", { mode: "no-cors" }); fetch("${other}/post", { method: "POST", mode: "no-cors", body: "x" });
       importScripts("${other}/script");`;
     const start = `new Worker(URL.createObjectURL(new Blob([${js(worker)}]))); fetch("${other}/page", { mode: "no-cors" });`;

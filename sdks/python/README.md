@@ -1,76 +1,120 @@
-# Belljar Python SDK
+# Belljar for Python
 
-Python client for Belljar sessions, covering the unified operation catalog (`snapshot` and `watch`), navigation, actions, tabs, screenshots, human handoff, downloads and uploads, encrypted profiles, live view grants, and CDP endpoint grants.
-Zero third-party runtime dependencies (Python 3.10+ standard library only).
-
-## Install
+The [ten jobs](../../README.md#ten-jobs) in Python 3.10 or later, with nothing but the standard library. Steps are the same JSON as in [every other client](../../docs/STEPS.md), and [CI runs these samples](../../tests/readme-examples.test.ts), too.
 
 ```bash
 pip install ./sdks/python
 ```
 
-For local sessions, make sure the compiled `belljar` binary is on `PATH` (or pass `binary_path=...` / set `BELLJAR_BIN`).
+Or leave that out, and run scripts from the clone with `PYTHONPATH=sdks/python/src`. The first session starts a private server that ends a minute after the last one. In a clone that needs [Bun](https://bun.sh); elsewhere, the `belljar` program on `PATH` or in `BELLJAR_BIN`.
 
-## Usage
+## 1. Read a page
 
-```python
-from belljar import ProfileOptions, create_browser
-
-with create_browser() as browser:
-    with browser.open(allow=["https://example.com"]) as session:
-        session.goto("https://example.com")
-        snap = session.snapshot(include_provenance=True)
-        print(snap["tree"])
-
-        # Tabs and screenshots
-        tab2 = session.open_tab("https://example.com/about")
-        print(len(session.list_tabs()))
-        shot = session.screenshot()
-        print(shot.format, shot.bytes, shot.sha256)
-        session.switch_tab(tab2.target_id)
-        session.close_tab(tab2.target_id)
-
-        # Watch changes
-        initial = session.watch_poll(after=0, wait_ms=0)
-        print(initial["cursor"], len(initial["events"]))
-```
-
-Start a server on your own machine, or point at a router:
-
-```bash
-BELLJAR_DAEMON_API_KEY=dev-secret belljar daemon --port 8790
-```
-
-Log in once and save it, then open later sessions already signed in. The server keeps saved logins encrypted in `~/.belljar/profiles`, with their key beside them, so anyone who can read both files can use the logins. [Saved logins](../../docs/DEPLOYMENT.md#saved-logins) says how to keep the key elsewhere, and what to do behind a router.
+Start the practice shop with `bun run shop` in another terminal.
 
 ```python
-from belljar import ProfileOptions, create_browser
+from belljar import create_browser
 
-SITE = "https://example.com"
+shop = "http://127.0.0.1:4000"
+browser = create_browser()
+session = browser.open(allow=[shop])
 
-with create_browser(endpoint="http://127.0.0.1:8790", api_key="dev-secret") as browser:
-    with browser.open(allow=[SITE]) as session:
-        session.goto(SITE)
-        # Sign in here, then keep the login. A session with nothing to keep is refused.
-        session.save_profile("acct", allowed_origins=[SITE])
-
-    saved = ProfileOptions(profile_id="acct", allowed_origins=[SITE])
-    with browser.open(allow=[SITE], profile=saved) as session:
-        session.goto(SITE)  # already signed in
-        receipt = session.upload("hello.txt", b"hello")  # or an open binary file, up to 100 MiB
-        downloads = session.list_downloads()
-        if downloads:
-            raw = session.download(downloads[0].filename)
-            session.download_to(downloads[0].filename, "report.bin")  # streams; never replaces a file
-
-        live = session.create_live_view_grant(mode="watch", ttl_ms=30_000)
-        frame = session.fetch_live_frame(live)
-
-        cdp = session.create_cdp_grant(scope="cdp_owner", ttl_ms=30_000)
-        print(cdp.discovery_url, cdp.ws_url)
-
-        session.pause_handoff(reason="manual")
-        session.resume_handoff(reviewed=True)
+session.goto(shop)
+print(session.snapshot()["tree"])
+browser.close()
 ```
 
-`goto()` raises `EgressRefusedError` when the session may not reach the site, and waits up to 30 s for a page. A session lasts 5 minutes unless you pass `ttl_ms` (at most 24 hours; it ends sooner after 30 minutes without use). An interactive live view link keeps the session alive for its own `ttl_ms`.
+```text
+page "Practice shop" (http://127.0.0.1:4000/)
+...
+  text "[Desk lamp @e5 /item/lamp] $49"
+...
+```
+
+Both also work as `with create_browser() as browser, browser.open(allow=[shop]) as session:`, which closes them whatever happens. **The other samples go below the `open` line.**
+
+## 2. Fill in a form
+
+```python
+session.goto(f"{shop}/order")
+session.act({"op": "fill", "target": {"name": "Name"}, "value": "Ada"})
+session.act({"op": "click", "target": {"role": "button", "name": "Send"}})
+print(session.act({"op": "extract", "selector": "h1"})["value"])  # Thank you, Ada
+```
+
+## 3. and 4. Sign in without showing the password, and stay signed in
+
+```python
+import os
+
+mine = browser.open(allow=[shop], profile="acct")
+mine.goto(f"{shop}/account")
+if mine.profile.is_new:
+    mine.register_secret("pw", os.environ.get("PW"), allowed_origins=[shop])
+    mine.act({"op": "fill", "target": {"name": "User"}, "value": "ada"})
+    mine.act({"op": "fill", "target": {"name": "Password"}, "secret": "pw"})
+    mine.act({"op": "click", "target": {"role": "button", "name": "Sign in"}})
+    mine.save_profile()
+print(mine.act({"op": "extract", "selector": "h1"})["value"])  # Hello, ada
+```
+
+Run it with `PW="correct horse 9"`. [What is hidden, and where logins are kept](../../docs/LOGINS.md).
+
+## 5. Upload and download
+
+```python
+from pathlib import Path
+
+Path("resume.txt").write_text("my resume")
+session.goto(f"{shop}/files")
+resume = session.upload_file("resume.txt")
+session.act({"op": "upload", "target": {"name": "Resume"}, "files": [resume.path]})
+session.act({"op": "click", "target": {"name": "Get CSV"}})
+file = session.wait_for_download()  # each call returns the next one
+print(session.download_file(file.filename, "./report.csv").bytes)  # 17
+```
+
+`upload_file(name, content)` takes bytes or an open file. Both directions stream, up to 100 MiB.
+
+## 6. and 7. With your own model
+
+Not in Python. Use [TypeScript, the shell or MCP](../../docs/AGENT-TOOLS.md#with-your-own-model). In a loop of your own, pass `options={"throwOnRefusal": False}` to `act()` and hand every receipt to your model.
+
+## 8. Ask a person
+
+```python
+session.goto(f"{shop}/pay")
+session.pause_handoff()
+live = session.create_live_view_grant(mode="interactive", ttl_ms=300_000)
+print(f"Pay at {live.url} and press Enter here")  # Pay at http://127.0.0.1:... and press Enter here
+input()
+print(session.resume_handoff(reviewed=True).state)  # resumed
+```
+
+## 9. Give the browser to another program
+
+```python
+cdp = session.create_cdp_grant(scope="cdp_owner", ttl_ms=30_000)
+print(cdp.ws_url)  # ws://127.0.0.1:...
+```
+
+Any program that speaks Chrome's DevTools protocol can connect there. `compatibility="playwright"` is for Playwright.
+
+## 10. Run it on a server
+
+Set `BELLJAR_ENDPOINT` and `BELLJAR_API_KEY`. The script stays the same. [Start one](../../README.md#10-run-it-on-a-server).
+
+## When a step is refused
+
+```python
+from belljar import ActionRefusalError
+
+try:
+    session.goto("https://example.com")
+except ActionRefusalError as error:
+    print(error.reason)  # origin_not_allowed
+```
+
+The message says what to do next, and `error.receipt` is the receipt. A step that may have worked doesn't raise: [every outcome](../../docs/STEPS.md#did-it-work). `browser.close()` raises `SessionsLeftOpenError` when a server doesn't say that a session has ended; call it again to try again. When a step gets no answer and may have begun, `BelljarHttpError` has the code `action_unknown_after_dispatch`: look at the page before you repeat it.
+
+Every method says what it does: `help(belljar.BrowserSession)`.

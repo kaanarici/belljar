@@ -3,9 +3,42 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { once } from "node:events";
 import http from "node:http";
 import type net from "node:net";
+import { startDaemon } from "@belljar/daemon";
+import { startRouter } from "@belljar/fleet";
 import { createBrowser } from "@belljar/sdk";
 
-describe("Idempotent act() and run() execution", () => {
+const apiKey = "belljar_sk_idempotency_0123456789";
+const token = "belljar_svc_idempotency_0123456789";
+const local = { warmPoolSize: 1, maxConcurrent: 2 };
+
+/** The same browser, driven from this process, through a daemon, or through a router in front of one. */
+async function start(where: string) {
+  if (where === "local") return { browser: createBrowser(local), stop: async () => {} };
+  const daemon = startDaemon({
+    nodeId: "n",
+    apiKeys: [{ keyId: "k", principalId: "p", key: apiKey, allowAnyLoopback: true }],
+    routerServiceTokens: [{ token, allowAnyLoopback: true }],
+    capacityReaderKeys: [token],
+    local,
+  });
+  const router = startRouter({
+    nodes: [{ nodeId: "n", origin: daemon.origin }],
+    apiKeys: [{ keyId: "k", principalId: "p", key: apiKey }],
+    routeSecret: "a route secret of more than 32 bytes",
+    intentsDb: ":memory:",
+    capacityKey: token,
+    nodeServiceToken: token,
+  });
+  await router.ready;
+  const endpoint = where === "daemon" ? daemon.origin : router.origin;
+  const stop = async () => {
+    await router.close();
+    await daemon.close();
+  };
+  return { browser: createBrowser({ endpoint, apiKey }), stop };
+}
+
+describe.each(["local", "daemon", "router"])("Idempotent act() and run() execution (%s)", (where) => {
   let server: http.Server;
   let origin: string;
 
@@ -41,10 +74,9 @@ describe("Idempotent act() and run() execution", () => {
   });
 
   test("act() and run() deduplicate identical replays, deduplicate concurrent in-flight retries, and refuse payload conflicts", async () => {
-    const browser = createBrowser({ warmPoolSize: 1, maxConcurrent: 2 });
+    const { browser, stop } = await start(where);
     try {
       const session = await browser.open({
-        principalId: "idem-test-principal",
         egressPolicy: { allowLoopbackOrigins: [origin] },
       });
       try {
@@ -74,7 +106,7 @@ describe("Idempotent act() and run() execution", () => {
         // 3. Re-sending same idempotencyKey with a DIFFERENT payload refuses deterministically!
         const conflictAct = await session.act(
           { op: "fill", target: "#amount", value: "999" },
-          { idempotencyKey: "pay-click-1", settle: false },
+          { idempotencyKey: "pay-click-1", settle: false, throwOnRefusal: false },
         );
         expect(conflictAct.ok).toBe(false);
         expect(conflictAct.outcome).toBe("action_failed");
@@ -130,13 +162,11 @@ describe("Idempotent act() and run() execution", () => {
             { op: "fill", target: "#amount", value: "500" },
             { op: "click", target: "#pay-btn" },
           ],
-          { idempotencyKey: "batch-submit-1", settle: false },
+          { idempotencyKey: "batch-submit-1", settle: false, throwOnRefusal: false },
         );
         expect(conflictBatch.outcome).toBe("action_failed");
         expect(conflictBatch.effect).toBe("refused");
         expect(conflictBatch.evidence?.reason).toBe("idempotency_conflict");
-        expect(conflictBatch.steps[0]?.effect).toBe("refused");
-        expect(conflictBatch.steps[0]?.evidence?.reason).toBe("idempotency_conflict");
         expect((await session.act({ op: "extract", selector: "#count" })).value).toBe("3");
         expect((await session.act({ op: "extract", selector: "#last-amount" })).value).toBe("250");
       } finally {
@@ -144,6 +174,7 @@ describe("Idempotent act() and run() execution", () => {
       }
     } finally {
       await browser.close();
+      await stop();
     }
-  });
+  }, 60_000);
 });

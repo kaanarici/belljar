@@ -3,16 +3,16 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DownloadTracker } from "../src/network-downloads.ts";
+import { Downloads } from "../src/downloads.ts";
 import { listDownloads, readDownload } from "../src/session-files.ts";
 
 const guid = "3f0c1a52-0000-4000-8000-000000000001";
-let tracker: DownloadTracker;
+let tracker: Downloads;
 let dir: string;
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), "download-tracker-"));
-  tracker = new DownloadTracker();
+  tracker = new Downloads();
   tracker.dir = dir;
   tracker.onBegin({ guid, url: "https://shop.test/r", suggestedFilename: "report.pdf" });
 });
@@ -55,12 +55,22 @@ test("a file Chrome never announced is still listed", async () => {
   expect(await listDownloads(tracker)).toMatchObject([{ filename: "from-a-driver.csv", bytes: 3 }]);
 });
 
-test("a finished download resolves every waiter, a closed tracker rejects them", async () => {
-  const waits = [tracker.wait(1_000), tracker.wait(1_000)];
+test("each wait gets the next download, one a second after the first and one that was there before", async () => {
+  const next = guid.replace(/1$/, "2");
+  const both = [tracker.next(1_000), tracker.next(1_000)];
   tracker.onProgress({ guid, state: "completed" });
-  expect((await Promise.all(waits)).map((r) => r.guid)).toEqual([guid, guid]);
-  const other = new DownloadTracker();
-  const pending = other.wait(1_000);
-  other.close();
+  tracker.onBegin({ guid: next, suggestedFilename: "other.pdf" });
+  tracker.onProgress({ guid: next, state: "completed" });
+  expect((await Promise.all(both)).map((r) => r.guid)).toEqual([guid, next]);
+  await expect(tracker.next(20)).rejects.toMatchObject({ reason: "no_download" });
+  tracker.onBegin({ guid: `${guid}3`, suggestedFilename: "third.pdf" });
+  await expect(tracker.next(20)).rejects.toThrow("still under way");
+  tracker.onProgress({ guid: `${guid}3`, state: "canceled" });
+  await expect(tracker.next(20)).rejects.toThrow("The download of third.pdf was canceled");
+});
+
+test("a closed tracker rejects who waits", async () => {
+  const pending = tracker.next(1_000);
+  tracker.close();
   await expect(pending).rejects.toThrow("closed while waiting");
 });

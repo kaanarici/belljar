@@ -2,7 +2,7 @@
 // Every client follows a redirect to another allowed site unless its session says not to.
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { startDaemon } from "@belljar/daemon";
-import { createFleetRouterServer } from "@belljar/fleet";
+import { startRouter } from "@belljar/fleet";
 import { createBrowser } from "@belljar/sdk";
 import { startClients } from "./clients.ts";
 
@@ -42,7 +42,7 @@ test("Python and Go follow it, and keep a false", async () => {
   const python = await clients.python(`
 for egress in (None, {"followOffsiteRedirects": False}):
     with browser.open(allow=["${from}", "${to}"], egress=egress) as session:
-        nav = session.goto("${from}", raise_on_refusal=False)
+        nav = session.goto("${from}", options={"throwOnRefusal": False})
         print(nav["finalUrl"], nav["receipt"].get("refusalReason"))`);
   expect(python).toMatchObject({ code: 0, out: `${landed} None\n${from} ${blocked}\n` });
   const go = await clients.go(`
@@ -63,21 +63,22 @@ test("TypeScript does the same locally, through a server and through a router, a
     nodeId: "redirects",
     hostname: "127.0.0.1",
     port: 0,
-    localProviderOptions: { warmPoolSize: 0, maxConcurrent: 2 },
+    local: { warmPoolSize: 0, maxConcurrent: 2 },
     apiKeys: [{ keyId: "k", key, principalId: "tenant", allowAnyLoopback: true }],
     capacityReaderKeys: [capacityKey],
   });
-  const router = createFleetRouterServer({
+  const router = startRouter({
     hostname: "127.0.0.1",
     port: 0,
-    intentsDbPath: ":memory:",
-    keyring: { activeKid: "r", keys: { r: "ab".repeat(32) } },
-    authTokens: [{ key, principalId: "tenant" }],
-    nodes: [{ nodeId: "redirects", origin: node.origin, capacityKey }],
+    intentsDb: ":memory:",
+    routeSecret: "ab".repeat(32),
+    apiKeys: [{ keyId: "k", key, principalId: "tenant" }],
+    nodes: [{ nodeId: "redirects", origin: node.origin }],
+    capacityKey,
   });
   const routed = createBrowser({ endpoint: router.origin, apiKey: key });
   try {
-    await router.router.pool.pollAllNow();
+    await router.ready;
     for (const browser of [clients.sdk("local"), clients.sdk("server"), routed]) {
       landings = 0;
       const open = await browser.open({ allow: [from, to] });

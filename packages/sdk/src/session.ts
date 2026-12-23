@@ -1,46 +1,80 @@
 // SPDX-License-Identifier: Apache-2.0
+import { access } from "node:fs/promises";
+import { basename } from "node:path";
 import type * as Contracts from "@belljar/contracts";
-import { describeSessionCapabilities } from "@belljar/contracts";
-import type * as Stealth from "@belljar/contracts/stealth";
-import { leaseUse } from "@belljar/engine/internal";
-import type * as Runtime from "@belljar/runtime";
-import { rotateSessionProxy } from "./browser-fetch.ts";
-import * as NetworkInspection from "./network-inspection.ts";
 import {
+  ActionRefusalError,
+  describeSessionCapabilities,
+  ignored,
+  MAX_SNAPSHOT_NODES,
+  MAX_SNAPSHOT_TEXT,
+  SecretVaultError,
+} from "@belljar/contracts";
+import type * as Runtime from "@belljar/runtime";
+import {
+  executeSandboxedScript,
+  refusedActReceipt,
+  refusedBatchReceipt,
+  scanSnapshot,
+} from "@belljar/runtime";
+import type * as Backend from "./backend.ts";
+import {
+  ATTACHED,
   type AttachedCdpController,
+  Custody,
   type HandoffEndpoint,
   type OpenHandoffEndpointOptions,
-  type SaveSessionProfileOptions,
-  SessionAccess,
-} from "./session-access.ts";
-import { SessionActions, type SessionHookRegistration } from "./session-actions.ts";
-import { SessionChallengeHelper } from "./session-challenge.ts";
-import type * as Endpoints from "./session-endpoints.ts";
-import { attachStickyFingerprint } from "./session-open.ts";
-import type { SessionHandoff, SessionOpsFacade } from "./session-ops.ts";
-import { type SearchSnapshotOptions, type SnapshotSearchMatch, searchSnapshot } from "./session-search.ts";
+} from "./custody.ts";
+import { allOrNothing, type CapturedState, capture, hydrate } from "./fork-state.ts";
+import { isGone } from "./held-session.ts";
+import { HookBus, NEUTRAL, refusalHookReason, withTarget } from "./hooks.ts";
 import {
-  type FillSecretOptions,
-  fillSessionSecret,
-  fillSessionTotp,
-  type SessionSecretBackend,
-} from "./session-secrets.ts";
+  ACT_OPTIONS,
+  assertKnown,
+  EGRESS_OPTIONS,
+  FORK_OPTIONS,
+  GOTO_OPTIONS,
+  RUN_OPTIONS,
+  SECRET_OPTIONS,
+  SNAPSHOT_OPTIONS,
+} from "./known-options.ts";
+import * as NetworkInspection from "./network-inspection.ts";
+import { advised, assertArrived, assertDone } from "./refusal.ts";
+import type { DownloadedLeaseTrace, DownloadTraceOptions } from "./remote-files.ts";
+import { UnsupportedRemoteOperationError } from "./remote-http.ts";
 
-export type { FillSecretOptions, SearchSnapshotOptions, SnapshotSearchMatch };
+const log = ignored("session");
+const MAX_FORK_COUNT = 16;
 
-export interface SessionLineage {
-  readonly forkMetadata?: Contracts.ForkSessionMetadata;
-  readonly egressPolicy: Contracts.EgressPolicy;
-  readonly secretTripwire?: boolean;
-  readonly secrets?: SessionSecretBackend;
-  fork(
-    parent: BrowserSession,
-    count: number,
-    options: Contracts.ForkSessionOptions,
-  ): Promise<BrowserSession[]>;
+export interface FillSecretOptions extends Contracts.ActOptions {
+  readonly snapshotId?: number;
+  readonly timeoutMs?: number;
+  /** `fill` (default) sets the field. `type` sends its keys one by one, checking the page before each. */
+  readonly mode?: "fill" | "type";
+  /** Between keys, for `type`. */
+  readonly delayMs?: number;
 }
 
-export const MAX_FORK_COUNT = 16;
+export interface SearchSnapshotOptions extends Runtime.SnapshotSearchOptions {
+  /** Searches this one instead of the page as it is now. */
+  readonly snapshot?: Contracts.PageSnapshot;
+  readonly snapshotOptions?: Contracts.SnapshotOptions;
+}
+export interface SnapshotSearchMatch extends Contracts.SnapshotSearchMatchWire {
+  readonly snapshotId: number;
+}
+
+/** Where a session came from. */
+export interface SessionOrigin {
+  readonly egressPolicy: Contracts.EgressPolicy;
+  readonly forkMetadata?: Contracts.ForkSessionMetadata;
+  /** Opens one empty browser at each call, which guards what `parent` guards. */
+  copies(
+    parent: BrowserSession,
+    options: Contracts.ForkSessionOptions,
+  ): Promise<() => Promise<BrowserSession>>;
+  onClosed(session: BrowserSession): void;
+}
 
 export class BrowserSession {
   readonly lease: Contracts.ReadyLease;
@@ -48,298 +82,404 @@ export class BrowserSession {
   readonly persona?: Contracts.ResolvedPersona;
   readonly humanize?: boolean | Contracts.HumanizeOptions;
   readonly renderProfile?: Contracts.RenderProfile;
-  readonly #actions: SessionActions;
-  readonly #access: SessionAccess;
-  readonly #challenge: SessionChallengeHelper;
-  readonly #ops: SessionOpsFacade;
-  readonly #control: Contracts.BrowserControl;
-  private readonly provider: Contracts.LeaseProvider;
-  private readonly onClosed: () => void;
-  private _profileVersion?: number;
-  private retirement?: Contracts.RetirementReceipt;
-  readonly #lineage: SessionLineage;
+  readonly #on: Backend.SessionBackend;
+  readonly #origin: SessionOrigin;
+  readonly #custody: Custody;
+  readonly #hooks = new HookBus();
+  /** Whether the browser shows its requests to `onRequest` hooks. */
+  #isArmed = false;
+  #arming: Promise<void> = Promise.resolve();
+  #inGate = false;
+  /** How often one was set. */
+  #dialogPolicies = 0;
+  #profile?: Contracts.OpenedProfile;
+  #closing?: Promise<Contracts.RetirementReceipt>;
+  #retirement?: Contracts.RetirementReceipt;
 
-  constructor(options: {
-    lease: Contracts.ReadyLease;
-    readiness: Contracts.ReadinessReceipt;
-    controlToken: Contracts.ScopedControlToken;
-    control: Contracts.BrowserControl;
-    runtime: SessionOpsFacade;
-    provider: Contracts.LeaseProvider;
-    persona?: Contracts.ResolvedPersona;
-    humanize?: boolean | Contracts.HumanizeOptions;
-    renderProfile?: Contracts.RenderProfile;
-    challengeSolver?: Stealth.ChallengeSolver;
-    onChallengeEvent?: (event: Stealth.ChallengeEvent) => void;
-    profileVersion?: number;
-    lineage: SessionLineage;
-    onClosed: () => void;
-  }) {
-    this.lease = options.lease;
-    this.readiness = options.readiness;
-    this.persona = options.persona;
-    this.humanize = options.humanize;
-    this.renderProfile = options.renderProfile;
-    this.#access = new SessionAccess(options, (store, settings) => this.saveProfile(store, settings));
-    this.#actions = new SessionActions(options.control, options.runtime, this.#access, this, () =>
-      Boolean(this.retirement),
-    );
-    this.#challenge = new SessionChallengeHelper({
-      leaseId: options.lease.leaseId,
-      solver: options.challengeSolver,
-      onEvent: options.onChallengeEvent,
-      detect: () => this.detectHandoff(),
-      snapshot: () => this.snapshot(),
-      screenshot: async () => ({ data: await this.screenshot(), mimeType: "image/png" }),
-      evalIsolated: <T = unknown>(expr: string) => this.#evalIsolatedChecked<T>(expr),
-      withHumanControl: (review, liveView) => this.withHumanControl(review, liveView),
-    });
-    this.#ops = options.runtime;
-    this.#control = options.control;
-    this.provider = options.provider;
-    this._profileVersion = options.profileVersion;
-    this.onClosed = options.onClosed;
-    this.#lineage = options.lineage;
+  constructor(on: Backend.SessionBackend, origin: SessionOrigin) {
+    this.#on = on;
+    this.#origin = origin;
+    this.#profile = on.profile;
+    this.#custody = new Custody(on);
+    ({
+      lease: this.lease,
+      readiness: this.readiness,
+      persona: this.persona,
+      humanize: this.humanize,
+      renderProfile: this.renderProfile,
+    } = on);
   }
 
-  /** Every call reaches the browser through here, so each one counts as use of the session. */
-  get #runtime(): SessionOpsFacade {
-    leaseUse(this.#control).touch();
-    return this.#ops;
+  /** Names this session to `browser.attachSession()`, `belljar view` and the audit log. */
+  get id(): string {
+    return this.lease.leaseId;
   }
 
-  /** What this session supports (and why not), from its transport, role, capability and egress policy. */
+  get #open(): Backend.SessionBackend {
+    this.#custody.assertOpen();
+    return this.#on;
+  }
+
+  /**
+   * Whether it is over, also when its time ran out or nobody used it for 30 minutes. Asking does not count as use.
+   */
+  isOver(): Promise<boolean> {
+    return this.#retirement ? Promise.resolve(true) : this.#on.isOver();
+  }
+
+  /** What this session can do, and why it cannot do the rest. */
   capabilities(): Contracts.SessionCapabilities {
+    const { isRemote, capability, secrets } = this.#on;
     return describeSessionCapabilities({
-      transport: this.#runtime.isRemote ? "remote" : "local",
-      role: this.#control.role,
-      capability: this.#control.capability,
-      readOnly: this.#lineage.egressPolicy.readOnly === true,
-      secretTripwire: this.#lineage.secretTripwire,
-      // The local CDP bridge serves its endpoint with Bun.serve; Node.js hosts reach CDP through a daemon.
+      transport: isRemote ? "remote" : "local",
+      role: "owner",
+      capability,
+      readOnly: this.#origin.egressPolicy.readOnly === true,
+      secretTripwire: secrets !== undefined,
       localBridgeAvailable: typeof Bun !== "undefined",
     });
   }
-
-  /** A copy of the egress policy this session's lease was created with. */
+  /** What was asked for when it was opened. */
   get egressPolicy(): Contracts.EgressPolicy {
-    return structuredClone(this.#lineage.egressPolicy);
+    return structuredClone(this.#origin.egressPolicy);
   }
-
-  /** Set on sessions created by `fork()`. */
   get forkMetadata(): Contracts.ForkSessionMetadata | undefined {
-    return this.#lineage.forkMetadata;
+    return this.#origin.forkMetadata;
   }
-
-  /**
-   * Clones this session `count` times (1..16) under the same principal: cookies, storage, and open tabs
-   * are replayed into fresh isolated sessions.
-   * `options.egressPolicy` may only narrow this session's policy. Every clone inherits this session's
-   * hooks, armed before it is returned.
-   */
-  async fork(count = 1, options: Contracts.ForkSessionOptions = {}): Promise<BrowserSession[]> {
-    const n = options.count ?? count;
-    if (!Number.isInteger(n) || n < 1 || n > MAX_FORK_COUNT) {
-      throw new RangeError(`fork count must be an integer in 1..${MAX_FORK_COUNT}`);
-    }
-    this.#access.assertOpen();
-    await this.#actions.ready();
-    const clones = await this.#lineage.fork(this, n, options);
-    const inherited = this.hookRegistrations;
-    if (inherited.length === 0) return clones;
-    try {
-      await Promise.all(clones.map((clone) => clone.installHooks(inherited)));
-    } catch (error) {
-      await Promise.allSettled(clones.map((clone) => clone.close("client_ended")));
-      throw error;
-    }
-    return clones;
+  /** The saved login of `open({ profile })`. `isNew` until it is saved for the first time: the session began empty. */
+  get profile(): (Contracts.OpenedProfile & { readonly isNew: boolean }) | undefined {
+    return this.#profile && { ...this.#profile, isNew: this.#profile.version === 0 };
   }
-
-  get profileVersion(): number | undefined {
-    return this._profileVersion;
-  }
-  get downloadDirectory(): string | null {
-    return this.#runtime.downloadDirectory;
-  }
-  get recordingDirectory(): string | null {
-    return this.#runtime.recordingDirectory;
+  /** The snapshot whose refs are good now. */
+  get latestSnapshotId(): number {
+    return this.#on.latestSnapshotId;
   }
   get humanInteractionSeq(): number {
-    return this.#runtime.humanInteractionSeq;
-  }
-  get latestSnapshotId(): number {
-    return this.#runtime.latestSnapshotId;
-  }
-  get isNetworkDomainEnabled(): boolean {
-    return this.#runtime.isNetworkDomainEnabled;
-  }
-  goto(url: string, options?: Contracts.NavigateOptions): Promise<Contracts.NavigateResult> {
-    return this.#actions.goto(url, options);
+    return this.#on.humanInteractionSeq;
   }
 
-  /**
-   * Registers hooks (chained in registration order) and returns their disposer.
-   * `onRequest` runs only after egress/SSRF checks pass and is local-session only.
-   */
+  // Hooks
+
+  /** Adds hooks. Call what it returns to remove them. `onRequest` works on local sessions only. */
   use(hooks: Contracts.SessionHooks, options?: Contracts.SessionHookOptions): () => void {
-    return this.#actions.use(hooks, options);
+    this.#custody.assertOpen();
+    assertKnown("use()", hooks, NEUTRAL);
+    if (hooks.onRequest && this.#on.isRemote) throw new UnsupportedRemoteOperationError("use({ onRequest })");
+    const remove = this.#hooks.use(hooks, options);
+    this.#armed().catch(log);
+    return () => {
+      remove();
+      if (!this.#custody.closedReason) this.#armed().catch(log);
+    };
   }
 
-  /** Registered hooks in registration order (live `use()` calls not yet disposed). */
-  get hookRegistrations(): readonly SessionHookRegistration[] {
-    return this.#actions.hookRegistrations;
+  /** Waits until every `onRequest` hook sees requests. Each operation asks, and fails while one does not. */
+  #armed(): Promise<void> {
+    const arm = async () => {
+      const isWanted = this.#hooks.has("onRequest");
+      if (isWanted === this.#isArmed) return;
+      try {
+        await this.#on.setRequestHook(isWanted ? this.#hooks.onRequest : null);
+        this.#isArmed = isWanted;
+      } catch (error) {
+        // Without hooks, one left behind lets every request through.
+        if (isWanted) throw error;
+        log(error);
+      }
+    };
+    this.#arming = this.#arming.then(arm, arm);
+    return this.#arming;
   }
 
-  /**
-   * Resolves once every `use({ onRequest })` is armed in the engine; rejects if one could not be. A request already on
-   * its way by then, and the address it is redirected to, don't reach the hook: add hooks before opening the page.
-   */
-  whenHooksReady(): Promise<void> {
-    return this.#actions.whenHooksReady();
+  async #ready(): Promise<Backend.SessionBackend> {
+    this.#custody.assertOpen();
+    await this.#armed();
+    this.#custody.assertAvailable();
+    return this.#on;
   }
 
-  /** Registers `registrations` in order, waits until they are armed, and returns their disposers. */
-  installHooks(registrations: readonly SessionHookRegistration[]): Promise<Array<() => void>> {
-    return this.#actions.installHooks(registrations);
+  /** What stands in the way of the page, after `onGate` hooks have heard of it. */
+  async #gate(
+    known: Contracts.HandoffDetection | undefined,
+    title: string | undefined,
+    audit: Contracts.HookAuditEntry[],
+  ): Promise<Contracts.HandoffDetection | undefined> {
+    if (this.#inGate || !this.#hooks.has("onGate")) return known;
+    const detection = known ?? (await this.detectHandoff().catch(log));
+    if (!detection?.needed) return known;
+    this.#inGate = true;
+    try {
+      const gate = {
+        detection,
+        url: detection.url,
+        title: title ?? (await this.tabs().catch(() => [])).find((tab) => tab.active)?.title ?? "",
+        screenshot: () => this.screenshot(),
+        snapshot: () => this.snapshot({ readOnly: true }),
+        openLiveView: (options?: Backend.OpenLiveViewOptions) => this.openLiveView(options),
+        openCdpEndpoint: (options?: Backend.OpenCdpEndpointOptions) => this.openCdpEndpoint(options),
+      };
+      if (await this.#hooks.onGate(gate, audit)) {
+        this.#custody.closedReason = "gate_ended";
+        await this.close("client_ended");
+      }
+    } finally {
+      this.#inGate = false;
+    }
+    return detection;
   }
 
-  act(step: Contracts.ActionStep, options?: Contracts.ActOptions): Promise<Contracts.ActReceipt> {
-    return this.#actions.act(step, options);
+  // The page
+
+  async goto(url: string, options?: Contracts.NavigateOptions): Promise<Contracts.NavigateResult> {
+    assertKnown("goto()", options, GOTO_OPTIONS);
+    const on = await this.#ready();
+    const audit: Contracts.HookAuditEntry[] = [];
+    const { step, denied } = await this.#hooks.beforeAction({ op: "goto", url }, audit);
+    if (denied !== undefined) throw new ActionRefusalError("hook_denied", denied);
+    if (step.op !== "goto")
+      throw new ActionRefusalError("hook_denied", "beforeAction may only replace goto with another goto");
+    const result = await on.goto(step.url, options).catch((error: unknown) => Promise.reject(advised(error)));
+    if (result.receipt.outcome !== "egress_refused") await this.#gate(undefined, undefined, audit);
+    return assertArrived(step.url, result, options);
   }
 
-  /** Hooks: `beforeAction` vets every step up front (any deny refuses the batch); `onGate` runs after. */
-  run(
+  /** Takes one step. Throws when it was refused or failed; the error has the receipt. */
+  async act(step: Contracts.ActionStep, options?: Contracts.ActOptions): Promise<Contracts.ActReceipt> {
+    assertKnown("act()", options, ACT_OPTIONS);
+    const receipt = await this.#acting(async () =>
+      this.#custody.isHeld
+        ? refusedActReceipt(this.lease, step, "controller_busy", ATTACHED)
+        : this.#act(step, { ...options }),
+    );
+    return assertDone(receipt, [step], options);
+  }
+
+  /** An "accept the next dialog" from before ends with this action, even if it never got as far as the page. */
+  async #acting<T>(work: () => Promise<T>): Promise<T> {
+    this.#custody.assertOpen();
+    const policies = this.#dialogPolicies;
+    try {
+      await this.#armed();
+      return await work();
+    } finally {
+      if (policies === this.#dialogPolicies) await this.#on.dropOneShotDialog().catch(log);
+    }
+  }
+
+  async #act(wanted: Contracts.ActionStep, options: Contracts.ActOptions): Promise<Contracts.ActReceipt> {
+    if (this.#hooks.isEmpty) return this.#on.act(wanted, options);
+    const audit: Contracts.HookAuditEntry[] = [];
+    let attempt = 0;
+    const attemptStep = async (asked: Contracts.ActionStep) => {
+      const { step, denied } = await this.#hooks.beforeAction(asked, audit);
+      if (denied !== undefined)
+        return { step: asked, receipt: refusedActReceipt(this.lease, asked, "hook_denied", denied) };
+      const { idempotencyKey: key } = options;
+      // Another try is another action, on the page as it is by then.
+      const again = attempt
+        ? { snapshotId: undefined, idempotencyKey: key && `${key}#retry${attempt}` }
+        : undefined;
+      attempt += 1;
+      return { step, receipt: await this.#on.act(step, { ...options, ...again }) };
+    };
+    let { step, receipt } = await attemptStep(wanted);
+    const reason = refusalHookReason(receipt);
+    if (reason) {
+      const refusal = {
+        step,
+        reason,
+        receipt,
+        screenshot: () => this.screenshot(),
+        snapshot: () => this.snapshot({ diff: false, resetDiff: true }),
+      };
+      const target = await this.#hooks.onRefusal(refusal, audit);
+      const elsewhere = target && withTarget(step, target);
+      if (elsewhere) ({ step, receipt } = await attemptStep(elsewhere));
+    }
+    const retried = await this.#hooks.afterAction(step, receipt, audit);
+    if (retried) ({ receipt } = await attemptStep(retried));
+    if (receipt.effect !== "refused")
+      receipt.handoff = await this.#gate(receipt.handoff, receipt.title, audit);
+    if (audit.length) receipt.hooks = audit;
+    return receipt;
+  }
+
+  /** Several steps under one receipt. Stops and throws at the first that was refused or failed. A `beforeAction` hook that denies one denies them all. */
+  async run(
     steps: readonly Contracts.ActionStep[],
     options?: Contracts.BatchRunOptions,
   ): Promise<Contracts.BatchActionReceipt> {
-    return this.#actions.run(steps, options);
-  }
-
-  readonly registerSecret = (name: string, value: string, options: Contracts.RegisterSecretOptions) => {
-    this.#access.assertOpen();
-    if (!this.#lineage.secrets) throw new Error("Session secret backend unavailable");
-    return this.#lineage.secrets.register(name, value, options);
-  };
-  readonly listSecrets = () => {
-    this.#access.assertOpen();
-    return this.#lineage.secrets?.list() ?? Promise.resolve([]);
-  };
-  readonly deleteSecret = (name: string) => {
-    this.#access.assertOpen();
-    return this.#lineage.secrets?.delete(name) ?? Promise.resolve(false);
-  };
-  readonly fillSecret = (target: Contracts.ActionTarget, secretName: string, options?: FillSecretOptions) =>
-    fillSessionSecret((s, o) => this.act(s, o), target, secretName, options);
-  readonly fillTotp = (target: Contracts.ActionTarget, secretName: string, options?: FillSecretOptions) =>
-    fillSessionTotp(
-      () => this.listSecrets(),
-      (s, o) => this.act(s, o),
-      target,
-      secretName,
-      options,
+    assertKnown("run()", options, RUN_OPTIONS);
+    const receipt = await this.#acting(async () =>
+      this.#custody.isHeld
+        ? refusedBatchReceipt(this.lease, "controller_busy", ATTACHED)
+        : this.#run(steps, { ...options }),
     );
-
-  /** With hooks registered, script page ops go through this session's hooked `goto`/`act`/`run`. */
-  script<T = unknown>(code: string, options?: Contracts.ScriptOptions): Promise<Contracts.ScriptResult<T>> {
-    return this.#actions.script<T>(code, options);
+    return assertDone(receipt, steps, options);
   }
+
+  async #run(
+    steps: readonly Contracts.ActionStep[],
+    options: Contracts.BatchRunOptions,
+  ): Promise<Contracts.BatchActionReceipt> {
+    if (this.#hooks.isEmpty) return this.#on.run(steps, options);
+    const audit: Contracts.HookAuditEntry[] = [];
+    const vetted: Contracts.ActionStep[] = [];
+    for (const asked of steps) {
+      const { step, denied } = await this.#hooks.beforeAction(asked, audit);
+      if (denied !== undefined)
+        return { ...refusedBatchReceipt(this.lease, "hook_denied", denied), hooks: audit };
+      vetted.push(step);
+    }
+    const receipt = await this.#on.run(vetted, options);
+    if (receipt.effect !== "refused")
+      receipt.handoff = await this.#gate(receipt.handoff, receipt.title, audit);
+    if (audit.length) receipt.hooks = audit;
+    return receipt;
+  }
+
+  /** Runs JavaScript of yours in a sandbox here, with this session's operations and hooks. */
+  async script<T = unknown>(
+    code: string,
+    options?: Contracts.ScriptOptions,
+  ): Promise<Contracts.ScriptResult<T>> {
+    await this.#ready();
+    const page = {
+      goto: this.goto.bind(this),
+      snapshot: this.snapshot.bind(this),
+      act: this.act.bind(this),
+      run: this.run.bind(this),
+      detectHandoff: () => this.detectHandoff(),
+    };
+    return executeSandboxedScript<T>(page, code, options);
+  }
+
   async snapshot(
     options?: Contracts.SnapshotOptions & Contracts.SnapshotCatalogInput,
   ): Promise<Contracts.PageSnapshot> {
-    this.#access.assertOpen();
-    return this.#runtime.snapshot(options);
+    assertKnown("snapshot()", options, SNAPSHOT_OPTIONS);
+    return this.#open.snapshot(options);
   }
+  /** The lines that hold this text, with refs you can click. Reads up to 10,000 nodes, unlike a snapshot. */
+  async searchSnapshot(
+    pattern: string | RegExp,
+    { snapshot, snapshotOptions, ...options }: SearchSnapshotOptions = {},
+  ): Promise<SnapshotSearchMatch> {
+    const look = { diff: false, ...snapshotOptions };
+    const { budgetTokens = look.budgetTokens } = options;
+    const wanted = { ...options, budgetTokens };
+    if (!snapshot && typeof pattern === "string") {
+      const { snapshotId, searchMatch } = await this.snapshot({ ...look, ...wanted, search: pattern });
+      if (searchMatch) return { snapshotId, ...searchMatch };
+    }
+    const whole = {
+      maxNodes: MAX_SNAPSHOT_NODES,
+      maxTextLength: MAX_SNAPSHOT_TEXT,
+      ...look,
+      budgetTokens: undefined,
+    };
+    const page =
+      snapshot ??
+      (await this.snapshot(whole).catch((error: { code?: string }) => {
+        // Too much for one reply of a server. The usual view says where it ends.
+        if (error.code !== "payload_too_large") throw error;
+        return this.snapshot({ ...look, budgetTokens: undefined });
+      }));
+    return { snapshotId: page.snapshotId, ...scanSnapshot(page.tree, pattern, wanted) };
+  }
+  async watchPoll(options?: Contracts.WatchCatalogInput): Promise<Contracts.WatchCatalogResult> {
+    return this.#open.watchPoll(options);
+  }
+  /** What changes on the page, as it changes. Your refs stay good. */
+  watch(options?: Contracts.WatchOptions): AsyncGenerator<Contracts.WatchEvent, void, void> {
+    return this.#open.watch(options);
+  }
+  async screenshot(): Promise<Uint8Array> {
+    return this.#open.screenshot();
+  }
+  async pdf(options?: Contracts.PdfOptions): Promise<Contracts.PdfResult & { data: Uint8Array }> {
+    const result = await this.#open.pdf(options);
+    return { ...result, data: new Uint8Array(Buffer.from(result.dataBase64, "base64")) };
+  }
+
+  async tabs(): Promise<Contracts.TabInfo[]> {
+    return this.#open.tabs();
+  }
+  async newTab(url?: string): Promise<Contracts.TabInfo> {
+    return (await this.#ready()).openTab(url);
+  }
+  async switchTab(targetId: string): Promise<Contracts.TabInfo> {
+    return (await this.#ready()).switchTab(targetId);
+  }
+  /** The last tab cannot be closed. */
+  async closeTab(targetId: string): Promise<void> {
+    return (await this.#ready()).closeTab(targetId);
+  }
+
+  /** Dialogs so far, and how each was answered. */
   async dialogs(): Promise<Contracts.JavaScriptDialogEvent[]> {
-    this.#access.assertOpen();
-    return this.#runtime.dialogs();
+    return this.#open.dialogs();
   }
+  /** For dialogs from now on. */
   async setDialogPolicy(
     policy: Contracts.JavaScriptDialogPolicy | Contracts.JavaScriptDialogDecision,
   ): Promise<void> {
-    this.#access.assertOpen();
-    await this.#runtime.setDialogPolicy(policy);
+    this.#dialogPolicies += 1;
+    return this.#open.setDialogPolicy(policy);
   }
-  armedOneShotDialogGen(): number | null {
-    return this.#runtime.armedOneShotDialogGen();
-  }
-  expireOneShotDialog(gen: number): Promise<void> {
-    this.#access.assertOpen();
-    return this.#runtime.expireOneShotDialog(gen);
-  }
-  cookieHeader(url: string): Promise<string | undefined> {
-    return this.#runtime.cookieHeader(url);
-  }
-  async tabs(): Promise<Contracts.TabInfo[]> {
-    this.#access.assertOpen();
-    return this.#runtime.tabs();
-  }
-  async newTab(url?: string): Promise<Contracts.TabInfo> {
-    await this.#actions.ready();
-    return this.#runtime.openTab(url);
-  }
-  async switchTab(targetId: string): Promise<Contracts.TabInfo> {
-    await this.#actions.ready();
-    return this.#runtime.switchTab(targetId);
-  }
-  /** Closes a tab; refuses the last one (`TabError` "last_tab"). */
-  async closeTab(targetId: string): Promise<void> {
-    await this.#actions.ready();
-    return this.#runtime.closeTab(targetId);
+  /** The `Cookie` header the browser would send. Local sessions only. */
+  async cookieHeader(url: string): Promise<string | undefined> {
+    return this.#open.cookieHeader(url);
   }
 
-  searchSnapshot(
-    pattern: string | RegExp,
-    options: SearchSnapshotOptions = {},
-  ): Promise<SnapshotSearchMatch> {
-    return searchSnapshot((o) => this.snapshot(o), pattern, options);
-  }
+  // Secrets
 
+  get #secrets(): Backend.SessionSecrets {
+    const { secrets } = this.#open;
+    if (secrets) return secrets;
+    throw new Error("this daemon does not keep secrets");
+  }
   /**
-   * Cursor-based watch operation from the generated catalog: returns bounded changed events since `after`
-   * without mutating owner `@eN` refs or `latestSnapshotId`. Works identically on local, daemon, and routed sessions.
+   * Gives this session a secret for `secret` steps and `fillSecret`. It is filled only on its `allowedOrigins`, sent
+   * nowhere else, and hidden in what the session returns. `process.env.PW` that is not set is refused by name.
    */
-  async watchPoll(options?: Contracts.WatchCatalogInput): Promise<Contracts.WatchCatalogResult> {
-    this.#access.assertOpen();
-    return this.#runtime.watchPoll(options);
+  async registerSecret(
+    name: string,
+    value: string | undefined,
+    options: Contracts.RegisterSecretOptions,
+  ): Promise<Contracts.SecretHandle> {
+    assertKnown(`registerSecret(${JSON.stringify(name)})`, options, SECRET_OPTIONS);
+    if (!value)
+      throw new SecretVaultError("invalid_secret", `${name} is empty. Is its environment variable set?`);
+    return this.#secrets.register(name, value, options);
+  }
+  async listSecrets(): Promise<Contracts.SecretHandle[]> {
+    return this.#secrets.list();
+  }
+  async deleteSecret(name: string): Promise<boolean> {
+    return this.#secrets.delete(name);
+  }
+  /** Fills a registered secret, or today's code of a TOTP one. */
+  fillSecret(
+    target: Contracts.ActionTarget,
+    secret: string,
+    { snapshotId, timeoutMs, mode, delayMs, ...options }: FillSecretOptions = {},
+  ): Promise<Contracts.ActReceipt> {
+    const step = { target, secret, snapshotId, timeoutMs };
+    return this.act(mode === "type" ? { op: "type", delayMs, ...step } : { op: "fill", ...step }, options);
   }
 
-  /**
-   * Streams compact line diffs whenever the page changes, calling the same generated `watch` catalog
-   * operation across local, daemon, and routed sessions without mutating owner refs or `latestSnapshotId`.
-   */
-  watch(options?: Runtime.WatchOptions): AsyncGenerator<Runtime.WatchEvent, void, void> {
-    this.#access.assertOpen();
-    return this.#runtime.watch(options);
-  }
-
-  /** Starts recording goto, snapshot, act, and unauthenticated JSON GET calls into a signed `.belljartrace`. */
-  startTraceRecording(options?: Runtime.SessionTraceOptions): Runtime.SessionTraceHandle {
-    return this.#runtime.startTraceRecording(options);
-  }
-  listTraces() {
-    this.#access.assertOpen();
-    return this.#runtime.listTraces();
-  }
-  downloadTrace(traceId: string, destPath?: string, options?: { readonly publicKeyPem?: string }) {
-    this.#access.assertOpen();
-    return this.#runtime.downloadTrace(traceId, destPath, options);
-  }
+  // What happened
 
   receipts(): Contracts.NetworkReceipt[] {
-    return this.#runtime.receipts();
+    return this.#on.receipts();
   }
   egressMeteringStats(): Contracts.EgressMeteringStats | null {
-    return this.#runtime.egressMeteringStats();
-  }
-  rotateProxy(request: Contracts.RotateProxyRequest): Promise<Contracts.RotateProxyReply> {
-    this.#access.assertOpen();
-    return rotateSessionProxy(this.provider, this.#control, this.lease, request);
+    return this.#on.egressMeteringStats();
   }
   apiExchanges(): Contracts.CapturedApiExchange[] {
-    return this.#runtime.apiExchanges();
+    return this.#on.apiExchanges();
   }
-
   listNetworkRequests(
     options: NetworkInspection.ListNetworkRequestsOptions = {},
   ): NetworkInspection.NetworkRequestSummary[] {
@@ -353,156 +493,157 @@ export class BrowserSession {
     return NetworkInspection.inspectNetworkRequest(this, requestId, part, options);
   }
   exportApiSpec(): Promise<Contracts.ExportedApiSpec> {
-    return this.#runtime.exportApiSpec();
+    return this.#on.exportApiSpec();
+  }
+  issueSignedReceipt(options: Runtime.IssueReceiptOptions): Promise<Contracts.SignedEvidenceReceipt> {
+    return this.#on.issueSignedReceipt(options);
   }
 
-  #evalIsolatedChecked<T>(expression: string): Promise<T> {
-    this.#access.assertOpen();
-    this.#access.assertAvailable();
-    return this.#control.evaluateIsolated<T>(expression);
-  }
+  // Files
 
-  detectHandoff(): Promise<Contracts.HandoffDetection> {
-    return this.#runtime.detectHandoff();
+  /** The next finished download that no earlier call returned. `downloadFile` fetches it. Default: 10 seconds. */
+  async waitForDownload(timeoutMs?: number): Promise<Contracts.LeaseDownloadEntry> {
+    return this.#open.waitForDownload(timeoutMs);
   }
-  async handleChallenge(options?: Stealth.HandleChallengeOptions): Promise<Stealth.HandleChallengeResult> {
-    this.#access.assertOpen();
-    this.#access.assertAvailable();
-    return this.#challenge.handle(options);
-  }
-  challengeEvents(): Stealth.ChallengeEvent[] {
-    return this.#challenge.events();
-  }
-
-  handoff(): SessionHandoff {
-    return this.#access.wrapHandoff();
-  }
-
-  enableDownloads(): Promise<string | null> {
-    return this.#runtime.enableDownloads();
-  }
-  waitForDownload(timeoutMs?: number): Promise<Contracts.DownloadReceipt> {
-    return this.#runtime.waitForDownload(timeoutMs);
-  }
-  downloads(): Contracts.DownloadReceipt[] {
-    return this.#runtime.downloads();
-  }
-
-  /** Files this session downloaded, each with bytes and SHA-256; same-name downloads stay separate. */
+  /** What the page downloaded. Two files of one name stay two files. */
   async listDownloads(): Promise<Contracts.LeaseDownloadEntry[]> {
-    this.#access.assertOpen();
-    return this.#runtime.listDownloads();
+    return this.#open.listDownloads();
   }
-  /** One download (on-disk or unique suggested filename): its bytes, or with `destPath` the saved path. */
+  /** By its name on disk or the site's own; into memory, or to `destPath`. */
   async downloadFile(filename: string, destPath?: string): Promise<Contracts.DownloadedFile> {
-    this.#access.assertOpen();
-    return this.#runtime.downloadFile(filename, destPath);
+    return this.#open.downloadFile(filename, destPath);
   }
-  /** Stages bytes or a local file (up to 100 MiB) where `upload` steps can read it, at the receipt's `path`. */
-  async uploadFile(filename: string, source: Uint8Array | string): Promise<Contracts.LeaseUploadReceipt> {
-    this.#access.assertOpen();
-    return this.#runtime.uploadFile(filename, source);
-  }
-  /** `Page.printToPDF` of the active tab, with its bytes, SHA-256 and page count. */
-  async pdf(options?: Contracts.PdfOptions): Promise<Contracts.PdfResult & { data: Uint8Array }> {
-    this.#access.assertOpen();
-    const result = await this.#runtime.pdf(options);
-    return { ...result, data: new Uint8Array(Buffer.from(result.dataBase64, "base64")) };
-  }
-  async screenshot(): Promise<Uint8Array> {
-    this.#access.assertOpen();
-    return this.#runtime.screenshot();
+  /**
+   * Gives the session a file of yours, or `content` under that name. An `upload` step takes the `path` this returns,
+   * and no other file of this machine.
+   */
+  async uploadFile(path: string, content?: Uint8Array): Promise<Contracts.LeaseUploadReceipt> {
+    if (!content) await access(path);
+    return this.#open.uploadFile(basename(path), content ?? path);
   }
 
+  // Recordings
+
+  startTraceRecording(options?: Runtime.SessionTraceOptions): Runtime.SessionTraceHandle {
+    return this.#open.startTraceRecording(options);
+  }
+  async listTraces(): Promise<Contracts.ListLeaseTracesReply> {
+    return this.#open.listTraces();
+  }
+  async downloadTrace(
+    traceId: string,
+    destPath?: string,
+    options?: DownloadTraceOptions,
+  ): Promise<DownloadedLeaseTrace> {
+    return this.#open.downloadTrace(traceId, destPath, options);
+  }
   startRecording(options?: Contracts.ScreencastRecordingOptions): Promise<Contracts.RecordingManifest> {
-    return this.#runtime.startRecording(options);
+    return this.#on.startRecording(options);
   }
   stopRecording(): Promise<Contracts.RecordingManifest> {
-    return this.#runtime.stopRecording();
+    return this.#on.stopRecording();
   }
-  exportRecording(destDir: string): Contracts.RecordingManifest {
-    return this.#runtime.exportRecording(destDir);
-  }
-  recordingManifest(): Contracts.RecordingManifest {
-    return this.#runtime.recordingManifest();
-  }
-  /** Recording manifest with per-tab spans; works on remote sessions (daemon paths are blanked). */
   recordingStatus(): Promise<Contracts.RecordingManifest> {
-    return this.#runtime.recordingStatus();
+    return this.#on.recordingStatus();
   }
-  /** H.264 MP4 of one tab (`tabId`) or the whole session at `destPath`, after `stopRecording()`. */
+  /** Copies the frames into a folder. Local sessions only. */
+  exportRecording(destDir: string): Contracts.RecordingManifest {
+    return this.#on.exportRecording(destDir);
+  }
+  /** An MP4 of one tab, or of the whole session, once the recording has stopped. */
   exportRecordingVideo(
     destPath: string,
     options?: Contracts.RecordingVideoOptions,
   ): Promise<Contracts.RecordingVideoExport> {
-    return this.#runtime.exportRecordingVideo(destPath, options);
-  }
-  issueSignedReceipt(options: Runtime.IssueReceiptOptions): Promise<Contracts.SignedEvidenceReceipt> {
-    return this.#runtime.issueSignedReceipt(options);
-  }
-  flightTrace(): Contracts.FlightTrace {
-    return this.#runtime.flightTrace();
+    return this.#on.exportRecordingVideo(destPath, options);
   }
 
-  async saveProfile(
-    store: Runtime.EncryptedProfileStore,
-    options: SaveSessionProfileOptions,
-  ): Promise<Contracts.EncryptedProfileMetadata> {
-    const captured = await this.#runtime.captureProfileData(options.allowedOrigins);
-    const data = attachStickyFingerprint(captured.data, this, options.includeFingerprint);
-    const meta = store.save({
-      principalId: this.lease.principalId,
-      profileId: options.profileId,
-      data,
-      allowedOrigins: captured.allowedOrigins,
-      ...(options.expectedVersion !== undefined ? { expectedVersion: options.expectedVersion } : {}),
-      ...(options.ttlMs !== undefined ? { ttlMs: options.ttlMs } : {}),
-      ...(options.expiresAtMs !== undefined ? { expiresAtMs: options.expiresAtMs } : {}),
-    });
-    this._profileVersion = meta.version;
-    return meta;
+  // Others
+
+  detectHandoff(): Promise<Contracts.HandoffDetection> {
+    return this.#on.detectHandoff();
+  }
+  handoff(): Backend.SessionHandoff {
+    return this.#custody.handoff();
+  }
+  withHumanControl(...args: Parameters<Custody["withHumanControl"]>): Promise<"resume" | "cancel"> {
+    return this.#custody.withHumanControl(...args);
+  }
+  openHandoffEndpoint(options?: OpenHandoffEndpointOptions): Promise<HandoffEndpoint> {
+    return this.#custody.openHandoffEndpoint(options);
+  }
+  openLiveView(options?: Backend.OpenLiveViewOptions): Promise<Backend.LiveViewEndpoint> {
+    return this.#custody.openLiveView(options);
+  }
+  openCdpEndpoint(options?: Backend.OpenCdpEndpointOptions): Promise<Backend.CdpBridgeEndpoint> {
+    return this.#custody.openCdpEndpoint(options);
+  }
+  attach(options?: Contracts.AttachControllerOptions): Promise<AttachedCdpController> {
+    return this.#custody.attach(options);
   }
 
-  attach(options: Contracts.AttachControllerOptions = {}): Promise<AttachedCdpController> {
-    return this.#access.attach(options);
+  async rotateProxy(request: Contracts.RotateProxyRequest): Promise<Contracts.RotateProxyReply> {
+    return this.#open.rotateProxy(request);
   }
-  openCdpEndpoint(options: Endpoints.OpenCdpEndpointOptions = {}): Promise<Endpoints.CdpBridgeEndpoint> {
-    return this.#access.openCdpEndpoint(options);
+
+  /** Saves this session's login, encrypted, under the name it was opened with. */
+  async saveProfile(options: Backend.SaveProfileOptions = {}): Promise<Contracts.EncryptedProfileMetadata> {
+    const { name } = this.#profile ?? {};
+    if (!name)
+      throw new Error('This session has no profile to save: open it with open({ profile: "a-name" })');
+    const saved = await this.#open.saveProfile(name, options);
+    this.#profile = { name, version: saved.version };
+    return saved;
   }
-  openLiveView(options: Endpoints.OpenLiveViewOptions = {}): Promise<Endpoints.LiveViewEndpoint> {
-    return this.#access.openLiveView(options);
+
+  /**
+   * Fresh browsers with this session's cookies, storage and open tabs, its secrets and hooks, and an egress policy
+   * that can only be narrower.
+   */
+  async fork(count = 1, options: Contracts.ForkSessionOptions = {}): Promise<BrowserSession[]> {
+    assertKnown("fork()", options, FORK_OPTIONS);
+    assertKnown("fork({ egressPolicy })", options.egressPolicy, EGRESS_OPTIONS);
+    const wanted = options.count ?? count;
+    if (!Number.isInteger(wanted) || wanted < 1 || wanted > MAX_FORK_COUNT)
+      throw new RangeError(`fork count must be an integer in 1..${MAX_FORK_COUNT}`);
+    await this.#ready();
+    const state = await capture(this.#on);
+    // Asked for after that, so that it covers whatever the state may hold.
+    const open = await this.#origin.copies(this, options);
+    return allOrNothing(Array.from({ length: wanted }, async () => (await open()).#become(this, state)));
   }
-  issueLiveViewToken(ttlMs?: number): Contracts.ScopedLiveViewToken {
-    return this.#access.endpoints.issueLiveViewToken(ttlMs);
+  /** Its hooks are there before its first page. They are not asked about the steps that only make the copy. */
+  async #become(original: BrowserSession, state: CapturedState): Promise<this> {
+    try {
+      for (const { hooks, options } of original.#hooks.registrations) this.use(hooks, options);
+      await this.#armed();
+      await hydrate(this.#on, state);
+      return this;
+    } catch (error) {
+      await this.close("engine_crash").catch(log);
+      throw error;
+    }
   }
-  revokeLiveViewToken(tokenIdOrHash: string): boolean {
-    return this.#access.endpoints.revokeLiveViewToken(tokenIdOrHash);
-  }
-  openHandoffEndpoint(options: OpenHandoffEndpointOptions = {}): Promise<HandoffEndpoint> {
-    return this.#access.openHandoffEndpoint(options);
-  }
-  withHumanControl(
-    review: (view: Pick<Endpoints.LiveViewEndpoint, "url" | "expiresAtMs">) => Promise<"resume" | "cancel">,
-    options: Omit<Endpoints.OpenLiveViewOptions, "mode"> = {},
-  ): Promise<"resume" | "cancel"> {
-    return this.#access.withHumanControl(review, options);
-  }
+
   async close(reason: Contracts.RetirementReason = "completed"): Promise<Contracts.RetirementReceipt> {
-    if (this.retirement) return { ...this.retirement, idempotentReplay: true };
-    this.#access.closedReason ??= reason;
-    this.#actions.close();
-    let err: unknown;
-    const captureErr = (e: unknown) => {
-      err ??= e;
-    };
-    await this.#access.close().catch(captureErr);
-    await this.#runtime.close().catch(captureErr);
-    this.retirement = await this.provider.end(this.lease.leaseId, this.lease.generation, reason);
-    this.onClosed();
-    if (err !== undefined) throw err;
-    return this.retirement;
+    if (this.#retirement) return { ...this.#retirement, idempotentReplay: true };
+    this.#closing ??= this.#end(reason).finally(() => {
+      this.#closing = undefined;
+    });
+    return this.#closing;
+  }
+  async #end(reason: Contracts.RetirementReason): Promise<Contracts.RetirementReceipt> {
+    this.#custody.closedReason ??= reason;
+    this.#hooks.close();
+    await this.#custody.close();
+    this.#retirement = await this.#on.end(reason).catch((error: unknown) => {
+      if (isGone(error)) this.#origin.onClosed(this);
+      throw error;
+    });
+    this.#origin.onClosed(this);
+    return this.#retirement;
   }
   async [Symbol.asyncDispose](): Promise<void> {
-    await this.close("completed");
+    await this.close();
   }
 }

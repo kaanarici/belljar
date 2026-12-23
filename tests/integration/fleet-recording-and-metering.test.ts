@@ -7,7 +7,7 @@ import http from "node:http";
 import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { createFleetRouterServer } from "@belljar/fleet";
+import { startRouter } from "@belljar/fleet";
 import { createBrowser } from "@belljar/sdk";
 
 const API_KEY = "belljar_sk_fleet_rec_meter_key_0123456789";
@@ -106,7 +106,7 @@ describe("FleetRouter + real daemon: live egressMeteringStats and end-to-end rec
   let fixtureOrigin = "";
   let workDir = "";
   let daemon: { origin: string; stop(): Promise<void> };
-  let routerServer: ReturnType<typeof createFleetRouterServer>;
+  let routerServer: ReturnType<typeof startRouter>;
 
   beforeAll(async () => {
     workDir = mkdtempSync(join(tmpdir(), "belljar-fleet-rec-meter-"));
@@ -139,14 +139,14 @@ describe("FleetRouter + real daemon: live egressMeteringStats and end-to-end rec
     fixtureOrigin = `http://127.0.0.1:${(fixture.address() as net.AddressInfo).port}`;
 
     daemon = await spawnDaemonNode(workDir);
-    routerServer = createFleetRouterServer({
-      nodes: [{ nodeId: "fleet-rec-meter-node", origin: daemon.origin, capacityKey: CAP_KEY }],
-      keyring: { activeKid: "rk1", keys: { rk1: "fleet-rec-meter-hmac-signing-secret-material-v1" } },
-      intentsDbPath: ":memory:",
-      authTokens: [{ key: API_KEY, tenantId: "fleet-rec-meter", keyId: "default" }],
-      pollIntervalMs: 60_000,
+    routerServer = startRouter({
+      nodes: [{ nodeId: "fleet-rec-meter-node", origin: daemon.origin }],
+      apiKeys: [{ key: API_KEY, principalId: "fleet-rec-meter", keyId: "default" }],
+      capacityKey: CAP_KEY,
+      routeSecret: "a route secret of more than 32 bytes",
+      intentsDb: ":memory:",
     });
-    await routerServer.router.pool.pollAllNow();
+    await routerServer.ready;
   }, 30_000);
 
   afterAll(async () => {

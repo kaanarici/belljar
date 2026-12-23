@@ -1,68 +1,37 @@
 // SPDX-License-Identifier: Apache-2.0
-export { percentile, runWarmPoolBenchmark } from "./bench.ts";
-export { buildAcceptLanguages } from "./chrome.ts";
-export { computeFileSha256Streaming } from "./chrome-binary.ts";
-export { buildScreenInfoArg } from "./chrome-identity-args.ts";
-export { getGuardedControlBridge } from "./control.ts";
+
+export { buildAcceptLanguages, launchChrome } from "./chrome.ts";
+export { Ring } from "./egress/ring.ts";
 export {
-  buildSnapshotExpression,
-  type CrossOriginFramePlaceholder,
-  ISOLATED_PRISTINE_DOM_HELPERS,
-  type RawSnapshotResult,
-  type RefProbeResult,
-  type RefScope,
-} from "./dom-snapshot.ts";
-export { parseIpv4Octets, parseIpv6Bytes } from "./egress/ip.ts";
-export { hostMatchesPattern, leavesSite, resolveAndValidateTarget } from "./egress/target-policy.ts";
+  evaluateTargetPolicy,
+  hostMatchesPattern,
+  leavesSite,
+  parseTargetUrl,
+  resolveAndValidateTarget,
+} from "./egress/target-policy.ts";
+export { fileSha256 } from "./file-digest.ts";
+export { BUTTONS, sendHumanInput } from "./human-input.ts";
+export type { Bound, Machine } from "./lease.ts";
+export { type Kind, LeaseProvider, type LeaseProviderOptions } from "./lease-provider.ts";
+export { type AnswerOf, type ArgsOf, type OpOf, type PageModule, placeOf } from "./page-code.ts";
+export type { PageRequest } from "./request-log.ts";
 export {
-  dispatchHumanInput,
-  type HumanInputDispatchOptions,
-  type HumanInputDispatchResult,
-} from "./human-input.ts";
-export {
-  callIsolatedModule,
-  DOM_LIB_HELPERS,
-  DOM_LIB_SYMBOL_KEY,
-  DOM_MODULE_SOURCE,
-} from "./isolated-lib.ts";
-export {
-  type AcquireWindow,
-  capacityFromAdmission,
-  type LeaseRecordBase,
-  type LeaseRetirement,
-  refuseAcquire,
-  type SlotControlBinding,
-  singleFlightTeardown,
-} from "./lease-capacity.ts";
-export { LeaseCustody } from "./lease-custody.ts";
-export { bindLeaseUse, LeaseUse, leaseUse } from "./lease-use.ts";
-export {
-  buildDetectHandoffExpression,
-  buildReadOnlyProbeExpression,
-  READ_PORTABLE_INDEXEDDB_EXPR,
-  READ_PORTABLE_STORAGE_EXPR,
-  type ReadOnlyDomProbe,
-} from "./read-only-probes.ts";
-export {
-  extractRequestToken,
-  MAX_SCREENCAST_SUBSCRIBERS,
+  type Screencast,
   type ScreencastFrame,
-  type ScreencastFrameListener,
-  ScreencastHub,
-  type ScreencastSink,
-  ScreencastSubscriberLimitError,
-  SharedScreencast,
-} from "./screencast-hub.ts";
-export { createSessionDir, sweepOrphanedSessionDirsOnce } from "./session-dirs.ts";
-export {
-  type BoundedSseOptions,
-  type BoundedSseSink,
-  createBoundedHttpSseSink,
-  createBoundedWebSseStream,
-  encodeSharedSseFrame,
-  type SharedSseFrame,
-  wrapSinkWithEnd,
-} from "./sse-sink.ts";
+  type ScreencastWatcher,
+  TooManyWatchersError,
+} from "./screencast.ts";
+export { createSessionDir, sessionDirOwner, sweepOrphanedSessionDirsOnce } from "./session-dirs.ts";
+export type {
+  CrossOriginFramePlaceholder,
+  PageControl,
+  PageLine,
+  RawSnapshotResult,
+  RefProbeResult,
+  RefScope,
+  SnapshotRequest,
+} from "./snapshot-result.ts";
+export { DOM, PAGE_FACTS, PAGE_READS } from "./worlds.ts";
 export {
   AUTOMATION,
   type IntervalSummary,

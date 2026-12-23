@@ -1,435 +1,152 @@
 // SPDX-License-Identifier: Apache-2.0
-import { Database } from "bun:sqlite";
-import { AsyncLocalStorage } from "node:async_hooks";
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync } from "node:fs";
-import { dirname } from "node:path";
-import {
-  type PendingLease,
-  type RetirementReceipt,
-  sanitizeRetirementReceipt,
-  WIRE_LIMITS,
-} from "@belljar/contracts";
+// One row per create request, so a retry gets the same session, and a session's end can still be read after
+// it is gone. A row from an earlier boot without an end belongs to a session that was lost with it.
+import { type Db, type PendingLease, type RetirementReceipt, WIRE_LIMITS } from "@belljar/contracts";
 
-function isFileBackedSqlitePath(dbPath: string): boolean {
-  return Boolean(dbPath && dbPath !== ":memory:" && !dbPath.startsWith("file::memory:"));
+export const JOURNAL_TABLES = [
+  `CREATE TABLE IF NOT EXISTS belljar_creates (principal_id TEXT NOT NULL, key_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL, body_hash TEXT NOT NULL, boot_id TEXT NOT NULL, lease_id TEXT,
+    entry TEXT NOT NULL, created_at_ms DOUBLE PRECISION NOT NULL,
+    PRIMARY KEY (principal_id, key_id, idempotency_key))`,
+  "CREATE INDEX IF NOT EXISTS belljar_creates_lease ON belljar_creates (lease_id)",
+  // Apart from the creates: "no room" is said far more often than a session starts, and is soon out of date.
+  `CREATE TABLE IF NOT EXISTS belljar_refusals (principal_id TEXT NOT NULL, key_id TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL, body_hash TEXT NOT NULL, boot_id TEXT NOT NULL, entry TEXT NOT NULL,
+    created_at_ms DOUBLE PRECISION NOT NULL, PRIMARY KEY (principal_id, key_id, idempotency_key))`,
+  "CREATE INDEX IF NOT EXISTS belljar_refusals_age ON belljar_refusals (created_at_ms)",
+];
+const MAX_CREATES_PER_TENANT = 4_096;
+/** How many ended sessions are forgotten at once when a tenant has reached the limit. */
+const MAKE_ROOM_FOR = 256;
+/** A refused key stays refused for as long as a retry of the same request may still be under way. */
+const KEEP_REFUSED_MS = 60_000;
+
+export interface CreateKey {
+  readonly principalId: string;
+  readonly keyId: string;
+  readonly idempotencyKey: string;
+}
+/** How a create went. None of these means its outcome is not known. */
+export interface JournalEntry {
+  readonly acquired?: PendingLease;
+  readonly refused?: { readonly reason: string; readonly retryAfterMs: number };
+  readonly failureCode?: string;
+  readonly retirement?: RetirementReceipt;
+}
+export interface JournalRecord extends JournalEntry {
+  readonly principalId: string;
+  readonly bodyHash: string;
+  /** Accepted by an earlier boot that never saw it end. */
+  readonly isLost: boolean;
+}
+interface Row {
+  principal_id: string;
+  body_hash: string;
+  boot_id: string;
+  entry: string;
 }
 
-function preparePrivateSqlitePath(dbPath: string): void {
-  if (!isFileBackedSqlitePath(dbPath)) return;
-  const dir = dirname(dbPath);
-  const dirExisted = existsSync(dir);
-  if (!dirExisted) {
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    try {
-      chmodSync(dir, 0o700);
-    } catch {
-      // ignore on platforms without posix chmod
-    }
-  }
-  if (!existsSync(dbPath)) {
-    const fd = openSync(dbPath, "a", 0o600);
-    closeSync(fd);
-  }
-  try {
-    chmodSync(dbPath, 0o600);
-  } catch {
-    // ignore
-  }
-}
+export class Journal {
+  constructor(
+    private readonly db: Promise<Db>,
+    private readonly bootId: string,
+  ) {}
 
-function tightenSqliteFileModes(dbPath: string): void {
-  if (!isFileBackedSqlitePath(dbPath)) return;
-  for (const suffix of ["", "-wal", "-shm"]) {
-    const target = `${dbPath}${suffix}`;
-    if (existsSync(target)) {
-      try {
-        chmodSync(target, 0o600);
-      } catch {
-        // ignore
-      }
-    }
-  }
-}
-
-export type JournalCreateState = "pending" | "accepted" | "refused" | "lost" | "uncertain";
-
-export interface JournalCreateRecord {
-  principalId: string;
-  credentialId: string;
-  idempotencyKey: string;
-  bodyHash: string;
-  bootId: string;
-  status: JournalCreateState;
-  leaseId?: string;
-  acquired?: PendingLease;
-  refusalCode?: string;
-  refusalReason?: string;
-  retryAfterMs?: number;
-  failureCode?: string;
-  retirement?: RetirementReceipt;
-  createdAtMs: number;
-  updatedAtMs: number;
-}
-
-// Keep metadata local to a single async admission, including concurrent idempotent retries.
-export const admissionLabels = new AsyncLocalStorage<Record<string, string> | undefined>();
-
-export interface JournalLeaseRecord {
-  labels: Record<string, string>;
-  leaseId: string;
-  principalId: string;
-  credentialId: string;
-  bootId: string;
-  state: "active" | "retired" | "lost";
-  retirement?: RetirementReceipt;
-  updatedAtMs: number;
-}
-
-export interface DaemonJournalOptions {
-  dbPath?: string;
-  bootId: string;
-  dedupHorizonMs?: number;
-  maxEntriesPerPrincipal?: number;
-}
-
-export class DaemonJournal {
-  private readonly db: Database;
-  private readonly dbPath: string;
-  private readonly bootId: string;
-  private readonly dedupHorizonMs: number;
-  private readonly maxEntriesPerPrincipal: number;
-  private closed = false;
-
-  constructor(options: DaemonJournalOptions) {
-    this.dbPath = options.dbPath ?? ":memory:";
-    this.bootId = options.bootId;
-    this.dedupHorizonMs = options.dedupHorizonMs ?? WIRE_LIMITS.DEFAULT_DEDUP_HORIZON_MS;
-    this.maxEntriesPerPrincipal = options.maxEntriesPerPrincipal ?? 4_096;
-    preparePrivateSqlitePath(this.dbPath);
-    this.db = new Database(this.dbPath, { create: true });
-    this.db.exec("PRAGMA journal_mode = WAL;");
-    this.db.exec("PRAGMA synchronous = NORMAL;");
-    this.db.exec("PRAGMA busy_timeout = 5000;");
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS create_intents (
-        principal_id TEXT NOT NULL,
-        credential_id TEXT NOT NULL,
-        idempotency_key TEXT NOT NULL,
-        body_hash TEXT NOT NULL,
-        boot_id TEXT NOT NULL,
-        status TEXT NOT NULL,
-        lease_id TEXT,
-        acquired_json TEXT,
-        refusal_code TEXT,
-        refusal_reason TEXT,
-        retry_after_ms INTEGER,
-        failure_code TEXT,
-        retirement_json TEXT,
-        created_at_ms INTEGER NOT NULL,
-        updated_at_ms INTEGER NOT NULL,
-        PRIMARY KEY (principal_id, credential_id, idempotency_key)
-      );
-      CREATE INDEX IF NOT EXISTS idx_create_intents_principal ON create_intents (principal_id, created_at_ms);
-      CREATE INDEX IF NOT EXISTS idx_create_intents_lease ON create_intents (lease_id);
-      CREATE TABLE IF NOT EXISTS lease_index (
-        lease_id TEXT PRIMARY KEY,
-        principal_id TEXT NOT NULL,
-        credential_id TEXT NOT NULL,
-        boot_id TEXT NOT NULL,
-        state TEXT NOT NULL,
-        retirement_json TEXT,
-        updated_at_ms INTEGER NOT NULL
-      );
-    `);
-    this.db
-      .transaction(() => {
-        if (!this.db.query("SELECT 1 FROM pragma_table_info('lease_index') WHERE name='labels_json'").get()) {
-          this.db.exec("ALTER TABLE lease_index ADD COLUMN labels_json TEXT NOT NULL DEFAULT '{}'");
-        }
-      })
-      .immediate();
-    this.markPreviousBootsLost();
-    tightenSqliteFileModes(this.dbPath);
+  #record(row: Row | undefined): JournalRecord | undefined {
+    if (!row) return undefined;
+    const entry: JournalEntry = JSON.parse(row.entry);
+    const isLost = row.boot_id !== this.bootId && !entry.refused && !entry.retirement;
+    return { ...entry, principalId: row.principal_id, bodyHash: row.body_hash, isLost };
   }
 
-  get isClosed(): boolean {
-    return this.closed;
+  #row = ({ principalId, keyId, idempotencyKey }: CreateKey, bodyHash: string, entry: JournalEntry) => ({
+    principal_id: principalId,
+    key_id: keyId,
+    idempotency_key: idempotencyKey,
+    body_hash: bodyHash,
+    boot_id: this.bootId,
+    entry: JSON.stringify(entry),
+    created_at_ms: Date.now(),
+  });
+
+  async find({ principalId, keyId, idempotencyKey }: CreateKey): Promise<JournalRecord | undefined> {
+    const db = await this.db;
+    const [row] = await db`SELECT * FROM belljar_creates WHERE principal_id = ${principalId}
+      AND key_id = ${keyId} AND idempotency_key = ${idempotencyKey}`;
+    if (row) return this.#record(row);
+    const [refusal] = await db`SELECT * FROM belljar_refusals WHERE principal_id = ${principalId}
+      AND key_id = ${keyId} AND idempotency_key = ${idempotencyKey}
+      AND created_at_ms > ${Date.now() - KEEP_REFUSED_MS}`;
+    return this.#record(refusal);
   }
 
-  private markPreviousBootsLost(): void {
-    const now = Date.now();
-    this.db
-      .query(
-        `UPDATE lease_index SET state = 'lost', updated_at_ms = ? WHERE boot_id != ? AND state = 'active'`,
-      )
-      .run(now, this.bootId);
-    this.db
-      .query(
-        `UPDATE create_intents SET status = 'lost', updated_at_ms = ?
-         WHERE boot_id != ? AND (status = 'pending' OR status = 'uncertain' OR (status = 'accepted' AND retirement_json IS NULL))`,
-      )
-      .run(now, this.bootId);
+  /** Sessions an earlier boot had and never saw end, until somebody was told. */
+  async lost(): Promise<{ lease_id: string; principal_id: string }[]> {
+    const db = await this.db;
+    return db`SELECT lease_id, principal_id FROM belljar_creates WHERE boot_id <> ${this.bootId}
+      AND lease_id IS NOT NULL AND json_extract(entry, '$.retirement') IS NULL
+      AND json_extract(entry, '$.isLossTold') IS NULL`;
+  }
+  async lossTold(leaseId: string): Promise<void> {
+    const db = await this.db;
+    await db`UPDATE belljar_creates SET entry = json_set(entry, '$.isLossTold', 1) WHERE lease_id = ${leaseId}`;
   }
 
-  private mapCreateRow(row: Record<string, unknown>): JournalCreateRecord {
-    return {
-      principalId: String(row.principal_id),
-      credentialId: String(row.credential_id),
-      idempotencyKey: String(row.idempotency_key),
-      bodyHash: String(row.body_hash),
-      bootId: String(row.boot_id),
-      status: String(row.status) as JournalCreateState,
-      ...(typeof row.lease_id === "string" ? { leaseId: row.lease_id } : {}),
-      ...(typeof row.acquired_json === "string"
-        ? { acquired: JSON.parse(row.acquired_json) as PendingLease }
-        : {}),
-      ...(typeof row.refusal_code === "string" ? { refusalCode: row.refusal_code } : {}),
-      ...(typeof row.refusal_reason === "string" ? { refusalReason: row.refusal_reason } : {}),
-      ...(typeof row.retry_after_ms === "number" ? { retryAfterMs: row.retry_after_ms } : {}),
-      ...(typeof row.failure_code === "string" ? { failureCode: row.failure_code } : {}),
-      ...(typeof row.retirement_json === "string"
-        ? { retirement: JSON.parse(row.retirement_json) as RetirementReceipt }
-        : {}),
-      createdAtMs: Number(row.created_at_ms),
-      updatedAtMs: Number(row.updated_at_ms),
+  /** Whoever's it is, without a `principalId`. */
+  async byLease(leaseId: string, principalId?: string): Promise<JournalRecord | undefined> {
+    const db = await this.db;
+    const [row] = await db`SELECT * FROM belljar_creates WHERE lease_id = ${leaseId}
+      ${principalId === undefined ? db`` : db`AND principal_id = ${principalId}`}`;
+    return this.#record(row);
+  }
+
+  /**
+   * Written before a browser is asked for, so a crash cannot make a retry start a second one. False when the
+   * tenant has too many creates that are not over; those that are make room, oldest first.
+   */
+  async reserve(key: CreateKey, bodyHash: string): Promise<boolean> {
+    const { principalId } = key;
+    const db = await this.db;
+    const count = async () => {
+      const [row] = await db`SELECT COUNT(*) AS n FROM belljar_creates WHERE principal_id = ${principalId}`;
+      return Number(row.n);
     };
-  }
-
-  getCreate(principalId: string, credentialId: string, idempotencyKey: string): JournalCreateRecord | null {
-    if (this.closed) return null;
-    const row = this.db
-      .query(
-        `SELECT * FROM create_intents WHERE principal_id = ? AND credential_id = ? AND idempotency_key = ?`,
-      )
-      .get(principalId, credentialId, idempotencyKey) as Record<string, unknown> | null;
-    return row ? this.mapCreateRow(row) : null;
-  }
-
-  reserveCreate(params: {
-    principalId: string;
-    credentialId: string;
-    idempotencyKey: string;
-    bodyHash: string;
-    nowMs?: number;
-  }):
-    | { kind: "reserved"; record: JournalCreateRecord }
-    | { kind: "existing"; record: JournalCreateRecord }
-    | { kind: "conflict" }
-    | { kind: "quota_exceeded" } {
-    const now = params.nowMs ?? Date.now();
-    const existingRow = this.db
-      .query(
-        `SELECT * FROM create_intents WHERE principal_id = ? AND credential_id = ? AND idempotency_key = ?`,
-      )
-      .get(params.principalId, params.credentialId, params.idempotencyKey) as Record<string, unknown> | null;
-
-    if (existingRow) {
-      const existing = this.mapCreateRow(existingRow);
-      if (existing.bodyHash !== params.bodyHash) {
-        return { kind: "conflict" };
-      }
-      return { kind: "existing", record: existing };
+    if ((await count()) >= MAX_CREATES_PER_TENANT) {
+      await db`DELETE FROM belljar_creates WHERE rowid IN (SELECT rowid FROM belljar_creates
+        WHERE principal_id = ${principalId} AND json_extract(entry, '$.retirement') IS NOT NULL
+        ORDER BY created_at_ms LIMIT ${MAKE_ROOM_FOR})`;
+      if ((await count()) >= MAX_CREATES_PER_TENANT) return false;
     }
-
-    const countRow = this.db
-      .query(`SELECT COUNT(*) AS cnt FROM create_intents WHERE principal_id = ?`)
-      .get(params.principalId) as { cnt: number } | null;
-    if ((countRow?.cnt ?? 0) >= this.maxEntriesPerPrincipal) {
-      this.compact(now);
-      const afterCompact = this.db
-        .query(`SELECT COUNT(*) AS cnt FROM create_intents WHERE principal_id = ?`)
-        .get(params.principalId) as { cnt: number } | null;
-      if ((afterCompact?.cnt ?? 0) >= this.maxEntriesPerPrincipal) {
-        return { kind: "quota_exceeded" };
-      }
-    }
-
-    this.db
-      .query(
-        `INSERT INTO create_intents (
-          principal_id, credential_id, idempotency_key, body_hash, boot_id, status, created_at_ms, updated_at_ms
-        ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)`,
-      )
-      .run(
-        params.principalId,
-        params.credentialId,
-        params.idempotencyKey,
-        params.bodyHash,
-        this.bootId,
-        now,
-        now,
-      );
-    tightenSqliteFileModes(this.dbPath);
-
-    return {
-      kind: "reserved",
-      record: {
-        principalId: params.principalId,
-        credentialId: params.credentialId,
-        idempotencyKey: params.idempotencyKey,
-        bodyHash: params.bodyHash,
-        bootId: this.bootId,
-        status: "pending",
-        createdAtMs: now,
-        updatedAtMs: now,
-      },
-    };
+    await db`INSERT INTO belljar_creates ${db(this.#row(key, bodyHash, {}))}`;
+    return true;
   }
 
-  releasePendingCreate(params: { principalId: string; credentialId: string; idempotencyKey: string }): void {
-    this.db
-      .query(
-        `DELETE FROM create_intents
-         WHERE principal_id = ? AND credential_id = ? AND idempotency_key = ? AND status = 'pending'`,
-      )
-      .run(params.principalId, params.credentialId, params.idempotencyKey);
+  /** No browser was to be had, and the same key gets the same answer for a while. */
+  async refuse(key: CreateKey, bodyHash: string, refused: JournalEntry["refused"]): Promise<void> {
+    const db = await this.db;
+    await db`DELETE FROM belljar_refusals WHERE created_at_ms <= ${Date.now() - KEEP_REFUSED_MS}`;
+    await db`INSERT INTO belljar_refusals ${db(this.#row(key, bodyHash, { refused }))}`;
+    await this.release(key);
   }
 
-  bindAccepted(params: {
-    principalId: string;
-    credentialId: string;
-    idempotencyKey: string;
-    acquired: PendingLease;
-    nowMs?: number;
-  }): void {
-    const now = params.nowMs ?? Date.now();
-    this.db
-      .query(
-        `UPDATE create_intents
-         SET status = 'accepted', lease_id = ?, acquired_json = ?, updated_at_ms = ?
-         WHERE principal_id = ? AND credential_id = ? AND idempotency_key = ?`,
-      )
-      .run(
-        params.acquired.leaseId,
-        JSON.stringify(params.acquired),
-        now,
-        params.principalId,
-        params.credentialId,
-        params.idempotencyKey,
-      );
-    this.db
-      .query(
-        `INSERT OR REPLACE INTO lease_index (lease_id, principal_id, credential_id, boot_id, state, updated_at_ms, labels_json)
-         VALUES (?, ?, ?, ?, 'active', ?, ?)`,
-      )
-      .run(
-        params.acquired.leaseId,
-        params.principalId,
-        params.credentialId,
-        this.bootId,
-        now,
-        JSON.stringify(admissionLabels.getStore() ?? {}),
-      );
+  async settle({ principalId, keyId, idempotencyKey }: CreateKey, entry: JournalEntry): Promise<void> {
+    const db = await this.db;
+    await db`UPDATE belljar_creates SET entry = ${JSON.stringify(entry)}, lease_id = ${entry.acquired?.leaseId ?? null}
+      WHERE principal_id = ${principalId} AND key_id = ${keyId} AND idempotency_key = ${idempotencyKey}`;
   }
 
-  bindRefused(params: {
-    principalId: string;
-    credentialId: string;
-    idempotencyKey: string;
-    refusalCode: string;
-    refusalReason: string;
-    retryAfterMs?: number;
-    nowMs?: number;
-  }): void {
-    const now = params.nowMs ?? Date.now();
-    this.db
-      .query(
-        `UPDATE create_intents
-         SET status = 'refused', refusal_code = ?, refusal_reason = ?, retry_after_ms = ?, updated_at_ms = ?
-         WHERE principal_id = ? AND credential_id = ? AND idempotency_key = ?`,
-      )
-      .run(
-        params.refusalCode,
-        params.refusalReason,
-        params.retryAfterMs ?? null,
-        now,
-        params.principalId,
-        params.credentialId,
-        params.idempotencyKey,
-      );
+  /** Nothing was started: the same key may be used again. */
+  async release({ principalId, keyId, idempotencyKey }: CreateKey): Promise<void> {
+    const db = await this.db;
+    await db`DELETE FROM belljar_creates WHERE principal_id = ${principalId}
+      AND key_id = ${keyId} AND idempotency_key = ${idempotencyKey}`;
   }
 
-  bindUncertain(params: {
-    principalId: string;
-    credentialId: string;
-    idempotencyKey: string;
-    failureCode?: string;
-    nowMs?: number;
-  }): void {
-    if (this.closed) return;
-    const now = params.nowMs ?? Date.now();
-    this.db
-      .query(
-        `UPDATE create_intents
-         SET status = 'uncertain', failure_code = ?, updated_at_ms = ?
-         WHERE principal_id = ? AND credential_id = ? AND idempotency_key = ?`,
-      )
-      .run(
-        params.failureCode ?? "acquire_uncertain",
-        now,
-        params.principalId,
-        params.credentialId,
-        params.idempotencyKey,
-      );
-  }
-
-  recordFailureCode(leaseId: string, failureCode: string, nowMs = Date.now()): void {
-    this.db
-      .query(`UPDATE create_intents SET failure_code = ?, updated_at_ms = ? WHERE lease_id = ?`)
-      .run(failureCode, nowMs, leaseId);
-  }
-
-  markRetired(leaseId: string, receipt: RetirementReceipt, nowMs = Date.now()): void {
-    const sanitized = sanitizeRetirementReceipt(receipt);
-    const json = JSON.stringify(sanitized);
-    this.db
-      .query(
-        `UPDATE lease_index SET state = 'retired', retirement_json = ?, updated_at_ms = ? WHERE lease_id = ?`,
-      )
-      .run(json, nowMs, leaseId);
-    this.db
-      .query(`UPDATE create_intents SET retirement_json = ?, updated_at_ms = ? WHERE lease_id = ?`)
-      .run(json, nowMs, leaseId);
-  }
-
-  getLeaseRecord(leaseId: string): JournalLeaseRecord | null {
-    const row = this.db.query(`SELECT * FROM lease_index WHERE lease_id = ?`).get(leaseId) as Record<
-      string,
-      unknown
-    > | null;
-    if (!row) return null;
-    return {
-      leaseId: String(row.lease_id),
-      labels: JSON.parse(String(row.labels_json)),
-      principalId: String(row.principal_id),
-      credentialId: String(row.credential_id),
-      bootId: String(row.boot_id),
-      state: String(row.state) as "active" | "retired" | "lost",
-      ...(typeof row.retirement_json === "string"
-        ? { retirement: JSON.parse(row.retirement_json) as RetirementReceipt }
-        : {}),
-      updatedAtMs: Number(row.updated_at_ms),
-    };
-  }
-
-  compact(nowMs = Date.now()): number {
-    const cutoff = nowMs - this.dedupHorizonMs;
-    // A session can last as long as the horizon: until it has ended, its create key must keep naming it.
-    const res1 = this.db
-      .query(
-        `DELETE FROM create_intents WHERE created_at_ms < ? AND NOT EXISTS (
-           SELECT 1 FROM lease_index l WHERE l.lease_id = create_intents.lease_id AND l.state = 'active')`,
-      )
-      .run(cutoff);
-    const res2 = this.db
-      .query(`DELETE FROM lease_index WHERE state != 'active' AND updated_at_ms < ?`)
-      .run(cutoff);
-    return Number(res1.changes ?? 0) + Number(res2.changes ?? 0);
-  }
-
-  close(): void {
-    if (this.closed) return;
-    this.closed = true;
-    this.db.close();
+  async sweep(now = Date.now()): Promise<void> {
+    const db = await this.db;
+    // From its end, as a session can last as long as this. One that runs has none, and its boot is ours.
+    await db`DELETE FROM belljar_creates WHERE ${now - WIRE_LIMITS.DEFAULT_DEDUP_HORIZON_MS} > COALESCE(
+      json_extract(entry, '$.retirement.reapedAtMs'),
+      CASE WHEN boot_id = ${this.bootId} AND lease_id IS NOT NULL THEN ${now} END, created_at_ms)`;
   }
 }

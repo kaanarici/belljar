@@ -1,481 +1,675 @@
 // SPDX-License-Identifier: Apache-2.0
-import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+// `belljar browse`: one session across commands. Each command does one thing to it and ends.
+import { readFileSync } from "node:fs";
 import type * as Contracts from "@belljar/contracts";
 import {
-  canonicalWireJson,
+  type Check,
+  decode,
   describeSessionCapabilities,
-  parseCatalogCliInput,
+  hasFailed,
+  PAGE_OPS,
+  type PageOp,
+  type PageOpField,
   SESSION_FEATURES,
+  snapshotInput,
   summarizeSessionCapabilities,
+  watchInput,
 } from "@belljar/contracts";
-import { getTrimmedString } from "./args.ts";
-import { runAgentCommand } from "./browse-agent.ts";
-import { type BrowseRequest, browseUsage, parseBrowse } from "./browse-args.ts";
-import { listSessions, recoverLocalBrowseEndpoint, retireCursor, sessionEnd } from "./browse-daemon.ts";
-import { type DurableFlags, parseDurableFlags, runEffectCommand } from "./browse-effect.ts";
-import { FILE_SUBCOMMANDS, runFilesCommand } from "./browse-files.ts";
-import { openSession } from "./browse-open.ts";
-import { runRecordingCommand } from "./browse-recording.ts";
-import { runSemanticCommand, SEMANTIC_SUBCOMMANDS } from "./browse-semantic.ts";
-import * as Browse from "./browse-state.ts";
-import { runBrowseTraceCommand } from "./browse-trace.ts";
-import { parseJson, requestOp, wireExit } from "./browse-wire.ts";
-import { parseHumanizeActionFlags } from "./stealth-flags.ts";
+import { RemoteHttpError } from "@belljar/sdk";
+import { RemoteServer } from "@belljar/sdk/internal";
+import { FILE_VERBS } from "./browse-files.ts";
+import { BROWSE_HELP, helpOfVerb, unknownCommand } from "./browse-help.ts";
+import { MODEL_VERBS } from "./browse-model.ts";
+import { OPEN_OPTIONS, openSession } from "./browse-open.ts";
+import {
+  assertArrived,
+  closeSession,
+  IN_BROWSE,
+  lostWithServer,
+  OpenSession,
+  refusalOf,
+  type SessionVerb,
+  savedSession,
+  stillLoading,
+} from "./browse-session.ts";
+import {
+  type Answer,
+  badRequest,
+  CliError,
+  type Flags,
+  flag,
+  type Options,
+  option,
+  refusal,
+  runCommand,
+} from "./command.ts";
+import { runtimeDir, SERVER_OPTIONS, serverFor } from "./local-daemon.ts";
+import { HUMANIZE_OPTIONS, humanizeFrom } from "./looks.ts";
+import { SavedSessions } from "./saved-sessions.ts";
 
-/** One line per JS dialog an action answered, so none is ever swallowed silently. */
-function describeDialogs(dialogs: readonly Contracts.JavaScriptDialogEvent[] | undefined): string {
-  return (dialogs ?? [])
-    .map((d) => `\nDialog ${d.type} ${JSON.stringify(d.message)} ${d.handledAction}`)
-    .join("");
+const DURABLE_OPTIONS = {
+  ...HUMANIZE_OPTIONS,
+  key: option("<key>", "Take the step at most once under this key"),
+  run: option("<run>", "What the key belongs to (default: default)"),
+  "expect-text": option("<text>", "It worked if the page then has this text"),
+  "expect-url": option("<part>", "It worked if the address then has this in it"),
+};
+
+/** `--key` has the daemon write an action down before it takes it, with what will prove that it worked. */
+function durableFrom(flags: Flags) {
+  const key = flags.text("key");
+  const expect = { textContains: flags.text("expect-text"), urlContains: flags.text("expect-url") };
+  const hasProof = Boolean(expect.textContains || expect.urlContains);
+  if (!key && hasProof) throw badRequest("--expect-text/--expect-url need --key");
+  if (key && !hasProof) throw badRequest("--key needs --expect-text or --expect-url (destination evidence)");
+  return key ? { expect, durable: { key, run: flags.text("run") ?? "default" } } : {};
 }
 
-function readAllStdin(): string {
-  return readFileSync(0, "utf8").replace(/\r?\n$/, "");
+/** So that no dialog is answered unnoticed. */
+const dialogLines = (dialogs: readonly Contracts.JavaScriptDialogEvent[] = []) =>
+  dialogs.map(
+    ({ type, message, handledAction }) => `Dialog ${type} ${JSON.stringify(message)} ${handledAction}`,
+  );
+
+const AIM_OPTIONS = {
+  name: option("<name>", "The control with this in its name"),
+  role: option("<role>", "And of this kind: button, link, textbox, checkbox, ..."),
+  exact: flag("--name is the whole name"),
+};
+
+/** What a step aims at: a control by `--name` and `--role`, or else the first argument. */
+function aimed(
+  args: readonly string[],
+  flags: Flags,
+): [target: Contracts.ActionTarget | undefined, ...rest: string[]] {
+  const [name, role, exact] = [flags.text("name"), flags.text("role"), flags.on("exact") || undefined];
+  if (name || role) return [{ role, name, exact }, ...args];
+  if (exact) throw badRequest("--exact needs --name");
+  const [target, ...rest] = args;
+  return [target && pointOr(target), ...rest];
 }
-export async function runBrowseCommand(argv: readonly string[]): Promise<number> {
-  const command = parseBrowse(argv);
-  if (typeof command === "number") return command;
-  if (command.sub === "ls") return listSessions(command.runtimeDir, command.values.json === true);
-  if (command.sub === "open") return openSession(command);
-  if (command.sub === "effect" || command.sub === "settle") return runEffectCommand(command);
-  return Browse.withFileLock(command.lockPath, 15000, () => useSession(command));
+/** `120,80` is a point: no CSS selector looks like that. */
+function pointOr(target: string): Contracts.ActionTarget {
+  const [, x, y] = /^(\d+(?:\.\d+)?),(\d+(?:\.\d+)?)$/.exec(target) ?? [];
+  return x && y ? { x: Number(x), y: Number(y) } : target;
 }
-function createRunner(
-  { fail, runtimeDir, sessionName }: BrowseRequest,
-  cursor: Browse.BrowseSessionCursor,
-  bearer: string,
-  effectiveEndpoint: string,
-) {
-  return async <K extends Contracts.OpName>(
-    op: K,
-    args: Contracts.OpMap[K]["args"],
-    isMutation: boolean,
-    durable?: DurableFlags,
-  ): Promise<{ ok: true; reply: Contracts.OpReply<K> } | { ok: false; exitCode: number }> => {
-    const payloadHash = createHash("sha256").update(canonicalWireJson({ op, args })).digest("hex");
-    let opKey: string = durable?.key ?? randomUUID();
-    if (isMutation && !durable) {
-      if (cursor.pendingOp && cursor.pendingOp.hash === payloadHash) {
-        opKey = cursor.pendingOp.key;
-      } else {
-        cursor.pendingOp = { key: opKey, hash: payloadHash };
-        Browse.writeSessionCursor(runtimeDir, sessionName, cursor);
-      }
+
+/** A command that takes one step on the page. */
+const taking = (
+  usage: string,
+  takes: readonly [number, number],
+  plan: (args: readonly string[], flags: Flags) => Contracts.ActionStep,
+  options: Options = DURABLE_OPTIONS,
+): SessionVerb => ({
+  usage,
+  takes,
+  options,
+  async run(session, args, flags) {
+    const step = plan(args, flags);
+    const { expect, durable } = durableFrom(flags);
+    const receipt = await session.act(step, { expect, humanize: humanizeFrom(flags) }, durable);
+    const { op, effect, outcome, evidence, error, url, value, openedTab } = receipt;
+    const isTyped = op === "fill" || op === "type";
+    const tell = (text: string) => [text, ...dialogLines(receipt.dialogs)].join("\n");
+    if (hasFailed(receipt)) {
+      // A page can make what was typed its own, and then nobody knows it by sight.
+      const why = (effect === "refused" || !isTyped) && error;
+      const typed = step.op === "fill" ? step.value : step.op === "type" && step.text;
+      const shown = why && typed ? why.replaceAll(typed, "[what was typed]") : why;
+      const detail = tell(shown || `${op} failed (${effect})`);
+      const reason = evidence.reason ?? outcome;
+      const target = "target" in step ? step.target : undefined;
+      throw refusal({ reason, detail, target, url: "url" in step ? step.url : url }, IN_BROWSE);
     }
+    if (op === "extract" || op === "eval")
+      return {
+        payload: { receipt },
+        text: tell(typeof value === "string" ? value : JSON.stringify(value ?? null, null, 2)),
+      };
+    // A page may put what was typed into its address.
+    const where = isTyped ? "" : `, url=${url}`;
+    const tab = openedTab
+      ? `\nOpened a tab: ${openedTab.url} (belljar browse tabs switch ${openedTab.targetId})`
+      : "";
+    const doubt =
+      outcome === "action_unknown_after_dispatch"
+        ? "\nNobody can say whether it worked: look at the page before you do it again"
+        : "";
+    const { hit } = evidence;
+    const done = [
+      DONE[op] ?? `Ran ${op}`,
+      op === "press" ? step.op === "press" && step.key : receipt.target,
+      hit && `on ${hit}`,
+    ]
+      .filter(Boolean)
+      .join(" ");
+    return { payload: { receipt }, text: tell(`${done} (effect=${effect}${where})${tab}${doubt}`) };
+  },
+});
+const DONE: Partial<Record<Contracts.ActionStep["op"], string>> = {
+  click: "Clicked",
+  drag: "Dragged",
+  reload: "Reloaded",
+  hover: "Hovered",
+  fill: "Filled",
+  type: "Typed into",
+  select: "Selected in",
+  press: "Pressed",
+  scroll: "Scrolled",
+  back: "Went back",
+  forward: "Went forward",
+};
 
-    const res = await requestOp(effectiveEndpoint, cursor, bearer, opKey, op, args, durable?.run);
-    if (!res.ok) {
-      // A keyed action whose reply never arrived may have been sent: report it as unknown, never as failed.
-      if (durable && res.error === null)
-        return {
-          ok: false,
-          exitCode: fail("action_unknown_after_dispatch", res.message, Browse.EXIT_AMBIGUOUS),
-        };
-      const over = res.error ? undefined : await sessionEnd(runtimeDir, { cursor, bearer });
-      if (over) {
-        Browse.clearSessionCursor(runtimeDir, sessionName);
-        return { ok: false, exitCode: fail("lease_expired", over, Browse.EXIT_STALE_OR_EXPIRED) };
-      }
-      const code = res.error?.error.code;
-      if (res.status === 410 || code === "lease_expired" || code === "lease_lost")
-        Browse.clearSessionCursor(runtimeDir, sessionName);
-      const exitCode = wireExit(res);
-      fail(code ?? "op_failed", res.message, exitCode);
-      return { ok: false, exitCode };
-    }
-
-    cursor.latestSnapshotId = res.data.meta.latestSnapshotId;
-    cursor.humanInteractionSeq = res.data.meta.humanInteractionSeq;
-    if (res.data.meta.turn !== undefined) cursor.turn = res.data.meta.turn;
-    cursor.pendingOp = undefined;
-    cursor.updatedAtMs = Date.now();
-    Browse.writeSessionCursor(runtimeDir, sessionName, cursor);
-    return { ok: true, reply: res.data };
-  };
+const TYPED_OPTIONS = {
+  stdin: flag("Read what is typed from stdin, so that no process list shows it"),
+  secret: option("<name>", "Type a secret of browse open --secrets-file"),
+};
+/** What is typed: as it was given, from stdin, or a secret that only the browser knows. */
+function typed<const Field extends string>(field: Field, given: string | undefined, flags: Flags) {
+  const [isPiped, secret] = [flags.on("stdin"), flags.text("secret")];
+  if ([isPiped, secret, given].filter((one) => one !== undefined && one !== false).length !== 1)
+    throw badRequest("Pass a value, --stdin or --secret <name>");
+  if (secret) return { secret };
+  const text = given ?? readFileSync(0, "utf8").replace(/\r?\n$/, "");
+  return { [field]: text } as Record<Field, string>;
 }
-async function useSession(command: BrowseRequest) {
-  const { runtimeDir, sessionName, explicitEndpoint, sub, values, keyOpt, fail, success, badRequest } =
-    command;
-  const loaded = Browse.readSessionCursor(runtimeDir, sessionName);
-  if (!loaded) {
-    return fail(
-      "no_active_session",
-      `No active session "${sessionName}". Run "belljar browse open <url>" first.`,
-      Browse.EXIT_STALE_OR_EXPIRED,
-    );
-  }
-  const { cursor, bearer } = loaded;
-  const effectiveEndpoint = explicitEndpoint
-    ? new URL(explicitEndpoint).origin
-    : sub === "close"
-      ? cursor.endpoint
-      : await recoverLocalBrowseEndpoint(runtimeDir, cursor, keyOpt);
+const MAX_CHOICES = 100;
+const AIMED = "<target> | --name N [--role R]";
+/** A step that aims at something and takes from `min` to `max` arguments more. */
+const aiming = (
+  verb: string,
+  more: string,
+  [min, max]: readonly [min: number, max: number],
+  plan: (target: Contracts.ActionTarget, rest: readonly string[], flags: Flags) => Contracts.ActionStep,
+  options: Options = {},
+) => {
+  const usage = `${verb} (${AIMED})${more}`;
+  return taking(
+    usage,
+    [min, max + 1],
+    (args, flags) => {
+      const [target, ...rest] = aimed(args, flags);
+      if (target && rest.length >= min && rest.length <= max) return plan(target, rest, flags);
+      throw badRequest(`Usage: belljar browse ${usage}`);
+    },
+    { ...AIM_OPTIONS, ...options },
+  );
+};
 
-  if (sub === "close") {
-    const retired = await retireCursor(runtimeDir, sessionName, cursor, effectiveEndpoint, keyOpt);
-    if (!retired.ok) return fail(retired.code, retired.message, retired.exitCode);
-    if (retired.alreadyEnded)
-      return success(
-        { alreadyEnded: true },
-        `Session "${sessionName}" was already retired or expired; cleared local cursor.`,
+const STEP_VERBS: Readonly<Record<string, SessionVerb>> = {
+  click: aiming(
+    "click",
+    " [--button B] [--count N] [--modifiers M,...]",
+    [0, 0],
+    (target, _, flags) => ({
+      op: "click",
+      target,
+      button: flags.text("button") as "right" | undefined,
+      count: flags.whole("count", 1),
+      modifiers: flags.text("modifiers")?.split(",") as Contracts.KeyModifier[] | undefined,
+    }),
+    {
+      button: option("<left|right|middle>", "right opens the menu of the page"),
+      count: option("<n>", "2 is a double click"),
+      modifiers: option(
+        "<keys>",
+        "Held down: Shift, Alt, Control, Meta or ControlOrMeta, with commas between",
+      ),
+      ...DURABLE_OPTIONS,
+    },
+  ),
+  drag: aiming(
+    "drag",
+    " (<to> | --to-name N [--to-role R])",
+    [0, 1],
+    (target, [given], flags) => {
+      const [name, role] = [flags.text("to-name"), flags.text("to-role")];
+      const isNamed = Boolean(name || role);
+      if (isNamed === (given !== undefined)) throw badRequest("Say where to: <to>, or --to-name");
+      return { op: "drag", target, to: isNamed ? { name, role } : pointOr(given ?? "") };
+    },
+    {
+      "to-name": option("<name>", "Onto the control with this in its name"),
+      "to-role": option("<role>", "And of this kind"),
+      ...DURABLE_OPTIONS,
+    },
+  ),
+  hover: aiming("hover", "", [0, 0], (target) => ({ op: "hover", target }), HUMANIZE_OPTIONS),
+  fill: aiming(
+    "fill",
+    " [<value> | --stdin | --secret NAME]",
+    [0, 1],
+    (target, [value], flags) => ({ op: "fill", target, ...typed("value", value, flags) }),
+    { ...TYPED_OPTIONS, ...DURABLE_OPTIONS },
+  ),
+  type: aiming(
+    "type",
+    " [<text> | --stdin | --secret NAME]",
+    [0, 1],
+    (target, [text], flags) => ({ op: "type", target, ...typed("text", text, flags) }),
+    { ...TYPED_OPTIONS, ...DURABLE_OPTIONS },
+  ),
+  select: aiming(
+    "select",
+    " <value>...",
+    [1, MAX_CHOICES],
+    (target, [value = "", ...more]) => ({
+      op: "select",
+      target,
+      value: more.length ? [value, ...more] : value,
+    }),
+    DURABLE_OPTIONS,
+  ),
+  press: taking(
+    "press <key> [<target> | --name N [--role R]]",
+    [1, 2],
+    ([key = "", ...args], flags) => {
+      const [target, extra] = aimed(args, flags);
+      if (extra !== undefined) throw badRequest("Pass either a target or --name");
+      return { op: "press", key, target };
+    },
+    { ...AIM_OPTIONS, ...DURABLE_OPTIONS },
+  ),
+  scroll: taking(
+    "scroll <deltaY>",
+    [1, 1],
+    ([by]) => {
+      const deltaY = Number(by);
+      if (!Number.isFinite(deltaY)) throw badRequest("Usage: belljar browse scroll <deltaY>");
+      return { op: "scroll", deltaY };
+    },
+    HUMANIZE_OPTIONS,
+  ),
+  back: taking("back", [0, 0], () => ({ op: "back" }), {}),
+  reload: taking("reload", [0, 0], () => ({ op: "reload" }), {}),
+  forward: taking("forward", [0, 0], () => ({ op: "forward" }), {}),
+  text: taking(
+    "text [<selector>] [--all]",
+    [0, 1],
+    ([selector], flags) => ({ op: "extract", selector, all: flags.on("all") || undefined }),
+    { all: flag("Of every match, as a JSON list") },
+  ),
+  eval: taking("eval '<javascript>'", [1, 1], ([fn = ""]) => ({ op: "eval", fn }), {}),
+  act: taking("act '<json-step>'", [1, 1], ([json = ""]) => {
+    try {
+      return JSON.parse(json);
+    } catch {
+      throw badRequest("act expects one JSON ActionStep object");
+    }
+  }),
+};
+
+/** The flags of a page read come from its table of fields: `maxNodes` is `--max-nodes`. */
+const flagOf = (field: string) => field.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
+const fieldsOf = (op: PageOp) => Object.entries<PageOpField>(PAGE_OPS[op].fields);
+const reading = <T>(
+  op: PageOp,
+  check: Check<T>,
+  read: (session: OpenSession, args: T) => Promise<Answer>,
+) => ({
+  usage: `${op} [options]`,
+  options: Object.fromEntries(
+    fieldsOf(op).map(([name, { type, description }]) => [
+      flagOf(name),
+      type === "boolean" ? flag(description) : option(type === "string" ? "<text>" : "<n>", description),
+    ]),
+  ),
+  run(session: OpenSession, _args: readonly string[], flags: Flags) {
+    const given = fieldsOf(op).map(([name, { type, min }]) => {
+      const flag = flagOf(name);
+      if (type === "integer") return [name, flags.whole(flag, min)];
+      return [name, type === "boolean" ? flags.on(flag) || undefined : flags.text(flag)];
+    });
+    const args = decode(check, Object.fromEntries(given));
+    if (!args.ok) throw badRequest(args.reason);
+    return read(session, args.value);
+  },
+});
+
+const PAGE_VERBS: Readonly<Record<string, SessionVerb>> = {
+  goto: {
+    usage: "goto <url>",
+    takes: [1, 1],
+    async run(session, [url = ""]) {
+      const { value: nav } = await session.call(
+        "goto",
+        { url, options: { waitUntil: "load" } },
+        { isChange: true },
       );
-    return success(
-      { retirement: retired.receipt },
-      `Closed session "${sessionName}" (lease=${cursor.leaseId})`,
+      assertArrived(url, nav);
+      const { finalUrl, status, navMs, isLoading } = nav;
+      return {
+        payload: { url: finalUrl, status, navMs, isLoading },
+        text: `Navigated to ${finalUrl} (status=${status ?? "n/a"})${stillLoading(nav)}`,
+      };
+    },
+  },
+  snapshot: reading(
+    "snapshot",
+    snapshotInput,
+    async (session, { diffOnly = false, diff = diffOnly, ...args }) => {
+      const { value: snapshot } = await session.call("snapshot", { ...args, diff });
+      return { payload: { snapshot }, text: snapshot.tree };
+    },
+  ),
+  watch: reading("watch", watchInput, async (session, args) => {
+    const { value: watch } = await session.call("watch", args);
+    const { cursor, events, reset, resetReason = "cursor_reset" } = watch;
+    const wasReset = reset ? ` (reset: ${resetReason})` : "";
+    const lines = events.map((event) =>
+      event.kind === "initial"
+        ? `[#${event.seq} initial${wasReset} ${event.url}]\n${event.tree}`
+        : `[#${event.seq} diff ${event.url}]\n${event.diff}`,
     );
-  }
+    return { payload: { watch }, text: lines.join("\n") || `cursor=${cursor}${wasReset} (no changes)` };
+  }),
+  tabs: {
+    usage: "tabs [list | new [url] | switch <targetId> | close <targetId>]",
+    takes: [0, 2],
+    async run(session, [action = "list", which]) {
+      const isChange = { isChange: true };
+      if (action === "new") await session.call("tabOpen", { url: which }, isChange);
+      else if (action === "switch" && which) await session.call("tabSwitch", { targetId: which }, isChange);
+      else if (action === "close" && which) await session.call("tabClose", { targetId: which }, isChange);
+      else if (action !== "list") throw badRequest(`Usage: belljar browse ${this.usage}`);
+      const { value: tabs } = await session.call("tabList", {});
+      const lines = tabs.map((tab) => `${tab.active ? "*" : " "} ${tab.targetId}  ${tab.url}  ${tab.title}`);
+      return { payload: { tabs }, text: lines.join("\n") };
+    },
+  },
+  dialog: {
+    usage: "dialog accept|dismiss [--text <promptText>] [--persist]",
+    takes: [1, 1],
+    options: {
+      text: option("<text>", "accept: what to answer a prompt"),
+      persist: flag("accept: all later ones, too"),
+    },
+    async run(session, [action], flags) {
+      const [promptText, isKept] = [flags.text("text"), flags.on("persist")];
+      if (action !== "accept" && action !== "dismiss")
+        throw badRequest(`Usage: belljar browse ${this.usage}`);
+      if (action === "dismiss" && (promptText !== undefined || isKept))
+        throw badRequest("--text and --persist only apply to dialog accept");
+      // Only the next one, so that a later surprise is dismissed.
+      const accepting = { accept: true, promptText, once: isKept ? undefined : true };
+      const policy = action === "dismiss" ? action : accepting;
+      await session.call("setDialogPolicy", { policy }, { isChange: true });
+      const accepted = isKept
+        ? "Later dialogs will be accepted"
+        : "The next dialog will be accepted, later ones dismissed";
+      const scope = action === "dismiss" ? "Later dialogs will be dismissed" : accepted;
+      const answer = promptText === undefined ? "" : ` (prompt text ${JSON.stringify(promptText)})`;
+      return { payload: { policy }, text: scope + answer };
+    },
+  },
+  dialogs: {
+    usage: "dialogs",
+    async run(session) {
+      const { value: dialogs } = await session.call("dialogs", {});
+      return { payload: { dialogs }, text: dialogLines(dialogs).join("\n") || "No dialogs" };
+    },
+  },
+  "save-profile": {
+    usage: "save-profile",
+    async run(session) {
+      const { name, state } = session;
+      if (!state.profile)
+        throw badRequest(
+          `Session "${name}" has no profile to save. Open one with: belljar browse open <url> --profile <name>`,
+        );
+      const body = { profileId: state.profile };
+      const saved = await session
+        .post<Contracts.EncryptedProfileMetadata>("/profile/save", body)
+        .catch((error: unknown) => {
+          throw error instanceof RemoteHttpError ? refusalOf(error) : error;
+        });
+      const { profileId, version, allowedOrigins } = saved;
+      return {
+        payload: { profile: { name: profileId, version, allowedOrigins } },
+        text: `Saved the login of ${allowedOrigins.join(", ")} as "${profileId}". Next time: belljar browse open <url> --profile ${profileId}`,
+      };
+    },
+  },
+  handoff: {
+    usage: "handoff [--reason manual|auth_required|interactive_challenge|security_block]",
+    options: { reason: option("<reason>", "Why, for whoever looks at it") },
+    async run(session, _args, flags) {
+      const reason = flags.oneOf("reason", [
+        "manual",
+        "auth_required",
+        "interactive_challenge",
+        "security_block",
+      ]);
+      const { value } = await session.call("handoffPause", { reason }, { isChange: true });
+      return {
+        payload: { state: value.state },
+        text: `Automation paused. Run belljar browse resume --session ${session.name} to continue.`,
+      };
+    },
+  },
+  resume: {
+    usage: "resume [--reviewed]",
+    options: { reviewed: flag("You have looked at what was done to the page meanwhile") },
+    async run(session, _args, flags) {
+      const { value, meta } = await session.call(
+        "handoffResume",
+        { reviewed: flags.on("reviewed") || undefined },
+        { isChange: true },
+      );
+      const { turn, interval, snapshot } = value;
+      const held = interval
+        ? ` (${interval.writer} made ${interval.writes} write(s): ${interval.outcome})`
+        : "";
+      return {
+        payload: { state: meta.handoffState, turn, interval, snapshot },
+        text: `Automation resumed at turn ${turn}${held}. Fresh snapshot ${snapshot?.snapshotId ?? "?"}:\n${snapshot?.tree ?? ""}`,
+      };
+    },
+  },
+  stop: {
+    usage: "stop",
+    async run(session) {
+      const { state, turn } = (await session.call("handoffStop", {}, { isChange: true })).value;
+      return {
+        payload: { state, turn },
+        text: `Every writer stopped. Run belljar browse resume --session ${session.name} to continue.`,
+      };
+    },
+  },
+  status: {
+    usage: "status",
+    async run(session) {
+      const { value: tabs, meta } = await session.call("tabList", {});
+      const { leaseId, generation, deadlineMs, readOnly } = session.state;
+      const { handoffState, turn, writer } = meta;
+      const expiresInMs = Math.max(0, deadlineMs - Date.now());
+      const secrets = session.state.hasSecrets
+        ? (await session.request<Contracts.ListLeaseSecretsReply>("/secrets")).secrets
+        : [];
+      const payload = {
+        leaseId,
+        generation,
+        endpoint: session.server.origin,
+        expiresInMs,
+        handoffState,
+        turn,
+        writer,
+        tabs: tabs.length,
+        readOnly,
+        secrets: secrets.map(({ name, allowedOrigins, type }) => ({ name, allowedOrigins, type })),
+        capabilities: summarizeSessionCapabilities(capabilitiesOf(session.state)),
+      };
+      const paused = "PAUSED, take it back with: belljar browse resume";
+      const text = [
+        `Session "${session.name}" at ${tabs.find(({ active }) => active)?.url}`,
+        `expiresIn=${Math.round(expiresInMs / 1000)}s tabs=${tabs.length} readOnly=${readOnly}`,
+        secrets.length ? `secrets=${secrets.map(({ name }) => name).join(",")}` : "",
+        handoffState === "paused_for_human" ? paused : "",
+      ];
+      return { payload, text: text.filter(Boolean).join(" ") };
+    },
+  },
+  capabilities: {
+    usage: "capabilities",
+    async run({ state }) {
+      const capabilities = capabilitiesOf(state);
+      const lines = SESSION_FEATURES.map((name) => {
+        const feature = capabilities.features[name];
+        return name.padEnd(20) + (feature.supported ? "yes" : `no (${feature.reason})`);
+      });
+      const text = [`${"readOnly".padEnd(20)}${state.readOnly}`, ...lines].join("\n");
+      return { payload: { capabilities }, text };
+    },
+  },
+};
 
-  // `browse` always drives the daemon over HTTP with the full owner grant from `open`.
-  const capabilities = describeSessionCapabilities({
+const capabilitiesOf = ({ readOnly, hasSecrets }: OpenSession["state"]) =>
+  describeSessionCapabilities({
     surface: "cli",
     transport: "remote",
     role: "owner",
     capability: "full",
-    readOnly: cursor.readOnly === true,
+    readOnly,
+    secretTripwire: hasSecrets,
   });
-  if (sub === "capabilities") {
-    const text = SESSION_FEATURES.map((f) => {
-      const support = capabilities.features[f];
-      return `${f.padEnd(20)}${support.supported ? "yes" : `no (${support.reason})`}`;
-    });
-    return success(
-      { capabilities },
-      [`${"readOnly".padEnd(20)}${capabilities.readOnly}`, ...text].join("\n"),
-    );
-  }
-  if (sub === "recording") return runRecordingCommand(command, cursor, bearer, effectiveEndpoint);
-  if (sub === "trace") return runBrowseTraceCommand(command, cursor, bearer, effectiveEndpoint);
-  const runOp = createRunner(command, cursor, bearer, effectiveEndpoint);
-  if (SEMANTIC_SUBCOMMANDS.has(sub)) return runSemanticCommand(command, runOp, cursor);
-  if (FILE_SUBCOMMANDS.has(sub)) return runFilesCommand(command, cursor, bearer, effectiveEndpoint, runOp);
-  if (sub === "task") return runAgentCommand(command, runOp, cursor);
-  if (sub === "status") {
-    const res = await runOp("tabList", {}, false);
-    if (!res.ok) return res.exitCode;
-    const { meta, value: tabs } = res.reply;
-    const expiresInMs = Math.max(0, cursor.deadlineMs - Date.now());
-    return success(
-      {
-        leaseId: cursor.leaseId,
-        generation: cursor.generation,
-        endpoint: effectiveEndpoint,
-        expiresInMs,
-        handoffState: meta.handoffState,
-        ...(meta.turn !== undefined ? { turn: meta.turn } : {}),
-        ...(meta.writer ? { writer: meta.writer } : {}),
-        tabs: tabs.length,
-        readOnly: capabilities.readOnly,
-        capabilities: summarizeSessionCapabilities(capabilities),
-      },
-      `Session "${sessionName}" lease=${cursor.leaseId} gen=${cursor.generation} expiresIn=${Math.round(expiresInMs / 1000)}s handoff=${meta.handoffState} turn=${meta.turn ?? "?"}${meta.writer ? ` writer=${meta.writer}` : ""} tabs=${tabs.length} readOnly=${capabilities.readOnly}`,
-    );
-  }
-  if (sub === "snapshot") {
-    const parsed = parseCatalogCliInput("snapshot", values);
-    if (!parsed.ok) return badRequest(parsed.reason);
-    const res = await runOp("snapshot", parsed.value, false);
-    if (!res.ok) return res.exitCode;
-    const text = res.reply.value.searchMatch ? res.reply.value.searchMatch.matchText : res.reply.value.tree;
-    return success({ snapshot: res.reply.value }, text);
-  }
-  if (sub === "watch") {
-    const parsed = parseCatalogCliInput("watch", values);
-    if (!parsed.ok) return badRequest(parsed.reason);
-    const res = await runOp("watch", parsed.value, false);
-    if (!res.ok) return res.exitCode;
-    const result = res.reply.value;
-    const resetTag = result.reset ? ` (reset: ${result.resetReason ?? "cursor_reset"})` : "";
-    const text =
-      result.events.length === 0
-        ? `cursor=${result.cursor}${resetTag} (no changes)`
-        : result.events
-            .map((ev) =>
-              ev.kind === "initial"
-                ? `[#${ev.seq} initial${resetTag} ${ev.url}]\n${ev.tree}`
-                : `[#${ev.seq} diff ${ev.url}]\n${ev.diff}`,
-            )
-            .join("\n");
-    return success({ watch: result }, text);
-  }
 
-  const humanizeCheck = parseHumanizeActionFlags(values);
-  if (!humanizeCheck.ok) return badRequest(humanizeCheck.error);
-  const humanizeOverride = humanizeCheck.value;
-  const durable = parseDurableFlags(values);
-  if (typeof durable === "string") return badRequest(durable);
-  const actOptions = {
-    ...(durable ? { expect: durable.expect } : {}),
-    ...(cursor.latestSnapshotId > 0 ? { snapshotId: cursor.latestSnapshotId } : {}),
-    expectedHumanInteractionSeq: cursor.humanInteractionSeq,
-    ...(cursor.turn !== undefined ? { expectedTurn: cursor.turn } : {}),
-    throwOnRefusal: false,
-    ...(humanizeOverride !== undefined ? { humanize: humanizeOverride } : {}),
+/** One that needs no open session. */
+interface OtherVerb extends Omit<SessionVerb, "run"> {
+  run(args: readonly string[], flags: Flags, name: string, saved: SavedSessions): Promise<Answer>;
+}
+
+/** What the daemon wrote down about an action taken with `--key`. */
+async function effect(flags: Flags, path: string, json?: object): Promise<Answer> {
+  const server = new RemoteServer(await serverFor(flags));
+  const run = encodeURIComponent(flags.text("run") ?? "default");
+  try {
+    const found = await server.json(`/v1/effects/${run}${path}`, json && { method: "POST", json });
+    return { payload: { effect: found }, text: JSON.stringify(found, null, 2) };
+  } catch (error) {
+    throw error instanceof RemoteHttpError ? refusalOf(error) : error;
+  }
+}
+
+/** Nothing was left to close, which is what was wanted. */
+const overWith = ({ code, message }: CliError): Answer => ({
+  payload: { alreadyEnded: true, code },
+  text: message,
+});
+
+const OTHER_VERBS: Readonly<Record<string, OtherVerb>> = {
+  open: {
+    usage: "open <url> [options]",
+    takes: [1, 1],
+    options: OPEN_OPTIONS,
+    run: ([url = ""], flags, name, saved) => saved.alone(name, () => openSession(url, flags, name, saved)),
+  },
+  close: {
+    usage: "close",
+    run: (_args, flags, name, saved) =>
+      saved.alone(name, async () => {
+        if (saved.read(name).isLost) {
+          saved.forget(name);
+          return overWith(lostWithServer(name));
+        }
+        const ended = await closeSession(saved, name, savedSession(name, saved), flags);
+        return ended instanceof CliError
+          ? overWith(ended)
+          : { payload: { retirement: ended }, text: `Closed session "${name}"` };
+      }),
+  },
+  ls: {
+    usage: "ls",
+    async run(_args, _flags, _name, saved) {
+      const now = Date.now();
+      const sessions = saved.list().map(({ name, session }) => {
+        const expiresInMs = Math.max(0, (session?.deadlineMs ?? 0) - now) || undefined;
+        return {
+          session: name,
+          state: session ? (expiresInMs ? "live" : "expired") : "pending",
+          leaseId: session?.leaseId,
+          endpoint: session?.endpoint,
+          localDaemon: session?.isLocal,
+          expiresInMs,
+        };
+      });
+      const lines = sessions.map(({ session, state, leaseId, endpoint, expiresInMs }) => {
+        const left = expiresInMs ? ` (${Math.round(expiresInMs / 1000)}s left)` : "";
+        return [session, state + left, ...(leaseId ? [`lease=${leaseId}`, endpoint] : [])].join("\t");
+      });
+      const dir = runtimeDir();
+      return {
+        payload: { session: undefined, runtimeDir: dir, sessions },
+        text: lines.join("\n") || `No saved sessions in ${dir}`,
+      };
+    },
+  },
+  effect: {
+    usage: "effect [<key>] [--run R]",
+    takes: [0, 1],
+    options: { run: DURABLE_OPTIONS.run },
+    run: ([key], flags) => effect(flags, key ? `/${encodeURIComponent(key)}` : ""),
+  },
+  settle: {
+    usage: "settle <key> --applied|--not-applied --proof TEXT [--run R]",
+    takes: [1, 1],
+    options: {
+      run: DURABLE_OPTIONS.run,
+      applied: flag("It was done"),
+      "not-applied": flag("It was not"),
+      proof: option("<text>", "How you know"),
+    },
+    async run([key = ""], flags) {
+      const [applied, proof] = [flags.on("applied"), flags.text("proof")];
+      if (applied === flags.on("not-applied")) throw badRequest(`Usage: belljar browse ${this.usage}`);
+      if (!proof) throw badRequest("settle needs --proof describing the destination check");
+      return effect(flags, `/${encodeURIComponent(key)}/settle`, { applied, proof });
+    },
+  },
+};
+
+const SESSION_VERBS: Readonly<Record<string, SessionVerb>> = {
+  ...PAGE_VERBS,
+  ...STEP_VERBS,
+  ...FILE_VERBS,
+  ...MODEL_VERBS,
+};
+
+/** Bare negative numbers would be read as flags. */
+function numbersLast(argv: readonly string[]): string[] {
+  const isNumber = (arg: string) => /^-\d+(\.\d+)?$/.test(arg);
+  if (argv.includes("--") || !argv.some(isNumber)) return [...argv];
+  return [...argv.filter((arg) => !isNumber(arg)), "--", ...argv.filter(isNumber)];
+}
+
+const COMMON_OPTIONS = {
+  session: option("<name>", "Which one, if there are several (default: default)"),
+  ...SERVER_OPTIONS,
+  json: flag("Print all there is to know, as JSON"),
+};
+
+export function runBrowse([verb = "--help", ...argv]: readonly string[]): Promise<number> {
+  const other = Object.hasOwn(OTHER_VERBS, verb) ? OTHER_VERBS[verb] : undefined;
+  const onSession = Object.hasOwn(SESSION_VERBS, verb) ? SESSION_VERBS[verb] : undefined;
+  const { usage = verb, takes, options } = other ?? onSession ?? { takes: [0, 99] as const };
+  const command = {
+    usage: `browse ${usage}`,
+    summary: "",
+    takes,
+    options: { ...options, ...COMMON_OPTIONS },
+    async run(args: readonly string[], flags: Flags): Promise<Answer> {
+      const name = flags.text("session") ?? "default";
+      const saved = new SavedSessions(runtimeDir());
+      const { payload, text } = other
+        ? await other.run(args, flags, name, saved)
+        : await saved.alone(name, async () => {
+            if (!onSession) throw badRequest(unknownCommand(verb));
+            return onSession.run(await OpenSession.find(name, saved, flags), args, flags);
+          });
+      return { payload: { ok: true, session: name, ...(payload as object) }, text };
+    },
   };
-  /** Runs one ActionStep; fill/type values (and their readback) never reach stdout or stderr. */
-  const runStep = async (
-    step: Contracts.ActionStep,
-    describe: (r: Contracts.ActReceipt) => string,
-  ): Promise<number> => {
-    const sensitive = step.op === "fill" || step.op === "type";
-    const res = await runOp("act", { step, options: actOptions }, true, durable);
-    if (!res.ok) return res.exitCode;
-    const receipt = res.reply.value;
-    if (receipt.effect === "refused" && receipt.evidence.reason === "stale_snapshot") {
-      return fail(
-        "stale_snapshot",
-        `Target ref is stale (snapshotId=${cursor.latestSnapshotId}). Run "belljar browse snapshot" and retry with the fresh ref.`,
-        Browse.EXIT_STALE_OR_EXPIRED,
-      );
-    }
-    if (!receipt.ok) {
-      return fail(
-        receipt.evidence.reason ?? "action_failed",
-        `${(!sensitive && receipt.error) || `${step.op} failed (${receipt.effect})`}${describeDialogs(receipt.dialogs)}`,
-      );
-    }
-    const shown =
-      sensitive && receipt.evidence.valueReadback !== undefined
-        ? { ...receipt, evidence: { ...receipt.evidence, valueReadback: "[REDACTED]" } }
-        : receipt;
-    return success({ receipt: shown }, `${describe(receipt)}${describeDialogs(receipt.dialogs)}`);
-  };
-  const usage = (line: string): number => badRequest(`Usage: belljar browse ${line}`);
-  return runAction(command, runStep, usage, runOp);
-}
-type SessionRunner = ReturnType<typeof createRunner>;
-async function runAction(
-  command: BrowseRequest,
-  runStep: (step: Contracts.ActionStep, describe: (r: Contracts.ActReceipt) => string) => Promise<number>,
-  usage: (line: string) => number,
-  runOp: SessionRunner,
-) {
-  const { sub, pos, values, badRequest } = command;
-  const describe = (label: string) => (receipt: Contracts.ActReceipt) =>
-    `${label} (effect=${receipt.effect}, url=${receipt.url})`;
-
-  if (sub === "click" || sub === "hover") {
-    const [target] = pos;
-    if (!target || pos.length > 1) return usage(`${sub} <target>`);
-    return runStep({ op: sub, target }, describe(`${sub === "click" ? "Clicked" : "Hovered"} ${target}`));
-  }
-
-  if (sub === "fill" || sub === "type") {
-    const useStdin = values.stdin === true;
-    const target = pos[0];
-    const value = useStdin ? readAllStdin() : pos[1];
-    if (!target || value === undefined || pos.length > (useStdin ? 1 : 2))
-      return usage(`${sub} <target> [<${sub === "fill" ? "value" : "text"}> | --stdin]`);
-    const step: Contracts.ActionStep =
-      sub === "fill" ? { op: "fill", target, value } : { op: "type", target, text: value };
-    return runStep(step, (r) => `${sub === "fill" ? "Filled" : "Typed into"} ${target} (effect=${r.effect})`);
-  }
-
-  if (sub === "select") {
-    const [target, value] = pos;
-    if (!target || value === undefined || pos.length > 2) return usage("select <target> <value>");
-    return runStep({ op: "select", target, value }, describe(`Selected "${value}" in ${target}`));
-  }
-
-  if (sub === "press") {
-    const [key, target] = pos;
-    if (!key || pos.length > 2) return usage("press <key> [<target>]");
-    return runStep({ op: "press", key, ...(target ? { target } : {}) }, describe(`Pressed ${key}`));
-  }
-
-  if (sub === "scroll") {
-    const deltaY = Number(pos[0]);
-    if (pos.length !== 1 || !Number.isFinite(deltaY)) return usage("scroll <deltaY>");
-    return runStep({ op: "scroll", deltaY }, describe(`Scrolled ${deltaY}px`));
-  }
-
-  if (sub === "back" || sub === "forward") return runStep({ op: sub }, (r) => `Went ${sub} (url=${r.url})`);
-
-  if (sub === "act") {
-    if (pos.length !== 1) return usage("act '<json-step>'");
-    const step = parseJson(pos[0] as string);
-    if (step === undefined) return badRequest("act expects one JSON ActionStep object");
-    if (
-      !step ||
-      typeof step !== "object" ||
-      Array.isArray(step) ||
-      !("op" in step) ||
-      typeof step.op !== "string"
-    )
-      return badRequest('act step must be an object with a string "op"');
-    const { op } = step;
-    return runStep(step as Contracts.ActionStep, describe(`Ran ${op}`));
-  }
-
-  return runSessionCommand(command, runOp, usage);
-}
-async function runSessionCommand(
-  command: BrowseRequest,
-  runOp: SessionRunner,
-  usage: (line: string) => number,
-) {
-  const { sub, pos, values, badRequest, success, fail, sessionName } = command;
-  if (sub === "goto") {
-    const [url] = pos;
-    if (!url || pos.length > 1) return usage("goto <url>");
-    const res = await runOp("goto", { url, options: { waitUntil: "load" } }, true);
-    if (!res.ok) return res.exitCode;
-    const nav = res.reply.value;
-    if (nav.receipt.outcome !== "ok" || nav.finalUrl.startsWith("chrome-error://")) {
-      const refused = nav.receipt.outcome === "egress_refused";
-      return fail(
-        refused ? "egress_refused" : "navigation_failed",
-        nav.receipt.detail ?? `Navigation to ${url} failed (${nav.receipt.outcome})`,
-        refused ? Browse.EXIT_UNAUTHORIZED_OR_REFUSED : Browse.EXIT_ERROR,
-      );
-    }
-    return success(
-      { url: nav.finalUrl, status: nav.status, navMs: nav.navMs },
-      `Navigated to ${nav.finalUrl} (status=${nav.status ?? "n/a"})`,
-    );
-  }
-
-  if (sub === "screenshot") {
-    const res = await runOp("controlScreenshot", {}, false);
-    if (!res.ok) return res.exitCode;
-    const outPath =
-      getTrimmedString(values.out) ??
-      join(mkdtempSync(join(tmpdir(), "belljar-screenshot-")), `${sessionName}.png`);
-    mkdirSync(dirname(outPath), { recursive: true });
-    const png = Buffer.from(res.reply.value.base64, "base64");
-    writeFileSync(outPath, png, { mode: 0o600 });
-    return success({ outPath, bytes: png.length }, outPath);
-  }
-
-  if (sub === "tabs") {
-    const [action = "list", arg] = pos;
-    if (pos.length > 2) return usage("tabs [list | new [url] | switch <targetId> | close <targetId>]");
-    if (action === "new") {
-      const res = await runOp("tabOpen", arg ? { url: arg } : {}, true);
-      if (!res.ok) return res.exitCode;
-    } else if (action === "switch" || action === "close") {
-      if (!arg) return usage(`tabs ${action} <targetId>`);
-      const res = await runOp(action === "switch" ? "tabSwitch" : "tabClose", { targetId: arg }, true);
-      if (!res.ok) return res.exitCode;
-    } else if (action !== "list") {
-      return usage("tabs [list | new [url] | switch <targetId> | close <targetId>]");
-    }
-    const list = await runOp("tabList", {}, false);
-    if (!list.ok) return list.exitCode;
-    const tabs = list.reply.value;
-    return success(
-      { tabs },
-      tabs.map((t) => `${t.active ? "*" : " "} ${t.targetId}  ${t.url}  ${t.title}`).join("\n"),
-    );
-  }
-
-  if (sub === "dialog") {
-    const [action] = pos;
-    const text = getTrimmedString(values.text);
-    const persist = values.persist === true;
-    if ((action !== "accept" && action !== "dismiss") || pos.length > 1)
-      return usage("dialog accept|dismiss [--text <promptText>] [--persist]");
-    if ((text !== undefined || persist) && action !== "accept")
-      return badRequest("--text and --persist only apply to dialog accept");
-    // Accept answers just the next dialog unless --persist, so a later surprise confirm() is dismissed.
-    const policy: Contracts.JavaScriptDialogWirePolicy =
-      action === "dismiss"
-        ? "dismiss"
-        : {
-            accept: true,
-            ...(text !== undefined ? { promptText: text } : {}),
-            ...(persist ? {} : { once: true }),
-          };
-    const res = await runOp("setDialogPolicy", { policy }, true);
-    if (!res.ok) return res.exitCode;
-    const scope =
-      action === "dismiss"
-        ? "Later dialogs will be dismissed"
-        : persist
-          ? "Later dialogs will be accepted"
-          : "The next dialog will be accepted, later ones dismissed";
-    return success(
-      { policy },
-      `${scope}${text !== undefined ? ` (prompt text ${JSON.stringify(text)})` : ""}`,
-    );
-  }
-
-  if (sub === "dialogs") {
-    const res = await runOp("dialogs", {}, false);
-    if (!res.ok) return res.exitCode;
-    const dialogs = res.reply.value;
-    return success({ dialogs }, dialogs.length > 0 ? describeDialogs(dialogs).slice(1) : "No dialogs");
-  }
-
-  if (sub === "resume" || sub === "stop" || sub === "handoff") return runHandoffCommand(command, runOp);
-
-  if (sub === "export-api") {
-    const outPath = getTrimmedString(values.out);
-    if (!outPath) return badRequest("Usage: belljar browse export-api --out <path>");
-    const res = await runOp("exportApiSpec", {}, false);
-    if (!res.ok) return res.exitCode;
-    mkdirSync(dirname(outPath), { recursive: true });
-    writeFileSync(outPath, `${JSON.stringify(res.reply.value, null, 2)}\n`, "utf8");
-    return success(
-      { outPath, endpointCount: res.reply.value.endpoints.length },
-      `Exported ${res.reply.value.endpoints.length} API endpoint(s) to ${outPath}`,
-    );
-  }
-
-  return badRequest(`Unknown browse subcommand: ${sub}\n\n${browseUsage()}`);
-}
-
-/** `handoff`, `resume` (control back with a fresh snapshot) and `stop` (every writer, at once). */
-async function runHandoffCommand(
-  { sub, values, badRequest, success, sessionName }: BrowseRequest,
-  runOp: SessionRunner,
-): Promise<number> {
-  if (sub === "resume") {
-    const res = await runOp("handoffResume", values.reviewed === true ? { reviewed: true } : {}, true);
-    if (!res.ok) return res.exitCode;
-    const { turn, interval, snapshot } = res.reply.value;
-    const held = interval
-      ? ` (${interval.writer} made ${interval.writes} write(s): ${interval.outcome})`
-      : "";
-    return success(
-      {
-        state: res.reply.meta.handoffState,
-        turn,
-        ...(interval ? { interval } : {}),
-        ...(snapshot ? { snapshot } : {}),
-      },
-      `Automation resumed at turn ${turn}${held}. Fresh snapshot ${snapshot?.snapshotId ?? "?"}:\n${snapshot?.tree ?? ""}`,
-    );
-  }
-
-  if (sub === "stop") {
-    const res = await runOp("handoffStop", {}, true);
-    if (!res.ok) return res.exitCode;
-    return success(
-      { state: res.reply.value.state, turn: res.reply.value.turn },
-      `Every writer stopped. Run belljar browse resume --session ${sessionName} to continue.`,
-    );
-  }
-
-  if (sub === "handoff") {
-    const raw = getTrimmedString(values.reason) ?? "manual";
-    const reasons: Contracts.HandoffReason[] = [
-      "manual",
-      "auth_required",
-      "interactive_challenge",
-      "security_block",
-    ];
-    const reason = reasons.find((value) => value === raw);
-    if (!reason) return badRequest(`Invalid --reason: "${raw}" (expected ${reasons.join("|")})`);
-    const res = await runOp("handoffPause", { reason }, true);
-    if (!res.ok) return res.exitCode;
-    return success(
-      { state: res.reply.value.state },
-      `Automation paused. Run belljar browse resume --session ${sessionName} to continue.`,
-    );
-  }
-
-  return badRequest(`Unknown handoff subcommand: ${sub}`);
+  const given = verb === "scroll" ? numbersLast(argv) : argv;
+  const isHelp = /^(?:-h|--help|help)$/.test(verb);
+  const help = other || onSession ? helpOfVerb(verb, usage, command.options) : BROWSE_HELP;
+  return runCommand(command, isHelp ? ["--help"] : given, help);
 }

@@ -20,7 +20,6 @@ import { harness, type Reply } from "./mcp-harness.ts";
 import "./mcp-tool-cases.ts";
 import "./mcp-lifecycle-cases.ts";
 import "./mcp-agent-cases.ts";
-import "./browse-agent-cases.ts";
 
 /** A fake browser with downloads and PDF; `race` names a path the fake fills just before returning. */
 function fileBrowser(race: { path?: string }): () => BelljarBrowser {
@@ -71,6 +70,7 @@ function fileBrowser(race: { path?: string }): () => BelljarBrowser {
               mimeType: "application/pdf",
             };
           },
+          isOver: async () => false,
           close: async () => ({ outcome: "ok" }),
         };
       },
@@ -452,16 +452,17 @@ test("HTTP DELETE aborts only its scope and transport shutdown aborts outstandin
   }
 });
 
-test("HTTP idle expiry leaves a running request reachable for cancellation", async () => {
+test("HTTP keeps an idle client for as long as a session can last, and a running request for longer", async () => {
   const server = await loopback();
   try {
     const idle = await server.init();
     const active = await server.init();
     const run = await server.run(active);
-    // Waiting for a person's review can take as long as a session: the client's own is still there after it.
-    setSystemTime(new Date(Date.now() + 23 * 60 * 60_000));
+    const start = Date.now();
+    // A review can keep a session a little longer than a day.
+    setSystemTime(new Date(start + 24 * 60 * 60_000 + 30_000));
     expect((await server.request(ping, idle)).status).toBe(200);
-    setSystemTime(new Date(Date.now() + 25 * 60 * 60_000));
+    setSystemTime(new Date(start + 49 * 60 * 60_000));
     expect((await server.request(ping, idle)).status).toBe(404);
     expect((await server.request(cancel, active)).status).toBe(202);
     expect(await run.result).toMatchObject({ status: "stopped" });

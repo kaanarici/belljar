@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
+
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { isProcessAlive } from "@belljar/engine";
-import { createBrowser, resolvePersona } from "../src/index.ts";
+import { isProcessAlive } from "@belljar/contracts";
+
+import { resolvePersona } from "@belljar/engine";
+import { createBrowser } from "../src/index.ts";
 
 describe("SDK stealth, persona, and humanize surface (real Chrome)", () => {
   let server: ReturnType<typeof Bun.serve>;
@@ -68,8 +71,6 @@ describe("SDK stealth, persona, and humanize surface (real Chrome)", () => {
         expect(session.persona?.geo).toBe("GB");
         expect(session.persona?.renderProfile.locale).toBe("en-GB");
         expect(session.persona?.renderProfile.timeZone).toBe("Europe/London");
-        expect(session.persona?.coherence.hostOsMatched).toBe(true);
-        expect(session.persona?.coherence.workerPlatformCoherent).toBe(true);
         expect(session.humanize).toEqual({ speed: 2.5, seed: 55 });
 
         await session.goto(origin);

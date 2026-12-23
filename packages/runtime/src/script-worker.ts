@@ -1,275 +1,100 @@
 // SPDX-License-Identifier: Apache-2.0
+// The thread a script runs in, as source: threads and contexts are made from text. Between the script and this
+// thread go only strings, because an object from outside would lead the script out of its context.
 import { attachSnapshotHelpers } from "@belljar/contracts";
-export const VM_BOOTSTRAP_SOURCE = `
-(function __belljarBootstrap__(hostDispatch, hostLog, onComplete) {
+
+const INSIDE = `(ask, log, done, failed) => {
   "use strict";
-
-  const attachVmSnapshotHelpers = (${attachSnapshotHelpers.toString()});
-
-  function invokeHost(method, args, transform) {
-    return new Promise((resolve, reject) => {
-      let serialized;
-      try {
-        serialized = JSON.stringify(args === undefined ? null : args);
-      } catch (err) {
-        reject(new Error("Invalid arguments for page." + method + ": " + String(err && err.message ? err.message : err)));
-        return;
-      }
-      hostDispatch(method, serialized, (ok, payload, errCode) => {
-        if (ok) {
-          try {
-            const parsed = payload === undefined || payload === "" ? undefined : JSON.parse(payload);
-            resolve(transform ? transform(parsed) : parsed);
-          } catch (err) {
-            reject(new Error("Failed to parse result for page." + method + ": " + String(err && err.message ? err.message : err)));
-          }
-        } else {
-          const e = new Error(String(payload || "page." + method + " failed"));
-          if (errCode) e.code = String(errCode);
-          reject(e);
-        }
+  const attach = (${attachSnapshotHelpers});
+  const helpers = (snapshot) =>
+    attach(snapshot, (message) => Object.assign(new Error(message), { reason: "ambiguous_ref" }));
+  const withHelpers = (receipt) => {
+    if (receipt?.snapshot) helpers(receipt.snapshot);
+    return receipt;
+  };
+  const call = (method, args = {}, read = withHelpers) =>
+    new Promise((resolve, reject) => {
+      ask(method, JSON.stringify(args), (value, error, code) => {
+        if (error === undefined) resolve(read(value === undefined ? undefined : JSON.parse(value)));
+        else reject(Object.assign(new Error(error), { code }));
       });
     });
-  }
-
-  const page = Object.create(null);
-  page.goto = function goto(url, options) {
-    return invokeHost("goto", { url, options });
-  };
-  page.snapshot = function snapshot(options) {
-    return invokeHost("snapshot", options || {}, attachVmSnapshotHelpers);
-  };
-  page.act = function act(step, options) {
-    return invokeHost("act", { step, options }, (receipt) => {
-      if (receipt && receipt.snapshot) attachVmSnapshotHelpers(receipt.snapshot);
-      return receipt;
-    });
-  };
-  page.run = function run(steps, options) {
-    return invokeHost("run", { steps, options }, (receipt) => {
-      if (receipt && receipt.snapshot) attachVmSnapshotHelpers(receipt.snapshot);
-      return receipt;
-    });
-  };
-  page.click = function click(target, options) {
-    return invokeHost("click", { target, options }, (receipt) => {
-      if (receipt && receipt.snapshot) attachVmSnapshotHelpers(receipt.snapshot);
-      return receipt;
-    });
-  };
-  page.fill = function fill(target, value, options) {
-    return invokeHost("fill", { target, value, options }, (receipt) => {
-      if (receipt && receipt.snapshot) attachVmSnapshotHelpers(receipt.snapshot);
-      return receipt;
-    });
-  };
-  page.press = function press(key, targetOrOptions, maybeOptions) {
-    let target;
-    let options;
-    if (typeof targetOrOptions === "string" || (targetOrOptions && typeof targetOrOptions === "object" && typeof targetOrOptions.ref === "string")) {
-      target = targetOrOptions;
-      options = maybeOptions;
-    } else {
-      options = targetOrOptions;
-    }
-    return invokeHost("press", { key, target, options }, (receipt) => {
-      if (receipt && receipt.snapshot) attachVmSnapshotHelpers(receipt.snapshot);
-      return receipt;
-    });
-  };
-  page.scroll = function scroll(targetOrSpec, options) {
-    return invokeHost("scroll", { targetOrSpec, options }, (receipt) => {
-      if (receipt && receipt.snapshot) attachVmSnapshotHelpers(receipt.snapshot);
-      return receipt;
-    });
-  };
-  page.select = function select(target, value, options) {
-    return invokeHost("select", { target, value, options }, (receipt) => {
-      if (receipt && receipt.snapshot) attachVmSnapshotHelpers(receipt.snapshot);
-      return receipt;
-    });
-  };
-  page.extract = function extract(selectorOrSpec, options) {
-    return invokeHost("extract", { selectorOrSpec, options });
-  };
-  page.detectHandoff = function detectHandoff() {
-    return invokeHost("detectHandoff", {});
-  };
-  page.sleep = function sleep(ms) {
-    return invokeHost("sleep", { ms });
-  };
-  Object.freeze(page);
-
-  function formatLogArg(arg) {
-    if (typeof arg === "string") return arg;
-    if (arg === undefined) return "undefined";
-    if (arg === null) return "null";
-    if (typeof arg === "number" || typeof arg === "boolean" || typeof arg === "bigint") {
-      return String(arg);
-    }
+  const isTarget = (value) => typeof value === "string" || typeof value?.ref === "string";
+  const page = Object.freeze({
+    __proto__: null,
+    goto: (url, options) => call("goto", { url, options }),
+    snapshot: (options) => call("snapshot", { options }, helpers),
+    act: (step, options) => call("act", { step, options }),
+    run: (steps, options) => call("run", { steps, options }),
+    click: (target, options) => call("click", { target, options }),
+    fill: (target, value, options) => call("fill", { target, value, options }),
+    select: (target, value, options) => call("select", { target, value, options }),
+    press: (key, target, options) =>
+      call("press", isTarget(target) ? { key, target, options } : { key, options: target }),
+    scroll: (spec, options) => call("scroll", { spec, options }),
+    extract: (spec, options) => call("extract", { spec, options }),
+    detectHandoff: () => call("detectHandoff"),
+    sleep: (ms) => call("sleep", { ms }),
+  });
+  const show = (value) => {
+    if (typeof value === "string") return value;
     try {
-      return JSON.stringify(arg);
+      return JSON.stringify(value) ?? String(value);
     } catch {
-      return String(arg);
+      return String(value);
     }
-  }
-
-  function log() {
-    const parts = [];
-    for (let i = 0; i < arguments.length; i++) {
-      parts.push(formatLogArg(arguments[i]));
-    }
-    hostLog(parts.join(" "));
-  }
-
-  Object.defineProperty(globalThis, "page", {
-    value: page,
-    writable: false,
-    enumerable: true,
-    configurable: false,
-  });
-  Object.defineProperty(globalThis, "log", {
-    value: log,
-    writable: false,
-    enumerable: true,
-    configurable: false,
-  });
-
-  return function __settlePromise__(promise) {
-    Promise.resolve(promise).then(
-      (value) => {
-        try {
-          const encoded = JSON.stringify({ ok: true, value: value === undefined ? null : value, hasValue: value !== undefined });
-          onComplete(true, encoded, "");
-        } catch (err) {
-          onComplete(false, String(err && err.message ? err.message : err), "runtime_error");
-        }
-      },
-      (err) => {
-        const msg = err && typeof err === "object" && "message" in err ? String(err.message) : String(err);
-        const code = err && typeof err === "object" && "code" in err && err.code ? String(err.code) : "";
-        onComplete(false, msg, code);
-      },
-    );
   };
-})
-`;
+  Object.defineProperties(globalThis, {
+    page: { value: page, enumerable: true },
+    log: { value: (...values) => log(values.map(show).join(" ")), enumerable: true },
+  });
+  return (work) =>
+    work.then((value) => JSON.stringify(value)).then(done, (error) =>
+      failed(String(error?.message ?? error), String(error?.code ?? "")),
+    );
+}`;
 
-export const WORKER_RUNNER_SOURCE = `
+export const SCRIPT_WORKER = `
 "use strict";
 const { parentPort, workerData } = require("node:worker_threads");
 const vm = require("node:vm");
-
-const {
-  code,
-  bootstrapSource,
-  maxResultBytes,
-  maxRpcArgsBytes,
-  maxLogs,
-  maxLogEntryChars,
-  timeoutMs,
-} = workerData;
-
-let nextCallId = 1;
-let completed = false;
-let logsSent = 0;
-const pendingCalls = new Map();
-
-parentPort.on("message", (msg) => {
-  if (!msg || typeof msg !== "object") return;
-  if (msg.type === "rpc_reply") {
-    const cb = pendingCalls.get(msg.callId);
-    if (!cb) return;
-    pendingCalls.delete(msg.callId);
-    cb(Boolean(msg.ok), typeof msg.payload === "string" ? msg.payload : "", msg.errCode ? String(msg.errCode) : undefined);
-  }
+const { code, timeoutMs, maxResultBytes, maxArgsBytes } = workerData;
+const asked = new Map();
+let calls = 0;
+let hasEnded = false;
+const end = (message) => {
+  if (!hasEnded) parentPort.postMessage(message);
+  hasEnded = true;
+};
+const failed = (error, code) => end({ error, code });
+const isTooLarge = (json, limit) => json !== undefined && Buffer.byteLength(json) > limit;
+const done = (json) =>
+  isTooLarge(json, maxResultBytes)
+    ? failed("script_result_too_large: more than " + maxResultBytes + " bytes", "result_too_large")
+    : end({ done: json });
+const ask = (method, args, settle) => {
+  if (isTooLarge(args, maxArgsBytes))
+    return settle(undefined, "script_rpc_args_too_large: more than " + maxArgsBytes + " bytes", "result_too_large");
+  asked.set(++calls, settle);
+  parentPort.postMessage({ call: calls, method, args });
+};
+const log = (line) => {
+  if (!hasEnded) parentPort.postMessage({ log: line });
+};
+parentPort.on("message", ({ call, value, error, code }) => {
+  const settle = asked.get(call);
+  asked.delete(call);
+  settle(value, error, code);
 });
-
-const hostDispatch = (method, argsJson, cb) => {
-  if (completed) {
-    cb(false, "script_settled", "runtime_error");
-    return;
-  }
-  const argsText = typeof argsJson === "string" ? argsJson : "";
-  const argBytes = Buffer.byteLength(argsText, "utf8");
-  if (argBytes > maxRpcArgsBytes) {
-    cb(false, "script_rpc_args_too_large: serialized arguments (" + argBytes + " bytes) exceeded " + maxRpcArgsBytes + " byte limit", "result_too_large");
-    return;
-  }
-  const callId = nextCallId++;
-  pendingCalls.set(callId, cb);
-  parentPort.postMessage({
-    type: "rpc",
-    callId,
-    method: String(method),
-    argsJson: argsText,
-  });
-};
-
-const hostLog = (entry) => {
-  if (completed || logsSent >= maxLogs) return;
-  logsSent += 1;
-  const text = String(entry);
-  const clipped = text.length > maxLogEntryChars ? text.slice(0, maxLogEntryChars) + "...[truncated]" : text;
-  parentPort.postMessage({ type: "log", entry: clipped });
-};
-
-const onComplete = (ok, payload, errCode) => {
-  if (completed) return;
-  completed = true;
-  if (!ok) {
-    parentPort.postMessage({
-      type: "complete",
-      ok: false,
-      error: String(payload || "script_failed"),
-      errorCode: String(errCode || ""),
-    });
-    return;
-  }
-  const payloadText = typeof payload === "string" ? payload : "";
-  const bytes = Buffer.byteLength(payloadText, "utf8");
-  if (bytes > maxResultBytes) {
-    parentPort.postMessage({
-      type: "complete",
-      ok: false,
-      error: "script_result_too_large: serialized result (" + bytes + " bytes) exceeded " + maxResultBytes + " byte limit",
-      errorCode: "result_too_large",
-    });
-    return;
-  }
-  parentPort.postMessage({
-    type: "complete",
-    ok: true,
-    payload: payloadText,
-  });
-};
-
 try {
-  const sandbox = Object.create(null);
-  const context = vm.createContext(sandbox, {
-    codeGeneration: { strings: false, wasm: false },
-  });
-  const bootstrapScript = new vm.Script(bootstrapSource, {
-    filename: "belljar-sandbox-bootstrap.js",
-  });
-  const bootstrapFn = bootstrapScript.runInContext(context, { timeout: 1000 });
-  const settlePromise = bootstrapFn(hostDispatch, hostLog, onComplete);
-
-  const wrappedSource = "(async () => {\\n\\"use strict\\";\\n" + code + "\\n})()";
-  const userScript = new vm.Script(wrappedSource, {
-    filename: "belljar-user-script.js",
-    importModuleDynamically: () => {
-      throw new Error("Dynamic import is disallowed in Belljar script sandbox");
-    },
-  });
-
-  const userPromise = userScript.runInContext(context, {
-    timeout: Math.max(1, timeoutMs),
-  });
-  settlePromise(userPromise);
+  const context = vm.createContext(Object.create(null), { codeGeneration: { strings: false, wasm: false } });
+  const settle = new vm.Script(${JSON.stringify(INSIDE)}).runInContext(context)(ask, log, done, failed);
+  const importModuleDynamically = () => {
+    throw new Error("Dynamic import is disallowed in Belljar script sandbox");
+  };
+  const script = new vm.Script("(async () => {\\n\\"use strict\\";\\n" + code + "\\n})()", { importModuleDynamically });
+  settle(script.runInContext(context, { timeout: timeoutMs }));
 } catch (error) {
-  const msg = error && typeof error === "object" && "message" in error ? String(error.message) : String(error);
-  const rawCode = error && typeof error === "object" && "code" in error && typeof error.code === "string" ? error.code : "";
-  onComplete(false, msg, rawCode);
+  failed(String(error?.message ?? error), String(error?.code ?? ""));
 }
 `;

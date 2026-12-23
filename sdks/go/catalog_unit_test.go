@@ -20,14 +20,11 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/kaanarici/belljar/sdks/go/v1_0"
 )
 
 type recordedCall struct {
-	op            string
-	args          map[string]any
-	clientVersion string
+	op   string
+	args map[string]any
 }
 
 type recordingTransport struct {
@@ -37,12 +34,12 @@ type recordingTransport struct {
 
 func (r *recordingTransport) TransportKind() string { return "remote" }
 
-func (r *recordingTransport) Invoke(_ context.Context, op string, args map[string]any, clientVersion string) (map[string]any, error) {
+func (r *recordingTransport) Invoke(_ context.Context, op string, args map[string]any) (map[string]any, error) {
 	cp := make(map[string]any, len(args))
 	for k, v := range args {
 		cp[k] = v
 	}
-	r.calls = append(r.calls, recordedCall{op: op, args: cp, clientVersion: clientVersion})
+	r.calls = append(r.calls, recordedCall{op: op, args: cp})
 	out := make(map[string]any, len(r.reply))
 	for k, v := range r.reply {
 		out[k] = v
@@ -51,31 +48,19 @@ func (r *recordingTransport) Invoke(_ context.Context, op string, args map[strin
 }
 
 func TestGeneratedMetadata(t *testing.T) {
-	if GeneratedCatalogVersion != "1.1" {
-		t.Fatalf("GeneratedCatalogVersion = %q, want 1.1", GeneratedCatalogVersion)
-	}
-	if GeneratedCatalogMinClient != "1.0" {
-		t.Fatalf("GeneratedCatalogMinClient = %q, want 1.0", GeneratedCatalogMinClient)
-	}
-	if CatalogClientVersion != "1.1" {
-		t.Fatalf("CatalogClientVersion = %q, want 1.1", CatalogClientVersion)
-	}
-	if CatalogVersionHeader != "x-belljar-catalog-version" {
-		t.Fatalf("CatalogVersionHeader = %q", CatalogVersionHeader)
-	}
 	if StateHeader != "x-belljar-state" || StateHeaderNone != "none" {
 		t.Fatalf("StateHeader=%q StateHeaderNone=%q", StateHeader, StateHeaderNone)
 	}
 	if !slices.Equal(CatalogOpNames, []string{"snapshot", "watch"}) {
 		t.Fatalf("CatalogOpNames = %v", CatalogOpNames)
 	}
-	spec, ok := CatalogErrors["version_unsupported"]
-	if !ok || spec.Status != 426 || spec.Retryable {
-		t.Fatalf("CatalogErrors[version_unsupported] = %+v, ok=%v", spec, ok)
+	spec, ok := CatalogErrors["operation_busy"]
+	if !ok || spec.Status != 429 || !spec.Retryable {
+		t.Fatalf("CatalogErrors[operation_busy] = %+v, ok=%v", spec, ok)
 	}
 }
 
-func TestV11ClientSerializesWireKeysAndOmitsNil(t *testing.T) {
+func TestClientSerializesWireKeysAndOmitsNil(t *testing.T) {
 	ctx := context.Background()
 	tr := &recordingTransport{reply: map[string]any{"tree": "root"}}
 	client := NewCatalogClient(tr)
@@ -92,7 +77,7 @@ func TestV11ClientSerializesWireKeysAndOmitsNil(t *testing.T) {
 		t.Fatalf("unexpected res: %v", res)
 	}
 	wantSnap := map[string]any{"maxNodes": 50, "includeProvenance": true, "interactive": false}
-	if len(tr.calls) != 1 || tr.calls[0].op != "snapshot" || tr.calls[0].clientVersion != "1.1" || !reflect.DeepEqual(tr.calls[0].args, wantSnap) {
+	if len(tr.calls) != 1 || tr.calls[0].op != "snapshot" || !reflect.DeepEqual(tr.calls[0].args, wantSnap) {
 		t.Fatalf("unexpected snapshot call: %+v", tr.calls)
 	}
 
@@ -108,29 +93,8 @@ func TestV11ClientSerializesWireKeysAndOmitsNil(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantWatch := map[string]any{"after": 3, "waitMs": 1500, "pollIntervalMs": 25, "debounceMs": 0, "interactive": true}
-	if len(tr.calls) != 1 || tr.calls[0].op != "watch" || tr.calls[0].clientVersion != "1.1" || !reflect.DeepEqual(tr.calls[0].args, wantWatch) {
+	if len(tr.calls) != 1 || tr.calls[0].op != "watch" || !reflect.DeepEqual(tr.calls[0].args, wantWatch) {
 		t.Fatalf("unexpected watch call: %+v", tr.calls)
-	}
-}
-
-func TestV10ClientExcludesV11Fields(t *testing.T) {
-	snapType := reflect.TypeOf(v1_0.SnapshotCatalogInput{})
-	if _, found := snapType.FieldByName("IncludeProvenance"); found {
-		t.Fatal("v1_0.SnapshotCatalogInput must not contain IncludeProvenance")
-	}
-	watchType := reflect.TypeOf(v1_0.WatchCatalogInput{})
-	if _, found := watchType.FieldByName("Interactive"); found {
-		t.Fatal("v1_0.WatchCatalogInput must not contain Interactive")
-	}
-
-	tr := &recordingTransport{}
-	clientV10 := v1_0.NewCatalogClient(tr)
-	if _, err := clientV10.Snapshot(context.Background(), v1_0.SnapshotCatalogInput{Interactive: Ptr(true)}); err != nil {
-		t.Fatal(err)
-	}
-	want := map[string]any{"interactive": true}
-	if len(tr.calls) != 1 || tr.calls[0].op != "snapshot" || tr.calls[0].clientVersion != "1.0" || !reflect.DeepEqual(tr.calls[0].args, want) {
-		t.Fatalf("unexpected v1.0 call: %+v", tr.calls)
 	}
 }
 
@@ -157,14 +121,14 @@ func TestOpFieldsMatchStructFields(t *testing.T) {
 
 func TestErrorMappingAndNonJSONErrors(t *testing.T) {
 	body, _ := json.Marshal(map[string]any{
-		"error": map[string]any{"code": "version_unsupported", "reason": "bad_ver", "retryable": false},
+		"error": map[string]any{"code": "invalid_argument", "reason": "bad_ver", "retryable": false},
 	})
 	err := decodeHTTPError(426, body, "")
 	var catErr *CatalogOpError
 	if !errors.As(err, &catErr) {
 		t.Fatalf("expected *CatalogOpError, got %T", err)
 	}
-	if catErr.Status != 426 || catErr.Code != "version_unsupported" || catErr.Retryable || catErr.Reason != "bad_ver" {
+	if catErr.Status != 426 || catErr.Code != "invalid_argument" || catErr.Retryable || catErr.Reason != "bad_ver" {
 		t.Fatalf("unexpected CatalogOpError: %+v", catErr)
 	}
 	var httpErr *HTTPError
@@ -361,10 +325,12 @@ func TestWatchCloseConcurrentRace(t *testing.T) {
 		t.Fatal(err)
 	}
 	tr := NewHTTPSessionTransport(hc, "h1", 1, "grant", "local")
+	held := (&holder{}).hold(hc, "k", nil)
+	held.path = "/v1/leases/h1"
 	sess := &BrowserSession{
 		http:       hc,
-		apiKey:     "k",
-		LeaseID:    "l",
+		held:       held,
+		ID:         "l",
 		Handle:     "h1",
 		Generation: 1,
 		Transport:  tr,
@@ -427,7 +393,7 @@ func TestDaemonLaunchSpecOwnersAndProxyStrip(t *testing.T) {
 	journal := filepath.Join(rt, daemonJournalFile)
 
 	t.Setenv(envSessionOwners, "")
-	argsOff := buildDaemonStartArgs(60000, key, locator, journal, true)
+	argsOff := buildDaemonStartArgs(60000, key, locator, journal)
 	if slices.Contains(argsOff, "--owner-dir") {
 		t.Fatalf("expected no --owner-dir when %s is unset: %v", envSessionOwners, argsOff)
 	}
@@ -436,13 +402,10 @@ func TestDaemonLaunchSpecOwnersAndProxyStrip(t *testing.T) {
 	}
 
 	t.Setenv(envSessionOwners, "1")
-	argsOn := buildDaemonStartArgs(60000, key, locator, journal, false)
+	argsOn := buildDaemonStartArgs(60000, key, locator, journal)
 	idx := slices.Index(argsOn, "--owner-dir")
 	if idx < 0 || idx+1 >= len(argsOn) || argsOn[idx+1] != filepath.Join(rt, daemonOwnerDir) {
 		t.Fatalf("expected --owner-dir %q in %v", filepath.Join(rt, daemonOwnerDir), argsOn)
-	}
-	if slices.Contains(argsOn, "--allow-loopback-egress") {
-		t.Fatalf("unexpected --allow-loopback-egress: %v", argsOn)
 	}
 
 	cleaned := cleanLocalDaemonEnv([]string{

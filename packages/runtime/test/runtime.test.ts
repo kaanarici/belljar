@@ -1,96 +1,62 @@
 import { describe, expect, test } from "bun:test";
 import { once } from "node:events";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  unlinkSync,
-  utimesSync,
-  writeFileSync,
-} from "node:fs";
 import http from "node:http";
 import type net from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import {
   type ActionStep,
-  ActionUnknownAfterDispatchError,
   type CapturedApiExchange,
   ControlAuthError,
   LeaseExpiredError,
   type NetworkReceipt,
 } from "@belljar/contracts";
-import * as engineExports from "@belljar/engine";
 import {
   CdpConnectionClosedError,
   type CdpTransport,
   createPipeTransport,
-  HostEgressBroker,
   LocalLeaseProvider,
-  QuietBrowserControl,
   QuietCdpClient,
 } from "@belljar/engine";
-import { getGuardedControlBridge } from "@belljar/engine/internal";
-import { exportApiSpec, inferJsonSchema, templatizePathname } from "../src/api-exporter.ts";
-import { extractCdpBridge } from "../src/cdp-bridge.ts";
-import { isTransportBreakError } from "../src/executor.ts";
-import * as runtimeExports from "../src/index.ts";
+import { exportApiSpec, templatizePathname } from "../src/api-spec.ts";
 import {
-  createLiveViewServer,
-  EncryptedProfileStore,
-  FileProfileStorage,
-  generateProfileMasterKey,
   generateReceiptSigningKeyPair,
-  LiveViewTokenStore,
-  ProfileAuthError,
-  ProfileVersionConflictError,
   ReceiptCleanCertificationError,
   replayApiEndpoint,
-  signEvidenceReceipt,
-  toWebMcpTools,
   verifyReceipt,
 } from "../src/index.ts";
-import { redactRecordHeaders, sanitizeJsonValue } from "../src/network-capture.ts";
-import { buildProfileAad, MemoryProfileStorage, profileStorageKey } from "../src/profiles.ts";
-import { canonicalJsonStringify } from "../src/receipts.ts";
+import { prepareReceiptEvidence, signPreparedReceiptEvidence } from "../src/receipts.ts";
+import { shownHeaders, withoutCredentials } from "../src/redaction.ts";
 import { RuntimeSession } from "../src/session.ts";
-import {
-  computeMyersLineDiff,
-  estimateTokens,
-  projectSnapshotQuery,
-  SnapshotTracker,
-} from "../src/snapshot.ts";
+import { SnapshotTracker } from "../src/snapshot.ts";
+import { estimateTokens } from "../src/snapshot-budget.ts";
+import { snapshotDiff } from "../src/snapshot-diff.ts";
+import { projectSnapshotQuery } from "../src/snapshot-tree.ts";
+
+type Evidence = Parameters<typeof prepareReceiptEvidence>[0];
+type Signing = Parameters<typeof signPreparedReceiptEvidence>[1];
+const signEvidenceReceipt = (input: Evidence & Signing) =>
+  signPreparedReceiptEvidence(prepareReceiptEvidence(input), input);
 
 describe("packages/runtime pure primitives", () => {
-  test("redactRecordHeaders and sanitizeJsonValue strip credentials and mark auth", () => {
-    const { headers, redacted, hasAuthHeader } = redactRecordHeaders({
-      Authorization: "Bearer secret-jwt",
-      Cookie: "sid=abc123",
-      "X-Api-Key": "sk_live_123",
-      Accept: "application/json",
+  test("headers and bodies are shown without credentials, and it is known which were left out", () => {
+    const left = new Set<string>();
+    const sent = { Authorization: "Bearer secret-jwt", Cookie: "sid=abc123", "X-Api-Key": "sk_live_123" };
+    const headers = shownHeaders({ ...sent, Accept: "application/json" }, left);
+    const hidden = "[REDACTED]";
+    expect(headers).toEqual({
+      authorization: hidden,
+      cookie: hidden,
+      "x-api-key": hidden,
+      accept: "application/json",
     });
-    expect(hasAuthHeader).toBe(true);
-    expect(headers.authorization).toBe("[REDACTED]");
-    expect(headers.cookie).toBe("[REDACTED]");
-    expect(headers["x-api-key"]).toBe("[REDACTED]");
-    expect(headers.accept).toBe("application/json");
-    expect(redacted.length).toBe(3);
+    expect([...left].sort()).toEqual(["header:authorization", "header:cookie", "header:x-api-key"]);
 
-    const fields = new Set<string>();
-    const cleaned = sanitizeJsonValue(
-      { user: "ada", password: "pw", nested: { access_token: "tok", count: 3 } },
-      fields,
-    ) as Record<string, unknown>;
-    expect(cleaned.password).toBe("[REDACTED]");
-    expect((cleaned.nested as Record<string, unknown>).access_token).toBe("[REDACTED]");
-    expect((cleaned.nested as Record<string, unknown>).count).toBe(3);
-    expect(fields.has("body:password")).toBe(true);
-    expect(fields.has("body:access_token")).toBe(true);
+    left.clear();
+    const body = { user: "ada", password: "pw", nested: [{ access_token: "tok", count: 3 }] };
+    expect(withoutCredentials(body, left)).toEqual({
+      ...{ user: "ada", password: hidden, nested: [{ access_token: hidden, count: 3 }] },
+    });
+    expect([...left].sort()).toEqual(["body:access_token", "body:password"]);
   });
 
   test("templatizePathname, inferJsonSchema, and exportApiSpec merge endpoints cleanly", () => {
@@ -148,7 +114,6 @@ describe("packages/runtime pure primitives", () => {
     expect(ep.authRequired).toBe(true);
     expect(ep.replayHeaders.authorization).toBeUndefined();
     expect(ep.responseSchema.properties?.tag?.nullable).toBe(true);
-    expect(inferJsonSchema([1, 2, 3])).toEqual({ type: "array", items: { type: "number" } });
     expect(estimateTokens("12345678")).toBe(2);
   });
 
@@ -343,7 +308,6 @@ describe("packages/runtime pure primitives", () => {
     ).toThrow(ReceiptCleanCertificationError);
 
     // Records with undefined array elements must normalize to null and survive JSON round-trip!
-    expect(canonicalJsonStringify([1, undefined, 3])).toBe("[1,null,3]");
     const sparseReceipt = signEvidenceReceipt({
       leaseId: "lease-1",
       generation: 2,
@@ -415,501 +379,44 @@ describe("packages/runtime pure primitives", () => {
     }
   });
 
-  test("observer/read-only control removes public internal bridge symbols, hides raw CDP, rejects mutations & arbitrary JS, and fences post-revocation calls", async () => {
-    // 1. Neither extractCdpBridge nor internal engine bridge/eval symbols are publicly exported.
-    expect("extractCdpBridge" in runtimeExports).toBe(false);
-    expect("INTERNAL_CONTROL_BRIDGE" in engineExports).toBe(false);
-    expect("INTERNAL_EVALUATE_READ_ONLY" in engineExports).toBe(false);
-    expect("getGuardedControlBridge" in engineExports).toBe(false);
-
+  test("a session that may only look can neither change the page nor reach another tab, and ends with its lease", async () => {
     const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     try {
       const deadline = Date.now() + 15_000;
-      const pending = await provider.acquire(
-        {
-          principalId: "p1a-principal",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-          egressPolicy: {},
-          deadlineMs: deadline,
-        },
-        "req-p1a",
-        deadline,
-      );
-      expect(pending.ok).toBe(true);
-      if (!pending.ok) return;
-
-      const { lease } = await provider.ready(pending);
-      const obsTok = provider.issueControlToken(lease.leaseId, lease.generation, {
-        role: "observer",
+      const pending = provider.acquire({
+        principalId: "p1a-principal",
+        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
+        egressPolicy: {},
+        deadlineMs: deadline,
         capability: "read",
       });
-      const obsCtrl = await provider.openControl(lease, "read", { token: obsTok.token });
+      const { control } = await pending.ready;
+      const session = new RuntimeSession(control);
+      const attempts = [
+        () => control.evaluateIsolated("document.title = 'changed'"),
+        () => control.navigate("about:blank"),
+        () => control.openTab(),
+        () => control.send("Page.navigate", { url: "about:blank" }),
+        () => control.send("Input.dispatchMouseEvent", { type: "mousePressed" }),
+        () => control.send("Runtime.evaluate", { expression: "document.title = 'changed'" }),
+        () => session.act({ op: "eval", fn: "document.title = 'changed'" }),
+        () => session.act({ op: "press", key: "a" }),
+      ];
+      for (const attempt of attempts)
+        await expect((async () => attempt())()).rejects.toThrow(ControlAuthError);
+      expect((await session.snapshot()).title).toBe("");
 
-      // 2. QuietBrowserControl must not expose raw cdp, public read-only eval, or ANY symbol backdoors.
-      const ctrlObj = obsCtrl as unknown as Record<string, unknown>;
-      expect(ctrlObj.cdp).toBeUndefined();
-      expect(ctrlObj.evaluateReadOnlyInternal).toBeUndefined();
-      expect(ctrlObj.evaluateReadOnly).toBeUndefined();
-      expect(Object.getOwnPropertySymbols(obsCtrl)).toEqual([]);
-      expect(Object.getOwnPropertySymbols(Object.getPrototypeOf(obsCtrl))).toEqual([]);
-      await expect(obsCtrl.evaluateIsolated("document.title = 'mutated'")).rejects.toThrow(ControlAuthError);
-
-      // 3. Even internal guarded bridge NEVER returns raw cdp or arbitrary evaluateReadOnly.
-      const rawGuarded = getGuardedControlBridge(obsCtrl);
-      expect(rawGuarded).not.toBeNull();
-      const rawGuardedObj = rawGuarded as unknown as Record<string, unknown>;
-      expect("cdp" in rawGuardedObj).toBe(false);
-      expect("evaluateReadOnly" in rawGuardedObj).toBe(false);
-
-      const bridge = extractCdpBridge(obsCtrl);
-      expect(bridge).not.toBeNull();
-      const bridgeObj = bridge as unknown as Record<string, unknown>;
-      expect("cdp" in bridgeObj).toBe(false);
-      expect("evaluateReadOnly" in bridgeObj).toBe(false);
-
-      // Observer cannot invoke mutating CDP methods or target foreign sessions through the guarded bridge.
-      expect(() => bridge!.send("Page.navigate", { url: "about:blank" })).toThrow(ControlAuthError);
-      expect(() => bridge!.send("Input.dispatchMouseEvent", { type: "mousePressed" })).toThrow(
-        ControlAuthError,
-      );
-      expect(() => bridge!.send("Runtime.evaluate", { expression: "document.title='x'" })).toThrow(
-        ControlAuthError,
-      );
-      expect(() =>
-        rawGuarded!.dispatchGuardedCdp("DOM.getDocument", undefined, {
-          scope: "session",
-          sessionId: "foreign-session-id",
-        }),
-      ).toThrow(ControlAuthError);
-
-      // Fixed read-only snapshot probe still works for active observer.
-      const runtimeSession = new RuntimeSession(obsCtrl);
-      const snap = await runtimeSession.snapshot();
-      expect(typeof snap.url).toBe("string");
-
-      // 4. After token revocation, retained bridge cannot send read-only CDP, run probes, or attach listeners.
-      expect(provider.revokeControlToken(lease.leaseId, obsTok.tokenId)).toBe(true);
-      expect(() => bridge!.send("Browser.getVersion")).toThrow();
-      expect(() => bridge!.sendBrowser("Browser.getVersion")).toThrow();
-      expect(() => bridge!.runReadOnlyProbe({ kind: "page_location" })).toThrow();
-      expect(() => bridge!.on("Network.requestWillBeSent", () => {})).toThrow();
-      expect(() => bridge!.onAny("Browser.downloadWillBegin", () => {})).toThrow();
-
-      await runtimeSession.close();
-      await provider.end(lease.leaseId, lease.generation, "completed");
+      await pending.cut();
+      await expect((async () => control.send("Browser.getVersion"))()).rejects.toThrow(LeaseExpiredError);
+      await expect(session.snapshot()).rejects.toThrow(LeaseExpiredError);
+      await pending.end("completed");
     } finally {
       await provider.close();
     }
     expect(provider.liveTrackedPids).toEqual([]);
   });
 
-  test("EncryptedProfileStore enforces AES-256-GCM AAD binding, CAS version conflicts, TTL expiry, and revocation", () => {
-    const keyV1 = generateProfileMasterKey();
-    const keyV2 = generateProfileMasterKey();
-    const store = new EncryptedProfileStore({ keyId: "k1", masterKey: keyV1 });
-
-    expect(buildProfileAad("tenant-a", "crm", 1, ["https://b.test", "https://a.test"]).toString("utf8")).toBe(
-      "tenant-a|crm|1|https://a.test,https://b.test",
-    );
-
-    const bundleV1 = {
-      cookies: [{ name: "sid", value: "super_secret_cookie_v1", domain: "a.test", path: "/" }],
-      origins: [{ origin: "https://a.test", localStorage: { auth: "jwt_secret_123" } }],
-      savedAtMs: 1_000,
-    };
-
-    const meta1 = store.save({
-      principalId: "tenant-a",
-      profileId: "crm",
-      data: bundleV1,
-      allowedOrigins: ["https://a.test"],
-      expectedVersion: 0,
-      ttlMs: 60_000,
-      nowMs: 1_000,
-    });
-    expect(meta1.version).toBe(1);
-    expect(meta1.keyId).toBe("k1");
-    expect(meta1.expiresAtMs).toBe(61_000);
-
-    // At rest ciphertext MUST NOT contain plaintext secrets
-    const rawRec = store.getEncryptedRecord("tenant-a", "crm");
-    expect(rawRec).not.toBeNull();
-    expect(JSON.stringify(rawRec)).not.toContain("super_secret_cookie_v1");
-    expect(JSON.stringify(rawRec)).not.toContain("jwt_secret_123");
-    expect(Buffer.from(rawRec!.iv, "base64").byteLength).toBe(12);
-    expect(Buffer.from(rawRec!.authTag, "base64").byteLength).toBe(16);
-
-    // Legitimate load decrypts cleanly
-    const loaded1 = store.load({
-      principalId: "tenant-a",
-      profileId: "crm",
-      allowedOrigins: ["https://a.test"],
-      nowMs: 2_000,
-    });
-    expect(loaded1?.metadata.version).toBe(1);
-    expect(loaded1?.data.cookies[0]?.value).toBe("super_secret_cookie_v1");
-    expect(loaded1?.data.origins[0]?.localStorage.auth).toBe("jwt_secret_123");
-
-    // Another tenant sees nothing under the same id, and decrypting A's record as B fails closed (AAD).
-    expect(store.load({ principalId: "tenant-b", profileId: "crm", nowMs: 2_000 })).toBeNull();
-    expect(() =>
-      store.decryptRecord(rawRec!, {
-        principalId: "tenant-b",
-        profileId: "crm",
-        allowedOrigins: ["https://a.test"],
-        nowMs: 2_000,
-      }),
-    ).toThrow(ProfileAuthError);
-
-    // Mismatched allowedOrigins AAD MUST fail closed
-    expect(() =>
-      store.load({
-        principalId: "tenant-a",
-        profileId: "crm",
-        allowedOrigins: ["https://evil.test"],
-        nowMs: 2_000,
-      }),
-    ).toThrow(ProfileAuthError);
-
-    // Tampered ciphertext / authTag / version MUST fail closed
-    const tamperedCipher = {
-      ...rawRec!,
-      ciphertext: Buffer.from("tampered-ciphertext-bytes").toString("base64"),
-    };
-    expect(() =>
-      store.decryptRecord(tamperedCipher, {
-        principalId: "tenant-a",
-        profileId: "crm",
-        allowedOrigins: ["https://a.test"],
-        nowMs: 2_000,
-      }),
-    ).toThrow(ProfileAuthError);
-
-    const tamperedVersion = { ...rawRec!, version: 99 };
-    expect(() =>
-      store.decryptRecord(tamperedVersion, {
-        principalId: "tenant-a",
-        profileId: "crm",
-        allowedOrigins: ["https://a.test"],
-        nowMs: 2_000,
-      }),
-    ).toThrow(ProfileAuthError);
-
-    // Expired TTL MUST fail closed
-    expect(() =>
-      store.load({
-        principalId: "tenant-a",
-        profileId: "crm",
-        allowedOrigins: ["https://a.test"],
-        nowMs: 61_001,
-      }),
-    ).toThrow(ProfileAuthError);
-
-    // Key rotation + CAS update succeeds at expectedVersion: 1, then stale writer at 1 fails with ProfileVersionConflictError
-    store.rotateKey("k2", keyV2);
-    const meta2 = store.save({
-      principalId: "tenant-a",
-      profileId: "crm",
-      data: { ...bundleV1, savedAtMs: 3_000 },
-      allowedOrigins: ["https://a.test"],
-      expectedVersion: 1,
-      nowMs: 3_000,
-    });
-    expect(meta2.version).toBe(2);
-    expect(meta2.keyId).toBe("k2");
-
-    expect(() =>
-      store.save({
-        principalId: "tenant-a",
-        profileId: "crm",
-        data: bundleV1,
-        allowedOrigins: ["https://a.test"],
-        expectedVersion: 1,
-        nowMs: 4_000,
-      }),
-    ).toThrow(ProfileVersionConflictError);
-
-    // Cross-tenant revoke/delete see nothing; owner revoke destroys ciphertext and blocks load
-    expect(store.revoke("tenant-b", "crm")).toBe(false);
-    expect(store.delete("tenant-b", "crm")).toBe(false);
-    expect(store.revoke("tenant-a", "crm", 5_000)).toBe(true);
-    expect(store.getEncryptedRecord("tenant-a", "crm")?.ciphertext).toBe("");
-    expect(() => store.load({ principalId: "tenant-a", profileId: "crm", nowMs: 5_001 })).toThrow(
-      ProfileAuthError,
-    );
-    expect(store.delete("tenant-a", "crm")).toBe(true);
-    expect(store.load({ principalId: "tenant-a", profileId: "crm" })).toBeNull();
-  });
-
-  test("EncryptedProfileStore namespaces profile ids per principal; cross-namespace raw records fail closed", () => {
-    const storage = new MemoryProfileStorage();
-    const store = new EncryptedProfileStore({ keyId: "k1", masterKey: generateProfileMasterKey(), storage });
-    const bundle = (secret: string) => ({
-      cookies: [{ name: "sid", value: secret, domain: "a.test", path: "/" }],
-      origins: [],
-      savedAtMs: 1,
-    });
-    const save = (principalId: string, secret: string) =>
-      store.save({
-        principalId,
-        profileId: "default",
-        data: bundle(secret),
-        allowedOrigins: ["https://a.test"],
-        expectedVersion: 0,
-      });
-
-    // Both tenants own "default" independently, each at version 1.
-    expect(save("tenant-a", "secret-a").version).toBe(1);
-    expect(save("tenant-b", "secret-b").version).toBe(1);
-    expect(store.load({ principalId: "tenant-a", profileId: "default" })?.data.cookies[0]?.value).toBe(
-      "secret-a",
-    );
-    expect(store.load({ principalId: "tenant-b", profileId: "default" })?.data.cookies[0]?.value).toBe(
-      "secret-b",
-    );
-    expect(store.getMetadata("tenant-b", "default")?.principalId).toBe("tenant-b");
-    const keyA = profileStorageKey("tenant-a", "default");
-    expect(keyA).not.toBe(profileStorageKey("tenant-b", "default"));
-    expect(keyA).not.toContain("tenant-a");
-
-    // A deleting its "default" leaves B's untouched.
-    expect(store.delete("tenant-a", "default")).toBe(true);
-    expect(store.load({ principalId: "tenant-b", profileId: "default" })?.data.cookies[0]?.value).toBe(
-      "secret-b",
-    );
-
-    // Raw records copied (or relabeled) into another principal's namespace fail AAD authentication.
-    const rawB = store.getEncryptedRecord("tenant-b", "default")!;
-    storage.put(profileStorageKey("tenant-c", "default"), { ...rawB, principalId: "tenant-c" });
-    expect(() => store.load({ principalId: "tenant-c", profileId: "default" })).toThrow(ProfileAuthError);
-    storage.put(profileStorageKey("tenant-d", "default"), rawB);
-    expect(() => store.load({ principalId: "tenant-d", profileId: "default" })).toThrow(ProfileAuthError);
-    expect(() => save("tenant-d", "squat")).toThrow(ProfileAuthError);
-  });
-
-  test("LiveViewTokenStore and createLiveViewServer enforce hashed token separation, read-only SSE frames, and immediate stop on lease end", async () => {
-    const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
-    try {
-      const deadline = Date.now() + 15_000;
-      const pending = await provider.acquire(
-        {
-          principalId: "live-view-tenant",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: { mode: "headless-new", viewport: { width: 800, height: 600 } },
-          egressPolicy: {},
-          deadlineMs: deadline,
-        },
-        "lv-req-1",
-        deadline,
-      );
-      expect(pending.ok).toBe(true);
-      if (!pending.ok) return;
-
-      const { lease, controlToken } = await provider.ready(pending);
-      const control = await provider.openControl(lease, "full", { token: controlToken.token });
-      const tokenStore = new LiveViewTokenStore();
-      const liveServer = await createLiveViewServer({
-        control,
-        lease,
-        tokenStore,
-        quality: 55,
-        maxWidth: 640,
-        maxHeight: 360,
-      });
-
-      const lvToken = tokenStore.issue(lease, 10_000);
-      expect(lvToken.token.startsWith("pblv_")).toBe(true);
-      expect(lvToken.tokenHash).not.toBe(lvToken.token);
-
-      // Missing token & mutation control token rejected with 401; POST rejected with 405
-      expect((await fetch(liveServer.streamUrl)).status).toBe(401);
-      expect(
-        (await fetch(liveServer.streamUrl, { headers: { authorization: `Bearer ${controlToken.token}` } }))
-          .status,
-      ).toBe(401);
-      expect(
-        (
-          await fetch(liveServer.streamUrl, {
-            method: "POST",
-            headers: { authorization: `Bearer ${lvToken.token}` },
-          })
-        ).status,
-      ).toBe(405);
-
-      // Live-view token MUST NOT work on provider.openControl
-      await expect(provider.openControl(lease, "read", { token: lvToken.token })).rejects.toThrow(
-        ControlAuthError,
-      );
-
-      // Valid live-view token fetches valid JPEG frame!
-      const frameRes = await fetch(liveServer.frameUrl, {
-        headers: { authorization: `Bearer ${lvToken.token}` },
-      });
-      expect(frameRes.status).toBe(200);
-      expect(frameRes.headers.get("content-type")).toBe("image/jpeg");
-      const jpeg = new Uint8Array(await frameRes.arrayBuffer());
-      expect(jpeg.length).toBeGreaterThan(100);
-      expect(jpeg[0]).toBe(0xff);
-      expect(jpeg[1]).toBe(0xd8);
-      expect(jpeg[2]).toBe(0xff);
-
-      // Revoked live-view token returns 401
-      expect(liveServer.revokeToken(lvToken.tokenId)).toBe(true);
-      expect(
-        (await fetch(liveServer.frameUrl, { headers: { authorization: `Bearer ${lvToken.token}` } })).status,
-      ).toBe(401);
-
-      // Ending lease immediately closes live-view server
-      await provider.end(lease.leaseId, lease.generation, "completed");
-      await new Promise((resolve) => setTimeout(resolve, 40));
-      expect(liveServer.isClosed).toBe(true);
-    } finally {
-      await provider.close();
-    }
-    expect(provider.liveTrackedPids).toEqual([]);
-  });
-
-  test("revoking token or lease during an in-flight uncached /frame capture returns 401 without leaking JPEG bytes", async () => {
-    const broker = await HostEgressBroker.start();
-    let emitMessage: (payload: string) => void = () => {};
-    let closed = false;
-    let leaseActive = true;
-
-    let pendingScreenshotId: number | null = null;
-    let onScreenshotStarted: (() => void) | null = null;
-
-    const fakeJpegBase64 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]).toString(
-      "base64",
-    );
-
-    const transport: CdpTransport = {
-      send(payload: string) {
-        const msg = JSON.parse(payload) as { id: number; method: string };
-        if (msg.method === "Page.captureScreenshot") {
-          pendingScreenshotId = msg.id;
-          onScreenshotStarted?.();
-          return;
-        }
-        queueMicrotask(() => {
-          if (!closed) {
-            emitMessage(JSON.stringify({ id: msg.id, result: {} }));
-          }
-        });
-      },
-      onMessage(handler) {
-        emitMessage = handler;
-      },
-      onClose() {},
-      close() {
-        closed = true;
-      },
-    };
-
-    const cdp = new QuietCdpClient(transport);
-    const deadlineMs = Date.now() + 20_000;
-    const leaseRef = {
-      leaseId: "lease-live-frame",
-      generation: 1,
-      principalId: "live-frame-tenant",
-      deadlineMs,
-    };
-
-    const control = await QuietBrowserControl.attach({
-      leaseId: leaseRef.leaseId,
-      principalId: leaseRef.principalId,
-      generation: leaseRef.generation,
-      capability: "read",
-      role: "observer",
-      deadlineMs,
-      cdp,
-      sessionId: "sid-live-frame",
-      preEnabled: true,
-      broker,
-      egressPolicy: {},
-      readiness: {
-        leaseId: leaseRef.leaseId,
-        generation: 1,
-        bootMode: "cold_spawn",
-        isolationClass: "process_single_use",
-        engineVersion: "159.0.8154.58",
-        engineDigest: "sha256:test",
-        reboundAtMs: Date.now(),
-        phases: { queueMs: 0, allocateMs: 0, rebindMs: 0, contextMs: 0, totalReadyMs: 1 },
-      },
-      assertActive: () => {
-        if (!leaseActive) {
-          throw new Error("lease inactive");
-        }
-      },
-    });
-
-    const tokenStore = new LiveViewTokenStore();
-    const liveServer = await createLiveViewServer({
-      control,
-      lease: leaseRef,
-      tokenStore,
-    });
-
-    try {
-      // Case 1: Token revoked while uncached Page.captureScreenshot is in flight.
-      const tok1 = liveServer.issueToken(10_000);
-      const started1 = new Promise<void>((resolve) => {
-        onScreenshotStarted = resolve;
-      });
-      const req1 = fetch(liveServer.frameUrl, {
-        headers: { authorization: `Bearer ${tok1.token}` },
-      });
-      await started1;
-      expect(pendingScreenshotId).not.toBeNull();
-      expect(liveServer.revokeToken(tok1.tokenId)).toBe(true);
-
-      // Now complete the in-flight screenshot with valid JPEG data.
-      emitMessage(JSON.stringify({ id: pendingScreenshotId, result: { data: fakeJpegBase64 } }));
-      pendingScreenshotId = null;
-
-      const res1 = await req1;
-      expect(res1.status).toBe(401);
-      expect(res1.headers.get("content-type")).toContain("application/json");
-      const body1 = (await res1.json()) as { reason?: string };
-      expect(body1.reason).toBe("token_revoked");
-
-      // Case 2: Lease becomes inactive while uncached Page.captureScreenshot is in flight on a fresh server.
-      await liveServer.close();
-      const liveServer2 = await createLiveViewServer({
-        control,
-        lease: leaseRef,
-        tokenStore,
-      });
-      try {
-        const tok2 = liveServer2.issueToken(10_000);
-        const started2 = new Promise<void>((resolve) => {
-          onScreenshotStarted = resolve;
-        });
-        const req2 = fetch(liveServer2.frameUrl, {
-          headers: { authorization: `Bearer ${tok2.token}` },
-        });
-        await started2;
-        leaseActive = false;
-        emitMessage(JSON.stringify({ id: pendingScreenshotId, result: { data: fakeJpegBase64 } }));
-        pendingScreenshotId = null;
-
-        const res2 = await req2;
-        expect(res2.status).toBe(401);
-        const body2 = (await res2.json()) as { reason?: string };
-        expect(body2.reason).toBe("lease_inactive");
-      } finally {
-        await liveServer2.close();
-      }
-    } finally {
-      await liveServer.close();
-      await control.close();
-      cdp.close();
-      await broker.close();
-    }
-  });
-
-  test("computeMyersLineDiff, projectSnapshotQuery, and SnapshotTracker produce exact +/-/~ diffs with auto-fallback and honest token accounting", () => {
+  test("snapshotDiff, projectSnapshotQuery, and SnapshotTracker produce exact +/-/~ diffs with auto-fallback and honest token accounting", () => {
     const baseLines = [
       'page "Dashboard" (https://app.test/)',
       "  main[workspace]",
@@ -923,12 +430,10 @@ describe("packages/runtime pure primitives", () => {
     nextLines.push('    text "Alert: deploy complete"');
     nextLines.splice(10, 1);
 
-    const diff = computeMyersLineDiff(baseLines, nextLines, 2, 1);
-    expect(diff.changed).toBe(true);
-    expect(diff.text).not.toBeNull();
-    expect(diff.text!).toContain('~     textbox @e1 "Search" [val="alpha"]');
-    expect(diff.text!).toContain('+     text "Alert: deploy complete"');
-    expect(diff.text!).toContain('-     text "Node 6: healthy"');
+    const diff = snapshotDiff(baseLines, nextLines, 2, 1);
+    expect(diff).toContain('~     textbox @e1 "Search" [val="alpha"]');
+    expect(diff).toContain('+     text "Alert: deploy complete"');
+    expect(diff).toContain('-     text "Node 6: healthy"');
 
     const tracker = new SnapshotTracker();
     const raw1 = {
@@ -991,57 +496,12 @@ describe("packages/runtime pure primitives", () => {
     expect(snapReset.savedTokens).toBe(0);
 
     // Query projection preserves ancestors + bounded descendants and filters nodes
-    const projected = projectSnapshotQuery(baseLines, raw1.nodes, "Refresh");
+    const projected = projectSnapshotQuery(raw1, "Refresh");
     expect(projected.lines[0]).toContain('page "Dashboard"');
     expect(projected.lines.some((l) => l.includes("main[workspace]"))).toBe(true);
     expect(projected.lines.some((l) => l.includes('button @e2 "Refresh"'))).toBe(true);
     expect(projected.lines.some((l) => l.includes("Node 15"))).toBe(false);
     expect(Object.keys(projected.nodes)).toEqual(["@e2"]);
-  });
-
-  test("ExportedApiSpec.toWebMcpTools() projects endpoints to unified WebMCP schemas without polluting JSON output", () => {
-    const spec = exportApiSpec(
-      [
-        {
-          requestId: "w1",
-          method: "POST",
-          url: "https://api.belljar.test/v1/orders/42?dryRun=true",
-          origin: "https://api.belljar.test",
-          pathname: "/v1/orders/42",
-          queryParams: { dryRun: "true" },
-          status: 201,
-          contentType: "application/json",
-          requestHeaders: { accept: "application/json", authorization: "[REDACTED]" },
-          responseHeaders: { "content-type": "application/json" },
-          requestBody: { sku: "pro-1", quantity: 3 },
-          responseBody: { ok: true },
-          responseBytes: 11,
-          durationMs: 5,
-          authRequired: true,
-          capturedAtMs: Date.now(),
-        },
-      ],
-      "https://api.belljar.test/",
-    );
-
-    expect(typeof spec.toWebMcpTools).toBe("function");
-    const viaMethod = spec.toWebMcpTools!();
-    const viaStandalone = toWebMcpTools(spec);
-    expect(viaMethod).toEqual(viaStandalone);
-    expect(viaMethod.length).toBe(1);
-    const tool = viaMethod[0]!;
-    expect(tool.name).toBe("post_v1_orders_by_order_id");
-    expect(tool.source).toBe("exported_api");
-    expect(tool.readOnlyHint).toBe(false);
-    expect(tool.inputSchema.properties?.orderId?.type).toBe("string");
-    expect(tool.inputSchema.properties?.dryRun?.type).toBe("string");
-    expect(tool.inputSchema.properties?.sku?.type).toBe("string");
-    expect(tool.inputSchema.properties?.quantity?.type).toBe("number");
-    expect(tool.inputSchema.required).toEqual(["orderId", "quantity", "sku"]);
-    // Non-enumerable method never alters JSON serialization
-    expect(Object.keys(JSON.parse(JSON.stringify(spec)) as Record<string, unknown>)).not.toContain(
-      "toWebMcpTools",
-    );
   });
 
   test("isolated-world pristine getters resist hostile main-world prototype tampering and leave zero main-world Symbol leaks", async () => {
@@ -1073,36 +533,28 @@ describe("packages/runtime pure primitives", () => {
     const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     try {
       const deadline = Date.now() + 15_000;
-      const pending = await provider.acquire(
-        {
-          principalId: "pristine-proto-test",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-          egressPolicy: { allowLoopbackOrigins: [origin] },
-          deadlineMs: deadline,
-        },
-        "req-pristine",
-        deadline,
-      );
-      expect(pending.ok).toBe(true);
-      if (!pending.ok) return;
+      const pending = provider.acquire({
+        principalId: "pristine-proto-test",
+        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
+        egressPolicy: { allowLoopbackOrigins: [origin] },
+        deadlineMs: deadline,
+      });
 
-      const { lease, controlToken } = await provider.ready(pending);
-      const ctrl = await provider.openControl(lease, "full", { token: controlToken.token });
+      const { control } = await pending.ready;
+      const ctrl = control;
       const session = new RuntimeSession(ctrl);
       try {
         await session.goto(`${origin}/`, { waitUntil: "load" });
         const snap = await session.snapshot();
         const btn = Object.values(snap.nodes).find((n) => n.role === "button");
         expect(btn).toBeDefined();
-        expect(btn!.name).toBe("Real Secure Action");
+        expect(btn).toMatchObject({ name: "Real Button", label: "Real Secure Action" });
         expect(btn!.name).not.toContain("POISONED");
         expect(btn!.rect!.width).toBeGreaterThan(0);
         expect(btn!.rect!.height).toBeGreaterThan(0);
 
         // Verify zero Symbol/property leaks into main world via a main-world script check
-        const bridge = extractCdpBridge(ctrl)!;
-        const mainWorldCheck = await bridge.send<{
+        const mainWorldCheck = await ctrl.send<{
           result?: { value?: { symbols: number; keys: string[] } };
         }>("Runtime.evaluate", {
           expression: `(() => {
@@ -1117,119 +569,13 @@ describe("packages/runtime pure primitives", () => {
         expect(mainWorldCheck.result?.value).toEqual({ symbols: 0, keys: [] });
       } finally {
         await session.close();
-        await provider.end(lease.leaseId, lease.generation, "completed");
+        await pending.end("completed");
       }
     } finally {
       await provider.close();
       await new Promise<void>((resolve) => srv.close(() => resolve()));
     }
     expect(provider.liveTrackedPids).toEqual([]);
-  });
-
-  test("FileProfileStorage persists AES-256-GCM ciphertext on disk (0o600) and decrypts across fresh EncryptedProfileStore instances", () => {
-    const dir = mkdtempSync(join(tmpdir(), "belljar-profile-file-"));
-    try {
-      const masterKey = generateProfileMasterKey();
-      const store1 = new EncryptedProfileStore({
-        keyId: "disk-k1",
-        masterKey,
-        storage: new FileProfileStorage(dir),
-      });
-
-      const savedMeta = store1.save({
-        principalId: "tenant-disk",
-        profileId: "login-session",
-        allowedOrigins: ["https://app.example.test"],
-        data: {
-          cookies: [
-            {
-              name: "sid",
-              value: "super_secret_disk_cookie_999",
-              domain: "app.example.test",
-              path: "/",
-              httpOnly: true,
-              secure: true,
-            },
-          ],
-          origins: [
-            {
-              origin: "https://app.example.test",
-              localStorage: { auth_token: "super_secret_disk_ls_888" },
-            },
-          ],
-          savedAtMs: Date.now(),
-        },
-      });
-      expect(savedMeta.version).toBe(1);
-
-      const files = readdirSync(dir).filter((f) => f.endsWith(".json"));
-      expect(files.length).toBe(1);
-      const diskPath = join(dir, files[0]!);
-      const rawDisk = readFileSync(diskPath, "utf8");
-      expect(rawDisk).not.toContain("super_secret_disk_cookie_999");
-      expect(rawDisk).not.toContain("super_secret_disk_ls_888");
-      if (process.platform !== "win32") {
-        expect(statSync(diskPath).mode & 0o777).toBe(0o600);
-      }
-
-      // Brand-new store instance (simulating process restart) decrypts cleanly
-      const store2 = new EncryptedProfileStore({
-        keyId: "disk-k1",
-        masterKey,
-        storage: new FileProfileStorage(dir),
-      });
-      const loaded = store2.load({
-        principalId: "tenant-disk",
-        profileId: "login-session",
-        allowedOrigins: ["https://app.example.test"],
-      });
-      expect(loaded).not.toBeNull();
-      expect(loaded!.metadata.version).toBe(1);
-      expect(loaded!.data.cookies[0]?.value).toBe("super_secret_disk_cookie_999");
-      expect(loaded!.data.origins[0]?.localStorage.auth_token).toBe("super_secret_disk_ls_888");
-
-      // CAS conflict across restarted store fails closed
-      expect(() =>
-        store2.save({
-          principalId: "tenant-disk",
-          profileId: "login-session",
-          allowedOrigins: ["https://app.example.test"],
-          expectedVersion: 0,
-          data: { cookies: [], origins: [], savedAtMs: Date.now() },
-        }),
-      ).toThrow(ProfileVersionConflictError);
-
-      // One that signs nobody in is refused, and does not take the place of one that does.
-      const app = "https://app.example.test";
-      for (const [profileId, localStorage, allowed, reason] of [
-        ["login-session", { a: "1" }, app, "empty"],
-        ["nothing", {}, app, "empty"],
-        ["partial", { a: "1" }, "app.example.test:443", "invalid_origin"],
-      ] as Array<[string, Record<string, string>, string, string]>) {
-        const data = { cookies: [], origins: [{ origin: app, localStorage }], savedAtMs: Date.now() };
-        expect(() =>
-          store2.save({ principalId: "tenant-disk", profileId, allowedOrigins: [allowed], data }),
-        ).toThrow(expect.objectContaining({ reason }));
-      }
-      expect(store2.load({ principalId: "tenant-disk", profileId: "nothing" })).toBeNull();
-
-      // Another tenant's namespace is empty; a record copied into it fails closed (AAD)
-      expect(store2.load({ principalId: "tenant-other", profileId: "login-session" })).toBeNull();
-      const copied = new FileProfileStorage(dir);
-      copied.put(
-        profileStorageKey("tenant-other", "login-session"),
-        store2.getEncryptedRecord("tenant-disk", "login-session")!,
-      );
-      expect(() =>
-        store2.load({
-          principalId: "tenant-other",
-          profileId: "login-session",
-          allowedOrigins: ["https://app.example.test"],
-        }),
-      ).toThrow(ProfileAuthError);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
   });
 
   test("detectHandoff catches DataDome interstitials and HTTP 403/429 security blocks; cross-doc click settles <500ms; unknown op is refused", async () => {
@@ -1295,22 +641,15 @@ describe("packages/runtime pure primitives", () => {
     const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     try {
       const deadline = Date.now() + 25_000;
-      const pending = await provider.acquire(
-        {
-          principalId: "runtime-handoff-nav-test",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 }, locale: "en-US" },
-          egressPolicy: { allowLoopbackOrigins: [origin] },
-          deadlineMs: deadline,
-        },
-        "req-handoff-nav-1",
-        deadline,
-      );
-      expect(pending.ok).toBe(true);
-      if (!pending.ok) return;
+      const pending = provider.acquire({
+        principalId: "runtime-handoff-nav-test",
+        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 }, locale: "en-US" },
+        egressPolicy: { allowLoopbackOrigins: [origin] },
+        deadlineMs: deadline,
+      });
 
-      const { lease, controlToken } = await provider.ready(pending);
-      const ctrl = await provider.openControl(lease, "full", { token: controlToken.token });
+      const { control } = await pending.ready;
+      const ctrl = control;
       const session = new RuntimeSession(ctrl);
       try {
         // 1. DataDome empty-body frame detection
@@ -1358,13 +697,13 @@ describe("packages/runtime pure primitives", () => {
         expect(navElapsedMs).toBeLessThan(500);
         expect(clickReceipt.settledMs ?? 0).toBeLessThan(500);
 
-        // 6. Unknown / missing op is deterministically refused with reason "unsupported_op"
+        // 6. A step that makes no sense is refused, and none of its batch runs
         const missingOpRes = await session.run([{ type: "click", target: "@e1" } as unknown as ActionStep]);
         expect(missingOpRes.ok).toBe(false);
         expect(missingOpRes.outcome).toBe("action_failed");
-        expect(missingOpRes.steps[0]?.ok).toBe(false);
-        expect(missingOpRes.steps[0]?.effect).toBe("refused");
-        expect(missingOpRes.steps[0]?.evidence?.reason).toBe("unsupported_op");
+        expect(missingOpRes.steps).toEqual([]);
+        expect(missingOpRes.effect).toBe("refused");
+        expect(missingOpRes.evidence?.reason).toBe("invalid_step");
 
         const bogusOpRes = await session.act({ op: "teleport" } as unknown as ActionStep);
         expect(bogusOpRes.ok).toBe(false);
@@ -1372,301 +711,13 @@ describe("packages/runtime pure primitives", () => {
         expect(bogusOpRes.evidence.reason).toBe("unsupported_op");
       } finally {
         await session.close();
-        await provider.end(lease.leaseId, lease.generation, "completed");
+        await pending.end("completed");
       }
     } finally {
       await provider.close();
       await new Promise<void>((resolve) => srv.close(() => resolve()));
     }
     expect(provider.liveTrackedPids).toEqual([]);
-  });
-
-  test("FileProfileStorage enforces cross-instance & cross-process atomic CAS, recovers stale locks, and leaves zero .tmp-* files on failed writes", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "belljar-profile-cas-"));
-    try {
-      const masterKey = generateProfileMasterKey();
-      const storeA = new EncryptedProfileStore({
-        keyId: "k1",
-        masterKey,
-        storage: new FileProfileStorage(dir),
-      });
-      const storeB = new EncryptedProfileStore({
-        keyId: "k1",
-        masterKey,
-        storage: new FileProfileStorage(dir),
-      });
-
-      // 1. Two instances sharing a directory reject stale expectedVersion and cross-principal writes
-      const saved1 = storeA.save({
-        principalId: "tenant-a",
-        profileId: "shared-key",
-        allowedOrigins: ["https://app.example.test"],
-        expectedVersion: 0,
-        data: {
-          cookies: [{ name: "login", value: "x", domain: "example.com", path: "/" }],
-          origins: [],
-          savedAtMs: 1,
-        },
-      });
-      expect(saved1.version).toBe(1);
-
-      expect(() =>
-        storeB.save({
-          principalId: "tenant-a",
-          profileId: "shared-key",
-          allowedOrigins: ["https://app.example.test"],
-          expectedVersion: 0,
-          data: {
-            cookies: [{ name: "login", value: "x", domain: "example.com", path: "/" }],
-            origins: [],
-            savedAtMs: 2,
-          },
-        }),
-      ).toThrow(ProfileVersionConflictError);
-
-      // Another principal gets its own "shared-key" in the same directory.
-      expect(
-        storeB.save({
-          principalId: "tenant-b",
-          profileId: "shared-key",
-          allowedOrigins: ["https://app.example.test"],
-          expectedVersion: 0,
-          data: {
-            cookies: [{ name: "login", value: "x", domain: "example.com", path: "/" }],
-            origins: [],
-            savedAtMs: 3,
-          },
-        }).version,
-      ).toBe(1);
-
-      // 2. Real two-process concurrent CAS race on absent record: strictly ONE succeeds, the other gets conflict/tenant_mismatch
-      const profilesModulePath = join(import.meta.dir, "../src/profiles.ts");
-      const raceScript = `
-        import { FileProfileStorage } from ${JSON.stringify(profilesModulePath)};
-        const dir = process.env.BELLJAR_RACE_DIR;
-        const principal = process.env.BELLJAR_RACE_PRINCIPAL;
-        const storage = new FileProfileStorage(dir);
-        const rec = {
-          principalId: principal,
-          profileId: "race-profile",
-          version: 1,
-          keyId: "k1",
-          algorithm: "aes-256-gcm",
-          allowedOrigins: ["https://race.example"],
-          iv: "AAAAAAAAAAAAAAAA",
-          authTag: "AAAAAAAAAAAAAAAAAAAAAA==",
-          ciphertext: "AAAA",
-          createdAtMs: 1,
-          updatedAtMs: 1,
-        };
-        try {
-          storage.put("race-profile", rec, 0);
-          console.log("OK:" + principal);
-        } catch (err) {
-          console.log("ERR:" + (err?.code || err?.message));
-        }
-      `;
-      const p1 = Bun.spawn([process.execPath, "-e", raceScript], {
-        env: { ...process.env, BELLJAR_RACE_DIR: dir, BELLJAR_RACE_PRINCIPAL: "proc-alpha" },
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const p2 = Bun.spawn([process.execPath, "-e", raceScript], {
-        env: { ...process.env, BELLJAR_RACE_DIR: dir, BELLJAR_RACE_PRINCIPAL: "proc-beta" },
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const [out1, out2] = await Promise.all([
-        new Response(p1.stdout).text(),
-        new Response(p2.stdout).text(),
-      ]);
-      await Promise.all([p1.exited, p2.exited]);
-      const outcomes = [out1.trim(), out2.trim()];
-      expect(outcomes.filter((o) => o.startsWith("OK:")).length).toBe(1);
-      expect(outcomes.filter((o) => o.startsWith("ERR:")).length).toBe(1);
-
-      // 3. Stale lockfile from a dead PID is recovered automatically
-      const nsA = profileStorageKey("tenant-a", "shared-key").slice(0, 32);
-      const lockFile = join(
-        dir,
-        `${readdirSync(dir).find((f) => f.startsWith(nsA) && f.endsWith(".json"))!}.lock`,
-      );
-      writeFileSync(lockFile, JSON.stringify({ pid: 999_999, acquiredAtMs: Date.now() - 60_000 }), "utf8");
-      const saved2 = storeA.save({
-        principalId: "tenant-a",
-        profileId: "shared-key",
-        allowedOrigins: ["https://app.example.test"],
-        expectedVersion: 1,
-        data: {
-          cookies: [{ name: "login", value: "x", domain: "example.com", path: "/" }],
-          origins: [],
-          savedAtMs: 4,
-        },
-      });
-      expect(saved2.version).toBe(2);
-
-      // 4. Failed rename MUST clean up temp file so ZERO .tmp-* files remain
-      const failDir = mkdtempSync(join(tmpdir(), "belljar-profile-tmpfail-"));
-      try {
-        const storage = new FileProfileStorage(failDir);
-        // Pre-create a directory at the exact target file path so renameSync fails with EISDIR
-        const probeStore = new EncryptedProfileStore({ keyId: "k1", masterKey, storage });
-        probeStore.save({
-          principalId: "tenant-fail",
-          profileId: "fail-key",
-          allowedOrigins: ["https://fail.example"],
-          data: {
-            cookies: [{ name: "login", value: "x", domain: "example.com", path: "/" }],
-            origins: [],
-            savedAtMs: 1,
-          },
-        });
-        const targetFile = join(failDir, readdirSync(failDir).find((f) => f.endsWith(".json"))!);
-        rmSync(targetFile);
-        mkdirSync(targetFile);
-
-        expect(() =>
-          storage.put(
-            profileStorageKey("tenant-fail", "fail-key"),
-            {
-              principalId: "tenant-fail",
-              profileId: "fail-key",
-              version: 1,
-              keyId: "k1",
-              algorithm: "aes-256-gcm",
-              allowedOrigins: ["https://fail.example"],
-              iv: "AAAAAAAAAAAAAAAA",
-              authTag: "AAAAAAAAAAAAAAAAAAAAAA==",
-              ciphertext: "AAAA",
-              createdAtMs: 1,
-              updatedAtMs: 1,
-            },
-            0,
-          ),
-        ).toThrow();
-        const residue = readdirSync(failDir).filter((f) => f.startsWith(".tmp-") || f.endsWith(".lock"));
-        expect(residue).toEqual([]);
-      } finally {
-        rmSync(failDir, { recursive: true, force: true });
-      }
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  test("FileProfileStorage never evicts a live owner beyond staleLockMs and ownership-checked release never unlinks another holder's lock (A/B/C)", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "belljar-profile-lock-abc-"));
-    const sampleRecord = (principalId: string, profileId: string, version: number) => ({
-      principalId,
-      profileId,
-      version,
-      keyId: "k1",
-      algorithm: "aes-256-gcm" as const,
-      allowedOrigins: ["https://lock.example"],
-      iv: "AAAAAAAAAAAAAAAA",
-      authTag: "AAAAAAAAAAAAAAAAAAAAAA==",
-      ciphertext: "AAAA",
-      createdAtMs: 1,
-      updatedAtMs: 1,
-    });
-
-    try {
-      const seedStorage = new FileProfileStorage(dir, { staleLockMs: 50, lockTimeoutMs: 500 });
-      seedStorage.put("live-owner-key", sampleRecord("tenant-a", "live-owner-key", 1), 0);
-      const profileFile = readdirSync(dir).find(
-        (f) => f.startsWith("live-owner-key-") && f.endsWith(".json"),
-      )!;
-      const lockFile = join(dir, `${profileFile}.lock`);
-
-      // (i) Live owner A holds lock far longer than staleLockMs (50ms) -> contender B MUST NOT evict A
-      const liveChild = Bun.spawn(
-        [process.execPath, "-e", "console.log('ready'); setTimeout(() => {}, 10000);"],
-        { stdout: "pipe", stderr: "pipe" },
-      );
-      try {
-        const reader = liveChild.stdout.getReader();
-        await reader.read();
-        reader.releaseLock();
-
-        writeFileSync(
-          lockFile,
-          JSON.stringify({
-            token: "owner-a-live-token",
-            pid: liveChild.pid,
-            createdAtMs: Date.now(),
-          }),
-          { encoding: "utf8", mode: 0o600 },
-        );
-        const oldDate = new Date(Date.now() - 10_000);
-        utimesSync(lockFile, oldDate, oldDate);
-
-        const contenderB = new FileProfileStorage(dir, { staleLockMs: 50, lockTimeoutMs: 120 });
-        expect(() =>
-          contenderB.put("live-owner-key", sampleRecord("tenant-a", "live-owner-key", 2), 1),
-        ).toThrow(/Timed out acquiring FileProfileStorage lock/);
-
-        // Live owner A's lockfile must remain untouched
-        expect(existsSync(lockFile)).toBe(true);
-        const remainingLock = JSON.parse(readFileSync(lockFile, "utf8")) as { token: string; pid: number };
-        expect(remainingLock.token).toBe("owner-a-live-token");
-        expect(remainingLock.pid).toBe(liveChild.pid);
-      } finally {
-        liveChild.kill("SIGKILL");
-        await liveChild.exited;
-      }
-
-      // Once owner A dies (ESRCH), contender B recovers the dead-PID lock cleanly
-      const contenderBAfterDeath = new FileProfileStorage(dir, { staleLockMs: 50, lockTimeoutMs: 1_000 });
-      contenderBAfterDeath.put("live-owner-key", sampleRecord("tenant-a", "live-owner-key", 2), 1);
-      expect(contenderBAfterDeath.get("live-owner-key")?.version).toBe(2);
-
-      // (ii) Ownership-checked release (A/B/C): owner A releasing MUST NEVER delete holder B's lock, so C stays blocked
-      class LockSwapProbeStorage extends FileProfileStorage {
-        onGetInsideLock?: () => void;
-        override get(key: string) {
-          this.onGetInsideLock?.();
-          return super.get(key);
-        }
-      }
-
-      const ownerA = new LockSwapProbeStorage(dir, { staleLockMs: 50, lockTimeoutMs: 500 });
-      let swapped = false;
-      ownerA.onGetInsideLock = () => {
-        if (swapped) return;
-        swapped = true;
-        // Simulate holder B now owning lockFile with a distinct token & inode
-        unlinkSync(lockFile);
-        writeFileSync(
-          lockFile,
-          JSON.stringify({ token: "holder-b-token", pid: process.pid, createdAtMs: Date.now() }),
-          { encoding: "utf8", mode: 0o600 },
-        );
-      };
-
-      ownerA.put("live-owner-key", sampleRecord("tenant-a", "live-owner-key", 3), 2);
-      expect(swapped).toBe(true);
-      expect(existsSync(lockFile)).toBe(true);
-      const preservedB = JSON.parse(readFileSync(lockFile, "utf8")) as { token: string; pid: number };
-      expect(preservedB.token).toBe("holder-b-token");
-      expect(preservedB.pid).toBe(process.pid);
-
-      // Contender C MUST still be blocked by holder B's live lock
-      const contenderC = new FileProfileStorage(dir, { staleLockMs: 50, lockTimeoutMs: 90 });
-      expect(() =>
-        contenderC.put("live-owner-key", sampleRecord("tenant-a", "live-owner-key", 4), 3),
-      ).toThrow(/Timed out acquiring FileProfileStorage lock/);
-
-      // (iii) Corrupt lockfile older than staleLockMs IS recovered cleanly
-      writeFileSync(lockFile, "{corrupt-lock", { encoding: "utf8", mode: 0o600 });
-      const staleDate = new Date(Date.now() - 5_000);
-      utimesSync(lockFile, staleDate, staleDate);
-      const recoverCorrupt = new FileProfileStorage(dir, { staleLockMs: 50, lockTimeoutMs: 1_000 });
-      recoverCorrupt.put("live-owner-key", sampleRecord("tenant-a", "live-owner-key", 4), 3);
-      expect(recoverCorrupt.get("live-owner-key")?.version).toBe(4);
-      expect(existsSync(lockFile)).toBe(false);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
   });
 
   test("detectHandoff ignores footer newsletter reCAPTCHA/Turnstile on full editorial pages while detecting genuine challenge interstitials", async () => {
@@ -1725,21 +776,14 @@ describe("packages/runtime pure primitives", () => {
     const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     try {
       const deadline = Date.now() + 20_000;
-      const pending = await provider.acquire(
-        {
-          principalId: "handoff-fp-check",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-          egressPolicy: { allowLoopbackOrigins: [origin] },
-          deadlineMs: deadline,
-        },
-        "req-handoff-fp",
-        deadline,
-      );
-      expect(pending.ok).toBe(true);
-      if (!pending.ok) return;
-      const { lease, controlToken } = await provider.ready(pending);
-      const ctrl = await provider.openControl(lease, "full", { token: controlToken.token });
+      const pending = provider.acquire({
+        principalId: "handoff-fp-check",
+        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
+        egressPolicy: { allowLoopbackOrigins: [origin] },
+        deadlineMs: deadline,
+      });
+      const { control } = await pending.ready;
+      const ctrl = control;
       const session = new RuntimeSession(ctrl);
       try {
         // 1. Full editorial article with footer reCAPTCHA -> NOT a challenge gate!
@@ -1760,7 +804,7 @@ describe("packages/runtime pure primitives", () => {
         expect(recaptchaDetect.reason).toBe("interactive_challenge");
       } finally {
         await session.close();
-        await provider.end(lease.leaseId, lease.generation, "completed");
+        await pending.end("completed");
       }
     } finally {
       await provider.close();
@@ -1824,21 +868,14 @@ describe("packages/runtime pure primitives", () => {
     const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     try {
       const deadline = Date.now() + 20_000;
-      const pending = await provider.acquire(
-        {
-          principalId: "runtime-regressions",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-          egressPolicy: { allowLoopbackOrigins: [origin] },
-          deadlineMs: deadline,
-        },
-        "req-runtime-regressions",
-        deadline,
-      );
-      expect(pending.ok).toBe(true);
-      if (!pending.ok) return;
-      const { lease, controlToken } = await provider.ready(pending);
-      const ctrl = await provider.openControl(lease, "full", { token: controlToken.token });
+      const pending = provider.acquire({
+        principalId: "runtime-regressions",
+        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
+        egressPolicy: { allowLoopbackOrigins: [origin] },
+        deadlineMs: deadline,
+      });
+      const { control } = await pending.ready;
+      const ctrl = control;
       const session = new RuntimeSession(ctrl);
       try {
         // 1. Webpack/Next.js *0add.js / *5bdd.js chunk hashes MUST NOT trigger DataDome false positive
@@ -1863,7 +900,7 @@ describe("packages/runtime pure primitives", () => {
         expect(batch.url).toContain("/result?q=HTTP2");
       } finally {
         await session.close();
-        await provider.end(lease.leaseId, lease.generation, "completed");
+        await pending.end("completed");
       }
     } finally {
       await provider.close();
@@ -2057,21 +1094,14 @@ describe("packages/runtime pure primitives", () => {
     const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     try {
       const deadline = Date.now() + 30_000;
-      const pending = await provider.acquire(
-        {
-          principalId: "runtime-fixes",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-          egressPolicy: { allowLoopbackOrigins: [origin] },
-          deadlineMs: deadline,
-        },
-        "req-runtime-fixes",
-        deadline,
-      );
-      expect(pending.ok).toBe(true);
-      if (!pending.ok) return;
-      const { lease, controlToken } = await provider.ready(pending);
-      const ctrl = await provider.openControl(lease, "full", { token: controlToken.token });
+      const pending = provider.acquire({
+        principalId: "runtime-fixes",
+        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
+        egressPolicy: { allowLoopbackOrigins: [origin] },
+        deadlineMs: deadline,
+      });
+      const { control } = await pending.ready;
+      const ctrl = control;
       const session = new RuntimeSession(ctrl);
       try {
         // 1. Stable per-node @eN refs preserve >= 70% token savings when 5 nodes insert near top
@@ -2170,7 +1200,7 @@ describe("packages/runtime pure primitives", () => {
           { op: "fill", target: inputRejectRef!, value: "rejected-val" },
           { snapshotId: rebindSnap.snapshotId },
         );
-        expect(rejectFill.effect).toBe("suspected_noop");
+        expect(rejectFill).toMatchObject({ ok: false, effect: "refused", outcome: "action_failed" });
         expect(rejectFill.evidence.valueReadback).toBe("");
 
         // 4B. Strict same-frame negative control: removing main-doc input MUST NOT bind to iframe's same-name combobox!
@@ -2206,7 +1236,7 @@ describe("packages/runtime pure primitives", () => {
         expect(afterHandoff.outcome).toBe("source_blocked");
       } finally {
         await session.close();
-        await provider.end(lease.leaseId, lease.generation, "completed");
+        await pending.end("completed");
       }
     } finally {
       for (const r of openStreamResponses) {
@@ -2271,22 +1301,14 @@ describe("packages/runtime pure primitives", () => {
     const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     try {
       const deadline = Date.now() + 20_000;
-      const acquired = await provider.acquire(
-        {
-          principalId: "handoff-test",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 }, locale: "en-US" },
-          egressPolicy: { allowLoopbackOrigins: [origin] },
-          deadlineMs: deadline,
-        },
-        "req-handoff",
-        deadline,
-      );
-      expect(acquired.ok).toBe(true);
-      if (!acquired.ok) return;
+      const acquired = provider.acquire({
+        principalId: "handoff-test",
+        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 }, locale: "en-US" },
+        egressPolicy: { allowLoopbackOrigins: [origin] },
+        deadlineMs: deadline,
+      });
 
-      const { lease, controlToken } = await provider.ready(acquired);
-      const control = await provider.openControl(lease, "full", { token: controlToken.token });
+      const { control } = await acquired.ready;
       const session = new RuntimeSession(control);
       try {
         // 1. Silent HTTP 200 Akamai sensor shell -> needed: true, signal: "akamai_sensor_shell", kind: "challenge"
@@ -2318,7 +1340,7 @@ describe("packages/runtime pure primitives", () => {
         expect(normalPage.needed).toBe(false);
       } finally {
         await session.close();
-        await provider.end(lease.leaseId, lease.generation, "completed");
+        await acquired.end("completed");
       }
     } finally {
       await provider.close();
@@ -2341,22 +1363,15 @@ describe("packages/runtime pure primitives", () => {
     const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     try {
       const deadline = Date.now() + 20_000;
-      const pending = await provider.acquire(
-        {
-          principalId: "ref-clobber",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-          egressPolicy: { allowLoopbackOrigins: [origin] },
-          deadlineMs: deadline,
-        },
-        "req-ref-clobber",
-        deadline,
-      );
-      expect(pending.ok).toBe(true);
-      if (!pending.ok) return;
+      const pending = provider.acquire({
+        principalId: "ref-clobber",
+        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
+        egressPolicy: { allowLoopbackOrigins: [origin] },
+        deadlineMs: deadline,
+      });
 
-      const { lease, controlToken } = await provider.ready(pending);
-      const ctrl = await provider.openControl(lease, "full", { token: controlToken.token });
+      const { control } = await pending.ready;
+      const ctrl = control;
       const owner = new RuntimeSession(ctrl);
       const refOf = (nodes: Record<string, { name?: string }>, name: string): string => {
         const ref = Object.entries(nodes).find(([, n]) => n.name === name)?.[0];
@@ -2381,24 +1396,10 @@ describe("packages/runtime pure primitives", () => {
         expect((await owner.act({ op: "extract", selector: deltaRef })).value).toBe("Delta");
 
         // Handoff UI path: the read-only snapshot probe on the same CDP session.
-        const handoffSnap = await getGuardedControlBridge(ctrl)!.runReadOnlyProbe<{
-          nodes: Record<string, { name?: string }>;
-        }>({ kind: "snapshot" });
+        const handoffSnap = await owner.snapshot({ readOnly: true });
         expect(Object.keys(handoffSnap.nodes).length).toBe(4);
 
-        // Observer path: its own runtime session snapshot, then a ref extract in its own table.
-        const obsTok = provider.issueControlToken(lease.leaseId, lease.generation, {
-          role: "observer",
-          capability: "read",
-        });
-        const observer = new RuntimeSession(
-          await provider.openControl(lease, "read", { token: obsTok.token, role: "observer" }),
-        );
-        const obsCharlie = refOf((await observer.snapshot({ diff: false })).nodes, "Charlie");
-        expect((await observer.act({ op: "extract", selector: obsCharlie })).value).toBe("Charlie");
-        await observer.close();
-
-        // The owner's ref still reads Delta after both read-only snapshots, never another button.
+        // The owner's ref still reads Delta after the read-only snapshot, never another button.
         const after = await owner.act({ op: "extract", selector: deltaRef });
         expect(after.ok).toBe(true);
         expect(after.value).toBe("Delta");
@@ -2424,7 +1425,7 @@ describe("packages/runtime pure primitives", () => {
         }
       } finally {
         await owner.close();
-        await provider.end(lease.leaseId, lease.generation, "completed");
+        await pending.end("completed");
       }
     } finally {
       await provider.close();
@@ -2463,7 +1464,7 @@ describe("packages/runtime pure primitives", () => {
     };
     const client = new QuietCdpClient(mockTransport);
     const pendingSend = client.send("Page.navigate", { url: "https://example.test" });
-    const pendingWait = client.waitForEvent("Page.loadEventFired", () => true, 5_000);
+    const pendingWait = client.waitForEvent("Page.loadEventFired", "s", { timeoutMs: 5_000 });
     client.close();
 
     let inFlightSendErr: unknown;
@@ -2498,7 +1499,7 @@ describe("packages/runtime pure primitives", () => {
 
     let afterCloseWaitErr: unknown;
     try {
-      await client.waitForEvent("Page.loadEventFired", () => true, 100);
+      await client.waitForEvent("Page.loadEventFired", "s", { timeoutMs: 100 });
     } catch (err) {
       afterCloseWaitErr = err;
     }
@@ -2506,21 +1507,5 @@ describe("packages/runtime pure primitives", () => {
     if (afterCloseWaitErr instanceof CdpConnectionClosedError) {
       expect(afterCloseWaitErr.reason).toBe("wait_closed");
     }
-
-    // Strict instanceof classification: typed transport/lease-ending errors return true.
-    expect(isTransportBreakError(inFlightSendErr, null)).toBe(true);
-    expect(isTransportBreakError(afterCloseSendErr, null)).toBe(true);
-    expect(isTransportBreakError(new LeaseExpiredError("lease-1", Date.now()), null)).toBe(true);
-    expect(isTransportBreakError(new ActionUnknownAfterDispatchError("click", "a1", "closed"), null)).toBe(
-      true,
-    );
-    expect(isTransportBreakError(new ControlAuthError("token_revoked", "lease-1"), null)).toBe(true);
-    expect(isTransportBreakError(new ControlAuthError("token_expired", "lease-1"), null)).toBe(true);
-
-    // Unrelated page/element errors mentioning "closed" or "not active" MUST NOT be misclassified.
-    expect(isTransportBreakError(new Error("Modal dialog is closed"), null)).toBe(false);
-    expect(isTransportBreakError(new Error("CDP connection closed by user script"), null)).toBe(false);
-    expect(isTransportBreakError(new Error("Target closed inside page message"), null)).toBe(false);
-    expect(isTransportBreakError(new ControlAuthError("capability_exceeded", "lease-1"), null)).toBe(false);
   });
 });

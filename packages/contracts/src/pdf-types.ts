@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-type Decoded<T> = { ok: true; value: T } | { ok: false; reason: string };
-const fail = (reason: string): Decoded<never> => ({ ok: false, reason });
-const isPlainObject = (v: unknown): v is Record<string, unknown> =>
-  typeof v === "object" && v !== null && !Array.isArray(v);
+import { bool, type DecodeResult, decode, num, object, text } from "./shape.ts";
 
 /** `Page.printToPDF` output on every surface: its base64 plus reply metadata fits one 8 MiB op reply. */
 export const MAX_PDF_BYTES = 5.75 * 1024 * 1024;
@@ -34,11 +31,18 @@ export interface PdfResult {
 
 /** One file in a lease's download directories. */
 export interface LeaseDownloadEntry {
+  /** On the disk, and unique. `downloadFile` takes it. */
   filename: string;
   bytes: number;
   sha256: string;
-  suggestedFilename?: string;
+  /** What the site called it. */
+  suggestedFilename: string;
+  /** Where it came from, without what may be a credential. Empty when Chrome did not say. */
+  url: string;
 }
+
+/** The longest one `waitForDownload` may take. */
+export const MAX_DOWNLOAD_WAIT_MS = 10 * 60_000;
 
 /** A file staged where `upload` steps can reach it. */
 export interface LeaseUploadReceipt {
@@ -58,37 +62,25 @@ export interface DownloadedFile {
   path?: string;
 }
 
-const BOOL_KEYS = ["landscape", "displayHeaderFooter", "printBackground", "preferCSSPageSize"] as const;
-const LENGTH_KEYS = ["paperWidth", "paperHeight"] as const;
-const MARGIN_KEYS = ["marginTop", "marginBottom", "marginLeft", "marginRight"] as const;
-const PDF_KEYS = new Set<string>([...BOOL_KEYS, ...LENGTH_KEYS, ...MARGIN_KEYS, "scale", "pageRanges"]);
-const PAGE_RANGES_RE = /^\s*\d+(\s*-\s*\d*)?(\s*,\s*\d+(\s*-\s*\d*)?)*\s*$/;
-const finiteIn = (v: unknown, min: number, max: number): v is number =>
-  typeof v === "number" && Number.isFinite(v) && v >= min && v <= max;
+const length = num(0.1, 200);
+const margin = num(0, 100);
+export const pdfOptions = object<PdfOptions>({
+  landscape: bool,
+  displayHeaderFooter: bool,
+  printBackground: bool,
+  preferCSSPageSize: bool,
+  scale: num(0.1, 2),
+  paperWidth: length,
+  paperHeight: length,
+  marginTop: margin,
+  marginBottom: margin,
+  marginLeft: margin,
+  marginRight: margin,
+  pageRanges: text(256, /^\s*\d+(\s*-\s*\d*)?(\s*,\s*\d+(\s*-\s*\d*)?)*\s*$/),
+});
 
-/** Strict `PdfOptions` decoder shared by the SDK, daemon, CLI and MCP. */
-export function decodePdfOptions(raw: unknown): Decoded<PdfOptions> {
-  if (raw === undefined) return { ok: true, value: {} };
-  if (!isPlainObject(raw)) return fail("invalid_pdf_options");
-  for (const key of Object.keys(raw)) if (!PDF_KEYS.has(key)) return fail(`unknown_field:${key}`);
-  for (const key of BOOL_KEYS) {
-    if (raw[key] !== undefined && typeof raw[key] !== "boolean") return fail(`invalid_${key}`);
-  }
-  for (const key of LENGTH_KEYS) {
-    if (raw[key] !== undefined && !finiteIn(raw[key], 0.1, 200)) return fail(`invalid_${key}`);
-  }
-  for (const key of MARGIN_KEYS) {
-    if (raw[key] !== undefined && !finiteIn(raw[key], 0, 100)) return fail(`invalid_${key}`);
-  }
-  if (raw.scale !== undefined && !finiteIn(raw.scale, 0.1, 2)) return fail("invalid_scale");
-  const ranges = raw.pageRanges;
-  if (
-    ranges !== undefined &&
-    (typeof ranges !== "string" || ranges.length > 256 || !PAGE_RANGES_RE.test(ranges))
-  )
-    return fail("invalid_pageRanges");
-  return { ok: true, value: raw as PdfOptions };
-}
+export const decodePdfOptions = (raw: unknown): DecodeResult<PdfOptions> =>
+  decode(pdfOptions, raw ?? {}, "invalid_pdf_options");
 
 /**
  * Page count of a PDF: the page-tree root's `/Count` (the largest one), or the number of `/Type /Page`

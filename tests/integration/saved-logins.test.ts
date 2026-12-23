@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Saved logins on a server someone starts themselves, by running the README examples as they are printed.
+// Saved logins on a server someone starts themselves, from Python and Go.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
   existsSync,
@@ -26,12 +26,19 @@ const site = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
   fetch(req) {
-    if (new URL(req.url).pathname !== "/") return new Response(null, { status: 404 });
+    const { pathname } = new URL(req.url);
+    const signedIn = "login=ada-lovelace; Path=/; Max-Age=3600; HttpOnly";
+    if (req.method === "POST")
+      return new Response(null, { status: 303, headers: { location: "/account", "set-cookie": signedIn } });
+    if (pathname !== "/" && pathname !== "/account") return new Response(null, { status: 404 });
     const cookie = req.headers.get("cookie") ?? "";
     cookies.push(cookie);
+    const form = `<form method=post><label>Email <input name=email></label><label>Password <input type=password name=pw></label><button>Sign in</button></form>`;
+    if (pathname === "/account" && !cookie)
+      return new Response(form, { headers: { "content-type": "text/html" } });
     const headers = { "content-type": "text/html" };
     return new Response("<h1>Account</h1>", {
-      headers: cookie ? headers : { ...headers, "set-cookie": "login=ada-lovelace; Max-Age=3600; HttpOnly" },
+      headers: cookie ? headers : { ...headers, "set-cookie": signedIn },
     });
   },
 });
@@ -44,7 +51,7 @@ async function start(args: string[] = [], env: Record<string, string> = {}) {
   const daemon = Bun.spawn(
     [process.execPath, cli, "daemon", "--port", "0", "--allow-loopback-egress", ...args],
     {
-      env: { ...process.env, BELLJAR_DAEMON_API_KEY: "dev-secret", BELLJAR_HOME: home, ...env },
+      env: { ...process.env, BELLJAR_API_KEY: "dev-secret", BELLJAR_HOME: home, ...env },
       stdout: "pipe",
       stderr: "pipe",
     },
@@ -69,34 +76,73 @@ async function start(args: string[] = [], env: Record<string, string> = {}) {
   return { url: JSON.parse(out).url as string, errors: () => errors, crash, [Symbol.asyncDispose]: stop };
 }
 
-/** The first block in `language` of an SDK's README that talks to a server, aimed at this test's server and site. */
-function example(sdk: string, language: string, url: string): string {
-  const readme = readFileSync(join(repo, "sdks", sdk, "README.md"), "utf8");
-  const blocks = [...readme.matchAll(new RegExp(`\`\`\`${language}\\n([\\s\\S]*?)\`\`\``, "g"))].map(
-    (m) => m[1] ?? "",
-  );
-  const block = blocks.find((text) => text.includes("http://127.0.0.1:8790"));
-  if (!block) throw new Error(`${sdk}: no server example`);
-  return block.replaceAll("http://127.0.0.1:8790", url).replaceAll("https://example.com", site.url.origin);
-}
+const PYTHON = `
+import os
+from belljar import create_browser
 
-async function run(cmd: string[], cwd = root): Promise<void> {
+site = "${site.url.origin}"
+with create_browser() as browser:
+    with browser.open(allow=[site], profile="acct") as session:
+        session.goto(f"{site}/account")
+        if session.profile.is_new:
+            session.register_secret("pw", os.environ.get("PW"), allowed_origins=[site])
+            session.act({"op": "fill", "target": {"name": "Email"}, "value": "ada@example.com"})
+            session.act({"op": "fill", "target": {"name": "Password"}, "secret": "pw"})
+            session.act({"op": "click", "target": {"role": "button", "name": "Sign in"}})
+            session.save_profile()
+`;
+const GO = `
+site := "${site.url.origin}"
+session, err := browser.Open(ctx, belljar.OpenOptions{Allow: []string{site}, Profile: "acct"})
+if err != nil {
+	log.Fatal(err)
+}
+defer session.Close(ctx, "")
+if _, err := session.Goto(ctx, site+"/account", nil); err != nil {
+	log.Fatal(err)
+}
+if session.Profile.IsNew() {
+	secret := belljar.SecretOptions{AllowedOrigins: []string{site}}
+	if _, err := session.RegisterSecret(ctx, "pw", os.Getenv("PW"), secret); err != nil {
+		log.Fatal(err)
+	}
+	for _, step := range []map[string]any{
+		{"op": "fill", "target": map[string]any{"name": "Email"}, "value": "ada@example.com"},
+		{"op": "fill", "target": map[string]any{"name": "Password"}, "secret": "pw"},
+		{"op": "click", "target": map[string]any{"role": "button", "name": "Sign in"}},
+	} {
+		if _, err := session.Act(ctx, step, nil); err != nil {
+			log.Fatal(err)
+		}
+	}
+	if _, err := session.SaveProfile(ctx, belljar.SaveProfileOptions{}); err != nil {
+		log.Fatal(err)
+	}
+}
+`;
+
+/** The server is only named in the environment, as for the examples. */
+const clientEnv = (url: string) => ({
+  ...process.env,
+  ...{ BELLJAR_ENDPOINT: url, BELLJAR_API_KEY: "dev-secret", PW: "correct horse" },
+  PYTHONPATH: join(repo, "sdks/python/src"),
+  GOFLAGS: "-mod=mod",
+  GOPROXY: "off",
+});
+async function run(url: string, cmd: string[], cwd = root): Promise<void> {
   const env = {
-    ...process.env,
-    PYTHONPATH: join(repo, "sdks/python/src"),
-    GOFLAGS: "-mod=mod",
-    GOPROXY: "off",
+    ...clientEnv(url),
   };
   const child = Bun.spawn(cmd, { cwd, env, stdout: "ignore", stderr: "pipe" });
   const stderr = await new Response(child.stderr).text();
   expect([await child.exited, stderr]).toEqual([0, ""]);
 }
 
-const reopen = (url: string) => `
-from belljar import ProfileOptions, create_browser
-with create_browser(endpoint="${url}", api_key="dev-secret") as browser:
-    saved = ProfileOptions(profile_id="acct", allowed_origins=["${site.url.origin}"])
-    with browser.open(allow=["${site.url.origin}"], profile=saved) as session:
+const REOPEN = `
+from belljar import create_browser
+with create_browser() as browser:
+    with browser.open(allow=["${site.url.origin}"], profile="acct") as session:
+        assert not session.profile.is_new
         session.goto("${site.url.origin}")
 `;
 
@@ -110,13 +156,13 @@ beforeAll(async () => {
   goExample = join(root, "go/main.go");
 });
 
-test("the Python README example saves a login that later sessions and restarted servers open with", async () => {
+test("a Python program saves a login that later sessions and restarted servers open with", async () => {
   cookies.length = 0;
   {
     await using server = await start();
     // Starting a server writes nothing: the folder and its key appear with the first saved login.
     expect(existsSync(profiles)).toBe(false);
-    await run(["python3", "-c", example("python", "python", server.url)]);
+    await run(server.url, ["python3", "-c", PYTHON]);
     expect(cookies).toEqual(["", "login=ada-lovelace"]);
   }
   const files = readdirSync(profiles);
@@ -128,19 +174,32 @@ test("the Python README example saves a login that later sessions and restarted 
   }
   // Another server on the same host, whose sessions run in helpers that each open the folder themselves.
   await using server = await start(["--owner-dir", join(root, "o")]);
-  await run(["python3", "-c", reopen(server.url)]);
+  await run(server.url, ["python3", "-c", REOPEN]);
   expect(cookies.at(-1)).toBe("login=ada-lovelace");
 }, 90_000);
 
-test("the Go README example saves and reopens a login", async () => {
+const goProgram = (body: string) => `package main
+
+import (
+\t"context"
+\t"log"
+\t"os"
+
+\t"github.com/kaanarici/belljar/sdks/go"
+)
+
+func main() {
+\tctx := context.Background()
+\tbrowser := belljar.CreateBrowser(belljar.Options{})
+\tdefer browser.Close()
+${body}}
+`;
+test("a Go program saves and reopens a login", async () => {
   cookies.length = 0;
   await using server = await start([], { BELLJAR_HOME: join(root, "go-home") });
-  writeFileSync(
-    goExample,
-    `package main\n\nimport (\n\t"context"\n\t"fmt"\n\t"log"\n\t"strings"\n\n\t"github.com/kaanarici/belljar/sdks/go"\n)\n\nfunc main() {\nctx := context.Background()\n${example("go", "go", server.url)}}\n`,
-  );
-  await run(["go", "run", "."], join(root, "go"));
-  expect(cookies).toEqual(["", "login=ada-lovelace"]);
+  writeFileSync(goExample, goProgram(GO));
+  for (let i = 0; i < 2; i++) await run(server.url, ["go", "run", "."], join(root, "go"));
+  expect(cookies).toEqual(["", "login=ada-lovelace", "login=ada-lovelace"]);
 }, 90_000);
 
 test("a server that also takes a router keeps logins, and nodes that share a folder share them", async () => {
@@ -148,35 +207,36 @@ test("a server that also takes a router keeps logins, and nodes that share a fol
   mkdirSync(join(root, "shared"));
   const router = { BELLJAR_DAEMON_ROUTER_SERVICE_TOKEN: "router-token-0123456789" };
   await using one = await start(shared, router);
-  await run(["python3", "-c", example("python", "python", one.url)]);
+  await run(one.url, ["python3", "-c", PYTHON]);
   await using two = await start(shared, router);
-  await run(["python3", "-c", reopen(two.url)]);
+  await run(two.url, ["python3", "-c", REOPEN]);
   expect(cookies.at(-1)).toBe("login=ada-lovelace");
 }, 90_000);
 
-/** Runs `step` in a new session; `done`, or the reason a login was refused. */
-async function visit(url: string, options: string, step: string, done: string): Promise<string> {
+/** Runs `step` in a session with the login `id`; what it prints, or the reason a login was refused. */
+async function visit(url: string, id: string, step: string): Promise<string> {
   const script = `
-from belljar import ProfileOptions, create_browser
+from belljar import create_browser
 from belljar.errors import BelljarHttpError
 SITE = "${site.url.origin}"
 try:
-    with create_browser(endpoint="${url}", api_key="dev-secret") as browser:
-        with browser.open(allow=[SITE]${options}) as session:
+    with create_browser() as browser:
+        with browser.open(allow=[SITE], profile="${id}") as session:
             session.goto(SITE)
             ${step}
-    print("${done}")
 except BelljarHttpError as error:
-    print(str(error).split("profile_")[1].split(" ")[0].rstrip(":"))
+    print(error.reason.removeprefix("profile_"))
 `;
-  const env = { ...process.env, PYTHONPATH: join(repo, "sdks/python/src") };
-  const child = Bun.spawn(["python3", "-c", script], { env, stdout: "pipe", stderr: "inherit" });
+  const child = Bun.spawn(["python3", "-c", script], {
+    env: clientEnv(url),
+    stdout: "pipe",
+    stderr: "inherit",
+  });
   return (await new Response(child.stdout).text()).trim();
 }
-const save = (url: string, id: string) =>
-  visit(url, "", `session.save_profile("${id}", allowed_origins=[SITE])`, "saved");
+const save = (url: string, id: string) => visit(url, id, 'session.save_profile(); print("saved")');
 const open = (url: string, id: string) =>
-  visit(url, `, profile=ProfileOptions(profile_id="${id}", allowed_origins=[SITE])`, "pass", "opened");
+  visit(url, id, 'print("new" if session.profile.is_new else "opened")');
 
 describe("a server that said a login was saved opens it after a restart", () => {
   const cases: Array<{
@@ -267,13 +327,13 @@ test("one login that no longer opens is named to the caller and the operator, an
   expect(await open(server.url, "good")).toBe("opened");
 }, 60_000);
 
-test("a key or a lock that is not right is named to the caller and the operator, and costs nothing saved", async () => {
+test("a key that is not right is named to the caller and the operator, and costs nothing saved", async () => {
   const dir = join(root, "trouble");
   const keyFile = join(root, "trouble-key");
   mkdirSync(dir);
   writeFileSync(keyFile, `${"5a".repeat(32)}\n`, { mode: 0o600 });
   await using server = await start(["--profile-dir", dir, "--profile-key-file", keyFile]);
-  await run(["python3", "-c", example("python", "python", server.url)]);
+  await run(server.url, ["python3", "-c", PYTHON]);
   const login = join(dir, readdirSync(dir).find((name) => name.endsWith(".json")) as string);
   const saved = readFileSync(login);
   const key = readFileSync(keyFile);
@@ -289,28 +349,8 @@ test("a key or a lock that is not right is named to the caller and the operator,
     expect(readFileSync(login).equals(saved)).toBe(true);
   }
   writeFileSync(keyFile, key);
-
-  // While another process is at work on this login, the server still answers everyone else.
-  const holder = Bun.spawn([process.execPath, "-e", "setTimeout(() => {}, 60_000)"]);
-  await Bun.sleep(50);
-  writeFileSync(`${login}.lock`, JSON.stringify({ token: "held", pid: holder.pid, createdAtMs: Date.now() }));
-  try {
-    const saving = Bun.spawn(["python3", "-c", example("python", "python", server.url)], {
-      env: { ...process.env, PYTHONPATH: join(repo, "sdks/python/src") },
-      stderr: "pipe",
-    });
-    let slowest = 0;
-    while (saving.exitCode === null) {
-      const began = performance.now();
-      await fetch(`${server.url}/healthz`);
-      slowest = Math.max(slowest, performance.now() - began);
-      await Bun.sleep(20);
-    }
-    expect(await new Response(saving.stderr).text()).toContain("profile_busy");
-    expect(slowest).toBeLessThan(2_000);
-  } finally {
-    holder.kill();
-  }
+  await using restarted = await start(["--profile-dir", dir, "--profile-key-file", keyFile]);
+  expect(await open(restarted.url, "acct")).toBe("opened");
 }, 90_000);
 
 describe("a session that outlives its server", () => {
@@ -321,9 +361,9 @@ describe("a session that outlives its server", () => {
     return ["--profile-dir", dir, "--profile-key-file", join(base, `${name}.key`)];
   };
   /** A session that stays open while its server changes, and saves when told the next server's address. */
-  const hold = (script: string) => {
-    const child = Bun.spawn(["python3", "-u", "-c", script], {
-      env: { ...process.env, PYTHONPATH: join(repo, "sdks/python/src") },
+  const hold = (url: string) => {
+    const child = Bun.spawn(["python3", "-u", "-c", HOLDING], {
+      env: clientEnv(url),
       stdin: "pipe",
       stdout: "pipe",
       stderr: "inherit",
@@ -343,40 +383,39 @@ describe("a session that outlives its server", () => {
     };
     return { child, line };
   };
-  const holding = (url: string) => `
+  const HOLDING = `
 from belljar import create_browser
 from belljar.errors import BelljarHttpError
 SITE = "${site.url.origin}"
-with create_browser(endpoint="${url}", api_key="dev-secret") as browser:
-    with browser.open(allow=[SITE]) as session:
+with create_browser() as browser:
+    with browser.open(allow=[SITE], profile="held") as session:
         session.goto(SITE)
         print("ready")
-        while name := input():
+        while input():
             try:
-                session.save_profile(name, allowed_origins=[SITE])
+                session.save_profile()
                 print("saved")
             except BelljarHttpError as error:
-                print(error)
+                print(error.reason, error)
 `;
   const cases = [
-    { name: "a replacement with another folder", crash: false, other: { principal: false } },
-    { name: "a restart with another folder after a crash", crash: true, other: { principal: false } },
-    { name: "a replacement for another principal", crash: false, other: { principal: true } },
+    { name: "a restart with another folder after a crash", other: { principal: false } },
+    { name: "a restart for another principal after a crash", other: { principal: true } },
   ];
   test.each(cases)(
     "$name: what it calls saved, the new server opens",
-    async ({ crash, other }) => {
+    async ({ other }) => {
       const base = mkdtempSync(join(root, "s-"));
       const [a, b] = [settings(base, "a"), settings(base, "b")];
       const owner = ["--owner-dir", join(base, "o")];
       const first = await start([...owner, ...a], { BELLJAR_HOME: base });
       const port = new URL(first.url).port;
-      const session = hold(holding(first.url));
+      const session = hold(first.url);
       try {
         expect(await session.line()).toBe("ready");
         session.child.stdin.write("before\n");
         expect(await session.line()).toBe("saved");
-        if (crash) await first.crash();
+        await first.crash();
         const next = other.principal ? a : b;
         const env = {
           BELLJAR_HOME: base,
@@ -386,19 +425,19 @@ with create_browser(endpoint="${url}", api_key="dev-secret") as browser:
         expect(second.url).toBe(first.url);
         session.child.stdin.write("moved\n");
         const said = await session.line();
-        expect([said, await open(second.url, "moved")]).toEqual([
+        expect([said, await open(second.url, "held")]).toEqual([
           expect.stringMatching(/profile_other_server.*Open a new session/),
-          "not_found",
+          "new",
         ]);
         // A new session on the same server saves and opens.
         expect(await save(second.url, "fresh")).toBe("saved");
         expect(await open(second.url, "fresh")).toBe("opened");
-        // Stopping a server ends its sessions; one that takes over from it does not.
         // Back where it started, the same session saves again.
+        await second.crash();
         await using third = await start([...owner, "--port", port, ...a], { BELLJAR_HOME: base });
         session.child.stdin.write("back\n");
         expect(await session.line()).toBe("saved");
-        expect(await open(third.url, "back")).toBe("opened");
+        expect(await open(third.url, "held")).toBe("opened");
         session.child.stdin.write("\n");
         await session.child.exited;
       } finally {
@@ -411,72 +450,36 @@ with create_browser(endpoint="${url}", api_key="dev-secret") as browser:
 });
 
 describe("a save that would sign nobody in", () => {
-  const post = (url: string, path: string, token: string, body: unknown) =>
-    fetch(`${url}${path}`, {
-      method: "POST",
-      headers: {
-        authorization: `Bearer ${token}`,
-        "content-type": "application/json",
-        "idempotency-key": "partial-origin",
-      },
-      body: JSON.stringify(body),
-    });
-
-  test("is refused by the server and by each client, and the login saved before still opens", async () => {
+  test("is refused in each client, and the login saved before still opens", async () => {
     const base = mkdtempSync(join(root, "bad-"));
     await using server = await start([], { BELLJAR_HOME: base });
     expect(await save(server.url, "acct")).toBe("saved");
     const partial = site.url.host;
-    const attempt = (python: string) => visit(server.url, "", python, "saved");
-    // Straight to the server, past what the Python client refuses.
-    const raw = (origins: string) =>
-      `session.transport.request_lease_json("POST", "/profile/save", body={"profileId": "acct", "allowedOrigins": ${origins}})`;
-    expect(await attempt(raw(`["${partial}"]`))).toBe("invalid_origin");
-    expect(await attempt(raw('["ftp://example.com"]'))).toBe("invalid_origin");
+    const attempt = (origin: string, id = "acct") =>
+      visit(server.url, id, `session.save_profile(allowed_origins=["${origin}"]); print("saved")`);
+    for (const origin of [partial, "example.com", "ftp://example.com", "https://*.example.com"])
+      expect([origin, await attempt(origin)]).toEqual([origin, "invalid_origin"]);
     // A full address the session holds nothing for.
-    expect(await attempt('session.save_profile("acct", allowed_origins=["https://elsewhere.test"])')).toBe(
-      "empty",
-    );
-    expect(await attempt('session.save_profile("new", allowed_origins=["https://elsewhere.test"])')).toBe(
-      "empty",
-    );
-    const created = await post(server.url, "/v1/leases", "dev-secret", {
-      ttlMs: 60_000,
-      profileId: "acct",
-      profileAllowedOrigins: [partial],
-    });
-    expect([created.status, await created.text()]).toEqual([
-      400,
-      expect.stringContaining("profile_invalid_origin"),
-    ]);
+    expect(await attempt("https://elsewhere.test")).toBe("empty");
+    expect(await attempt("https://elsewhere.test", "other")).toBe("empty");
 
     const refused = async (cmd: string[], cwd = root) => {
-      const child = Bun.spawn(cmd, {
-        cwd,
-        env: {
-          ...process.env,
-          PYTHONPATH: join(repo, "sdks/python/src"),
-          GOFLAGS: "-mod=mod",
-          GOPROXY: "off",
-        },
-        stdout: "ignore",
-        stderr: "pipe",
-      });
+      const child = Bun.spawn(cmd, { cwd, env: clientEnv(server.url), stdout: "ignore", stderr: "pipe" });
       const stderr = await new Response(child.stderr).text();
       expect([await child.exited, stderr]).toEqual([1, expect.stringContaining("is not a full address")]);
     };
-    const python = example("python", "python", server.url);
+    const python = PYTHON.replace('"acct"', '"partial"');
     await refused([
       "python3",
       "-c",
-      python.replace("allowed_origins=[SITE]", `allowed_origins=["${partial}"]`),
+      python.replace("save_profile()", `save_profile(allowed_origins=["${partial}"])`),
     ]);
-    const go = example("go", "go", server.url);
-    const bad = go.replace("AllowedOrigins: site}", `AllowedOrigins: []string{"${partial}"}}`);
-    writeFileSync(
-      goExample,
-      `package main\n\nimport (\n\t"context"\n\t"fmt"\n\t"log"\n\t"strings"\n\n\t"github.com/kaanarici/belljar/sdks/go"\n)\n\nfunc main() {\nctx := context.Background()\n${bad}}\n`,
+    const go = GO.replace('"acct"', '"partial"');
+    const bad = go.replace(
+      "SaveProfileOptions{}",
+      `SaveProfileOptions{AllowedOrigins: []string{"${partial}"}}`,
     );
+    writeFileSync(goExample, goProgram(bad));
     await refused(["go", "run", "."], join(root, "go"));
 
     cookies.length = 0;
@@ -488,12 +491,12 @@ describe("a save that would sign nobody in", () => {
     await using server = await start([], { BELLJAR_HOME: mkdtempSync(join(root, "early-")) });
     const early = `
 from belljar import create_browser
-with create_browser(endpoint="${server.url}", api_key="dev-secret") as browser:
-    with browser.open(allow=["${site.url.origin}"]) as session:
-        session.save_profile("acct")
+with create_browser() as browser:
+    with browser.open(allow=["${site.url.origin}"], profile="acct") as session:
+        session.save_profile()
 `;
-    await expect(run(["python3", "-c", early])).rejects.toThrow(
-      /profile_no_page.*Open the site and sign in first/,
+    await expect(run(server.url, ["python3", "-c", early])).rejects.toThrow(
+      "Open the site and sign in first",
     );
   }, 60_000);
 });

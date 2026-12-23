@@ -4,9 +4,9 @@ export type Headers = Readonly<Record<string, string>>;
 
 /** The event usually comes first, or within milliseconds. */
 const WAIT_MS = 2_000;
-const MAX_KEPT = 1024 * 1024;
+const MAX_KEPT_BYTES = 1024 * 1024;
 
-interface Kept {
+interface Sent {
   readonly session: string;
   readonly url: string;
   readonly headers: Headers;
@@ -19,50 +19,45 @@ interface Kept {
  * the characters after them. A request sent as its page is left has no such event.
  */
 export class SentHeaders {
-  readonly #kept = new Map<string, Kept>();
-  readonly #wanted = new Map<string, (event: { url: string; headers: Headers }) => void>();
+  readonly #kept = new Map<string, Sent>();
+  readonly #awaited = new Map<string, (sent: Sent) => void>();
   #size = 0;
 
   /** Takes in one event. A redirect repeats the request id with another URL. */
   add(session: string, params: Record<string, unknown>): void {
     const { requestId, request } = params as {
-      requestId?: string;
-      request?: { url: string; headers?: Headers };
+      requestId: string;
+      request: { url: string; headers?: Headers };
     };
-    if (!requestId || !request) return;
     const { url } = request;
     const written = Object.entries(request.headers ?? {}).filter(([, value]) => /[^\0-\x7f]/.test(value));
-    const headers = Object.fromEntries(written);
-    this.#wanted.get(requestId)?.({ url, headers });
+    const size = 100 + url.length + JSON.stringify(written).length;
+    const sent = { session, url, headers: Object.fromEntries(written), size };
+    this.#awaited.get(requestId)?.(sent);
     this.drop(requestId);
-    const size = written.reduce((sum, [name, value]) => sum + name.length + value.length, url.length + 100);
-    this.#kept.set(requestId, { session, url, headers, size });
+    this.#kept.set(requestId, sent);
     this.#size += size;
-    for (const [oldest] of this.#kept) {
-      if (this.#size <= MAX_KEPT) break;
-      this.drop(oldest);
-    }
+    for (const [oldest] of this.#kept) if (this.#size > MAX_KEPT_BYTES) this.drop(oldest);
   }
 
   /** What was kept for a paused request, which is then forgotten; undefined if its event has not come. */
   take(requestId: string, url: string): Headers | undefined {
-    const kept = this.#kept.get(requestId);
-    if (kept?.url !== url) return undefined;
+    const sent = this.#kept.get(requestId);
+    if (sent?.url !== url) return undefined;
     this.drop(requestId);
-    return kept.headers;
+    return sent.headers;
   }
 
   /** The same for an event still to come. */
-  async wait(requestId: string, url: string): Promise<Headers | undefined> {
-    const arrival = Promise.withResolvers<Headers | undefined>();
-    this.#wanted.set(requestId, (event) => {
-      if (event.url === url) arrival.resolve(event.headers);
-    });
-    const late = setTimeout(() => arrival.resolve(undefined), WAIT_MS);
-    const headers = await arrival.promise;
-    clearTimeout(late);
-    this.#wanted.delete(requestId);
-    return headers;
+  wait(requestId: string, url: string): Promise<Headers | undefined> {
+    return new Promise<Headers | undefined>((resolve) => {
+      const late = setTimeout(resolve, WAIT_MS, undefined);
+      this.#awaited.set(requestId, (sent) => {
+        if (sent.url !== url) return;
+        clearTimeout(late);
+        resolve(sent.headers);
+      });
+    }).finally(() => this.#awaited.delete(requestId));
   }
 
   /** The request has ended. */
@@ -73,6 +68,6 @@ export class SentHeaders {
 
   /** The page in `session` was left. */
   leave(session: string): void {
-    for (const [requestId, kept] of this.#kept) if (kept.session === session) this.drop(requestId);
+    for (const [requestId, sent] of this.#kept) if (sent.session === session) this.drop(requestId);
   }
 }

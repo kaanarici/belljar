@@ -1,18 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import {
-  type BigIntStats,
-  closeSync,
-  existsSync,
-  fstatSync,
-  openSync,
-  readFileSync,
-  readSync,
-  statSync,
-} from "node:fs";
+// Which Chrome this host has: where it is, its version, and the digest of its file.
+import { type SpawnSyncOptionsWithStringEncoding, spawnSync } from "node:child_process";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
-import { runChromeVersionProbeSync } from "./chrome-version-sync.ts";
+import { fileIdentity, fileSha256 } from "./file-digest.ts";
 import { signalProcessGroup } from "./process-group.ts";
 
 const CHROME_CANDIDATES = [
@@ -27,26 +18,16 @@ const CHROME_CANDIDATES = [
 
 /** A cold Chrome on a busy host has taken 4 s to print its version; only a hung binary takes longer than this. */
 export const DEFAULT_CHROME_VERSION_TIMEOUT_MS = 15_000;
-
-export type ChromeBinaryProbeReason =
-  | "chrome_missing"
-  | "chrome_version_timeout"
-  | "chrome_version_failed"
-  | "chrome_corrupt"
-  | "chrome_digest_mismatch";
+const STDERR_SHOWN = 400;
 
 export class ChromeBinaryProbeError extends Error {
-  readonly reason: ChromeBinaryProbeReason;
-
-  constructor(reason: ChromeBinaryProbeReason, message: string) {
+  constructor(
+    readonly reason: "chrome_missing" | "chrome_version_timeout" | "chrome_version_failed" | "chrome_corrupt",
+    message: string,
+  ) {
     super(message);
     this.name = "ChromeBinaryProbeError";
-    this.reason = reason;
   }
-}
-
-export interface InspectChromeBinaryOptions {
-  versionTimeoutMs?: number;
 }
 
 export interface ChromeBinaryInfo {
@@ -54,101 +35,33 @@ export interface ChromeBinaryInfo {
   version: string;
   major: number;
   digest: string;
-  /** Product prefix parsed from `--version` (e.g. "Google Chrome", "Chromium", "Ardia"). */
+  /** What it calls itself, for example "Google Chrome" or "Chromium". */
   productName?: string;
 }
 
-function resolveMacAppExecutable(candidate: string): string {
-  if (process.platform !== "darwin" || !candidate.endsWith(".app")) return candidate;
-  try {
-    if (!statSync(candidate).isDirectory()) return candidate;
-  } catch {
-    return candidate;
-  }
-  const macosDir = join(candidate, "Contents", "MacOS");
-  const baseName = candidate.slice(candidate.lastIndexOf("/") + 1, -4);
-  const exact = join(macosDir, baseName);
-  if (existsSync(exact)) return exact;
-  return candidate;
+/** A macOS app is a folder with the program inside. */
+function programIn(path: string): string {
+  const program = join(path, "Contents/MacOS", basename(path, ".app"));
+  return path.endsWith(".app") && existsSync(program) ? program : path;
 }
 
-export function detectChromeExecutable(explicitPath?: string): string {
-  const configured =
-    explicitPath?.trim() ||
-    process.env.BELLJAR_CHROME_PATH?.trim() ||
-    process.env.CHROME_EXECUTABLE_PATH?.trim();
-  if (configured) {
-    const resolved = resolveMacAppExecutable(configured);
-    if (existsSync(resolved)) {
-      return resolved;
-    }
-    throw new ChromeBinaryProbeError(
-      "chrome_missing",
-      `Configured Chrome binary not found at ${resolved}. Set BELLJAR_CHROME_PATH to a valid Chrome executable or unset it to auto-detect.`,
-    );
-  }
-
-  for (const rawCandidate of CHROME_CANDIDATES) {
-    const candidate = resolveMacAppExecutable(rawCandidate);
-    if (existsSync(candidate)) {
-      return candidate;
-    }
-  }
+function detectChromeExecutable(explicitPath?: string): string {
+  const { BELLJAR_CHROME_PATH, CHROME_EXECUTABLE_PATH } = process.env;
+  const [configured] = [explicitPath, BELLJAR_CHROME_PATH, CHROME_EXECUTABLE_PATH].flatMap(
+    (path) => path?.trim() || [],
+  );
+  const wanted = configured && programIn(configured);
+  const found = wanted ? existsSync(wanted) && wanted : CHROME_CANDIDATES.find((path) => existsSync(path));
+  if (found) return found;
   throw new ChromeBinaryProbeError(
     "chrome_missing",
-    `No full Chrome binary found. Checked: ${CHROME_CANDIDATES.join(", ")}. Set BELLJAR_CHROME_PATH to a full Chrome executable.`,
+    wanted
+      ? `Configured Chrome binary not found at ${wanted}. Set BELLJAR_CHROME_PATH to a valid Chrome executable or unset it to auto-detect.`
+      : `No full Chrome binary found. Checked: ${CHROME_CANDIDATES.join(", ")}. Set BELLJAR_CHROME_PATH to a full Chrome executable.`,
   );
 }
 
-interface CachedBinaryEntry {
-  readonly key: string;
-  readonly info: ChromeBinaryInfo;
-}
-
-const binaryInfoCache = new Map<string, CachedBinaryEntry>();
-
-function buildBinaryStatKey(filePath: string, stat: BigIntStats): string {
-  return `${filePath}|${stat.dev}|${stat.ino}|${stat.size}|${stat.mtimeNs}|${stat.ctimeNs}`;
-}
-
-export function computeFileSha256Streaming(filePath: string): {
-  digestHex: string;
-  beforeKey: string;
-  afterFdKey: string;
-  afterPathKey: string;
-} {
-  const hash = createHash("sha256");
-  const chunkSize = 1024 * 1024;
-  const buffer = Buffer.allocUnsafe(chunkSize);
-  const fd = openSync(filePath, "r");
-  let beforeKey = "";
-  let afterFdKey = "";
-  try {
-    beforeKey = buildBinaryStatKey(filePath, fstatSync(fd, { bigint: true }));
-    let bytesRead = 0;
-    do {
-      bytesRead = readSync(fd, buffer, 0, chunkSize, null);
-      if (bytesRead > 0) {
-        hash.update(bytesRead === chunkSize ? buffer : buffer.subarray(0, bytesRead));
-      }
-    } while (bytesRead > 0);
-    afterFdKey = buildBinaryStatKey(filePath, fstatSync(fd, { bigint: true }));
-  } finally {
-    closeSync(fd);
-  }
-  const afterPathKey = buildBinaryStatKey(filePath, statSync(filePath, { bigint: true }));
-  return {
-    digestHex: hash.digest("hex"),
-    beforeKey,
-    afterFdKey,
-    afterPathKey,
-  };
-}
-
-/**
- * The `--version` line of a macOS app bundle, read from its `Info.plist` (0.1 ms) instead of by starting
- * Chrome (20 ms warm, seconds cold). `undefined` for anything else, which has to be asked.
- */
+/** What a macOS app says about itself: 0.1 ms instead of the 20 ms, or seconds when cold, to start Chrome. */
 function readBundleVersion(executablePath: string): string | undefined {
   const contents = executablePath.match(/^(.+\.app\/Contents)\/MacOS\/[^/]+$/)?.[1];
   const plistPath = contents && join(contents, "Info.plist");
@@ -161,244 +74,63 @@ function readBundleVersion(executablePath: string): string | undefined {
   return `${value("CFBundleDisplayName") ?? value("CFBundleName") ?? ""} ${version}`;
 }
 
-function parseChromeVersionOutput(executablePath: string, raw: string, digestHex: string): ChromeBinaryInfo {
-  const trimmed = raw.trim();
-  const match = trimmed.match(/(\d+\.\d+\.\d+\.\d+)/);
-  const version = match?.[1] ?? "";
-  const major = Number.parseInt(version.split(".")[0] ?? "0", 10) || 0;
-  if (!version || major <= 0) {
-    throw new ChromeBinaryProbeError(
-      "chrome_corrupt",
-      `Chrome --version returned an unrecognized version string from ${executablePath}: ${JSON.stringify(trimmed.slice(0, 200))}`,
-    );
-  }
-  const productName =
-    match?.index !== undefined ? trimmed.slice(0, match.index).trim() || undefined : undefined;
-  return {
-    executablePath,
-    version,
-    major,
-    digest: `sha256:${digestHex}`,
-    ...(productName ? { productName } : {}),
+function askVersion(executablePath: string, timeoutMs: number): string {
+  const options: SpawnSyncOptionsWithStringEncoding & { detached: boolean } = {
+    encoding: "utf8",
+    timeout: timeoutMs,
+    killSignal: "SIGKILL",
+    // A group of its own, so that a script around it that hangs is killed with all it started.
+    detached: true,
   };
-}
-
-function classifySpawnErrno(
-  executablePath: string,
-  err: NodeJS.ErrnoException,
-): ChromeBinaryProbeError | null {
-  if (err.code === "EACCES" || err.code === "ENOEXEC" || err.code === "EISDIR") {
-    return new ChromeBinaryProbeError(
-      "chrome_corrupt",
-      `Chrome binary is not executable (${err.code}): ${executablePath}`,
-    );
-  }
-  if (err.code === "ENOENT") {
-    return existsSync(executablePath)
-      ? new ChromeBinaryProbeError(
-          "chrome_corrupt",
-          `Chrome binary exists but cannot be executed (invalid binary format or missing interpreter): ${executablePath}`,
-        )
-      : new ChromeBinaryProbeError("chrome_missing", `Chrome binary not found: ${executablePath}`);
-  }
-  return null;
-}
-
-function classifySyncProbeError(
-  executablePath: string,
-  timeoutMs: number,
-  error: unknown,
-): ChromeBinaryProbeError {
-  const err = error as NodeJS.ErrnoException & { stderr?: string | Buffer; status?: number | null };
-  const stderr =
-    typeof err.stderr === "string" ? err.stderr.trim() : (err.stderr?.toString("utf8").trim() ?? "");
-  if (err.code === "ETIMEDOUT") {
-    return new ChromeBinaryProbeError(
+  const asked = spawnSync(executablePath, ["--version"], options);
+  if (asked.pid) signalProcessGroup(asked.pid);
+  const { code } = (asked.error ?? {}) as NodeJS.ErrnoException;
+  if (code === "ETIMEDOUT")
+    throw new ChromeBinaryProbeError(
       "chrome_version_timeout",
       `Chrome --version timed out after ${timeoutMs}ms (${executablePath})`,
     );
-  }
-  const errnoErr = classifySpawnErrno(executablePath, err);
-  if (errnoErr) return errnoErr;
-  const suffix = stderr ? `: ${stderr.slice(-400)}` : "";
-  return new ChromeBinaryProbeError(
-    "chrome_version_failed",
-    `Chrome --version failed (status=${err.status ?? "unknown"}) for ${executablePath}${suffix}`,
-  );
-}
-
-function assertRegularFile(executablePath: string, stat: BigIntStats): void {
-  if (!stat.isFile()) {
+  // The last one is a script whose interpreter is missing.
+  if (code && /^(?:EACCES|ENOEXEC|EISDIR|ENOENT)$/.test(code))
     throw new ChromeBinaryProbeError(
       "chrome_corrupt",
-      `Chrome binary path is not a regular file: ${executablePath}`,
+      `Chrome binary cannot be executed (${code}): ${executablePath}`,
+    );
+  if (asked.status !== 0) {
+    const why = [code ?? asked.signal ?? `code ${asked.status}`, asked.stderr?.trim().slice(-STDERR_SHOWN)];
+    throw new ChromeBinaryProbeError(
+      "chrome_version_failed",
+      `Chrome --version failed (${executablePath}): ${why.filter(Boolean).join(": ")}`,
     );
   }
+  return asked.stdout;
 }
 
+const known = new Map<string, { readonly identity: string; readonly info: ChromeBinaryInfo }>();
+
+/** Looks again only when the file has changed. */
 export function inspectChromeBinary(
   explicitPath?: string,
-  options: InspectChromeBinaryOptions = {},
+  { versionTimeoutMs = DEFAULT_CHROME_VERSION_TIMEOUT_MS }: { versionTimeoutMs?: number } = {},
 ): ChromeBinaryInfo {
   const executablePath = detectChromeExecutable(explicitPath);
-  const initialStat = statSync(executablePath, { bigint: true });
-  assertRegularFile(executablePath, initialStat);
-  const initialKey = buildBinaryStatKey(executablePath, initialStat);
-  const cached = binaryInfoCache.get(executablePath);
-  if (cached && cached.key === initialKey) {
-    return cached.info;
-  }
-  binaryInfoCache.delete(executablePath);
-
-  const timeoutMs = Math.max(100, options.versionTimeoutMs ?? DEFAULT_CHROME_VERSION_TIMEOUT_MS);
+  const corrupt = (why: string) => new ChromeBinaryProbeError("chrome_corrupt", `${why}: ${executablePath}`);
+  if (!statSync(executablePath).isFile()) throw corrupt("Chrome binary path is not a regular file");
   for (let attempt = 0; attempt < 2; attempt++) {
-    const hashed = computeFileSha256Streaming(executablePath);
-    if (hashed.beforeKey !== hashed.afterFdKey || hashed.beforeKey !== hashed.afterPathKey) {
-      continue;
-    }
-
-    let raw: string;
-    try {
-      raw = readBundleVersion(executablePath) ?? runChromeVersionProbeSync(executablePath, timeoutMs);
-    } catch (error) {
-      throw classifySyncProbeError(executablePath, timeoutMs, error);
-    }
-
-    const postVersionKey = buildBinaryStatKey(executablePath, statSync(executablePath, { bigint: true }));
-    if (postVersionKey !== hashed.beforeKey) {
-      continue;
-    }
-
-    const info = parseChromeVersionOutput(executablePath, raw, hashed.digestHex);
-    binaryInfoCache.set(executablePath, { key: hashed.beforeKey, info });
+    const identity = fileIdentity(executablePath);
+    const before = known.get(executablePath);
+    if (before?.identity === identity) return before.info;
+    const digest = `sha256:${fileSha256(executablePath)}`;
+    const answer =
+      readBundleVersion(executablePath) ?? askVersion(executablePath, Math.max(100, versionTimeoutMs));
+    // An update may have come in between.
+    if (fileIdentity(executablePath) !== identity) continue;
+    const [, name = "", version = "", major] = /^(.*?)((\d+)\.\d+\.\d+\.\d+)/s.exec(answer.trim()) ?? [];
+    if (!Number(major)) throw corrupt(`Chrome --version said ${JSON.stringify(answer.slice(0, 200))}`);
+    const productName = name.trim() || undefined;
+    const info = { executablePath, version, major: Number(major), digest, productName };
+    known.set(executablePath, { identity, info });
     return info;
   }
-
-  throw new ChromeBinaryProbeError(
-    "chrome_corrupt",
-    `Chrome binary changed during digest inspection: ${executablePath}`,
-  );
-}
-
-function classifyStartError(executablePath: string, error: unknown): ChromeBinaryProbeError {
-  const err = error as NodeJS.ErrnoException;
-  return (
-    classifySpawnErrno(executablePath, err) ??
-    new ChromeBinaryProbeError(
-      "chrome_version_failed",
-      `Chrome --version failed to start (${err.code ?? err.message}): ${executablePath}`,
-    )
-  );
-}
-
-async function runChromeVersionProbeAsync(executablePath: string, timeoutMs: number): Promise<string> {
-  return new Promise<string>((resolveOut, rejectOut) => {
-    let child: ReturnType<typeof spawn>;
-    try {
-      child = spawn(executablePath, ["--version"], { stdio: ["ignore", "pipe", "pipe"], detached: true });
-    } catch (error) {
-      rejectOut(classifyStartError(executablePath, error));
-      return;
-    }
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-    let settled = false;
-
-    const killGroup = () => {
-      if (child.pid !== undefined) signalProcessGroup(child.pid, "SIGKILL");
-    };
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      killGroup();
-      if (!settled) {
-        settled = true;
-        rejectOut(
-          new ChromeBinaryProbeError(
-            "chrome_version_timeout",
-            `Chrome --version timed out after ${timeoutMs}ms (${executablePath})`,
-          ),
-        );
-      }
-    }, timeoutMs);
-    timer.unref?.();
-
-    const finish = (fn: () => void) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      fn();
-    };
-
-    child.stdout?.on("data", (chunk: Buffer) => {
-      if (stdout.length < 4096) stdout += chunk.toString("utf8");
-    });
-    child.stderr?.on("data", (chunk: Buffer) => {
-      stderr = `${stderr}${chunk.toString("utf8")}`.slice(-2048);
-    });
-    child.once("error", (err: NodeJS.ErrnoException) => {
-      killGroup();
-      finish(() => rejectOut(classifyStartError(executablePath, err)));
-    });
-    child.once("close", (code, signal) => {
-      killGroup();
-      if (timedOut) return;
-      finish(() => {
-        if (code !== 0) {
-          const tail = stderr.trim().slice(-400);
-          const suffix = tail ? `: ${tail}` : "";
-          rejectOut(
-            new ChromeBinaryProbeError(
-              "chrome_version_failed",
-              `Chrome --version exited with ${code !== null ? `code ${code}` : `signal ${signal ?? "unknown"}`} (${executablePath})${suffix}`,
-            ),
-          );
-          return;
-        }
-        resolveOut(stdout);
-      });
-    });
-  });
-}
-
-/**
- * Process-group-safe async version probe that kills the entire child process group on timeout so a
- * hanging wrapper script (e.g. `sleep 30`) leaves zero orphaned descendants.
- */
-export async function inspectChromeBinaryAsync(
-  explicitPath?: string,
-  options: InspectChromeBinaryOptions = {},
-): Promise<ChromeBinaryInfo> {
-  const executablePath = detectChromeExecutable(explicitPath);
-  const initialStat = statSync(executablePath, { bigint: true });
-  assertRegularFile(executablePath, initialStat);
-  const initialKey = buildBinaryStatKey(executablePath, initialStat);
-  const cached = binaryInfoCache.get(executablePath);
-  if (cached && cached.key === initialKey) {
-    return cached.info;
-  }
-  binaryInfoCache.delete(executablePath);
-
-  const timeoutMs = Math.max(100, options.versionTimeoutMs ?? DEFAULT_CHROME_VERSION_TIMEOUT_MS);
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const hashed = computeFileSha256Streaming(executablePath);
-    if (hashed.beforeKey !== hashed.afterFdKey || hashed.beforeKey !== hashed.afterPathKey) {
-      continue;
-    }
-    const raw =
-      readBundleVersion(executablePath) ?? (await runChromeVersionProbeAsync(executablePath, timeoutMs));
-    const postVersionKey = buildBinaryStatKey(executablePath, statSync(executablePath, { bigint: true }));
-    if (postVersionKey !== hashed.beforeKey) {
-      continue;
-    }
-    const info = parseChromeVersionOutput(executablePath, raw, hashed.digestHex);
-    binaryInfoCache.set(executablePath, { key: hashed.beforeKey, info });
-    return info;
-  }
-
-  throw new ChromeBinaryProbeError(
-    "chrome_corrupt",
-    `Chrome binary changed during digest inspection: ${executablePath}`,
-  );
+  throw corrupt("Chrome binary keeps changing");
 }

@@ -4,13 +4,13 @@ import { existsSync } from "node:fs";
 import type { RenderProfile } from "@belljar/contracts";
 import { buildChromeArgs } from "../src/chrome.ts";
 import {
-  buildChromeScreenInfoArg,
   buildPersonaUserAgent,
+  buildScreenInfoArg,
   extractFullBrowserVersion,
   inferGeoFromUpstreamProxy,
   inspectChromeBinary,
   LocalLeaseProvider,
-  QuietBrowserControl,
+  type QuietBrowserControl,
   resolvePersona,
 } from "../src/index.ts";
 
@@ -22,8 +22,6 @@ describe("Stealth persona resolution & Chrome arg coherence (unit)", () => {
 
     expect(a.id).toBe(b.id);
     expect(a.renderProfile).toEqual(b.renderProfile);
-    expect(a.coherence.hostOsMatched).toBe(true);
-    expect(a.coherence.workerPlatformCoherent).toBe(true);
     expect(a.geo).toBe("DE");
     expect(a.renderProfile.timeZone).toBe("Europe/Berlin");
     expect(a.renderProfile.locale).toBe("de-DE");
@@ -75,7 +73,7 @@ describe("Stealth persona resolution & Chrome arg coherence (unit)", () => {
     expect(JSON.stringify(persona)).not.toContain("topsecretpassword");
   });
 
-  test("cross-OS and mobile personas report coherence boundaries honestly", () => {
+  test("the mobile preset sets touch, model and locale", () => {
     const mobile = resolvePersona({ preset: "android-mobile", geo: "JP", seed: 42 });
     expect(mobile.renderProfile.mobile).toBe(true);
     expect(mobile.renderProfile.maxTouchPoints).toBe(5);
@@ -83,25 +81,17 @@ describe("Stealth persona resolution & Chrome arg coherence (unit)", () => {
     expect(mobile.renderProfile.platform?.model).toBeTruthy();
     expect(mobile.renderProfile.timeZone).toBe("Asia/Tokyo");
     expect(mobile.renderProfile.locale).toBe("ja-JP");
-    expect(mobile.coherence.expectedDeviceMemoryGb).toBeGreaterThan(0);
-
-    const otherOs = process.platform === "darwin" ? "windows-desktop" : "macos-desktop";
-    const crossOs = resolvePersona({ preset: otherOs, seed: 7 });
-    expect(crossOs.coherence.hostOsMatched).toBe(false);
-    expect(crossOs.coherence.workerPlatformCoherent).toBe(false);
-    expect(crossOs.coherence.warnings.some((n) => n.includes("WorkerNavigator.platform"))).toBe(true);
   });
 
-  test("buildChromeScreenInfoArg scales logical dimensions to physical pixels when DPR != 1 and preserves default format", () => {
+  test("buildScreenInfoArg scales logical dimensions to physical pixels when DPR != 1 and preserves default format", () => {
     // Default signature must remain byte-stable for golden oracle parity.
-    expect(buildChromeScreenInfoArg(1440, 900, 25)).toBe(
+    expect(buildScreenInfoArg({})).toBe(
       "--screen-info={1440x900 workAreaLeft=0 workAreaTop=25 workAreaRight=0 workAreaBottom=0}",
     );
 
-    const retina = buildChromeScreenInfoArg(1440, 900, 25, {
-      devicePixelRatio: 2,
-      workAreaBottom: 40,
-      colorDepth: 30,
+    const retina = buildScreenInfoArg({
+      viewport: { width: 1280, height: 720, deviceScaleFactor: 2 },
+      screen: { width: 1440, height: 900, workAreaBottom: 40, colorDepth: 30 },
     });
     expect(retina).toBe(
       "--screen-info={2880x1800 workAreaLeft=0 workAreaTop=50 workAreaRight=0 workAreaBottom=80 devicePixelRatio=2 colorDepth=30}",
@@ -161,9 +151,10 @@ describe("Stealth persona resolution & Chrome arg coherence (unit)", () => {
     };
     const args = buildChromeArgs(
       {
-        renderProfile: profile,
+        executablePath: "chrome",
+        profile,
         proxyPort: 19999,
-        chromeMajorVersion: 158,
+        major: 158,
         extraArgs: ["--uxr-seed=12345"],
       },
       "/tmp/belljar-test-profile",
@@ -513,9 +504,7 @@ describe("Stealth persona real-Chrome coherence & zero prototype leaks", () => {
     crossServer?.stop(true);
   });
 
-  async function readProbeResult(
-    control: Awaited<ReturnType<LocalLeaseProvider["openControl"]>>,
-  ): Promise<StealthProbeResult> {
+  async function readProbeResult(control: QuietBrowserControl): Promise<StealthProbeResult> {
     const deadline = Date.now() + 6_000;
     while (Date.now() < deadline) {
       const text = await control.evaluateIsolated<string>(
@@ -542,22 +531,14 @@ describe("Stealth persona real-Chrome coherence & zero prototype leaks", () => {
     });
 
     try {
-      const acquired = await provider.acquire(
-        {
-          principalId: "stealth-desktop-test",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: persona.renderProfile,
-          egressPolicy: { allowLoopbackOrigins: [mainOrigin, crossOrigin] },
-          deadlineMs: Date.now() + 30_000,
-        },
-        "stealth-desktop-req",
-        Date.now() + 30_000,
-      );
-      expect(acquired.ok).toBe(true);
-      if (!acquired.ok) return;
+      const acquired = provider.acquire({
+        principalId: "stealth-desktop-test",
+        renderProfile: persona.renderProfile,
+        egressPolicy: { allowLoopbackOrigins: [mainOrigin, crossOrigin] },
+        deadlineMs: Date.now() + 30_000,
+      });
 
-      const ready = await provider.ready(acquired);
-      const control = await provider.openControl(ready.lease, "full", { token: ready.controlToken.token });
+      const { control } = await acquired.ready;
       try {
         await control.navigate(`${mainOrigin}/probe`, { waitUntil: "load", timeoutMs: 10_000 });
         const probe = await readProbeResult(control);
@@ -638,19 +619,16 @@ describe("Stealth persona real-Chrome coherence & zero prototype leaks", () => {
         expect(probe.serviceWorker?.ua).not.toContain("HeadlessChrome");
 
         // New tab inherits full persona
-        expect(control instanceof QuietBrowserControl).toBe(true);
-        if (control instanceof QuietBrowserControl) {
-          await control.openTab(`${mainOrigin}/probe`);
-          const tabProbe = await readProbeResult(control);
-          expect(tabProbe.language).toBe("de-DE");
-          expect(tabProbe.timeZone).toBe("Europe/Berlin");
-          expect(tabProbe.hardwareConcurrency).toBe(8);
-          expect(tabProbe.outerHeight).toBeGreaterThan(tabProbe.innerHeight);
-          expect(tabProbe.navigatorOwnProps).toEqual([]);
-        }
+        await control.openTab(`${mainOrigin}/probe`);
+        const tabProbe = await readProbeResult(control);
+        expect(tabProbe.language).toBe("de-DE");
+        expect(tabProbe.timeZone).toBe("Europe/Berlin");
+        expect(tabProbe.hardwareConcurrency).toBe(8);
+        expect(tabProbe.outerHeight).toBeGreaterThan(tabProbe.innerHeight);
+        expect(tabProbe.navigatorOwnProps).toEqual([]);
       } finally {
         await control.close();
-        await provider.end(ready.lease.leaseId, ready.lease.generation, "completed");
+        await acquired.end("completed");
       }
     } finally {
       await provider.close();
@@ -667,22 +645,14 @@ describe("Stealth persona real-Chrome coherence & zero prototype leaks", () => {
     });
 
     try {
-      const acquired = await provider.acquire(
-        {
-          principalId: "stealth-mobile-test",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: persona.renderProfile,
-          egressPolicy: { allowLoopbackOrigins: [mainOrigin, crossOrigin] },
-          deadlineMs: Date.now() + 30_000,
-        },
-        "stealth-mobile-req",
-        Date.now() + 30_000,
-      );
-      expect(acquired.ok).toBe(true);
-      if (!acquired.ok) return;
+      const acquired = provider.acquire({
+        principalId: "stealth-mobile-test",
+        renderProfile: persona.renderProfile,
+        egressPolicy: { allowLoopbackOrigins: [mainOrigin, crossOrigin] },
+        deadlineMs: Date.now() + 30_000,
+      });
 
-      const ready = await provider.ready(acquired);
-      const control = await provider.openControl(ready.lease, "full", { token: ready.controlToken.token });
+      const { control } = await acquired.ready;
       try {
         await control.navigate(`${mainOrigin}/probe`, { waitUntil: "load", timeoutMs: 10_000 });
         const probe = await readProbeResult(control);
@@ -705,7 +675,7 @@ describe("Stealth persona real-Chrome coherence & zero prototype leaks", () => {
         expect(probe.webdriverGetterNative).toBe(true);
       } finally {
         await control.close();
-        await provider.end(ready.lease.leaseId, ready.lease.generation, "completed");
+        await acquired.end("completed");
       }
     } finally {
       await provider.close();

@@ -7,9 +7,9 @@ import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { SESSION_FEATURES, type SessionFeature } from "@belljar/contracts";
-import { isProcessAlive } from "@belljar/engine";
-import { createMcpHandler, MCP_PROTOCOL_VERSION } from "../src/mcp.ts";
+import { isProcessAlive, SESSION_FEATURES, type SessionFeature } from "@belljar/contracts";
+
+import { createMcpHandler, MCP_PROTOCOL_VERSION } from "../src/mcp-server.ts";
 
 const CLI_ENTRY = resolve(import.meta.dir, "../src/cli.ts");
 
@@ -17,7 +17,7 @@ const CLI_ENTRY = resolve(import.meta.dir, "../src/cli.ts");
 const MCP_FEATURE_TOOLS: Partial<Record<SessionFeature, [tool: string, argument?: string]>> = {
   watch: ["browser_watch"],
   traceRecording: ["browser_trace"],
-  downloads: ["browser_downloads"],
+  downloads: ["browser_download"],
   uploads: ["browser_upload", "contentBase64"],
   pdf: ["browser_pdf"],
   dialogs: ["browser_dialog"],
@@ -25,6 +25,7 @@ const MCP_FEATURE_TOOLS: Partial<Record<SessionFeature, [tool: string, argument?
   tabs: ["browser_tabs"],
   humanize: ["browser_act", "humanize"],
   secrets: ["browser_fill_secret"],
+  profiles: ["browser_save_profile"],
 };
 const MCP_TOOL_FEATURES = Object.keys(MCP_FEATURE_TOOLS);
 
@@ -38,6 +39,12 @@ interface RpcReply {
 }
 
 type ToolJson = Record<string, unknown>;
+
+/** What a tool says about steps that were refused. */
+function refusedJson(reply: RpcReply | null): ToolJson {
+  expect(reply?.result?.isError).toBe(true);
+  return JSON.parse(reply?.result?.content?.[0]?.text ?? "");
+}
 
 function toolJson(reply: RpcReply | null): ToolJson {
   const text = reply?.result?.content?.[0]?.text;
@@ -69,7 +76,7 @@ function toolErrorText(reply: RpcReply | null): string {
 }
 
 describe("MCP handler protocol", () => {
-  test("initialize, ping, tools/list expose 21 annotated tools; notifications get no reply", async () => {
+  test("initialize, ping, tools/list give 18 tools; notifications get no reply", async () => {
     const handler = createMcpHandler();
     try {
       const init = (await handler.handle({
@@ -99,7 +106,7 @@ describe("MCP handler protocol", () => {
       const tools = list.result?.tools as Array<{
         name: string;
         inputSchema: { type: string; required?: string[]; properties?: Record<string, unknown> };
-        annotations: Record<string, boolean | string>;
+        annotations?: Record<string, boolean | string>;
       }>;
       expect(tools.map((t) => t.name)).toEqual([
         "browser_open",
@@ -110,22 +117,16 @@ describe("MCP handler protocol", () => {
         "browser_tabs",
         "browser_dialog",
         "browser_network_requests",
-        "browser_network_request",
-        "browser_detect_handoff",
         "browser_yield",
         "browser_call",
         "browser_sessions",
-        "browser_capabilities",
+        "browser_save_profile",
         "browser_close",
-        "browser_downloads",
         "browser_download",
         "browser_upload",
         "browser_pdf",
         "browser_trace",
-        "browser_trace_replay",
-        "browser_list_secrets",
         "browser_fill_secret",
-        "browser_totp",
         "browser_fetch",
       ]);
       const byName = new Map(tools.map((t) => [t.name, t]));
@@ -138,31 +139,23 @@ describe("MCP handler protocol", () => {
       // browser_open takes no host upload roots: an upload step reads only bytes staged by browser_upload.
       expect(byName.get("browser_open")?.inputSchema.properties).not.toHaveProperty("uploadRoots");
       expect(byName.get("browser_open")?.inputSchema.required).toEqual(["url", "allow"]);
-      expect(byName.get("browser_open")?.annotations).toMatchObject({
-        destructiveHint: false,
-        openWorldHint: true,
-      });
-      expect(byName.get("browser_act")?.annotations).toMatchObject({
-        destructiveHint: true,
-        idempotentHint: false,
-        openWorldHint: true,
-      });
-      expect(byName.get("browser_close")?.annotations).toMatchObject({
-        idempotentHint: true,
-        openWorldHint: false,
-      });
-      for (const name of [
+      // What says nothing may take something away, by the protocol.
+      const hinted = (hint: string, value: boolean) =>
+        tools.filter(({ annotations }) => annotations?.[hint] === value).map(({ name }) => name);
+      expect(hinted("readOnlyHint", true)).toEqual([
         "browser_snapshot",
         "browser_watch",
         "browser_screenshot",
         "browser_network_requests",
-        "browser_network_request",
-        "browser_detect_handoff",
         "browser_sessions",
-        "browser_capabilities",
-      ]) {
-        expect(byName.get(name)?.annotations).toMatchObject({ readOnlyHint: true, openWorldHint: false });
-      }
+        "browser_fetch",
+      ]);
+      expect(tools.filter(({ annotations }) => !annotations).map(({ name }) => name)).toEqual([
+        "browser_act",
+        "browser_call",
+        "browser_trace",
+        "browser_fill_secret",
+      ]);
     } finally {
       await handler.close();
     }
@@ -199,14 +192,6 @@ describe("MCP handler protocol", () => {
       expect(
         toolErrorText(await call("browser_open", { url: "https://a.org", allow: ["*"], x: 1 })),
       ).toContain('Unknown argument "x"');
-      expect(
-        toolErrorText(await call("browser_act", { sessionId: "s", steps: [{ op: "eval", fn: "1" }] })),
-      ).toContain("--allow-eval");
-      expect(
-        toolErrorText(
-          await call("browser_act", { sessionId: "s", steps: [{ op: "click", target: "@e1", fn: "x" }] }),
-        ),
-      ).toContain('unknown field "fn"');
       expect(toolErrorText(await call("browser_snapshot", { sessionId: "nope" }))).toContain(
         "Unknown sessionId",
       );
@@ -326,7 +311,11 @@ describe("MCP stdio server end-to-end (real Chrome)", () => {
       );
       expect(metadata).toContain("ssrf_private_ip_blocked");
 
-      const openReply = await client.call("browser_open", { url: `${origin}/`, allow: [origin] });
+      const openReply = await client.call("browser_open", {
+        url: `${origin}/`,
+        allow: [origin],
+        snapshot: true,
+      });
       const opened = toolJson(openReply);
       const openedTree = toolTree(openReply);
       expect(opened.title).toBe("MCP Fixture");
@@ -344,20 +333,13 @@ describe("MCP stdio server end-to-end (real Chrome)", () => {
       expect(sessionsList[0]?.sessionId).toBe(sessionId);
       // MCP advertises only features one of its tools can invoke; the rest are not exposed on this surface.
       const exposed = new Set<string>(MCP_TOOL_FEATURES);
-      const localMode = {
-        transport: "local",
-        role: "owner",
-        capability: "full",
-        readOnly: false,
-        unsupported: Object.fromEntries(
-          SESSION_FEATURES.filter((f) => !exposed.has(f)).map((f) => [f, "not_exposed_on_surface"]),
-        ),
-      };
-      expect(opened.capabilities).toEqual(localMode);
-      expect(sessionsList[0]).toMatchObject({ capabilities: localMode });
-      const caps = toolJson(await client.call("browser_capabilities", { sessionId }));
+      const caps = toolJson(await client.call("browser_sessions", { sessionId }));
+      const { features } = caps as { features: Record<SessionFeature, { reason?: string }> };
+      expect(SESSION_FEATURES.filter((f) => features[f].reason !== "not_exposed_on_surface")).toEqual(
+        SESSION_FEATURES.filter((f) => exposed.has(f)),
+      );
       expect(caps).toMatchObject({
-        transport: "local",
+        ...{ transport: "local", role: "owner", capability: "full", readOnly: false, secrets: [] },
         features: {
           watch: { supported: true },
           rawCdp: { supported: false, reason: "not_exposed_on_surface" },
@@ -418,7 +400,7 @@ describe("MCP stdio server end-to-end (real Chrome)", () => {
       expect(api).toMatchObject({ status: 200, hasResponseBody: true });
 
       const headers = toolJson(
-        await client.call("browser_network_request", {
+        await client.call("browser_network_requests", {
           sessionId,
           requestId: api?.id,
           part: "response_headers",
@@ -426,7 +408,7 @@ describe("MCP stdio server end-to-end (real Chrome)", () => {
       );
       expect((headers.data as Record<string, string>)["x-fixture"]).toBe("mcp");
       const body = toolJson(
-        await client.call("browser_network_request", {
+        await client.call("browser_network_requests", {
           sessionId,
           requestId: api?.id,
           part: "response_body",
@@ -437,7 +419,7 @@ describe("MCP stdio server end-to-end (real Chrome)", () => {
       expect(body.truncated).toBe(true);
       expect(String(body.contentType)).toContain("application/json");
 
-      const handoff = toolJson(await client.call("browser_detect_handoff", { sessionId }));
+      const handoff = toolJson(await client.call("browser_yield", { sessionId, action: "detect" }));
       expect(handoff.needed).toBe(false);
 
       const shot = await client.call("browser_screenshot", { sessionId });
@@ -601,7 +583,7 @@ describe("MCP session-born dynamic tools (real Chrome)", () => {
         for (const t of dyn) expect(t.name).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
         expect(dyn.find((t) => t.name === `${prefix}_get_api_items`)?.annotations.readOnlyHint).toBe(true);
         if (allowDynamicMutations) {
-          expect(dyn.find((t) => t.name === `${prefix}_add_item`)?.annotations.readOnlyHint).toBe(false);
+          expect(dyn.find((t) => t.name === `${prefix}_add_item`)?.annotations.readOnlyHint).toBeUndefined();
         }
 
         const hitsBefore = itemHits;
@@ -774,11 +756,7 @@ function rawPost(
         res.on("end", () => resolvePost({ status: res.statusCode ?? 0, body: data }));
       },
     );
-    req.on("error", (err: NodeJS.ErrnoException) => {
-      // The server may close early on oversized bodies; surface whatever status it already sent.
-      if (err.code === "EPIPE" || err.code === "ECONNRESET") return;
-      reject(err);
-    });
+    req.on("error", reject);
     req.end(body);
   });
 }
@@ -854,7 +832,14 @@ describe("MCP --http transport", () => {
       );
       expect(notification.status).toBe(202);
       expect((await rawPost(port, auth, "{not json")).status).toBe(400);
-      expect((await rawPost(port, auth, "x".repeat(1024 * 1024 + 1))).status).toBe(413);
+      // The answer has to arrive, although the client is still sending when it is given.
+      for (const size of [2 ** 20 + 1, 5 * 2 ** 20]) {
+        const refused = await rawPost(port, auth, "x".repeat(size));
+        expect([refused.status, JSON.parse(refused.body).error.message]).toEqual([
+          413,
+          "Request body exceeds 1 MiB",
+        ]);
+      }
 
       child.kill("SIGTERM");
       const [code] = await exited;
@@ -967,7 +952,7 @@ describe("MCP dialogs and read-only egress (real Chrome)", () => {
         expect(
           toolErrorText(await call("browser_dialog", { sessionId, action: "dismiss", ...extra })),
         ).toContain("only apply to action");
-      const caps = toolJson(await call("browser_capabilities", { sessionId }));
+      const caps = toolJson(await call("browser_sessions", { sessionId }));
       expect(caps).toMatchObject({
         readOnly: false,
         features: {
@@ -980,11 +965,12 @@ describe("MCP dialogs and read-only egress (real Chrome)", () => {
       await call("browser_close", { sessionId });
 
       const ro = toolJson(await call("browser_open", { url: `${origin}/`, allow: [origin], readOnly: true }));
-      expect(ro.capabilities).toMatchObject({ readOnly: true });
-      expect(toolJson(await call("browser_capabilities", { sessionId: ro.sessionId }))).toMatchObject({
+      expect(ro.readOnly).toBe(true);
+      expect(toolJson(await call("browser_sessions", { sessionId: ro.sessionId }))).toMatchObject({
         readOnly: true,
       });
-      await act(ro.sessionId, "#w", "blocked");
+      const write = { sessionId: ro.sessionId, steps: [{ op: "click", target: "#w" }] };
+      expect(refusedJson(await call("browser_act", write))).toMatchObject({ outcome: "egress_refused" });
       expect(posts).toBe(1);
     } finally {
       await handler.close();
@@ -1011,22 +997,19 @@ describe("MCP dialogs and read-only egress (real Chrome)", () => {
     const origin = `http://127.0.0.1:${(fixture.address() as net.AddressInfo).port}`;
     const handler = createMcpHandler({ allowLoopbackEgress: true });
     let id = 0;
-    const call = async (name: string, args: unknown) =>
-      toolJson(
-        (await handler.handle({
-          jsonrpc: "2.0",
-          id: ++id,
-          method: "tools/call",
-          params: { name, arguments: args },
-        })) as RpcReply,
-      );
+    const send = async (name: string, args: unknown) =>
+      (await handler.handle({
+        jsonrpc: "2.0",
+        id: ++id,
+        method: "tools/call",
+        params: { name, arguments: args },
+      })) as RpcReply;
+    const call = async (name: string, args: unknown) => toolJson(await send(name, args));
     try {
       const { sessionId } = await call("browser_open", { url: `${origin}/`, allow: [origin] });
       await call("browser_dialog", { sessionId, action: "accept" });
-      const refused = await call("browser_act", {
-        sessionId,
-        steps: [{ op: "click", target: "#d", snapshotId: 9_999 }],
-      });
+      const stale = { op: "click", target: "#d", snapshotId: 9_999 };
+      const refused = refusedJson(await send("browser_act", { sessionId, steps: [stale] }));
       expect(refused).toMatchObject({
         ok: false,
         steps: [{ ok: false, effect: "refused", refusalReason: "stale_snapshot" }],

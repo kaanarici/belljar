@@ -1,22 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, test } from "bun:test";
-import {
-  type ActionStep,
-  type ActOptions,
-  type ActReceipt,
-  type BatchActionReceipt,
-  type BatchRunOptions,
-  type BrowserControl,
-  createEmptyResourceByteMap,
-  type HandoffDetection,
-  type NavigateOptions,
-  type NavigateResult,
+import type {
+  ActionStep,
+  ActOptions,
+  ActReceipt,
+  HandoffDetection,
+  NavigateOptions,
+  NavigateResult,
 } from "@belljar/contracts";
-import { executeBatch } from "../src/executor.ts";
-import { NetworkCapture } from "../src/network-capture.ts";
-import { executeSandboxedScript, type ScriptRuntimeTarget } from "../src/script.ts";
+import { executeSandboxedScript, type ScriptPage } from "../src/script.ts";
 
-function makeBaseRuntime(overrides: Partial<ScriptRuntimeTarget> = {}): ScriptRuntimeTarget {
+function makeBaseRuntime(overrides: Partial<ScriptPage> = {}): ScriptPage {
   return {
     goto: async () => {
       throw new Error("unexpected goto");
@@ -270,61 +264,6 @@ describe("Sandboxed /script worker isolation & op-lane custody", () => {
     expect(res.ok).toBe(false);
     expect(res.errorCode).toBe("result_too_large");
     expect(hostCalled).toBe(false);
-  });
-
-  test("executeBatch checks AbortSignal before each step and stops subsequent effects", async () => {
-    const abort = new AbortController();
-    let step2Executed = false;
-    const mockControl: BrowserControl = {
-      leaseId: "lease-batch",
-      generation: 1,
-      capability: "full",
-      role: "owner",
-      navigate: async (url) => makeNavResult(url),
-      evaluateIsolated: async <T = unknown>(expr: string): Promise<T> => {
-        if (expr.includes("step-2-must-not-run")) {
-          step2Executed = true;
-        }
-        if (expr.includes("step-1")) {
-          abort.abort(new Error("cancelled_mid_batch"));
-          return "step-1-done" as T;
-        }
-        return "" as T;
-      },
-      waitForSelector: async () => true,
-      queryText: async () => "",
-      screenshot: async () => new Uint8Array(),
-      networkReceipts: () => [],
-      bytesByResourceType: () => createEmptyResourceByteMap(),
-      flightTrace: () => ({
-        leaseId: "lease-batch",
-        generation: 1,
-        principalId: "p1",
-        startedAtMs: Date.now(),
-        terminalOutcome: "ok",
-        actions: [],
-        network: [],
-        bytesByResourceType: createEmptyResourceByteMap(),
-      }),
-      close: async () => {},
-    };
-    const capture = new NetworkCapture(null, { allowNetworkToggle: false });
-    const receipt: BatchActionReceipt = await executeBatch(
-      mockControl,
-      null,
-      capture,
-      [
-        { op: "eval", fn: "() => 'step-1'" },
-        { op: "eval", fn: "() => 'step-2-must-not-run'" },
-      ],
-      { settle: false, signal: abort.signal } satisfies BatchRunOptions,
-    );
-
-    expect(receipt.steps.length).toBe(1);
-    expect(receipt.ok).toBe(false);
-    expect(receipt.outcome).toBe("action_failed");
-    expect(receipt.detail).toContain("action_aborted");
-    expect(step2Executed).toBe(false);
   });
 
   test("page.sleep exceeding script timeoutMs never resolves early before deadlineTimer fires", async () => {

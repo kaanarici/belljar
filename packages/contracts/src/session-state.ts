@@ -1,4 +1,3 @@
-import type { StickyProfileFingerprint } from "./sticky-fingerprint.ts";
 import type { TerminalOutcome } from "./types.ts";
 
 export interface WebMcpJsonSchema {
@@ -16,7 +15,7 @@ export interface WebMcpToolDescriptor {
   name: string;
   description: string;
   inputSchema: WebMcpJsonSchema;
-  source: "declarative_form" | "model_context" | "exported_api";
+  source: "declarative_form" | "model_context";
   formRef?: string;
   action?: string;
   method?: string;
@@ -79,7 +78,6 @@ export interface ExportedApiSpec {
   sourceUrl: string;
   endpoints: ExportedApiEndpoint[];
   redactedFields: string[];
-  toWebMcpTools?: () => WebMcpToolDescriptor[];
 }
 
 export type HandoffReason = "interactive_challenge" | "auth_required" | "security_block" | "manual";
@@ -205,27 +203,10 @@ export type HandoffInputEvent =
       action: "back" | "forward" | "reload";
     };
 
-export interface HandoffStatusSnapshot {
-  handoffId: string;
-  leaseId: string;
-  status: HandoffEndpointStatus;
-  reason: HandoffReason;
-  redactedUrl: string;
-  expiresAtMs: number;
-  humanInteractionSeq: number;
-  viewport: { width: number; height: number };
-  profileSaveAvailable: boolean;
-}
-
 export interface HandoffResolution {
-  handoffId: string;
-  leaseId: string;
   status: Exclude<HandoffEndpointStatus, "paused">;
   reason: HandoffReason;
-  redactedUrl: string;
   resolvedAtMs: number;
-  profileSaved: boolean;
-  profileMetadata?: EncryptedProfileMetadata;
 }
 
 export interface DownloadReceipt {
@@ -241,10 +222,6 @@ export interface DownloadReceipt {
 }
 
 export interface ScreencastRecordingOptions {
-  quality?: number;
-  maxWidth?: number;
-  maxHeight?: number;
-  everyNthFrame?: number;
   maxFrames?: number;
   maxBytes?: number;
 }
@@ -270,6 +247,17 @@ export interface RecordingTabTimeline {
   /** Tab close, else recording stop (absent while recording). */
   endOffsetMs?: number;
   closed?: boolean;
+}
+
+/**
+ * A stretch without pictures, in which the video holds the one before: a secret could be read, or nobody could say
+ * whether one could, because the page or Chrome did not answer in time.
+ */
+export interface RecordingGap {
+  reason: "secret_shown" | "page_unanswered";
+  startOffsetMs: number;
+  /** Absent while it lasts. */
+  endOffsetMs?: number;
 }
 
 export interface RecordingVideoOptions {
@@ -308,6 +296,8 @@ export interface RecordingManifest {
   manifestSha256: string;
   frames: ScreencastFrameMetadata[];
   tabs?: RecordingTabTimeline[];
+  /** Only with registered secrets, and only if something is missing. */
+  gaps?: RecordingGap[];
 }
 
 export interface ReceiptBackingFailure {
@@ -385,9 +375,13 @@ export interface ProfileOriginStorage {
 export interface ProfileBundleData {
   cookies: SessionCookieState[];
   origins: ProfileOriginStorage[];
-  /** Coherent persona & hardware/render fingerprint encrypted inside the profile bundle. */
-  fingerprint?: StickyProfileFingerprint;
   savedAtMs: number;
+}
+
+/** The saved login a session was opened with. Version 0 has never been saved. */
+export interface OpenedProfile {
+  readonly name: string;
+  readonly version: number;
 }
 
 export interface EncryptedProfileMetadata {
@@ -407,16 +401,4 @@ export interface EncryptedProfileRecord extends EncryptedProfileMetadata {
   readonly iv: string;
   readonly authTag: string;
   readonly ciphertext: string;
-}
-
-export interface ScopedLiveViewToken {
-  readonly tokenId: string;
-  readonly leaseId: string;
-  readonly generation: number;
-  readonly principalId: string;
-  readonly scope: "live_view_read_only";
-  readonly token: string;
-  readonly tokenHash: string;
-  readonly issuedAtMs: number;
-  readonly expiresAtMs: number;
 }

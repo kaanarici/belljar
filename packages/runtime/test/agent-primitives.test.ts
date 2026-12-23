@@ -4,9 +4,9 @@ import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import type net from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { ExfilAttemptEvent, PageSnapshot } from "@belljar/contracts";
-import { LocalLeaseProvider, SecretVault } from "@belljar/engine";
+import { LocalLeaseProvider, type SecretVault } from "@belljar/engine";
 import { RuntimeSession } from "../src/session.ts";
 
 const SECRET = "Tr0ub4dor&3>x";
@@ -62,7 +62,7 @@ describe("agent primitives on real Chrome", () => {
   const collected: string[] = [];
   let deletes = 0;
   const exfil: ExfilAttemptEvent[] = [];
-  const vault = new SecretVault();
+  let vault: SecretVault;
 
   beforeAll(async () => {
     srv = http.createServer((req, res) => {
@@ -101,34 +101,26 @@ describe("agent primitives on real Chrome", () => {
     writeFileSync(join(uploadDir, "report.txt"), "quarterly numbers");
     writeFileSync(join(uploadDir, "leak.txt"), `token=${SECRET}`);
     writeFileSync(join(outsideDir, "passwd"), "root:x:0:0");
-    symlinkSync(join(outsideDir, "passwd"), join(uploadDir, "link-out"));
 
-    vault.register("api_key", SECRET, { allowedOrigins: [origin] });
     provider = new LocalLeaseProvider({
       warmPoolSize: 0,
       maxConcurrent: 1,
-      secretVault: vault,
       onExfilAttempt: (e) => exfil.push(e),
     });
     const deadline = Date.now() + 120_000;
-    const pending = await provider.acquire(
-      {
-        principalId: "agent-primitives",
-        engineDigest: provider.engineInfo.digest,
-        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-        egressPolicy: { allowLoopbackOrigins: [origin, other] },
-        deadlineMs: deadline,
-      },
-      "req-agent-primitives",
-      deadline,
-    );
-    if (!pending.ok) throw new Error("lease acquisition failed");
-    const { lease, controlToken } = await provider.ready(pending);
-    const control = await provider.openControl(lease, "full", { token: controlToken.token });
-    session = new RuntimeSession(control, { secretVault: vault, uploadRoots: [uploadDir] });
+    const pending = provider.acquire({
+      principalId: "agent-primitives",
+      renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
+      egressPolicy: { allowLoopbackOrigins: [origin, other] },
+      deadlineMs: deadline,
+    });
+    vault = pending.vault as SecretVault;
+    vault.register("api_key", SECRET, { allowedOrigins: [origin] });
+    const { control } = await pending.ready;
+    session = new RuntimeSession(control, { secretVault: vault });
     end = async () => {
       await session.close();
-      await provider.end(lease.leaseId, lease.generation, "completed");
+      await pending.end("completed");
     };
   });
 
@@ -255,7 +247,7 @@ describe("agent primitives on real Chrome", () => {
     expect(none).toMatchObject({ ok: false, effect: "refused", evidence: { reason: "target_not_found" } });
   });
 
-  test("point clicks dispatch raw coordinates; query targets resolve against the latest snapshot", async () => {
+  test("point clicks dispatch raw coordinates; a role and a name find what is on the page now", async () => {
     await session.goto(`${origin}/pad`);
     const point = await session.act({ op: "click", target: { x: 150, y: 130 } });
     expect(point).toMatchObject({ ok: true, target: "point(150,130)" });
@@ -266,43 +258,56 @@ describe("agent primitives on real Chrome", () => {
     });
 
     await session.goto(`${origin}/form`);
-    // No snapshot since navigating: a query target fails closed instead of guessing.
-    expect(await session.act({ op: "click", target: { role: "button", name: "Cancel" } })).toMatchObject({
-      ok: false,
-      evidence: { reason: "target_not_found" },
-    });
-    await session.snapshot();
+    // No snapshot since navigating.
+    const named = (name: string) =>
+      ({ op: "click", target: { role: "button", name }, timeoutMs: 100 }) as const;
+    expect(await session.act(named("Cancel"))).toMatchObject({ ok: true, target: 'button "Cancel"' });
+    const missing = await session.act(named("Discard"));
+    expect(missing).toMatchObject({ ok: false, evidence: { reason: "target_not_found" } });
+    expect(missing.error).toStartWith('There is no button "Discard" on the page; there is button "');
     await session.act({ op: "click", target: { role: "button", name: "save" } });
     expect(await outText()).toBe("save");
-    await session.act({ op: "click", target: { role: "button", name: "Save d" } });
+    await session.act({ op: "click", target: { role: "button", name: "draft" } });
     expect(await outText()).toBe("draft");
     expect(await session.act({ op: "click", target: { role: "button" } })).toMatchObject({
       ok: false,
       evidence: { reason: "ambiguous_ref" },
     });
     expect(
-      await session.act({ op: "click", target: { role: "button", name: "Sav", exact: true } }),
+      await session.act({
+        op: "click",
+        target: { role: "button", name: "Sav", exact: true },
+        timeoutMs: 100,
+      }),
     ).toMatchObject({
       ok: false,
       evidence: { reason: "target_not_found" },
     });
   });
 
-  test("upload sets files only from allowed roots and refuses traversal, symlink escapes, and outside paths", async () => {
+  test("upload sends only the session's own files: no path of this machine, no way around by .. or a link", async () => {
     await session.goto(`${origin}/upload`);
     await session.snapshot();
     const input = "#f";
-    const report = join(uploadDir, "report.txt");
+    const outside = join(uploadDir, "report.txt");
+    expect(await session.act({ op: "upload", target: input, files: [outside] })).toMatchObject({
+      effect: "refused",
+      evidence: { reason: "upload_path_refused" },
+    });
+    const { path: report } = await session.uploadFile("report.txt", outside);
+    const own = dirname(report);
+    symlinkSync(join(outsideDir, "passwd"), join(own, "link-out"));
     const ok = await session.act({ op: "upload", target: input, files: [report] });
     expect(ok).toMatchObject({ ok: true, effect: "confirmed" });
     expect(await outText()).toBe("report.txt:17");
 
     for (const files of [
       [join(outsideDir, "passwd")],
-      [`${uploadDir}/../${outsideDir.split("/").pop()}/passwd`],
-      [join(uploadDir, "link-out")],
+      [`${own}/../../${outsideDir.split("/").pop()}/passwd`],
+      [join(own, "link-out")],
       ["report.txt"],
-      [join(uploadDir, "missing.txt")],
+      [own],
+      [join(own, "missing.txt")],
       [],
     ]) {
       const refused = await session.act({ op: "upload", target: input, files });
@@ -320,7 +325,8 @@ describe("agent primitives on real Chrome", () => {
     const snap = await session.snapshot();
     collected.length = 0;
     exfil.length = 0;
-    await session.act({ op: "upload", target: "#f", files: [join(uploadDir, "leak.txt")] });
+    const { path } = await session.uploadFile("leak.txt", join(uploadDir, "leak.txt"));
+    await session.act({ op: "upload", target: "#f", files: [path] });
     await session.act({ op: "click", target: ref(snap, "button", "Send") });
     for (let i = 0; i < 40 && (await outText()) !== "blocked"; i++) await Bun.sleep(50);
     expect(await outText()).toBe("blocked");
@@ -357,7 +363,7 @@ describe("agent primitives on real Chrome", () => {
     const fill = await session.act({ op: "fill", target: card?.ref ?? "", value: "4242 4242" });
     expect(fill).toMatchObject({ ok: true, effect: "confirmed", evidence: { valueReadback: "4242 4242" } });
     const click = await session.act({ op: "click", target: { role: "button", name: "Pay" } });
-    expect(click.ok).toBe(true);
+    expect(click).toMatchObject({ ok: true });
     const after = await session.snapshot();
     expect(after.findAll({ role: "button", name: "Paid" })).toHaveLength(1);
 
@@ -396,7 +402,7 @@ describe("agent primitives on real Chrome", () => {
       expect(Number.isInteger(frameIndex)).toBe(true);
       const decoy = () => session.control.evaluateIsolated<string>("document.getElementById('decoy').value");
       const field = () =>
-        session.control.evaluateIsolatedInFrame?.<string>(frameIndex, "document.getElementById('pw').value");
+        session.control.evaluateIsolated<string>("document.getElementById('pw').value", frameIndex);
 
       for (let run = 0; run < 3; run++) {
         const fill = await session.act({ op: "fill", target: pw, secret: "frame_pw" });
@@ -405,7 +411,7 @@ describe("agent primitives on real Chrome", () => {
         expect(await field()).toBe(FRAME_SECRET);
       }
 
-      await session.control.evaluateIsolatedInFrame?.(frameIndex, "document.getElementById('pw').value = ''");
+      await session.control.evaluateIsolated("document.getElementById('pw').value = ''", frameIndex);
       const typed = await session.act({ op: "type", target: pw, secret: "frame_pw" });
       expect(typed.ok).toBe(true);
       expect(await decoy()).toBe("");

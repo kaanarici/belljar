@@ -1,100 +1,57 @@
-import { DEFAULT_NAVIGATION_TIMEOUT_MS } from "@belljar/contracts";
+// SPDX-License-Identifier: Apache-2.0
+// `belljar open`: one page in a browser that is gone afterwards.
+import { NAVIGATION_TIMEOUT_MS } from "@belljar/contracts";
 import { createBrowser, EgressRefusedError } from "@belljar/sdk";
-import { parseAllowList } from "./allow.ts";
-import { emitError, getStringList, type ParsedCliArgs, parsePositiveIntOption } from "./args.ts";
-import { extractUpstreamProxyError } from "./doctor.ts";
-import { parseSessionStealthFlags } from "./stealth-flags.ts";
+import { pageUrl, parseAllow } from "./allow.ts";
+import { stillLoading } from "./browse-session.ts";
+import { CliError, type Command, EXIT_ERROR, endOf, flag, option, repeated } from "./command.ts";
+import { looksFrom, STEALTH_OPTIONS } from "./looks.ts";
+import { profileFrom } from "./profile-option.ts";
 
-export const parseIntFlag = (parsed: ParsedCliArgs, name: string) =>
-  parsePositiveIntOption(
-    `--${name}`,
-    typeof parsed.values[name] === "string" ? parsed.values[name] : undefined,
-  );
-
-export async function runOpenCommand(parsed: ParsedCliArgs, usageText: string): Promise<number> {
-  const jsonOnly = parsed.values.json === true;
-  const allowCheck = parseAllowList(getStringList(parsed.values.allow), {
-    allowLoopback: true,
-    flagName: "--allow",
-  });
-  if (!allowCheck.ok) return emitError(jsonOnly, "bad_request", allowCheck.message, 1);
-  const allow = allowCheck.value.entries;
-  const timeoutCheck = parseIntFlag(parsed, "timeout-ms");
-  if (!timeoutCheck.ok) return emitError(jsonOnly, "bad_request", timeoutCheck.error, 1);
-  const timeoutMs = timeoutCheck.value ?? DEFAULT_NAVIGATION_TIMEOUT_MS;
-  const stealthCheck = parseSessionStealthFlags(parsed.values);
-  if (!stealthCheck.ok) return emitError(jsonOnly, "bad_request", stealthCheck.error, 1);
-
-  if (parsed.positionals.length > 1) {
-    return emitError(
-      jsonOnly,
-      "bad_request",
-      `Unexpected extra argument(s): ${parsed.positionals.slice(1).join(" ")}\n\n${usageText}`,
-      1,
-    );
-  }
-  const targetUrl = parsed.positionals[0];
-  if (!targetUrl) {
-    return emitError(jsonOnly, "bad_request", `Missing <url>.\n\n${usageText}`, 1);
-  }
-
-  const browser = createBrowser({ warmPoolSize: 0, maxConcurrent: 1 });
-  try {
-    const session = await browser.open({
-      ...(allow.length > 0 ? { allow: [...allow] } : {}),
-      ...stealthCheck.value,
-      ttlMs: Math.max(30_000, timeoutMs * 2),
-    });
+export const OPEN: Command = {
+  usage: "open <url> [options]",
+  summary:
+    "Print a page as text, from a browser that is gone afterwards. To click or fill in, use belljar browse open.",
+  takes: [1, 1],
+  options: {
+    allow: repeated(
+      "<origin>",
+      "Site it may reach (repeatable; default: the one of <url>; '*' = all public sites)",
+    ),
+    profile: option("<name>", "With the login that belljar browse save-profile saved under this name"),
+    "timeout-ms": option("<ms>", "Navigation timeout in milliseconds (default: 30000)"),
+    ...STEALTH_OPTIONS,
+    json: flag("Emit JSON output"),
+  },
+  async run([target = ""], flags) {
+    const given = flags.list("allow");
+    const allow = parseAllow(given.length ? given : [pageUrl(target)], { isLoopbackAllowed: true });
+    const timeoutMs = flags.whole("timeout-ms") ?? NAVIGATION_TIMEOUT_MS;
+    const looks = looksFrom(flags);
+    const profile = profileFrom(flags);
     try {
-      const nav = await session.goto(targetUrl, { waitUntil: "load", timeoutMs });
-      const snap = await session.snapshot({ diff: false });
-      const upstreamErr =
-        nav.status === 502 || nav.status === 504 ? extractUpstreamProxyError(snap.tree) : null;
-      const isChromeErrorPage =
-        nav.url.startsWith("chrome-error://") || snap.url.startsWith("chrome-error://");
-      const navOk = nav.receipt.outcome === "ok" && upstreamErr === null && !isChromeErrorPage;
-      const failureReason = !navOk
-        ? (upstreamErr ??
-          nav.receipt.detail ??
-          (isChromeErrorPage
-            ? `Navigation failed: browser error page (${nav.url})`
-            : `Navigation failed (${nav.receipt.outcome}, status=${nav.status ?? "n/a"})`))
-        : undefined;
-
-      if (jsonOnly) {
-        console.log(
-          JSON.stringify(
-            {
-              ok: navOk,
-              url: nav.url,
-              status: nav.status,
-              navMs: nav.navMs,
-              ...(session.persona ? { persona: session.persona } : {}),
-              ...(failureReason ? { error: failureReason } : {}),
-              snapshot: snap,
-            },
-            null,
-            2,
-          ),
+      await using browser = createBrowser({ endpoint: "", warmPoolSize: 0, maxConcurrent: 1 });
+      const ttlMs = Math.max(30_000, timeoutMs * 2);
+      await using session = await browser.open({ allow, ...looks, ttlMs, profile });
+      if (session.profile?.isNew)
+        throw new CliError(
+          "profile_not_found",
+          `Nothing is saved as "${profile}" yet. To sign in and save it: belljar browse open ${target} --profile ${profile}`,
         );
-      } else if (navOk) {
-        console.log(snap.tree);
-      } else {
-        console.error(failureReason);
-      }
-      return navOk ? 0 : 1;
-    } finally {
-      await session.close("completed");
+      const { url, status, navMs, receipt, isLoading } = await session.goto(target, { timeoutMs });
+      const snapshot = await session.snapshot({ diff: false });
+      const about = { url, status, navMs, isLoading, persona: session.persona, snapshot };
+      if (receipt.outcome === "ok")
+        return { payload: { ok: true, ...about }, text: snapshot.tree + stillLoading({ isLoading }) };
+      const why = receipt.detail ?? `Navigation failed (${receipt.outcome}, status=${status ?? "n/a"})`;
+      throw new CliError("navigation_failed", why, EXIT_ERROR, about);
+    } catch (error) {
+      if (error instanceof CliError) throw error;
+      if (!(error instanceof EgressRefusedError) || error.reason !== "origin_not_allowed")
+        throw endOf(error, "open_failed");
+      // The list is replaced by the flag, so the site itself has to be named again.
+      const all = [...allow, URL.parse(error.url)?.origin ?? error.url].map((origin) => `--allow ${origin}`);
+      throw new CliError("origin_not_allowed", `${error.detail}. To allow it: ${all.join(" ")}`);
     }
-  } catch (error) {
-    if (error instanceof EgressRefusedError && error.reason === "origin_not_allowed" && allow.length === 0) {
-      const origin = URL.parse(error.url)?.origin ?? error.url;
-      const hint = `${origin} is not allowed (origin_not_allowed); pass --allow ${origin} or --allow "*" for public internet`;
-      return emitError(jsonOnly, "open_failed", hint, 1);
-    }
-    const msg = error instanceof Error ? error.message : String(error);
-    return emitError(jsonOnly, "open_failed", msg, 1);
-  } finally {
-    await browser.close();
-  }
-}
+  },
+};

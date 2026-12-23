@@ -9,8 +9,9 @@ import net, { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createEmptyResourceByteMap } from "@belljar/contracts";
-import { createBrowser, type RemoteFetchReply } from "@belljar/sdk";
-import { createMcpHandler } from "../src/mcp.ts";
+import { createBrowser } from "@belljar/sdk";
+import type { RemoteFetchReply } from "@belljar/sdk/internal";
+import { createMcpHandler } from "../src/mcp-server.ts";
 
 const CLI_ENTRY = resolve(import.meta.dir, "../src/cli.ts");
 
@@ -263,12 +264,7 @@ describe("CLI fetch --proxy/--ca-bundle and MCP browser_fetch (zero-Chrome)", ()
       }>;
       const fetchDef = tools.find((t) => t.name === "browser_fetch");
       expect(fetchDef).toBeDefined();
-      expect(fetchDef?.annotations).toEqual({
-        title: "Fetch URL without browser",
-        readOnlyHint: true,
-        destructiveHint: false,
-        openWorldHint: true,
-      });
+      expect(fetchDef?.annotations).toEqual({ readOnlyHint: true });
       expect(fetchDef?.inputSchema.required).toEqual(["url"]);
 
       // Refuses widening beyond ceiling
@@ -303,17 +299,15 @@ describe("CLI fetch --proxy/--ca-bundle and MCP browser_fetch (zero-Chrome)", ()
       expect(metaText).not.toContain("should-never-leak");
       expect(ok.result?.content?.[1]?.text).toContain("# MCP Body");
 
-      // Local mode rejects profileId cleanly
+      // A login that nobody saved is said to be missing.
       const profErr = (await handler.handle({
         jsonrpc: "2.0",
         id: 4,
         method: "tools/call",
-        params: { name: "browser_fetch", arguments: { url: `${httpOrigin}/hello`, profileId: "acct-1" } },
+        params: { name: "browser_fetch", arguments: { url: `${httpOrigin}/hello`, profile: "acct-1" } },
       })) as RpcReply;
       expect(profErr.result?.isError).toBe(true);
-      expect(JSON.parse(profErr.result?.content?.[0]?.text ?? "{}").error.code).toBe(
-        "profile_store_unavailable",
-      );
+      expect(profErr.result?.content?.[0]?.text).toContain("acct-1");
     } finally {
       await handler.close();
     }
@@ -377,8 +371,7 @@ describe("CLI fetch --proxy/--ca-bundle and MCP browser_fetch (zero-Chrome)", ()
           arguments: {
             url: "https://api.example.test/doc",
             format: "markdown",
-            readOnly: true,
-            profileId: "corp-id",
+            profile: "corp-id",
             maxBytes: 2048,
             timeoutMs: 4000,
           },
@@ -392,6 +385,7 @@ describe("CLI fetch --proxy/--ca-bundle and MCP browser_fetch (zero-Chrome)", ()
           url: "https://api.example.test/doc",
           format: "markdown",
           allowedOrigins: ["https://api.example.test"],
+          allowLoopbackOrigins: [],
           readOnly: true,
           profileId: "corp-id",
           maxBytes: 2048,

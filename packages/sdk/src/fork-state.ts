@@ -1,60 +1,48 @@
-import { debuglog } from "node:util";
-import type { PortableSessionState } from "@belljar/contracts";
-import type { BrowserSession } from "./session.ts";
+import type { NavigateOptions, PortableSessionState, RetirementReason } from "@belljar/contracts";
+import type { SessionBackend } from "./backend.ts";
+import { assertArrived } from "./refusal.ts";
 
-interface CapturedState {
+export interface CapturedState {
   state: PortableSessionState;
   tabUrls: string[];
 }
 
-const isNavigable = (url: string): boolean => /^https?:\/\//i.test(url);
-export async function capture(session: BrowserSession): Promise<CapturedState> {
-  const [state, tabs] = await Promise.all([session.handoff().exportState(), session.tabs()]);
-  return { state, tabUrls: tabs.filter((t) => !t.active && isNavigable(t.url)).map((t) => t.url) };
+const isWeb = (url: string): boolean => /^https?:\/\//i.test(url);
+
+export async function capture(on: SessionBackend): Promise<CapturedState> {
+  const [state, tabs] = await Promise.all([on.handoff().exportState(), on.tabs()]);
+  return { state, tabUrls: tabs.flatMap(({ active, url }) => (!active && isWeb(url) ? url : [])) };
 }
 
-/** Replays captured cookies, storage, and tabs into a fresh session; closes it on failure. */
-export async function hydrate(
-  session: BrowserSession,
-  { state, tabUrls }: CapturedState,
-): Promise<BrowserSession> {
-  try {
-    const handoff = session.handoff();
-    const hasStorage =
-      Object.keys(state.localStorage).length +
-        Object.keys(state.sessionStorage).length +
-        (state.indexedDb?.length ?? 0) >
-      0;
-    if (state.cookies.length > 0) {
-      await handoff.importState({ ...state, localStorage: {}, sessionStorage: {}, indexedDb: [] });
+/** Puts cookies, storage and tabs into a fresh session. */
+export async function hydrate(on: SessionBackend, { state, tabUrls }: CapturedState): Promise<void> {
+  const handoff = on.handoff();
+  const { url, cookies, localStorage, sessionStorage, indexedDb = [] } = state;
+  const load = async (to: string, options?: NavigateOptions) =>
+    assertArrived(to, await on.goto(to, options), options);
+  if (cookies.length)
+    await handoff.importState({ ...state, localStorage: {}, sessionStorage: {}, indexedDb: [] });
+  if (isWeb(url)) {
+    const page = url.replace(/#.*/s, "");
+    await load(page);
+    if ([localStorage, sessionStorage, indexedDb].some((store) => Object.keys(store).length)) {
+      await handoff.importState({ ...state, cookies: [] });
+      // Once more, so that the scripts of the page find it when they start.
+      await load(page);
     }
-    if (isNavigable(state.url)) {
-      const documentUrl = state.url.split("#", 1)[0] ?? state.url;
-      await session.goto(documentUrl);
-      if (hasStorage) {
-        await handoff.importState({ ...state, cookies: [] });
-        // Reload so page scripts observe the restored storage on first run.
-        await session.goto(documentUrl);
-      }
-      // A fragment-only hop is same-document and never fires `load`.
-      if (documentUrl !== state.url) await session.goto(state.url, { waitUntil: "commit" });
-    }
-    if (tabUrls.length > 0) {
-      const home = (await session.tabs()).find((t) => t.active);
-      for (const url of tabUrls) await session.newTab(url);
-      if (home) await session.switchTab(home.targetId);
-    }
-    return session;
-  } catch (error) {
-    await session
-      .close("engine_crash")
-      .catch(() => debuglog("belljar")("fork-state: Failed to close partially restored fork"));
-    throw error;
+    // The same document with a fragment never fires `load`.
+    if (page !== url) await load(url, { waitUntil: "commit" });
   }
+  if (!tabUrls.length) return;
+  const home = (await on.tabs()).find(({ active }) => active);
+  for (const tabUrl of tabUrls) await on.openTab(tabUrl);
+  if (home) await on.switchTab(home.targetId);
 }
 
 /** Resolves every session or closes the ones that opened and rethrows the first failure. */
-export async function allOrNothing(pending: Promise<BrowserSession>[]): Promise<BrowserSession[]> {
+export async function allOrNothing<T extends { close(reason: RetirementReason): Promise<unknown> }>(
+  pending: Promise<T>[],
+): Promise<T[]> {
   const settled = await Promise.allSettled(pending);
   const opened = settled.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
   const failure = settled.find((r) => r.status === "rejected");

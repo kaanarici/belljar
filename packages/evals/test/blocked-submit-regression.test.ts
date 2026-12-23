@@ -185,13 +185,10 @@ describe("HTML5 validation-blocked submit classification", () => {
         expect(save).toBeDefined();
         let seenCalls = 0;
         let injectedErrors = 0;
-        QuietCdpClient.prototype.send = function <
-          T extends Record<string, unknown> = Record<string, unknown>,
-        >(
+        QuietCdpClient.prototype.send = function <T extends object>(
           method: string,
-          params?: Record<string, unknown>,
-          sessionIdOrOptions?: Parameters<typeof origSend>[2],
-          options?: Parameters<typeof origSend>[3],
+          params?: object,
+          to?: Parameters<typeof origSend>[2],
         ): Promise<T> {
           if (method === fault.method) {
             seenCalls += 1;
@@ -200,7 +197,7 @@ describe("HTML5 validation-blocked submit classification", () => {
               return Promise.reject(new Error(`simulated ${fault.method} failure`));
             }
           }
-          return origSend.call(this, method, params, sessionIdOrOptions, options) as Promise<T>;
+          return origSend.call(this, method, params, to) as Promise<T>;
         };
         let res: Awaited<ReturnType<typeof session.act>>;
         try {

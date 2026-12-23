@@ -10,10 +10,8 @@ import https from "node:https";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { MemoryArtifactStore } from "@belljar/contracts";
 import { startDaemon } from "@belljar/daemon";
-import { createFleetRouterServer, type FleetRouterServer } from "@belljar/fleet";
-import { EncryptedProfileStore } from "@belljar/runtime";
+import { type RouterServer, startRouter } from "@belljar/fleet";
 import { createBrowser, RemoteHttpError } from "@belljar/sdk";
 
 interface Socks5Fixture {
@@ -273,7 +271,6 @@ describe("Phase 2A E2E: real Chrome + FleetRouter + Daemon + SOCKS5 rotation + C
   const apiKey = `belljar_sk_${randomBytes(18).toString("base64url")}`;
   const serviceToken = `belljar_svc_${randomBytes(18).toString("base64url")}`;
   const capKey = `belljar_cap_${randomBytes(18).toString("base64url")}`;
-  const routerSecret = `belljar_rt_${randomBytes(18).toString("base64url")}`;
   const cookieSecret = "corp-session-cookie-secret-9981";
   const socksPassA = "socks-pass-alpha-441";
   const socksPassB = "socks-pass-beta-882";
@@ -286,7 +283,7 @@ describe("Phase 2A E2E: real Chrome + FleetRouter + Daemon + SOCKS5 rotation + C
   let httpsLocalhostOrigin = "";
   let leafOnlyOrigin = "";
   let daemon: ReturnType<typeof startDaemon>;
-  let router: FleetRouterServer;
+  let router: RouterServer;
   let apiKeyFile = "";
 
   beforeAll(async () => {
@@ -309,51 +306,23 @@ describe("Phase 2A E2E: real Chrome + FleetRouter + Daemon + SOCKS5 rotation + C
 
     // Leaf-only HTTPS server (omits root CA per RFC 8446 §4.4.2) for strict root CA verification.
     leafOnlyServer = https.createServer({ key: certs.key, cert: certs.leafCert }, (req, res) => {
-      const authed = (req.headers.cookie ?? "").includes(`session_tok=${cookieSecret}`);
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true, authed, path: req.url }));
+      res.end(JSON.stringify({ ok: true, path: req.url }));
     });
     leafOnlyServer.listen(0, "127.0.0.1");
     await once(leafOnlyServer, "listening");
     const leafOnlyPort = (leafOnlyServer.address() as net.AddressInfo).port;
     leafOnlyOrigin = `https://127.0.0.1:${leafOnlyPort}`;
 
-    const artifacts = new MemoryArtifactStore();
-    const profileStore = new EncryptedProfileStore({
-      artifactStore: artifacts,
-      masterKey: randomBytes(32),
-    });
-    await profileStore.saveAsync({
-      principalId: "tenant-p2a",
-      profileId: "corp-prof",
-      allowedOrigins: [leafOnlyOrigin],
-      data: {
-        cookies: [
-          {
-            name: "session_tok",
-            value: cookieSecret,
-            domain: "127.0.0.1",
-            path: "/",
-            secure: true,
-            httpOnly: true,
-          },
-        ],
-        origins: [],
-        savedAtMs: Date.now(),
-      },
-    });
-
     daemon = startDaemon({
       nodeId: "node-p2a",
       hostname: "127.0.0.1",
       port: 0,
-      backend: "local",
       caBundlePem: certs.caPem,
       allowLoopbackProxy: true,
       allowRemoteProxyDns: true,
       allowLoopbackFetch: true,
-      profileStore,
-      localProviderOptions: {
+      local: {
         maxConcurrent: 2,
         warmPoolSize: 0,
         upstreamProxy: {
@@ -374,7 +343,6 @@ describe("Phase 2A E2E: real Chrome + FleetRouter + Daemon + SOCKS5 rotation + C
       ],
       routerServiceTokens: [
         {
-          tokenId: "router-svc",
           token: serviceToken,
           capabilityCeiling: "full",
           allowPublicInternet: true,
@@ -384,23 +352,15 @@ describe("Phase 2A E2E: real Chrome + FleetRouter + Daemon + SOCKS5 rotation + C
       capacityReaderKeys: [capKey],
     });
 
-    router = createFleetRouterServer({
-      hostname: "127.0.0.1",
-      port: 0,
-      keyring: { activeKid: "rk1", keys: { rk1: routerSecret } },
-      intentsDbPath: ":memory:",
-      pollIntervalMs: 60_000,
-      authTokens: [{ key: apiKey, tenantId: "tenant-p2a", keyId: "edge-k" }],
+    router = startRouter({
+      nodes: [{ nodeId: "node-p2a", origin: daemon.origin }],
+      apiKeys: [{ key: apiKey, principalId: "tenant-p2a", keyId: "edge-k" }],
+      capacityKey: capKey,
       nodeServiceToken: serviceToken,
-      nodes: [
-        {
-          nodeId: "node-p2a",
-          origin: daemon.origin,
-          capacityKey: capKey,
-        },
-      ],
+      routeSecret: "a route secret of more than 32 bytes",
+      intentsDb: ":memory:",
     });
-    await router.router.pool.pollAllNow();
+    await router.ready;
   }, 30_000);
 
   afterAll(async () => {
@@ -503,17 +463,16 @@ describe("Phase 2A E2E: real Chrome + FleetRouter + Daemon + SOCKS5 rotation + C
     }
   }, 45_000);
 
-  test("remote browser.fetch and MCP browser_fetch inject ArtifactStore profile cookies over SOCKS5 + corporate CA", async () => {
+  test("remote browser.fetch and MCP browser_fetch go through the SOCKS5 proxy and trust the corporate CA", async () => {
     const beforeA = proxyA.connections;
     const browser = createBrowser({ endpoint: router.origin, apiKey });
     try {
       const fetched = await browser.fetch(`${leafOnlyOrigin}/authed`, {
         format: "json",
-        profileId: "corp-prof",
         allowLoopbackOrigins: [leafOnlyOrigin],
       });
       expect(fetched.status).toBe(200);
-      expect(fetched.json).toEqual({ ok: true, authed: true, path: "/authed" });
+      expect(fetched.json).toEqual({ ok: true, path: "/authed" });
       expect(fetched.egressMeteringStats?.totalBilledBytes).toBeGreaterThan(0);
       expect(fetched.egressMeteringStats?.egressLabel).toBe("socks-a");
       expect(proxyA.connections).toBeGreaterThan(beforeA);
@@ -537,7 +496,7 @@ describe("Phase 2A E2E: real Chrome + FleetRouter + Daemon + SOCKS5 rotation + C
         leafOnlyOrigin,
       ],
       "browser_fetch",
-      { url: `${leafOnlyOrigin}/authed`, format: "json", profileId: "corp-prof" },
+      { url: `${leafOnlyOrigin}/authed`, format: "json" },
     );
     expect(mcpResult.isError).not.toBe(true);
     expect(mcpResult.content.length).toBe(2);
@@ -547,13 +506,12 @@ describe("Phase 2A E2E: real Chrome + FleetRouter + Daemon + SOCKS5 rotation + C
     };
     const payload = JSON.parse(mcpResult.content[1]?.text ?? "{}") as {
       ok?: boolean;
-      authed?: boolean;
       path?: string;
     };
     expect(meta.status).toBe(200);
     expect(meta.egressMeteringStats?.totalBilledBytes).toBeGreaterThan(0);
     expect(meta.egressMeteringStats?.egressLabel).toBe("socks-a");
-    expect(payload).toEqual({ ok: true, authed: true, path: "/authed" });
+    expect(payload).toEqual({ ok: true, path: "/authed" });
     expect(proxyA.connections).toBeGreaterThan(mcpBeforeA);
     const mcpRaw = JSON.stringify(mcpResult);
     expect(mcpRaw).not.toContain(cookieSecret);

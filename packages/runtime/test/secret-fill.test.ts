@@ -2,11 +2,9 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { once } from "node:events";
 import http from "node:http";
 import type net from "node:net";
-import type { ActionStep, BrowserControl } from "@belljar/contracts";
-import { LocalLeaseProvider, SecretVault } from "@belljar/engine";
-import { extractCdpBridge } from "../src/cdp-bridge.ts";
-import { executeAction } from "../src/executor.ts";
-import { NetworkCapture } from "../src/network-capture.ts";
+import type { ActionStep } from "@belljar/contracts";
+import { LocalLeaseProvider, type QuietBrowserControl, SecretVault } from "@belljar/engine";
+import { RuntimeSession } from "../src/session.ts";
 
 const SECRET = "Tr0ub4dor&3>x";
 
@@ -21,7 +19,7 @@ describe("secret fill/type", () => {
   let srv: http.Server;
   let origin: string;
   let provider: LocalLeaseProvider;
-  let control: BrowserControl;
+  let control: QuietBrowserControl;
   let end: () => Promise<void>;
   const vault = new SecretVault();
 
@@ -44,23 +42,16 @@ describe("secret fill/type", () => {
 
     provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     const deadline = Date.now() + 60_000;
-    const pending = await provider.acquire(
-      {
-        principalId: "secret-fill",
-        engineDigest: provider.engineInfo.digest,
-        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-        egressPolicy: { allowLoopbackOrigins: [origin] },
-        deadlineMs: deadline,
-      },
-      "req-secret-fill",
-      deadline,
-    );
-    if (!pending.ok) throw new Error("lease acquisition failed");
-    const { lease, controlToken } = await provider.ready(pending);
-    control = await provider.openControl(lease, "full", { token: controlToken.token });
+    const pending = provider.acquire({
+      principalId: "secret-fill",
+      renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
+      egressPolicy: { allowLoopbackOrigins: [origin] },
+      deadlineMs: deadline,
+    });
+    ({ control } = await pending.ready);
     end = async () => {
       await control.close();
-      await provider.end(lease.leaseId, lease.generation, "completed");
+      await pending.end("completed");
     };
   });
 
@@ -70,19 +61,13 @@ describe("secret fill/type", () => {
     await new Promise<void>((r) => srv?.close(() => r()));
   });
 
+  /** A session for each principal, since a secret can belong to one. */
+  const sessions = new Map<string | undefined, RuntimeSession>();
   const act = (step: ActionStep, principalId?: string) => {
-    const bridge = extractCdpBridge(control);
-    return executeAction(
-      control,
-      bridge,
-      new NetworkCapture(bridge, { allowNetworkToggle: true }),
-      step,
-      {},
-      {
-        secretVault: vault,
-        ...(principalId ? { principalId } : {}),
-      },
-    );
+    const session =
+      sessions.get(principalId) ?? new RuntimeSession(control, { secretVault: vault, principalId });
+    sessions.set(principalId, session);
+    return session.act(step);
   };
 
   test("fills and types the secret on its allowed origin without echoing it", async () => {
@@ -116,13 +101,7 @@ describe("secret fill/type", () => {
     }
     expect(await control.evaluateIsolated<string>("document.getElementById('u').value")).toBe(SECRET);
 
-    const bridge = extractCdpBridge(control);
-    const noVault = await executeAction(
-      control,
-      bridge,
-      new NetworkCapture(bridge, { allowNetworkToggle: true }),
-      { op: "type", target: "#u", secret: "api_key" },
-    );
+    const noVault = await new RuntimeSession(control).act({ op: "type", target: "#u", secret: "api_key" });
     expect(noVault.evidence.reason).toBe("secret_origin_refused");
   });
 

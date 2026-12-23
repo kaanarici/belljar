@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
+
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { isProcessAlive } from "../src/process-group.ts";
+import { isProcessAlive } from "@belljar/contracts";
+
 import { createSessionDir, sweepOrphanedSessionDirs } from "../src/session-dirs.ts";
 
 let root = "";
@@ -42,7 +44,7 @@ test("removes only this host's profiles whose process is gone", async () => {
 
 test("one directory that cannot be removed does not protect the others", async () => {
   const pid = await deadPid();
-  const names = (["profile", "files", "downloads", "export"] as const).map((kind) =>
+  const names = (["profile", "extension", "downloads", "export"] as const).map((kind) =>
     createSessionDir(kind, root).replace(`-${process.pid}-`, `-${pid}-`),
   );
   for (const dir of names) mkdirSync(join(dir, "inside"), { recursive: true });

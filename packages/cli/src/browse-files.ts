@@ -1,145 +1,197 @@
 // SPDX-License-Identifier: Apache-2.0
-import { existsSync, mkdtempSync, openAsBlob, statSync } from "node:fs";
+// `browse` commands that save something: downloads, pictures, recordings and traces.
+import { existsSync, mkdtempSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type * as Contracts from "@belljar/contracts";
-import { downloadSaveName, isSafeBasename, saveAtomically, WIRE_LIMITS } from "@belljar/contracts";
-import { getTrimmedString } from "./args.ts";
-import type { BrowseRequest } from "./browse-args.ts";
-import type { BrowseSessionCursor } from "./browse-state.ts";
-import { parseJson, type WireFailure, wireExit, wireRequest } from "./browse-wire.ts";
+import { downloadName, MAX_TRACE_BYTES, saveAtomically, WIRE_LIMITS } from "@belljar/contracts";
+import type { OpenSession, SessionVerb } from "./browse-session.ts";
+import { type Answer, badRequest, CliError, type Flags, flag, option } from "./command.ts";
+import { arriving } from "./downloads.ts";
 
-export const FILE_SUBCOMMANDS = new Set(["downloads", "download", "upload", "pdf"]);
+const filePart = (name: string) => name.replace(/[^\w.-]/g, "_").slice(0, 64);
+const freshFolder = (kind: string) => mkdtempSync(join(tmpdir(), `belljar-${kind}-`));
+/** Where `--out` says, or a private folder of its own. */
+const placeFor = (flags: Flags, kind: string, filename: string) =>
+  flags.text("out") ?? join(freshFolder(kind), filename);
+const OUT = option("<path>", "Where to save it (default: a new private folder)");
+const noneOr = (lines: readonly string[], none: string) => lines.join("\n") || none;
 
-type OpRunner = (
-  op: "controlPdf",
-  args: Contracts.PdfOptions,
-  isMutation: boolean,
-) => Promise<{ ok: true; reply: Contracts.OpReply<"controlPdf"> } | { ok: false; exitCode: number }>;
-
-async function failure(res: Response): Promise<WireFailure> {
-  const error = (parseJson(await res.text()) ?? null) as Contracts.WireErrorBody | null;
-  const message = error?.error ? `${error.error.code}: ${error.error.reason ?? ""}` : `HTTP ${res.status}`;
-  return { ok: false, status: res.status, error, message };
+async function record(session: OpenSession, [action]: readonly string[], flags: Flags): Promise<Answer> {
+  if (action === "export") {
+    const tabId = flags.text("tab");
+    const name = `${filePart(session.name)}-${filePart(tabId ?? "session")}.mp4`;
+    const video = await session.files.recordingVideo(placeFor(flags, "recording", name), { tabId });
+    return { payload: { video }, text: video.path };
+  }
+  const path = "/live/recording";
+  let recording: Contracts.RecordingManifest;
+  if (action === "start" || action === "stop")
+    recording = await session.post(`${path}/${action}`, { maxFrames: flags.whole("max-frames") });
+  else if (action === "status") recording = await session.request(path);
+  else throw badRequest(`Usage: belljar browse ${RECORDING}`);
+  const { recordingId, stoppedAtMs, frameCount, cappedBy, tabs = [], gaps = [] } = recording;
+  const lines = tabs.map(
+    (tab) => `\n  ${tab.tabId}  frames=${tab.frameCount}  ${tab.firstOffsetMs}-${tab.endOffsetMs ?? "?"}ms`,
+  );
+  for (const { reason, startOffsetMs, endOffsetMs = "?" } of gaps)
+    lines.push(`\n  missing ${startOffsetMs}-${endOffsetMs}ms (${reason})`);
+  const state = stoppedAtMs === undefined ? "recording" : "stopped";
+  const capped = cappedBy ? ` capped=${cappedBy}` : "";
+  const text = `Recording ${recordingId || "(none)"} ${state} frames=${frameCount}${capped}${lines.join("")}`;
+  return { payload: { recording }, text };
 }
+const RECORDING =
+  "recording start [--max-frames N] | stop | status | export [--tab <targetId>] [--out <path>]";
 
-async function send(url: string, bearer: string, init: RequestInit = {}): Promise<Response | WireFailure> {
-  try {
-    const res = await fetch(url, {
-      ...init,
-      redirect: "error",
-      headers: { authorization: `Bearer ${bearer}`, ...(init.headers as Record<string, string>) },
-    });
-    return res.ok ? res : await failure(res);
-  } catch (err) {
-    return {
-      ok: false,
-      status: 503,
-      error: null,
-      message: err instanceof Error ? err.message : "network_error",
-    };
-  }
-}
-
-const describeEntry = (d: Contracts.LeaseDownloadEntry) =>
-  `${d.filename}  ${d.bytes}B  sha256=${d.sha256}${d.suggestedFilename ? `  (${d.suggestedFilename})` : ""}`;
-
-/** `browse downloads | download <name> [--out P] | upload <path> [--name N] | pdf [--out P] [--landscape] [--background]`. */
-export async function runFilesCommand(
-  { sub, pos, values, sessionName, fail, success, badRequest }: BrowseRequest,
-  cursor: BrowseSessionCursor,
-  bearer: string,
-  endpoint: string,
-  runOp: OpRunner,
-): Promise<number> {
-  const base = `${endpoint}/v1/leases/${encodeURIComponent(cursor.handle)}`;
-  const failed = (res: WireFailure) =>
-    fail(res.error?.error.reason ?? res.error?.error.code ?? "op_failed", res.message, wireExit(res));
-  const outPath = getTrimmedString(values.out);
-
-  if (sub === "downloads") {
-    if (pos.length > 0) return badRequest("Usage: belljar browse downloads");
-    const res = await wireRequest<{ downloads: Contracts.LeaseDownloadEntry[] }>(`${base}/downloads`, {
-      method: "GET",
-      bearer,
-    });
-    if (!res.ok) return failed(res);
-    const { downloads } = res.data;
-    return success(
-      { downloads },
-      downloads.length > 0 ? downloads.map(describeEntry).join("\n") : "No downloads",
-    );
-  }
-
-  if (sub === "download") {
-    const [name] = pos;
-    if (!name || pos.length > 1)
-      return badRequest("Usage: belljar browse download <filename> [--out <path>]");
-    if (!isSafeBasename(name)) return badRequest(`Invalid filename: ${JSON.stringify(name)}`);
-    const intoFolder = outPath === undefined || statSync(outPath, { throwIfNoEntry: false })?.isDirectory();
-    let path = outPath ?? mkdtempSync(join(tmpdir(), "belljar-download-"));
-    if (intoFolder) {
-      const listed = await wireRequest<{ downloads: Contracts.LeaseDownloadEntry[] }>(`${base}/downloads`, {
-        method: "GET",
-        bearer,
-      });
-      if (!listed.ok) return failed(listed);
-      path = join(path, downloadSaveName(listed.data.downloads, name));
-    }
-    const exists = () => fail("file_exists", `${path} already exists; choose another --out`);
-    if (existsSync(path)) return exists();
-    const res = await send(`${base}/downloads/${encodeURIComponent(name)}`, bearer);
-    if (!(res instanceof Response)) return failed(res);
-    try {
-      const body = res.body ?? new Uint8Array(0);
-      const written = await saveAtomically(path, body, Number.POSITIVE_INFINITY, { exclusive: true });
-      return success({ download: { filename: name, path, ...written } }, path);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "EEXIST") return exists();
-      throw err;
-    }
-  }
-
-  if (sub === "upload") {
-    const [localPath] = pos;
-    if (!localPath || pos.length > 1)
-      return badRequest("Usage: belljar browse upload <localPath> [--name <filename>]");
-    const name = getTrimmedString(values.name) ?? basename(localPath);
-    if (!isSafeBasename(name)) return badRequest(`Invalid filename: ${JSON.stringify(name)}`);
-    let size: number;
-    try {
-      size = statSync(localPath).size;
-    } catch (err) {
-      return badRequest(`Cannot read ${localPath}: ${err instanceof Error ? err.message : String(err)}`);
-    }
-    if (size > WIRE_LIMITS.MAX_UPLOAD_BYTES) {
-      return fail(
-        "upload_too_large",
-        `${localPath} is ${size} bytes (limit ${WIRE_LIMITS.MAX_UPLOAD_BYTES})`,
-      );
-    }
-    const res = await send(`${base}/uploads?filename=${encodeURIComponent(name)}`, bearer, {
-      method: "POST",
-      headers: { "content-type": "application/octet-stream" },
-      body: await openAsBlob(localPath),
-    });
-    if (!(res instanceof Response)) return failed(res);
-    const upload = (await res.json()) as Contracts.LeaseUploadReceipt;
-    return success({ upload }, `${upload.path}  sha256=${upload.sha256}`);
-  }
-
-  if (pos.length > 0)
-    return badRequest("Usage: belljar browse pdf [--out <path>] [--landscape] [--background]");
-  const options: Contracts.PdfOptions = {
-    ...(values.landscape === true ? { landscape: true } : {}),
-    ...(values.background === true ? { printBackground: true } : {}),
+async function trace(session: OpenSession, [action, id]: readonly string[], flags: Flags): Promise<Answer> {
+  /** Written only once its signature holds. */
+  const save = async (traceId: string, publicKeyPem?: string) => {
+    const file = await session.files.trace(traceId, undefined, { publicKeyPem });
+    const path = placeFor(flags, "trace", `${traceId}.belljartrace`);
+    await saveAtomically(path, Buffer.from(file.ndjson), MAX_TRACE_BYTES);
+    return { path, bytes: file.bytes, sha256: file.sha256, publicKeyPem: file.publicKeyPem };
   };
-  const res = await runOp("controlPdf", options, false);
-  if (!res.ok) return res.exitCode;
-  const { dataBase64, ...pdf } = res.reply.value;
-  const path =
-    outPath ??
-    join(mkdtempSync(join(tmpdir(), "belljar-pdf-")), `${sessionName.replace(/[^\w.-]/g, "_")}.pdf`);
-  await saveAtomically(path, Buffer.from(dataBase64, "base64"), WIRE_LIMITS.MAX_PDF_BYTES);
-  return success({ pdf: { ...pdf, path } }, `${path}  pages=${pdf.pageCount}  sha256=${pdf.sha256}`);
+  if (action === "download" && id) {
+    const saved = await save(id);
+    return { payload: { trace: { traceId: id, ...saved } }, text: saved.path };
+  }
+  if (id === undefined && action === "start") {
+    const asked = { traceId: flags.text("id"), recordCredentialedGets: flags.on("credentialed-gets") };
+    const started = await session.post<Contracts.StartLeaseTraceReply>("/traces/start", asked);
+    return { payload: { trace: started }, text: `Trace ${started.traceId} started` };
+  }
+  if (id === undefined && action === "stop") {
+    const stopped = await session.post<Contracts.StopLeaseTraceReply>("/traces/stop");
+    const { traceId, entryCount, bytes } = stopped;
+    const text = `Trace ${traceId} stopped (${entryCount} entries, ${bytes} bytes)`;
+    if (!flags.text("out")) return { payload: { trace: stopped }, text };
+    const { path } = await save(traceId, stopped.publicKeyPem);
+    return { payload: { trace: { ...stopped, path } }, text: path };
+  }
+  if (id !== undefined || (action !== "status" && action !== "list"))
+    throw badRequest(`Usage: belljar browse ${TRACE}`);
+  const { active, traces } = await session.files.traces();
+  const lines = traces.map((one) => {
+    const missing = one.droppedEntries ? `  incomplete=${one.droppedEntries}` : "";
+    const sha256 = one.sha256.slice(0, 12);
+    return `${one.traceId}  entries=${one.entryCount}  bytes=${one.bytes}  sha256=${sha256}  archived=${one.archived}${missing}`;
+  });
+  if (active)
+    lines.unshift(
+      `active ${active.traceId} startedAt=${active.startedAtMs} dropped=${active.droppedExchanges}`,
+    );
+  return { payload: { active, traces }, text: noneOr(lines, "No traces recorded.") };
 }
+const TRACE =
+  "trace start [--id <traceId>] [--credentialed-gets] | stop [--out <path>] | status | list | download <traceId> [--out <path>]";
+
+export const FILE_VERBS: Readonly<Record<string, SessionVerb>> = {
+  downloads: {
+    usage: "downloads",
+    async run({ files }) {
+      const downloads = await files.downloads();
+      const lines = downloads.map(({ filename, bytes, sha256, suggestedFilename }) => {
+        const suggested = suggestedFilename ? `  (${suggestedFilename})` : "";
+        return `${filename}  ${bytes}B  sha256=${sha256}${suggested}`;
+      });
+      return { payload: { downloads }, text: noneOr(lines, "No downloads") };
+    },
+  },
+  download: {
+    usage: "download <filename> [--out <path>]",
+    takes: [1, 1],
+    options: { out: OUT },
+    async run({ files }, [filename = ""], flags) {
+      const out = flags.text("out") ?? freshFolder("download");
+      const list = () => files.downloads();
+      const save = async () => {
+        const isFolder = statSync(out, { throwIfNoEntry: false })?.isDirectory();
+        const path = isFolder ? join(out, basename(downloadName(await list(), filename))) : out;
+        const exists = () => new CliError("file_exists", `${path} already exists; choose another --out`);
+        if (existsSync(path)) throw exists();
+        try {
+          const { bytes, sha256 } = await files.download(filename, path, { isNew: true });
+          return { payload: { download: { filename, path, bytes, sha256 } }, text: path };
+        } catch (error) {
+          throw (error as NodeJS.ErrnoException).code === "EEXIST" ? exists() : error;
+        }
+      };
+      return arriving(filename, save, list);
+    },
+  },
+  upload: {
+    usage: "upload <localPath> [--name <filename>]",
+    takes: [1, 1],
+    options: { name: option("<file>", "What the page will see it called") },
+    async run({ files }, [path = ""], flags) {
+      if (!existsSync(path)) throw badRequest(`Cannot read ${path}: no such file`);
+      const upload = await files.upload(flags.text("name") ?? basename(path), path);
+      return { payload: { upload }, text: `${upload.path}  sha256=${upload.sha256}` };
+    },
+  },
+  pdf: {
+    usage: "pdf [--out <path>] [--landscape] [--background]",
+    options: { out: OUT, landscape: flag("Sideways"), background: flag("With the backgrounds of the page") },
+    async run(session, _args, flags) {
+      const { value } = await session.call("controlPdf", {
+        landscape: flags.on("landscape"),
+        printBackground: flags.on("background"),
+      });
+      const { dataBase64, ...pdf } = value;
+      const path = placeFor(flags, "pdf", `${filePart(session.name)}.pdf`);
+      await saveAtomically(path, Buffer.from(dataBase64, "base64"), WIRE_LIMITS.MAX_PDF_BYTES);
+      return {
+        payload: { pdf: { ...pdf, path } },
+        text: `${path}  pages=${pdf.pageCount}  sha256=${pdf.sha256}`,
+      };
+    },
+  },
+  screenshot: {
+    usage: "screenshot [--out <path>]",
+    options: { out: OUT },
+    async run(session, _args, flags) {
+      const { value } = await session.call("controlScreenshot", {});
+      const outPath = placeFor(flags, "screenshot", `${filePart(session.name)}.png`);
+      const png = Buffer.from(value.base64, "base64");
+      const { bytes } = await saveAtomically(outPath, png, Number.POSITIVE_INFINITY);
+      return { payload: { outPath, bytes }, text: outPath };
+    },
+  },
+  "export-api": {
+    usage: "export-api --out <path>",
+    options: { out: OUT },
+    async run(session, _args, flags) {
+      const outPath = flags.text("out");
+      if (!outPath) throw badRequest("Usage: belljar browse export-api --out <path>");
+      const { value: spec } = await session.call("exportApiSpec", {});
+      const json = Buffer.from(`${JSON.stringify(spec, null, 2)}\n`);
+      await saveAtomically(outPath, json, Number.POSITIVE_INFINITY);
+      const endpointCount = spec.endpoints.length;
+      return {
+        payload: { outPath, endpointCount },
+        text: `Exported ${endpointCount} API endpoint(s) to ${outPath}`,
+      };
+    },
+  },
+  recording: {
+    usage: RECORDING,
+    takes: [1, 1],
+    options: {
+      tab: option("<targetId>", "export: only this tab"),
+      out: OUT,
+      "max-frames": option("<n>", "start: stop after so many pictures"),
+    },
+    run: record,
+  },
+  trace: {
+    usage: TRACE,
+    takes: [1, 2],
+    options: {
+      id: option("<id>", "start: what to call it"),
+      "credentialed-gets": flag("start: also what JSON GETs with a login answered"),
+      out: OUT,
+    },
+    run: trace,
+  },
+};

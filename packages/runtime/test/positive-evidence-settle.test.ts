@@ -24,6 +24,7 @@ function buildFixtureHtml(nonce: string, mode: string): string {
     <div id="status">idle</div>
     <div id="rerender-host"><button id="rerender-btn" type="button">Rerender Submit</button></div>
     <div id="delegated-host"><button id="delegated-dead-btn" type="button">Delegated Dead</button></div>
+    <a id="dead-link" href="#dead">Dead Link</a>
     <div>
       <button id="delayed-nav-js-btn" type="button">Delayed JS Nav</button>
       <a id="delayed-nav-server-link" href="/slow-redirect?nonce=${encodeURIComponent(nonce)}&delayMs=160">Delayed Server Nav</a>
@@ -61,6 +62,23 @@ function buildFixtureHtml(nonce: string, mode: string): string {
       if (MODE === "poll" || MODE === "all_noise" || MODE === "live_with_noise") {
         setInterval(() => fetch("/api/poll").then((r) => r.text()).catch(() => {}), 40);
       }
+      if (MODE === "busy") {
+        // Draws in every task, and so also while the click is handled.
+        const { port1, port2 } = new MessageChannel();
+        let t = 0;
+        port1.onmessage = () => { tickerEl.textContent = "tick:" + (++t); setTimeout(() => port2.postMessage(0)); };
+        port2.postMessage(0);
+        document.getElementById("delegated-host").addEventListener("click", () => {
+          const until = performance.now() + 20;
+          while (performance.now() < until) {}
+          tickerEl.textContent = "tick:" + (++t);
+        });
+      }
+      if (MODE === "post_poll") {
+        setInterval(() => fetch("/api/poll", { method: "POST" }).catch(() => {}), 10);
+        document.getElementById("delegated-host").addEventListener("click", () => {});
+      }
+      document.getElementById("dead-link").addEventListener("click", (ev) => ev.preventDefault());
       if (MODE === "hash" || MODE === "all_noise") {
         let h = 0;
         setInterval(() => { location.hash = "slide-" + (++h); }, 40);
@@ -274,23 +292,17 @@ describe("positive destination evidence settle (P19 Arm B2)", () => {
 
     provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     const deadline = Date.now() + 60_000;
-    const pending = await provider.acquire(
-      {
-        principalId: "p19-test",
-        engineDigest: provider.engineInfo.digest,
-        renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
-        egressPolicy: { allowLoopbackOrigins: [origin, "http://127.0.0.1:9"] },
-        deadlineMs: deadline,
-      },
-      "req-p19-test",
-      deadline,
-    );
-    if (!pending.ok) throw new Error("lease acquisition failed");
-    const { lease, controlToken } = await provider.ready(pending);
-    session = new RuntimeSession(await provider.openControl(lease, "full", { token: controlToken.token }));
+    const pending = provider.acquire({
+      principalId: "p19-test",
+      renderProfile: { mode: "headless-new", viewport: { width: 1280, height: 720 } },
+      egressPolicy: { allowLoopbackOrigins: [origin, "http://127.0.0.1:9"] },
+      deadlineMs: deadline,
+    });
+    const { control } = await pending.ready;
+    session = new RuntimeSession(control);
     end = async () => {
       await session.close();
-      await provider.end(lease.leaseId, lease.generation, "completed");
+      await pending.end("completed");
     };
   }, 60_000);
 
@@ -517,6 +529,22 @@ describe("positive destination evidence settle (P19 Arm B2)", () => {
     expect(rLive.evidence.requestMatched?.url).toContain("/api/order");
     expect(counts.get("order:live-noise")).toBe(1);
   }, 60_000);
+
+  test("a page's own posts, drawings and new addresses prove nothing about a click that did nothing", async () => {
+    for (const [mode, role, name] of [
+      ["post_poll", "button", "Delegated Dead"],
+      ["busy", "button", "Delegated Dead"],
+      ["hash", "link", "Dead Link"],
+    ] as const) {
+      await session.goto(`${origin}/page?nonce=own-${mode}&mode=${mode}`, { waitUntil: "load" });
+      await sleep(150);
+      const snap = await session.snapshot({ diff: false });
+      const receipt = await session.act({ op: "click", target: snap.find({ role, name })!.ref });
+      expect([mode, receipt.effect]).toEqual([mode, "unverifiable"]);
+      expect(receipt.evidence).toMatchObject({ reason: "unconfirmed_handler_activity" });
+      expect(receipt.evidence.requestMatched).toBeUndefined();
+    }
+  }, 30_000);
 
   test("late handlers (>180ms) and {once:true} handlers report unknown rather than suspected_noop", async () => {
     for (const delay of [200, 400, 800] as const) {

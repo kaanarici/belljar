@@ -131,6 +131,7 @@ describe("copies of a secret", () => {
       form(utf8(secret).toString("base64")),
       everyByte(everyByte(utf8(secret).toString("base64"))),
       everyUnit(secret),
+      everyByte(everyByte(utf8(form(secret)).toString("hex"))),
     ]) {
       const body = Buffer.from(`${"p".repeat(3000)}${copy}${"q".repeat(3000)}`);
       for (let split = 2990; split < 3010 + copy.length; split++) {
@@ -296,6 +297,8 @@ describe("copies of a secret", () => {
     ],
     ["spaces a page collapsed while the line break stayed", "two  gaps\nhere8", { body: "two gaps\nhere8" }],
     ["the same with a space beside the line break", "two  gaps \nhere8", { body: "two gaps\r\nhere8" }],
+    ["a form's plus sign among characters nobody escaped", "new/pass one", { body: "d=new/pass+one" }],
+    ["base64 of a control character in Latin-1", "pa\u0085ss-w1", { body: btoa("pa\u0085ss-w1") }],
   ];
   for (const [name, secret, sent] of missed)
     test(`${name} is blocked and redacted`, () => {
@@ -306,6 +309,10 @@ describe("copies of a secret", () => {
       expect(redacted).toContain("[REDACTED:pw]");
       expect(vault.inspectOutbound({ url: ELSEWHERE, body: redacted })).toBeNull();
     });
+
+  test("a copy is redacted with the spaces it begins and ends in", () => {
+    expect(vaultWith("  spaced  ").redact("<  spaced  >")).toBe("<[REDACTED:pw]>");
+  });
 
   test("a secret that looks like an escape does not block the text it would decode to", () => {
     const honest = [
@@ -406,6 +413,55 @@ describe("copies of a secret", () => {
       expect(vault.inspectOutbound({ url: ELSEWHERE, body: vault.redact(body.toString()) })).toBeNull();
     }
   }, 30_000);
+
+  test("nothing that stands around a copy hides it, however many escapes begin or end there", () => {
+    const open = [
+      "",
+      "%",
+      "%%%",
+      "%%%%",
+      "%2",
+      "%25",
+      "%u",
+      "%u%",
+      "%u00",
+      "%5cu",
+      "\\",
+      "\\\\\\",
+      "\\u",
+      "\\u004",
+    ];
+    const after = ["", "%", "41", "5c", "5c%41", "%5c41", "333333333", "\\u0041", "u0041", "%32%35", "\\"];
+    const missed: string[][] = [];
+    for (const secret of [
+      "41ab99zz-q",
+      "deadbeef01",
+      "3333-secret",
+      "new/pass%",
+      "C:\\dir\\u00",
+      "ab\\%cd\\%4",
+      "%%%%%%",
+    ]) {
+      const vault = vaultWith(secret);
+      for (const written of [
+        secret,
+        encodeURIComponent(secret),
+        json(secret),
+        everyUnit(secret),
+        utf8(secret).toString("hex"),
+        btoa(secret),
+      ])
+        for (const front of open)
+          for (const back of after) {
+            const body = `${front}${written}${back}`;
+            const isCaught = vault.inspectOutbound({ url: ELSEWHERE, body })?.secretName === "pw";
+            const left = vault.redact(body);
+            if (!isCaught || vault.inspectOutbound({ url: ELSEWHERE, body: left }))
+              missed.push([secret, body, left]);
+          }
+    }
+    expect(missed).toEqual([]);
+  });
 
   test("logs of Windows paths, as JSON in JSON four deep, pass beside a password that is a path", () => {
     const vault = vaultWith("\\\\srv\\share1");

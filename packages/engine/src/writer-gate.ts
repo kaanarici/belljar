@@ -2,7 +2,13 @@
 // The one place a lease decides who may write: SDK automation, a raw CDP driver or a person in a live view.
 import { AsyncLocalStorage } from "node:async_hooks";
 import { debuglog } from "node:util";
-import { ActionRefusalError, type IntervalSummary, type WriterKind } from "@belljar/contracts";
+import {
+  ActionRefusalError,
+  type IntervalSummary,
+  PAUSED,
+  UNREVIEWED,
+  type WriterKind,
+} from "@belljar/contracts";
 
 export type { IntervalSummary, WriterKind };
 export interface Writer {
@@ -81,6 +87,11 @@ export class WriterGate {
     return this.#stopped;
   }
 
+  /** A driver wrote and is gone, and the session has not taken control back yet. */
+  get isUnreviewed(): boolean {
+    return this.#interval?.writer.kind === "driver" && this.#interval.state !== "open";
+  }
+
   get interval(): Readonly<WriteInterval> | null {
     return this.#interval;
   }
@@ -119,12 +130,13 @@ export class WriterGate {
         `Turn ${expectedTurn} is stale (current is ${this.#turn}); observe the page again`,
       );
     }
-    if (iv && !own) throw busy(`A ${iv.writer.kind} holds control (${iv.state})`);
+    if (iv && !own)
+      throw busy(this.isUnreviewed ? UNREVIEWED : `A ${iv.writer.kind} holds control (${iv.state})`);
     if (this.#op && this.#op.writer.id !== writer.id)
       throw busy(`A ${this.#op.writer.kind} write is in flight`);
     if (!iv) {
       if (writer.kind === "automation") {
-        if (this.#paused) throw busy("Session is paused for handoff");
+        if (this.#paused) throw busy(PAUSED);
       } else if (writer.kind === "driver" && this.#paused) {
         throw busy("Session is paused for a person");
       }
@@ -310,6 +322,23 @@ export class WriterGate {
   revoke(writerId: string): void {
     this.fence(writerId);
     this.#closeChannels(writerId);
+  }
+
+  /**
+   * Whoever lent control to this driver takes it back, to look at what it did: the next `takeBack` needs no other
+   * review. Nothing a person holds, or another driver, is taken this way. False when this one has nothing to give.
+   */
+  handBack(writerId: string): boolean {
+    const iv = this.#interval;
+    const isIts =
+      iv?.writer.id === writerId && iv.writer.kind === "driver" && iv.writes > 0 && !this.#stopped;
+    if (isIts) {
+      iv.state = "returned";
+      // What it still waits for may be answered or not: nothing more of it is sent.
+      if (this.#op?.writer.id === writerId) this.#op = null;
+    }
+    this.revoke(writerId);
+    return isIts;
   }
 
   /** The synchronous half of `revoke`: from here on nothing of `writerId` passes the gate. */

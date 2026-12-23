@@ -7,107 +7,33 @@ import type {
   ProxyRouteRule,
   UpstreamProxyConfig,
 } from "./egress-policy.ts";
+import { originList, profileName } from "./lease-decoder.ts";
 import {
-  checkAllowedKeys,
+  bool,
+  type Check,
   type DecodeResult,
-  fail,
-  isIntIn,
-  isNonEmptyStr,
+  decode,
+  either,
+  int,
   isPlainObject,
-  isStringArray,
-} from "./http-types.ts";
+  list,
+  map,
+  num,
+  object,
+  oneOf,
+  refuse,
+  text,
+} from "./shape.ts";
 
 export type { ProxyRouteRule, UpstreamProxyConfig } from "./egress-policy.ts";
 
 export const PROXY_ROUTE_MAX_RULES = 64;
-export const PROXY_FALLBACK_MAX = 8;
-export const MAX_CA_BUNDLE_BYTES = 1024 * 1024;
-export const MAX_CA_CERTS = 64;
-export const SUPPORTED_PROXY_PROTOCOLS = new Set(["http:", "https:", "socks5:", "socks5h:"]);
-
-const VALID_TIERS = new Set<string>(["direct", "isp", "residential"]);
-const VALID_FETCH_METHODS = new Set<string>(["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]);
-const VALID_FETCH_FORMATS = new Set<string>(["markdown", "text", "html", "json"]);
-
-function isValidHeaderValue(value: string): boolean {
-  for (let i = 0; i < value.length; i++) {
-    const code = value.charCodeAt(i);
-    if (code === 0x09) continue;
-    if (code < 0x20 || code === 0x7f || code > 0xff) return false;
-  }
-  return true;
-}
-
-function validateProxyUrlParts(parsed: URL): string | null {
-  if (parsed.port) {
-    const port = Number.parseInt(parsed.port, 10);
-    if (!Number.isInteger(port) || port <= 0 || port > 65_535) return "invalid_proxy_port";
-  }
-  if (parsed.username || parsed.password) {
-    let user: string;
-    let pass: string;
-    try {
-      user = decodeURIComponent(parsed.username);
-      pass = decodeURIComponent(parsed.password);
-    } catch {
-      return "invalid_proxy_credentials";
-    }
-    if (parsed.protocol === "socks5:" || parsed.protocol === "socks5h:") {
-      if (!user || Buffer.byteLength(user, "utf8") > 255 || Buffer.byteLength(pass, "utf8") > 255) {
-        return "invalid_proxy_credentials";
-      }
-    }
-  }
-  return null;
-}
-const VALID_BLOCK_CATEGORIES = new Set<string>(["trackers", "social", "file_shares"]);
-const PROFILE_ID_RE = /^(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$/;
-const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$/;
-const POLLUTING_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const PEM_CERT_RE = /-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g;
-
-const PROXY_KEYS = new Set([
-  "url",
-  "tier",
-  "costUsdPerGb",
-  "label",
-  "geo",
-  "timeZone",
-  "locale",
-  "probeGeo",
-  "probeTimeoutMs",
-  "allowUpstreamHostnameResolution",
-  "fallbackProxies",
-  "routes",
-]);
-const ROUTE_KEYS = new Set(["domainPattern", "proxy"]);
-const ROTATE_KEYS = new Set(["proxy", "poolNext", "domain", "closeActiveConnections"]);
-const FETCH_KEYS = new Set([
-  "url",
-  "method",
-  "headers",
-  "body",
-  "format",
-  "allowedOrigins",
-  "allowLoopbackOrigins",
-  "allowPublicInternet",
-  "blockedHosts",
-  "blockedPatterns",
-  "categories",
-  "readOnly",
-  "profileId",
-  "maxBytes",
-  "maxRedirects",
-  "timeoutMs",
-]);
+const MAX_CA_BUNDLE_BYTES = 1024 * 1024;
+const MAX_CA_CERTS = 64;
 
 export interface RotateProxyRequest {
-  /** Explicit new proxy config, or `null` to reset to direct egress. Mutually exclusive with `poolNext`. */
-  readonly proxy?: UpstreamProxyConfig | null;
-  /** Rotate to the next healthy exit from the daemon's configured `UpstreamProxyPool`. */
-  readonly poolNext?: boolean;
-  /** Optional target domain hint for pool exit selection (skips exits cooled down for this domain). */
-  readonly domain?: string;
+  /** The next exit, or `null` for direct egress. */
+  readonly proxy: UpstreamProxyConfig | null;
   /** Tear down active idle/in-flight upstream sockets so the next request exits via the new IP (default true). */
   readonly closeActiveConnections?: boolean;
 }
@@ -131,9 +57,6 @@ export interface RemoteFetchRequest {
   readonly allowedOrigins?: readonly string[];
   readonly allowLoopbackOrigins?: readonly string[];
   readonly allowPublicInternet?: boolean;
-  readonly blockedHosts?: readonly string[];
-  readonly blockedPatterns?: readonly string[];
-  readonly categories?: readonly ("trackers" | "social" | "file_shares")[];
   readonly readOnly?: boolean;
   readonly profileId?: string;
   readonly maxBytes?: number;
@@ -154,7 +77,6 @@ export interface RemoteFetchReply {
   readonly truncated: boolean;
   readonly durationMs: number;
   readonly redirectCount: number;
-  readonly policyName?: string;
   readonly headers: Readonly<Record<string, string>>;
   readonly egressMeteringStats?: EgressMeteringStats;
 }
@@ -173,224 +95,108 @@ export function normalizeProxyDomainPattern(raw: string): string | null {
   return trimmed;
 }
 
-/** Strict decoder for `UpstreamProxyConfig` (HTTP, HTTPS, SOCKS5, SOCKS5h, fallbacks, and domain routes). */
-export function decodeUpstreamProxyConfig(
-  raw: unknown,
-  allowNested = true,
-): DecodeResult<UpstreamProxyConfig> {
-  if (!isPlainObject(raw)) return fail("invalid_proxy");
-  if (Object.keys(raw).some((k) => POLLUTING_KEYS.has(k))) return fail("forbidden_key");
-  const unknown = checkAllowedKeys(raw, PROXY_KEYS);
-  if (unknown) return fail(`proxy.${unknown}`);
-  if (!isNonEmptyStr(raw.url, 2048)) return fail("invalid_proxy_url");
-  const parsed = URL.parse(raw.url);
-  if (!parsed || !SUPPORTED_PROXY_PROTOCOLS.has(parsed.protocol) || !parsed.hostname) {
-    return fail("invalid_proxy_url");
-  }
-  const urlErr = validateProxyUrlParts(parsed);
-  if (urlErr) return fail(urlErr);
-  const tier = raw.tier ?? "isp";
-  if (typeof tier !== "string" || !VALID_TIERS.has(tier)) return fail("invalid_proxy_tier");
-  const out: UpstreamProxyConfig = { url: raw.url, tier: tier as EgressTier };
-  if (raw.costUsdPerGb !== undefined) {
-    if (typeof raw.costUsdPerGb !== "number" || !Number.isFinite(raw.costUsdPerGb) || raw.costUsdPerGb < 0) {
-      return fail("invalid_proxy_costUsdPerGb");
-    }
-    out.costUsdPerGb = raw.costUsdPerGb;
-  }
-  for (const field of ["label", "geo", "timeZone", "locale"] as const) {
-    const val = raw[field];
-    if (val !== undefined) {
-      if (!isNonEmptyStr(val, 128)) return fail(`invalid_proxy_${field}`);
-      out[field] = val;
-    }
-  }
-  for (const flag of ["probeGeo", "allowUpstreamHostnameResolution"] as const) {
-    if (raw[flag] !== undefined) {
-      if (typeof raw[flag] !== "boolean") return fail(`invalid_proxy_${flag}`);
-      out[flag] = raw[flag];
-    }
-  }
-  if (raw.probeTimeoutMs !== undefined) {
-    if (!isIntIn(raw.probeTimeoutMs, 100, 10_000)) return fail("invalid_proxy_probeTimeoutMs");
-    out.probeTimeoutMs = raw.probeTimeoutMs;
-  }
-  if (raw.fallbackProxies !== undefined) {
-    if (
-      !allowNested ||
-      !Array.isArray(raw.fallbackProxies) ||
-      raw.fallbackProxies.length > PROXY_FALLBACK_MAX
-    )
-      return fail("invalid_proxy_fallbackProxies");
-    const fallbacks: UpstreamProxyConfig[] = [];
-    for (const item of raw.fallbackProxies) {
-      const dec = decodeUpstreamProxyConfig(item, false);
-      if (!dec.ok) return dec;
-      fallbacks.push(dec.value);
-    }
-    out.fallbackProxies = fallbacks;
-  }
-  if (raw.routes !== undefined) {
-    if (!allowNested || !Array.isArray(raw.routes) || raw.routes.length > PROXY_ROUTE_MAX_RULES) {
-      return fail("invalid_proxy_routes");
-    }
-    const routes: ProxyRouteRule[] = [];
-    for (const rule of raw.routes) {
-      if (!isPlainObject(rule) || Object.keys(rule).some((k) => POLLUTING_KEYS.has(k))) {
-        return fail("invalid_proxy_route");
-      }
-      const badKey = checkAllowedKeys(rule, ROUTE_KEYS);
-      if (badKey) return fail(`route.${badKey}`);
-      if (typeof rule.domainPattern !== "string") return fail("invalid_proxy_route_domain");
-      const pattern = normalizeProxyDomainPattern(rule.domainPattern);
-      if (!pattern) return fail("invalid_proxy_route_domain");
-      if (rule.proxy === "direct") {
-        routes.push({ domainPattern: pattern, proxy: "direct" });
-      } else {
-        const dec = decodeUpstreamProxyConfig(rule.proxy, false);
-        if (!dec.ok) return dec;
-        routes.push({ domainPattern: pattern, proxy: dec.value });
-      }
-    }
-    out.routes = routes;
-  }
-  return { ok: true, value: out };
-}
+const PROXY_PROTOCOLS = ["http:", "https:", "socks5:", "socks5h:"];
 
-/** Strict decoder for `POST /v1/leases/:id/proxy`. */
-export function decodeRotateProxyRequest(raw: unknown): DecodeResult<RotateProxyRequest> {
-  if (!isPlainObject(raw)) return fail("body_must_be_object");
-  if (Object.keys(raw).some((k) => POLLUTING_KEYS.has(k))) return fail("forbidden_key");
-  const unknown = checkAllowedKeys(raw, ROTATE_KEYS);
-  if (unknown) return fail(unknown);
-  const hasProxy = "proxy" in raw && raw.proxy !== undefined;
-  const poolNext = raw.poolNext === true;
-  if (raw.poolNext !== undefined && typeof raw.poolNext !== "boolean") return fail("invalid_poolNext");
-  if (hasProxy && poolNext) return fail("proxy_and_poolNext_mutually_exclusive");
-  if (!hasProxy && !poolNext) return fail("proxy_or_poolNext_required");
-  let proxy: UpstreamProxyConfig | null | undefined;
-  if (hasProxy) {
-    if (raw.proxy === null) proxy = null;
-    else {
-      const dec = decodeUpstreamProxyConfig(raw.proxy, true);
-      if (!dec.ok) return dec;
-      proxy = dec.value;
-    }
+const proxyUrl: Check<string> = map(text(2048), (raw) => {
+  const url = URL.parse(raw);
+  if (!url?.hostname || !PROXY_PROTOCOLS.includes(url.protocol)) return undefined;
+  if (url.port === "0") refuse("invalid_proxy_port");
+  try {
+    const [user = "", password = ""] = [url.username, url.password].map(decodeURIComponent);
+    const isSocks = url.protocol.startsWith("socks");
+    const fits = Buffer.byteLength(user) <= 255 && Buffer.byteLength(password) <= 255 && (user || !password);
+    if (isSocks && !fits) refuse("invalid_proxy_credentials");
+  } catch {
+    refuse("invalid_proxy_credentials");
   }
-  if (raw.domain !== undefined && !isNonEmptyStr(raw.domain, 253)) return fail("invalid_domain");
-  if (raw.closeActiveConnections !== undefined && typeof raw.closeActiveConnections !== "boolean") {
-    return fail("invalid_closeActiveConnections");
-  }
-  return {
-    ok: true,
-    value: {
-      ...(hasProxy ? { proxy } : {}),
-      ...(poolNext ? { poolNext: true } : {}),
-      ...(typeof raw.domain === "string" ? { domain: raw.domain } : {}),
-      ...(typeof raw.closeActiveConnections === "boolean"
-        ? { closeActiveConnections: raw.closeActiveConnections }
-        : {}),
-    },
-  };
-}
+  return raw;
+});
 
-/** Strict decoder for `POST /v1/fetch`. */
-export function decodeRemoteFetchRequest(raw: unknown): DecodeResult<RemoteFetchRequest> {
-  if (!isPlainObject(raw)) return fail("body_must_be_object");
-  if (Object.keys(raw).some((k) => POLLUTING_KEYS.has(k))) return fail("forbidden_key");
-  const unknown = checkAllowedKeys(raw, FETCH_KEYS);
-  if (unknown) return fail(unknown);
-  if (!isNonEmptyStr(raw.url, 8192)) return fail("invalid_url");
-  const parsed = URL.parse(raw.url);
-  if (!parsed || (parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
-    return fail("invalid_url");
-  }
-  if (
-    raw.method !== undefined &&
-    (typeof raw.method !== "string" || !VALID_FETCH_METHODS.has(raw.method.toUpperCase()))
-  ) {
-    return fail("invalid_method");
-  }
-  if (raw.format !== undefined && (typeof raw.format !== "string" || !VALID_FETCH_FORMATS.has(raw.format))) {
-    return fail("invalid_format");
-  }
-  if (raw.body !== undefined && (typeof raw.body !== "string" || raw.body.length > 512 * 1024)) {
-    return fail("invalid_body");
-  }
-  let headers: Record<string, string> | undefined;
-  if (raw.headers !== undefined) {
-    if (!isPlainObject(raw.headers) || Object.keys(raw.headers).some((k) => POLLUTING_KEYS.has(k))) {
-      return fail("invalid_headers");
-    }
-    const entries = Object.entries(raw.headers);
-    if (entries.length > 32) return fail("too_many_headers");
-    headers = {};
-    for (const [k, v] of entries) {
-      if (!HEADER_NAME_RE.test(k) || typeof v !== "string" || v.length > 4096 || !isValidHeaderValue(v)) {
-        return fail("invalid_headers");
-      }
-      headers[k] = v;
-    }
-  }
-  for (const listKey of [
-    "allowedOrigins",
-    "allowLoopbackOrigins",
-    "blockedHosts",
-    "blockedPatterns",
-  ] as const) {
-    if (raw[listKey] !== undefined && !isStringArray(raw[listKey])) return fail(`invalid_${listKey}`);
-  }
-  if (raw.categories !== undefined) {
-    if (
-      !Array.isArray(raw.categories) ||
-      !raw.categories.every((c) => typeof c === "string" && VALID_BLOCK_CATEGORIES.has(c))
-    ) {
-      return fail("invalid_categories");
-    }
-  }
-  if (raw.allowPublicInternet !== undefined && typeof raw.allowPublicInternet !== "boolean") {
-    return fail("invalid_allowPublicInternet");
-  }
-  if (raw.readOnly !== undefined && typeof raw.readOnly !== "boolean") return fail("invalid_readOnly");
-  if (
-    raw.profileId !== undefined &&
-    (typeof raw.profileId !== "string" || !PROFILE_ID_RE.test(raw.profileId))
-  ) {
-    return fail("invalid_profileId");
-  }
-  if (raw.maxBytes !== undefined && !isIntIn(raw.maxBytes, 1, 10 * 1024 * 1024))
-    return fail("invalid_maxBytes");
-  if (raw.maxRedirects !== undefined && !isIntIn(raw.maxRedirects, 0, 5)) return fail("invalid_maxRedirects");
-  if (raw.timeoutMs !== undefined && !isIntIn(raw.timeoutMs, 1, 120_000)) return fail("invalid_timeoutMs");
+const proxyFields = {
+  url: proxyUrl,
+  tier: oneOf("direct", "isp", "residential"),
+  costUsdPerGb: num(0, Number.MAX_VALUE),
+  label: text(128),
+  geo: text(128),
+  timeZone: text(128),
+  locale: text(128),
+  probeGeo: bool,
+  probeTimeoutMs: int(100, 10_000),
+  allowUpstreamHostnameResolution: bool,
+};
+const never = () => undefined;
+const withTier = (proxy: UpstreamProxyConfig): UpstreamProxyConfig => ({
+  ...proxy,
+  tier: proxy.tier ?? "isp",
+});
+/** A fallback or routed proxy; it cannot nest further ones. */
+const innerProxy = map(
+  object<UpstreamProxyConfig>(
+    { ...proxyFields, fallbackProxies: never, routes: never },
+    { name: "proxy", required: ["url"] },
+  ),
+  withTier,
+);
+const route = object<ProxyRouteRule>(
+  {
+    domainPattern: map(text(253), (pattern) => normalizeProxyDomainPattern(pattern) ?? undefined),
+    proxy: either(oneOf("direct"), innerProxy),
+  },
+  { name: "route", required: ["domainPattern", "proxy"] },
+);
+const upstreamProxy = map(
+  object<UpstreamProxyConfig>(
+    { ...proxyFields, fallbackProxies: list(innerProxy, 8), routes: list(route, PROXY_ROUTE_MAX_RULES) },
+    { name: "proxy", required: ["url"] },
+  ),
+  withTier,
+);
+const rotation = object<RotateProxyRequest>(
+  { proxy: (raw) => (raw === null ? null : upstreamProxy(raw)), closeActiveConnections: bool },
+  { required: ["proxy"] },
+);
 
-  return {
-    ok: true,
-    value: {
-      url: raw.url,
-      ...(typeof raw.method === "string" ? { method: raw.method.toUpperCase() } : {}),
-      ...(headers ? { headers } : {}),
-      ...(typeof raw.body === "string" ? { body: raw.body } : {}),
-      ...(typeof raw.format === "string" ? { format: raw.format as RemoteFetchFormat } : {}),
-      ...(Array.isArray(raw.allowedOrigins) ? { allowedOrigins: [...raw.allowedOrigins] } : {}),
-      ...(Array.isArray(raw.allowLoopbackOrigins)
-        ? { allowLoopbackOrigins: [...raw.allowLoopbackOrigins] }
-        : {}),
-      ...(typeof raw.allowPublicInternet === "boolean"
-        ? { allowPublicInternet: raw.allowPublicInternet }
-        : {}),
-      ...(Array.isArray(raw.blockedHosts) ? { blockedHosts: [...raw.blockedHosts] } : {}),
-      ...(Array.isArray(raw.blockedPatterns) ? { blockedPatterns: [...raw.blockedPatterns] } : {}),
-      ...(Array.isArray(raw.categories)
-        ? { categories: [...(raw.categories as ("trackers" | "social" | "file_shares")[])] }
-        : {}),
-      ...(typeof raw.readOnly === "boolean" ? { readOnly: raw.readOnly } : {}),
-      ...(typeof raw.profileId === "string" ? { profileId: raw.profileId } : {}),
-      ...(typeof raw.maxBytes === "number" ? { maxBytes: raw.maxBytes } : {}),
-      ...(typeof raw.maxRedirects === "number" ? { maxRedirects: raw.maxRedirects } : {}),
-      ...(typeof raw.timeoutMs === "number" ? { timeoutMs: raw.timeoutMs } : {}),
-    },
-  };
-}
+const httpUrl = map(text(8192), (raw) =>
+  /^https?:$/.test(URL.parse(raw)?.protocol ?? "") ? raw : undefined,
+);
+const headerName = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$/;
+const headers: Check<Record<string, string>> = (raw) => {
+  if (!isPlainObject(raw)) return undefined;
+  const entries = Object.entries(raw);
+  if (entries.length > 32) refuse("too_many_headers");
+  const value = text(4096, /^[\t\x20-\x7e\x80-\xff]*$/, 0);
+  const valid = entries.every(([key, entry]) => headerName.test(key) && value(entry) !== undefined);
+  return valid ? (raw as Record<string, string>) : undefined;
+};
+const remoteFetch = object<RemoteFetchRequest>(
+  {
+    url: httpUrl,
+    method: map(text(16), (raw) =>
+      oneOf("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")(raw.toUpperCase()),
+    ),
+    headers,
+    body: text(512 * 1024, undefined, 0),
+    format: oneOf("markdown", "text", "html", "json"),
+    allowedOrigins: originList,
+    allowLoopbackOrigins: originList,
+    allowPublicInternet: bool,
+    readOnly: bool,
+    profileId: profileName,
+    maxBytes: int(1, 10 * 1024 * 1024),
+    maxRedirects: int(0, 5),
+    timeoutMs: int(1, 120_000),
+  },
+  { required: ["url"] },
+);
+
+export const decodeUpstreamProxyConfig = (raw: unknown): DecodeResult<UpstreamProxyConfig> =>
+  decode(upstreamProxy, raw, "invalid_proxy");
+/** `POST /v1/leases/:id/proxy`. */
+export const decodeRotateProxyRequest = (raw: unknown): DecodeResult<RotateProxyRequest> =>
+  decode(rotation, raw);
+/** `POST /v1/fetch`. */
+export const decodeRemoteFetchRequest = (raw: unknown): DecodeResult<RemoteFetchRequest> =>
+  decode(remoteFetch, raw);
 
 /** Validates and extracts individual PEM certificate blocks from a custom corporate CA bundle. */
 export function parsePemCertificates(input: string | readonly string[]): string[] {
@@ -398,7 +204,7 @@ export function parsePemCertificates(input: string | readonly string[]): string[
   if (Buffer.byteLength(joined, "utf8") > MAX_CA_BUNDLE_BYTES) {
     throw new RangeError(`CA bundle exceeds maximum size of ${MAX_CA_BUNDLE_BYTES} bytes`);
   }
-  const matches = joined.match(PEM_CERT_RE) ?? [];
+  const matches = joined.match(/-----BEGIN CERTIFICATE-----[\s\S]+?-----END CERTIFICATE-----/g) ?? [];
   if (matches.length === 0) {
     throw new TypeError("CA bundle contains no valid PEM CERTIFICATE blocks");
   }

@@ -10,7 +10,6 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import {
-  type BrowserControl,
   type ControlAttachReply,
   type ControlIssueReply,
   type CreateReply,
@@ -19,9 +18,8 @@ import {
   type LeaseStatus,
   type OpReply,
 } from "@belljar/contracts";
-import { LocalLeaseProvider } from "@belljar/engine";
-import { getGuardedControlBridge } from "@belljar/engine/internal";
-import { EncryptedProfileStore, generateProfileMasterKey } from "@belljar/runtime";
+import { LocalLeaseProvider, type QuietBrowserControl } from "@belljar/engine";
+import { EncryptedProfileStore, FileProfileStorage, generateProfileMasterKey } from "@belljar/runtime";
 import { startDaemon } from "../src/index.ts";
 
 const API_KEY_A = "belljar_sk_files_alpha_secret_0123456789";
@@ -125,11 +123,11 @@ function leaseFetch(lease: Lease, path: string, token: string, init: RequestInit
   });
 }
 
-function upload(lease: Lease, token: string, filename: string, content: Buffer | string): Promise<Response> {
-  const contentBase64 = typeof content === "string" ? content : content.toString("base64");
-  return leaseFetch(lease, "/uploads", token, {
+function upload(lease: Lease, token: string, filename: string, content: BodyInit): Promise<Response> {
+  return leaseFetch(lease, `/uploads?filename=${encodeURIComponent(filename)}`, token, {
     method: "POST",
-    body: JSON.stringify({ filename, contentBase64 }),
+    body: content,
+    headers: { "content-type": "application/octet-stream" },
   });
 }
 
@@ -220,36 +218,25 @@ describe("remote lease files and encrypted profiles", () => {
     await new Promise<void>((r) => fixture.close(() => r()));
   });
 
-  const startNode = (profileStore?: EncryptedProfileStore, onControl?: (control: BrowserControl) => void) => {
-    const local = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 2 });
-    const provider = onControl
-      ? new Proxy(local, {
-          get(target, key) {
-            if (key === "openControl") {
-              return async (...args: Parameters<LocalLeaseProvider["openControl"]>) => {
-                const control = await target.openControl(...args);
-                onControl(control);
-                return control;
-              };
-            }
-            const value = Reflect.get(target, key, target);
-            return typeof value === "function" ? value.bind(target) : value;
-          },
-        })
-      : local;
+  const profileDir = mkdtempSync(join(tmpdir(), "belljar-profiles-"));
+  const storeWith = (masterKey: Uint8Array) =>
+    new EncryptedProfileStore({ masterKey, storage: new FileProfileStorage(profileDir) });
+  afterAll(() => rmSync(profileDir, { recursive: true, force: true }));
+  const startNode = (masterKey?: Uint8Array, onControl?: (control: QuietBrowserControl) => void) => {
+    const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 2 });
+    if (onControl) {
+      const acquire = provider.acquire.bind(provider);
+      provider.acquire = (...args) => {
+        const lease = acquire(...args);
+        lease.ready.then(({ control }) => onControl(control));
+        return lease;
+      };
+    }
     return startDaemon({
       nodeId: "node-files",
-      bootId: `boot-files-${Date.now()}`,
       hostname: "127.0.0.1",
       port: 0,
-      customBackend: {
-        provider,
-        status: (id: string) => provider.getLeaseStatus(id),
-        capacity: () => provider.getCapacity("node-files", "boot-files"),
-        stopRefill: () => provider.stopRefill(),
-        evictRetired: (older?: number, max?: number) => provider.evictRetiredLeases(older, max),
-        close: () => provider.close(),
-      },
+      backend: provider,
       apiKeys: [
         {
           keyId: "key-a",
@@ -260,7 +247,7 @@ describe("remote lease files and encrypted profiles", () => {
         { keyId: "key-b", key: API_KEY_B, principalId: "tenant-beta", allowLoopbackOrigins: [fixtureOrigin] },
       ],
       capacityReaderKeys: [CAP_KEY],
-      ...(profileStore ? { profileStore } : {}),
+      ...(masterKey ? { profiles: storeWith(masterKey) } : {}),
     });
   };
   const egress = () => ({ egress: { allowLoopbackOrigins: [fixtureOrigin] } });
@@ -298,8 +285,7 @@ describe("remote lease files and encrypted profiles", () => {
           reason: "invalid_filename",
         });
       }
-      expect((await upload(lease, session, "x.bin", "not base64!")).status).toBe(400);
-      const oversized = await upload(lease, session, "big.bin", Buffer.alloc(10 * 1024 * 1024 + 1));
+      const oversized = await upload(lease, session, "big.bin", Buffer.alloc(100 * 1024 * 1024 + 1));
       expect(await errorOf(oversized)).toMatchObject({ status: 413, code: "payload_too_large" });
       expect(existsSync(join(dirname(receipt.path), "big.bin"))).toBe(false);
       expect((await upload(lease, session, "exact.bin", Buffer.alloc(10 * 1024 * 1024))).status).toBe(201);
@@ -367,8 +353,7 @@ describe("remote lease files and encrypted profiles", () => {
   }, 90_000);
 
   test("profileId save and reload persists cookies and storage per principal and fails closed without a store", async () => {
-    const store = new EncryptedProfileStore({ masterKey: generateProfileMasterKey() });
-    const daemon = startNode(store);
+    const daemon = startNode(generateProfileMasterKey());
     const bare = startNode();
     try {
       const noStore = await fetch(`${bare.origin}/v1/leases`, {
@@ -414,21 +399,23 @@ describe("remote lease files and encrypted profiles", () => {
       expect(await errorOf(stale)).toMatchObject({ status: 409, reason: "profile_version_conflict" });
       await deleteLease(first);
 
-      // Another principal cannot load the profile, and saving the same id creates its own.
-      const crossLoad = await fetch(`${daemon.origin}/v1/leases`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${API_KEY_B}`,
-          "content-type": "application/json",
-          "idempotency-key": "p2",
-        },
-        body: JSON.stringify({ ttlMs: 60_000, ...egress(), profileId: "acct" }),
-      });
-      expect(await errorOf(crossLoad)).toMatchObject({ status: 404, reason: "profile_not_found" });
-      const beta = await createLease(daemon.origin, API_KEY_B, "p3", egress());
+      // For another principal the name is new, and saving under it creates its own.
+      const beta = await createLease(daemon.origin, API_KEY_B, "p3", { ...egress(), profileId: "acct" });
+      const betaAuth = { headers: { authorization: `Bearer ${API_KEY_B}` } };
+      const status = await fetch(`${daemon.origin}/v1/leases/${enc(beta.handle)}`, betaAuth);
+      expect(((await status.json()) as LeaseStatus).profile).toEqual({ name: "acct", version: 0 });
       const betaSession = (
         await control<ControlAttachReply>(beta, beta.owner, { op: "attach", capability: "full" })
       ).grant.token;
+      const blank = await leaseFetch(beta, "/profile/save", betaSession, {
+        method: "POST",
+        body: JSON.stringify({ profileId: "acct" }),
+      });
+      expect(blank.status).toBe(409);
+      expect(((await blank.json()) as { error: object }).error).toMatchObject({
+        reason: "profile_no_page",
+        message: expect.stringContaining("Open the site and sign in first"),
+      });
       await op(beta, betaSession, {
         op: "goto",
         args: { url: `${fixtureOrigin}/set`, options: { waitUntil: "load" } },
@@ -448,7 +435,6 @@ describe("remote lease files and encrypted profiles", () => {
       const second = await createLease(daemon.origin, API_KEY_A, "p4", {
         ...egress(),
         profileId: "acct",
-        profileAllowedOrigins: [fixtureOrigin],
       });
       const session2 = (
         await control<ControlAttachReply>(second, second.owner, { op: "attach", capability: "full" })
@@ -469,8 +455,9 @@ describe("remote lease files and encrypted profiles", () => {
   }, 90_000);
 
   test("a lease deleted during profile restore closes its runtime and control instead of leaking them", async () => {
-    const store = new EncryptedProfileStore({ masterKey: generateProfileMasterKey() });
-    store.save({
+    const masterKey = generateProfileMasterKey();
+    const store = storeWith(masterKey);
+    await store.saveAsync({
       principalId: "tenant-alpha",
       profileId: "race",
       data: {
@@ -487,13 +474,11 @@ describe("remote lease files and encrypted profiles", () => {
     let closes = 0;
     let closesAtTeardown = -1;
     let deletion: Promise<number> | undefined;
-    const daemon = startNode(store, (control) => {
-      const bridge = getGuardedControlBridge(control);
-      if (!bridge) throw new Error("no guarded bridge");
-      const dispatch = bridge.dispatchGuardedCdp.bind(bridge);
+    const daemon = startNode(masterKey, (control) => {
+      const send = control.send.bind(control);
       // Let the restore's CDP call succeed, then start a DELETE before restore returns.
-      bridge.dispatchGuardedCdp = (async (method, params, options) => {
-        const out = await dispatch(method, params, options);
+      control.send = (async (method: string, params?: object, to?: Parameters<typeof send>[2]) => {
+        const out = await send(method, params, to);
         if (method === "Network.setCookies") {
           const { handle } = await leaseKnown;
           const statusOf = async () =>
@@ -514,7 +499,7 @@ describe("remote lease files and encrypted profiles", () => {
           closesAtTeardown = closes;
         }
         return out;
-      }) as typeof bridge.dispatchGuardedCdp;
+      }) as typeof control.send;
       const close = control.close.bind(control);
       control.close = async () => {
         closes += 1;
@@ -533,7 +518,6 @@ describe("remote lease files and encrypted profiles", () => {
           ttlMs: 60_000,
           ...egress(),
           profileId: "race",
-          profileAllowedOrigins: [fixtureOrigin],
         }),
       });
       const reply = (await res.json()) as CreateReply;
@@ -555,8 +539,7 @@ describe("remote lease files and encrypted profiles", () => {
   }, 60_000);
 
   test("FleetRouter forwards uploads, downloads, profile save, and profileId create to the owning node", async () => {
-    const store = new EncryptedProfileStore({ masterKey: generateProfileMasterKey() });
-    const daemon = startNode(store);
+    const daemon = startNode(generateProfileMasterKey());
     const dir = mkdtempSync(join(tmpdir(), "belljar-files-router-"));
     let router: ChildProcess | undefined;
     try {
@@ -604,17 +587,11 @@ describe("remote lease files and encrypted profiles", () => {
       expect(receipt.bytes).toBe(payload.byteLength);
       expect(readFileSync(receipt.path)).toEqual(payload);
       expect((await upload(lease, session, "../x", payload)).status).toBe(400);
-      // The router refuses non-grant bearers and oversized declared bodies before reading the upload.
+      // The router refuses other bearers before reading the upload.
       expect(await errorOf(await upload(lease, API_KEY_A, "x.bin", payload))).toMatchObject({
         status: 401,
-        reason: "invalid_or_missing_grant",
+        code: "unauthorized",
       });
-      const huge = await leaseFetch(lease, "/uploads", session, {
-        method: "POST",
-        body: "x".repeat(15 * 1024 * 1024),
-      });
-      expect(await errorOf(huge)).toMatchObject({ status: 413, reason: "request_body_too_large" });
-
       await triggerDownload(lease, session, `${fixtureOrigin}/set`);
       const [download] = await waitForDownloads(lease, session);
       if (!download) throw new Error("no download");
@@ -636,7 +613,6 @@ describe("remote lease files and encrypted profiles", () => {
       const restored = await createLease(routerOrigin, API_KEY_A, "r2", {
         ...egress(),
         profileId: "routed",
-        profileAllowedOrigins: [fixtureOrigin],
       });
       const session2 = (
         await control<ControlAttachReply>(restored, restored.owner, { op: "attach", capability: "full" })

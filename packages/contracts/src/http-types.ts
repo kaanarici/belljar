@@ -1,16 +1,15 @@
-import type { SnapshotCatalogResult, WatchCatalogResult } from "./catalog.ts";
+// SPDX-License-Identifier: Apache-2.0
 import type { JavaScriptDialogEvent, JavaScriptDialogWirePolicy } from "./dialogs.ts";
 import type { EgressMeteringStats, EgressPolicy, ResourceType } from "./egress-policy.ts";
 import { BelljarError } from "./errors.ts";
-import type { SnapshotCatalogInput, WatchCatalogInput } from "./generated/catalog-types.ts";
-import { MAX_PDF_BYTES, type PdfOptions, type PdfResult } from "./pdf-types.ts";
+import type { SnapshotCatalogInput, WatchCatalogInput, WatchCatalogResult } from "./page-ops.ts";
+import { type LeaseDownloadEntry, MAX_PDF_BYTES, type PdfOptions, type PdfResult } from "./pdf-types.ts";
 import type * as Render from "./render-profile.ts";
 import type * as Runtime from "./runtime.ts";
 import type * as SessionState from "./session-state.ts";
-import type { EngineSlotInfo } from "./sticky-fingerprint.ts";
 import type * as Types from "./types.ts";
 
-/** The longest a session may last, on every client and server. An operator can set less with `maxTtlMs`. */
+/** The longest a session may last, for every client and server. An API key's `maxTtlMs` can be less. */
 const MAX_TTL_MS = 24 * 60 * 60_000;
 
 export const WIRE_LIMITS = {
@@ -30,31 +29,23 @@ export const WIRE_LIMITS = {
   STREAM_CHUNK_BYTES: 64 * 1024,
   MAX_BATCH_STEPS: 64,
   MAX_QUEUED_OPS_PER_LEASE: 8,
+  /** Sessions one `POST /v1/lease-ends` may ask about. */
+  MAX_LEASE_ENDS: 1_000,
   DEFAULT_CREATE_WAIT_MS: 250,
   MAX_CREATE_WAIT_MS: 1_000,
   MAX_GET_WAIT_MS: 2_000,
   MIN_TTL_MS: 1_000,
   MAX_TTL_MS,
-  /** A session nobody has used for this long ends, however much of its time is left. */
+  /** A session that nobody has used for this long ends, however much of its time is left. */
   SESSION_IDLE_MS: 30 * 60_000,
-  /** How long a person has to review a page unless told otherwise. */
+  /** How long a person gets for a review. */
   DEFAULT_REVIEW_MS: 5 * 60_000,
-  /**
-   * How long reviews may keep a session: a minute past `MAX_TTL_MS`, so a review of that length fits a session
-   * that just opened. An operator's lower session limit holds for reviews too, exactly.
-   */
+  /** A session a review keeps alive may last this long, so that one of `MAX_TTL_MS` fits into a new session. */
   MAX_REVIEWED_SESSION_MS: MAX_TTL_MS + 60_000,
   DEFAULT_DEDUP_HORIZON_MS: 24 * 60 * 60_000,
-  SCRIPT_MAX_CODE_BYTES: 256 * 1024,
-  SCRIPT_DEFAULT_TIMEOUT_MS: 15_000,
-  SCRIPT_MAX_TIMEOUT_MS: 30_000,
-  SCRIPT_DEFAULT_MAX_OPS: 50,
-  SCRIPT_MAX_OPS: 100,
-  SCRIPT_MAX_LOGS: 100,
-  SCRIPT_MAX_RESULT_BYTES: 256 * 1024,
   /** One streamed `application/octet-stream` upload (daemon, FleetRouter, SDK, CLI and MCP). */
   MAX_UPLOAD_BYTES: 100 * 1024 * 1024,
-  /** One legacy JSON `{ filename, contentBase64 }` upload, before base64. */
+  /** One JSON `{ filename, contentBase64 }` upload, before base64. */
   MAX_JSON_UPLOAD_BYTES: 10 * 1024 * 1024,
   /** Per-lease upload quota so one full-capability holder cannot fill the host disk. */
   MAX_LEASE_UPLOAD_TOTAL_BYTES: 250 * 1024 * 1024,
@@ -69,16 +60,21 @@ export const WS_CLOSE_CODES = {
   LEASE_ENDED: 4410,
 } as const;
 
+/** Names one request for an operation, so that its caller can call it off: `DELETE /v1/leases/:id/ops/:attempt`. */
+export const ATTEMPT_HEADER = "x-belljar-attempt";
+/** Names the run whose log an action is written to. */
+export const EFFECT_RUN_HEADER = "x-belljar-effect-run";
+
 export const HTTP_V1_ROUTES = {
   livez: "/livez",
   readyz: "/readyz",
   metrics: "/metrics",
   adminDrain: "/v1/admin/drain",
   audit: "/v1/audit",
-  auditExport: "/v1/audit/export",
   version: "/v1/version",
   health: "/v1/health",
   capacity: "/v1/capacity",
+  leaseEnds: "/v1/lease-ends",
   fetch: "/v1/fetch",
   leases: "/v1/leases",
   lease: (id: string) => `/v1/leases/${encodeURIComponent(id)}`,
@@ -106,7 +102,14 @@ export const HTTP_V1_ROUTES = {
     `/v1/workspaces/${encodeURIComponent(id)}/files/${encodeURIComponent(filename)}`,
   extensions: "/v1/extensions",
   extension: (id: string) => `/v1/extensions/${encodeURIComponent(id)}`,
+  graduatedReads: "/v1/graduated-reads",
+  graduatedReadRun: "/v1/graduated-reads/run",
+  graduatedRead: (planId: string) => `/v1/graduated-reads/${encodeURIComponent(planId)}`,
+  graduatedReadExecute: (planId: string) => `/v1/graduated-reads/${encodeURIComponent(planId)}/execute`,
 } as const;
+
+/** What `GET /v1/version` answers. */
+export const PROTOCOL_VERSION = { version: "1.1", minClient: "1.0" } as const;
 
 export type WireErrorCode =
   | "unauthenticated"
@@ -116,7 +119,6 @@ export type WireErrorCode =
   | "unknown_op"
   | "bad_request"
   | "invalid_argument"
-  | "version_unsupported"
   | "unsupported_media_type"
   | "payload_too_large"
   | "precondition_required"
@@ -132,53 +134,61 @@ export type WireErrorCode =
   | "owner_unreachable"
   | "placement_unknown"
   | "action_unknown_after_dispatch"
+  | "action_cancelled"
   | "unsupported_remote_operation"
   | "egress_refused"
   | "internal_error"
-  | "service_unavailable";
+  | "service_unavailable"
+  | "quota_exceeded"
+  | "fetch_failed"
+  | "graduated_read_not_found"
+  | "graduated_read_conflict"
+  | "graduated_read_quarantined"
+  | "graduated_read_upstream_failed";
 
 export interface WireErrorBody {
   error: {
     code: WireErrorCode;
     reason?: string;
-    /** The same in words, when there is more to say. */
+    /** For people, where the reason alone says too little. */
     message?: string;
     retryable?: boolean;
     retryAfterMs?: number;
     requestId: string;
-    traceId?: string;
   };
 }
 
 export type CreateLeaseEgress = Pick<
   EgressPolicy,
   | "allowedOrigins"
+  | "allowLoopbackOrigins"
   | "allowPublicInternet"
   | "followOffsiteRedirects"
   | "stripResourceTypes"
   | "maxBytes"
   | "readOnly"
-> & {
-  allowLoopbackOrigins?: string[];
-};
+>;
 
 export interface CreateLease extends Render.SessionStealthOptions {
   labels?: Record<string, string>;
   ttlMs: number;
   engineDigest?: string;
-  /** Optional custom engine slot label (`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`) for FleetRouter/daemon affinity. */
-  engineLabel?: string;
   renderProfile?: Render.RenderProfile;
   /** Chrome's built-in PDF viewer (default true). False downloads direct PDF navigations while keeping the daemon's default render profile. */
   enablePdfViewer?: boolean;
   egress?: CreateLeaseEgress;
+  /** A saved login: its cookies and storage are there before the first page. The first time, it is empty. */
+  profileId?: string;
+  /**
+   * A copy of this session of yours, by handle: it guards and may fill the same secrets before its first page.
+   * Refused when that session is over. It runs on the same server, because secrets do not travel.
+   */
+  secretsOf?: string;
   /** Persistent cross-run workspace to mount (`[a-z0-9][a-z0-9._-]{0,63}`). */
   workspaceId?: string;
   /** Uploaded confined MV3 extension IDs to load for this session (max 8). */
   extensionIds?: readonly string[];
 }
-
-export type ReadyWire = Omit<Types.ReadyLease, "controlTokenHash">;
 
 export type GrantScope = "owner_bootstrap" | "session" | "cdp_owner" | "cdp_observer" | "live_view";
 
@@ -197,14 +207,6 @@ export class TabError extends BelljarError {
     this.name = "TabError";
     this.reason = reason;
   }
-}
-
-export interface TabInfo {
-  targetId: string;
-  url: string;
-  title: string;
-  active: boolean;
-  openerId?: string;
 }
 
 export interface GrantWire {
@@ -238,14 +240,20 @@ export interface LeaseStatus {
   state: Types.LeaseState;
   deadlineMs: number;
   ready?: {
-    lease: ReadyWire;
+    lease: Types.ReadyLease;
     receipt: Types.ReadinessReceipt;
     persona?: Render.ResolvedPersona;
     humanize?: boolean | Render.HumanizeOptions;
   };
   owner?: GrantWire;
+  /** What the session may reach. */
+  egress?: EgressPolicy;
+  /** The saved login it was opened with. Version 0 has never been saved. */
+  profile?: SessionState.OpenedProfile;
   retirement?: Types.RetirementReceipt;
   failureCode?: string;
+  /** While its browser waits for its turn to start: how long that may take. */
+  startsInMs?: number;
 }
 
 export interface CreateReply {
@@ -290,7 +298,8 @@ export type ControlRequest =
     }
   | { op: "issue"; scope: "cdp_observer"; ttlMs?: number; ticketTtlMs?: number }
   | { op: "issue"; scope: "live_view"; mode?: LiveViewMode; ttlMs?: number; fps?: number }
-  | { op: "revoke"; grantId: string };
+  /** With `takeBack`, a driver that had it gives control back to the session, which looks at the page again. */
+  | { op: "revoke"; grantId: string; takeBack?: boolean };
 
 export type ControlEndpoint =
   | {
@@ -332,7 +341,6 @@ export interface SessionMetaDelta {
   turn?: number;
   /** Who holds the current interval, when a driver or person has control. */
   writer?: SessionState.WriterKind;
-  networkEnabled: boolean;
   recentHandoffEvents?: readonly SessionState.HandoffEvent[];
 }
 
@@ -358,37 +366,26 @@ export interface HandoffResumeResult {
   snapshot?: SnapshotWire;
 }
 
-export type SnapshotWire = SnapshotCatalogResult;
+export type SnapshotWire = Runtime.SnapshotCatalogResult;
 
-export interface ControlStateView {
-  networkReceipts: Types.NetworkReceipt[];
-  bytesByResourceType: Record<ResourceType, number>;
-  egressMeteringStats?: EgressMeteringStats;
-  lastMainDocumentStatus?: number;
-  flightTrace: Types.FlightTrace;
-  apiExchanges?: SessionState.CapturedApiExchange[];
-  truncated?: boolean;
-}
-
-/** Evidence list lengths a client already holds; lets the daemon reply with only the new tail. */
-export interface ControlStateCursor {
+/** How many entries of each list a client has seen. */
+export interface EvidenceCursor {
   actions: number;
-  networkReceipts: number;
-  flightNetwork: number;
-  apiExchanges: number;
+  network: number;
+  exchanges: number;
 }
 
-/** Evidence appended since `base`; clients splice it onto a view whose lengths equal `base`. */
-export interface ControlStateDelta {
-  base: ControlStateCursor;
+/** What a session did since a cursor. Each list ends at `next`, so a client can tell what it already has. */
+export interface SessionEvidence {
+  next: EvidenceCursor;
   actions: Types.ActionReceipt[];
-  networkReceipts: Types.NetworkReceipt[];
-  flightNetwork: Types.NetworkReceipt[];
-  apiExchanges?: SessionState.CapturedApiExchange[];
+  network: Types.NetworkReceipt[];
+  exchanges: SessionState.CapturedApiExchange[];
   bytesByResourceType: Record<ResourceType, number>;
   egressMeteringStats?: EgressMeteringStats;
   lastMainDocumentStatus?: number;
   terminalOutcome: Types.TerminalOutcome;
+  /** There was too much to send, so the oldest entries were left out. */
   truncated?: boolean;
 }
 
@@ -396,7 +393,7 @@ export type Rpc<Args, Result> = { args: Args; result: Result };
 
 export interface OpMap {
   goto: Rpc<{ url: string; options?: Types.NavigateOptions }, Types.NavigateResult>;
-  snapshot: Rpc<SnapshotCatalogInput, SnapshotCatalogResult>;
+  snapshot: Rpc<SnapshotCatalogInput, Runtime.SnapshotCatalogResult>;
   watch: Rpc<WatchCatalogInput, WatchCatalogResult>;
   act: Rpc<{ step: Runtime.ActionStep; options?: Runtime.ActOptions }, Runtime.ActReceipt>;
   run: Rpc<
@@ -421,10 +418,12 @@ export interface OpMap {
   controlQueryText: Rpc<{ selector: string }, string | null>;
   controlScreenshot: Rpc<Record<string, never>, { base64: string }>;
   controlPdf: Rpc<PdfOptions, PdfResult>;
-  controlTrace: Rpc<Record<string, never>, ControlStateView>;
-  tabList: Rpc<Record<string, never>, TabInfo[]>;
-  tabOpen: Rpc<{ url?: string }, TabInfo>;
-  tabSwitch: Rpc<{ targetId: string }, TabInfo>;
+  /** The next finished download that no earlier call returned. */
+  waitForDownload: Rpc<{ timeoutMs?: number }, LeaseDownloadEntry>;
+  controlTrace: Rpc<Record<string, never>, SessionEvidence>;
+  tabList: Rpc<Record<string, never>, Runtime.TabInfo[]>;
+  tabOpen: Rpc<{ url?: string }, Runtime.TabInfo>;
+  tabSwitch: Rpc<{ targetId: string }, Runtime.TabInfo>;
   tabClose: Rpc<{ targetId: string }, null>;
   dialogs: Rpc<Record<string, never>, JavaScriptDialogEvent[]>;
   setDialogPolicy: Rpc<{ policy: JavaScriptDialogWirePolicy }, null>;
@@ -433,17 +432,38 @@ export interface OpMap {
 export type OpName = keyof OpMap;
 
 export type OpRequest<K extends OpName = OpName> = {
-  [P in K]: { op: P; args: OpMap[P]["args"]; stateCursor?: ControlStateCursor };
+  /** With `since`, the reply says what happened from there on. */
+  [P in K]: { op: P; args: OpMap[P]["args"]; since?: EvidenceCursor };
 }[K];
 
 export interface OpReply<K extends OpName = OpName> {
   value: OpMap[K]["result"];
   meta: SessionMetaDelta;
-  stateView?: ControlStateView;
-  stateDelta?: ControlStateDelta;
+  evidence?: SessionEvidence;
+}
+
+/** What calling off an operation found: one that had not begun never will. */
+export interface CallOffReply {
+  begun: boolean;
+}
+
+/** What `POST /v1/lease-ends` says of a session that is over. */
+export interface LeaseEnd {
+  leaseId: string;
+  event: "lease.ended" | "lease.lost";
+  reason: string;
 }
 
 export type NodeLifecycleState = "healthy" | "not_ready" | "draining" | "shutting_down";
+
+/** Why a daemon has no room for one more session. */
+export const ADMISSION_REFUSALS = [
+  "host_memory_ceiling",
+  "host_cpu_ceiling",
+  "too_many_starting",
+  "max_active_slots_reached",
+] as const;
+export type AdmissionRefusal = (typeof ADMISSION_REFUSALS)[number];
 
 export interface CapacityV1 {
   nodeId: string;
@@ -453,61 +473,30 @@ export interface CapacityV1 {
   lifecycleState?: NodeLifecycleState;
   outstandingWork?: number;
   engineDigest: string;
-  /** Advertised engine slot descriptor (stock Chrome vs custom/patched Chromium). */
-  engine?: EngineSlotInfo;
   isolation: Types.IsolationClass;
   renderModes: readonly Render.RenderMode[];
   warmSlots: number;
   activeSlots: number;
   reapingSlots?: number;
+  /** Browsers that are being started, or wait for their turn to. */
+  startingSlots: number;
+  /** The set limit, or how many there would be if as many came as there is room for now. */
   maxActiveSlots: number;
-  freeMemoryMiB: number;
-  freeCores: number;
-  coldCost: { memoryMiB: number; cores: number };
-  warmPromotionCost: { memoryMiB: number; cores: number };
-  egressCapabilities?: { readonly readOnly: boolean; readonly allowLoopbackOrigins?: boolean };
-}
-
-export interface HostBackend {
-  provider: Types.LeaseProvider;
-  status(leaseId: string): LeaseStatus | undefined;
-  capacity(): CapacityV1;
-  stopRefill(): void;
-  evictRetired?(olderThanMs?: number, maxRetained?: number): number;
-  close(): Promise<void>;
-}
-
-export type HealthState = "starting" | "accepting" | "draining" | "unhealthy";
-
-export interface HealthReply {
-  state: HealthState;
-}
-
-export type DecodeResult<T> = { ok: true; value: T } | { ok: false; reason: string; message?: string };
-
-export function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-export function checkAllowedKeys(obj: Record<string, unknown>, allowed: ReadonlySet<string>): string | null {
-  const unknown = Object.keys(obj).find((key) => !allowed.has(key));
-  return unknown === undefined ? null : `unknown_field:${unknown}`;
-}
-
-export const fail = (reason: string, message?: string): DecodeResult<never> => ({
-  ok: false,
-  reason,
-  ...(message ? { message } : {}),
-});
-export const isIntIn = (v: unknown, min: number, max: number): v is number =>
-  typeof v === "number" && Number.isInteger(v) && v >= min && v <= max;
-export const isNumIn = (v: unknown, min: number, max: number): v is number =>
-  typeof v === "number" && Number.isFinite(v) && v >= min && v <= max;
-export const isNonEmptyStr = (v: unknown, max: number): v is string =>
-  typeof v === "string" && v.length > 0 && v.length <= max;
-export const isPrintableAscii = (value: unknown, maxLen: number): value is string =>
-  typeof value === "string" && value.length <= maxLen && /^[\x20-\x7e]*$/.test(value);
-
-export function isStringArray(v: unknown, maxLen = 256): v is string[] {
-  return Array.isArray(v) && v.length <= maxLen && v.every((item) => isNonEmptyStr(item, 2048));
+  /** Why the next session would be refused, and when to ask again. Absent while there is room. */
+  refusing?: AdmissionRefusal;
+  retryAfterMs?: number;
+  /** In MiB. The next session needs `perSession` out of `available` less `reserve` and `growth`. */
+  memory?: {
+    totalMiB: number;
+    availableMiB: number;
+    /** Kept free for the system, and for sessions that grow. */
+    reserveMiB: number;
+    /** What sessions use, and what they are expected to come to use besides. */
+    sessionsMiB: number;
+    growthMiB: number;
+    /** What one session here is expected to use. */
+    perSessionMiB: number;
+  };
+  /** The part of the time in which work waited for a processor. */
+  cpuPressure?: number;
 }

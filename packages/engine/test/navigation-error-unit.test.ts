@@ -1,286 +1,163 @@
 // SPDX-License-Identifier: Apache-2.0
+// Why a page did not load: what the proxy knows, and never what Chrome's own background traffic met with.
 import { describe, expect, test } from "bun:test";
-import type * as Contracts from "@belljar/contracts";
-import { type NavigationState, navigate } from "../src/navigation.ts";
+import type { EgressPolicy, NetworkReceipt } from "@belljar/contracts";
+import { FakeChrome, fakeBroker } from "./fake-chrome.ts";
 
-function makeNavigationState(params: {
-  errorText: string;
-  receiptsAfterDispatch: Contracts.NetworkReceipt[];
-  egressPolicy?: Contracts.EgressPolicy;
-  hasUpstreamProxy?: boolean;
-  redirectedTo?: string[];
-}): NavigationState {
-  const receipts: Contracts.NetworkReceipt[] = [];
-  const tab = { targetId: "t-1", sessionId: "s-1", epoch: 1, navSeq: 1 };
-  return {
-    cdp: {
-      isClosed: false,
-      waitForEvent: () => new Promise(() => {}),
-      send: async (method: string) => {
-        if (method === "Page.navigate") {
-          receipts.push(...params.receiptsAfterDispatch);
-          return { frameId: "f-1", errorText: params.errorText };
-        }
-        return {};
-      },
-    } as unknown as NavigationState["cdp"],
-    closed: false,
-    closing: false,
-    ticket: () => tab,
-    deadlineMs: Date.now() + 60_000,
-    egressPolicy: params.egressPolicy ?? { allowLoopbackOrigins: ["http://127.0.0.1:4321"] },
-    broker: {
-      hasUpstreamProxy: params.hasUpstreamProxy ?? false,
-      getReceipts: () => receipts,
-    } as unknown as NavigationState["broker"],
-    leaseId: "lease-nav-unit",
-    generation: 1,
-    lastMainDocumentHeaders: undefined,
-    lastMainDocumentStatus: undefined,
-    ensureOpen: () => {},
-    assertMutationAllowed: () => {},
-    beginNavigation: () => tab,
-    setMainFrame: () => {},
-    blockedRedirectFor: () => undefined,
-    redirectedTo: () => new Set(params.redirectedTo),
-    isCurrent: () => true,
-    evalInternalReadOnly: (async () => "about:blank") as NavigationState["evalInternalReadOnly"],
-    recordTerminalOutcome: () => {},
-  };
-}
+const SITE = "http://127.0.0.1:4321";
+const SECURE = "https://127.0.0.1:8443";
+const ABORTED = "net::ERR_ABORTED";
+const NO_TUNNEL = "net::ERR_TUNNEL_CONNECTION_FAILED";
 
-function receipt(overrides: Partial<Contracts.NetworkReceipt>): Contracts.NetworkReceipt {
-  const url = overrides.url ?? "http://127.0.0.1:4321/report.pdf";
-  const parsed = new URL(url);
-  return {
-    requestId: "req-1",
-    leaseId: "lease-nav-unit",
-    generation: 1,
-    method: "GET",
-    url,
-    origin: parsed.origin,
-    host: parsed.hostname,
-    resourceType: "document",
-    allowed: true,
-    status: 200,
+const seen = (url: string, blockedReason?: string, status = blockedReason ? 403 : 200): NetworkReceipt => ({
+  ...{ requestId: "r", leaseId: "lease-1", generation: 1, method: "GET", url, resourceType: "document" },
+  ...{
+    origin: new URL(url).origin,
+    host: new URL(url).hostname,
+    allowed: !blockedReason,
+    blockedReason,
+    status,
+  },
+  ...{
     bytesSent: 0,
-    bytesReceived: 128,
-    startedAtMs: Date.now(),
-    durationMs: 1,
+    bytesReceived: 0,
+    startedAtMs: 0,
+    durationMs: 0,
     requestHeaders: {},
     responseHeaders: {},
-    ...overrides,
+  },
+});
+const BACKGROUND = seen("https://accounts.google.com/x", "origin_not_allowed");
+
+interface Meanwhile {
+  readonly redirectsTo?: string;
+  readonly hasProxy?: boolean;
+  readonly status?: number;
+}
+/** Goes to `url`; meanwhile the proxy sees `receipts`, and Chrome gives up with `errorText`, or shows a page. */
+async function fail(
+  url: string,
+  errorText: string,
+  receipts: NetworkReceipt[],
+  { redirectsTo, hasProxy, status, ...policy }: Meanwhile & EgressPolicy = {},
+) {
+  let tell: (receipt: NetworkReceipt) => void = () => {};
+  const chrome: FakeChrome = new FakeChrome({
+    "Page.navigate": () => {
+      const page = chrome.request("doc", url, { type: "Document" });
+      page.start();
+      if (redirectsTo) chrome.request("doc", redirectsTo, { type: "Document" }).start();
+      receipts.forEach(tell);
+      if (status) chrome.request("doc", url, { type: "Document", status }).answer();
+      return { frameId: "f-1", errorText };
+    },
+  });
+  const broker = {
+    ...fakeBroker([], hasProxy),
+    onReceipt: (listener: typeof tell) => {
+      tell = listener;
+      return () => {};
+    },
   };
+  const egressPolicy = { allowLoopbackOrigins: [SITE, SECURE], ...policy };
+  const control = await chrome.control({ broker: broker as never, egressPolicy });
+  chrome.page = () => url;
+  const { receipt } = await control.navigate(url, { waitUntil: "commit" });
+  await control.close();
+  return [receipt.outcome, receipt.refusalReason ?? receipt.detail];
 }
 
-describe("navigate() error attribution", () => {
-  test("ignores unrelated Chrome background 403s when an allowed PDF navigation aborts (even after same-origin 301)", async () => {
-    const direct = makeNavigationState({
-      errorText: "net::ERR_ABORTED",
-      receiptsAfterDispatch: [
-        receipt({ url: "http://127.0.0.1:4321/report.pdf", allowed: true, status: 200 }),
-        receipt({
-          method: "CONNECT",
-          url: "https://accounts.google.com",
-          allowed: false,
-          status: 403,
-          blockedReason: "origin_not_allowed",
-        }),
-      ],
-    });
-    expect((await navigate(direct, "http://127.0.0.1:4321/report.pdf")).receipt).toMatchObject({
-      outcome: "source_blocked",
-      detail: "net::ERR_ABORTED",
-    });
-
-    const redirectedDownload = makeNavigationState({
-      errorText: "net::ERR_ABORTED",
-      receiptsAfterDispatch: [
-        receipt({
-          url: "http://127.0.0.1:4321/download",
-          allowed: true,
-          status: 301,
-          responseHeaders: { location: "/report.pdf" },
-        }),
-        receipt({ url: "http://127.0.0.1:4321/report.pdf", allowed: true, status: 200 }),
-        receipt({
-          method: "CONNECT",
-          url: "https://accounts.google.com",
-          allowed: false,
-          status: 403,
-          blockedReason: "origin_not_allowed",
-        }),
-      ],
-    });
-    expect((await navigate(redirectedDownload, "http://127.0.0.1:4321/download")).receipt).toMatchObject({
-      outcome: "source_blocked",
-      detail: "net::ERR_ABORTED",
-    });
+describe("a page that did not load", () => {
+  test("a download is no refusal, whatever Chrome's background traffic was refused", async () => {
+    const pdf = `${SITE}/report.pdf`;
+    expect(await fail(pdf, ABORTED, [seen(pdf), BACKGROUND])).toEqual(["source_blocked", ABORTED]);
   });
 
-  test("reports egress_refused for same-origin 403, HTTPS CONNECT 403, offsite_redirect_blocked, allowed-Location redirect 403, and 413 budget", async () => {
-    const sameOrigin403 = makeNavigationState({
-      errorText: "net::ERR_ABORTED",
-      receiptsAfterDispatch: [
-        receipt({
-          url: "http://127.0.0.1:4321/secret",
-          allowed: false,
-          status: 403,
-          blockedReason: "read_only_method_blocked",
-        }),
-      ],
-    });
-    expect((await navigate(sameOrigin403, "http://127.0.0.1:4321/secret")).receipt).toMatchObject({
-      outcome: "egress_refused",
-      refusalReason: "read_only_method_blocked",
-    });
-
-    const httpsConnect403 = makeNavigationState({
-      errorText: "net::ERR_TUNNEL_CONNECTION_FAILED",
-      egressPolicy: { allowLoopbackOrigins: ["https://127.0.0.1:8443"] },
-      receiptsAfterDispatch: [
-        receipt({
-          method: "CONNECT",
-          url: "https://127.0.0.1:8443",
-          allowed: false,
-          status: 403,
-          blockedReason: "origin_not_allowed",
-        }),
-      ],
-    });
-    expect((await navigate(httpsConnect403, "https://127.0.0.1:8443/app")).receipt).toMatchObject({
-      outcome: "egress_refused",
-      refusalReason: "origin_not_allowed",
-    });
-
-    const offsiteBlocked = makeNavigationState({
-      errorText: "net::ERR_ABORTED",
-      receiptsAfterDispatch: [
-        receipt({
-          url: "http://127.0.0.1:4321/jump",
-          allowed: false,
-          status: 403,
-          blockedReason: "offsite_redirect_blocked",
-        }),
-      ],
-    });
-    expect((await navigate(offsiteBlocked, "http://127.0.0.1:4321/jump")).receipt).toMatchObject({
-      outcome: "egress_refused",
-      refusalReason: "offsite_redirect_blocked",
-    });
-
-    const locationTargetRefused = makeNavigationState({
-      errorText: "net::ERR_ABORTED",
-      egressPolicy: {
-        allowLoopbackOrigins: ["http://127.0.0.1:4321"],
-        followOffsiteRedirects: true,
-      },
-      receiptsAfterDispatch: [
-        receipt({
-          url: "http://127.0.0.1:4321/jump",
-          allowed: true,
-          status: 302,
-          responseHeaders: { Location: "http://disallowed.invalid/landing" },
-        }),
-        receipt({
-          url: "http://disallowed.invalid/landing",
-          allowed: false,
-          status: 403,
-          blockedReason: "origin_not_allowed",
-        }),
-      ],
-    });
-    expect((await navigate(locationTargetRefused, "http://127.0.0.1:4321/jump")).receipt).toMatchObject({
-      outcome: "egress_refused",
-      refusalReason: "redirect_origin_not_allowed",
-    });
-
-    const budget413 = makeNavigationState({
-      errorText: "net::ERR_ABORTED",
-      receiptsAfterDispatch: [
-        receipt({
-          url: "https://cdn.other.invalid/big.js",
-          allowed: false,
-          status: 413,
-          blockedReason: "max_bytes_exceeded",
-        }),
-      ],
-    });
-    expect((await navigate(budget413, "http://127.0.0.1:4321/report.pdf")).receipt).toMatchObject({
-      outcome: "egress_refused",
-      refusalReason: "max_bytes_exceeded",
-    });
+  test("the proxy's reason counts when it is about this page", async () => {
+    const refused = seen(`${SITE}/secret`, "read_only_method_blocked");
+    expect(await fail(`${SITE}/secret`, ABORTED, [refused, BACKGROUND])).toEqual([
+      "egress_refused",
+      "read_only_method_blocked",
+    ]);
+    expect(await fail(`${SECURE}/app`, NO_TUNNEL, [seen(SECURE, "origin_not_allowed")])).toEqual([
+      "egress_refused",
+      "origin_not_allowed",
+    ]);
   });
 
-  test("prefers attempt-origin refusal over background 403 on followOffsiteRedirects tunnel errors, and reports upstream_proxy failures", async () => {
-    const tunnelWithAttempt403 = makeNavigationState({
-      errorText: "net::ERR_TUNNEL_CONNECTION_FAILED",
-      egressPolicy: { allowLoopbackOrigins: ["https://127.0.0.1:8443"], followOffsiteRedirects: true },
-      receiptsAfterDispatch: [
-        receipt({
-          method: "CONNECT",
-          url: "https://127.0.0.1:8443",
-          allowed: false,
-          status: 403,
-          blockedReason: "read_only_method_blocked",
-        }),
-        receipt({
-          method: "CONNECT",
-          url: "https://accounts.google.com",
-          allowed: false,
-          status: 403,
-          blockedReason: "origin_not_allowed",
-        }),
-      ],
-    });
-    expect((await navigate(tunnelWithAttempt403, "https://127.0.0.1:8443/app")).receipt).toMatchObject({
-      outcome: "egress_refused",
-      refusalReason: "read_only_method_blocked",
-    });
+  test("after a redirect it is about where the page went", async () => {
+    const elsewhere = "https://offsite.invalid/landing";
+    const receipts = [seen(SECURE), seen("https://offsite.invalid", "origin_not_allowed"), BACKGROUND];
+    expect(await fail(`${SECURE}/jump`, NO_TUNNEL, receipts, { redirectsTo: elsewhere })).toEqual([
+      "egress_refused",
+      "redirect_origin_not_allowed",
+    ]);
+    // With no redirect there, that refusal was of Chrome's own traffic: the site itself failed.
+    expect(await fail(`${SECURE}/jump`, NO_TUNNEL, receipts)).toEqual(["source_blocked", NO_TUNNEL]);
+  });
 
-    const redirectedAway = (redirectedTo: string[]) =>
-      makeNavigationState({
-        redirectedTo,
-        errorText: "net::ERR_TUNNEL_CONNECTION_FAILED",
-        egressPolicy: { allowLoopbackOrigins: ["https://127.0.0.1:8443"] },
-        receiptsAfterDispatch: [
-          receipt({ method: "CONNECT", url: "https://127.0.0.1:8443", allowed: true, status: 200 }),
-          receipt({
-            method: "CONNECT",
-            url: "https://offsite.invalid",
-            allowed: false,
-            status: 403,
-            blockedReason: "origin_not_allowed",
-          }),
-        ],
-      });
-    expect(
-      (await navigate(redirectedAway(["https://offsite.invalid"]), "https://127.0.0.1:8443/redirect"))
-        .receipt,
-    ).toMatchObject({
-      outcome: "egress_refused",
-      refusalReason: "redirect_origin_not_allowed",
-    });
-    // With no redirect there, that refusal was Chrome's own traffic: the site itself failed.
-    expect((await navigate(redirectedAway([]), "https://127.0.0.1:8443/redirect")).receipt).toMatchObject({
-      outcome: "source_blocked",
-      detail: "net::ERR_TUNNEL_CONNECTION_FAILED",
-    });
+  test("a used up budget stops every page", async () => {
+    const receipts = [seen("https://cdn.invalid/big.js", "max_bytes_exceeded", 413)];
+    expect(await fail(`${SITE}/page`, ABORTED, receipts)).toEqual(["egress_refused", "max_bytes_exceeded"]);
+  });
 
-    const upstreamFail = makeNavigationState({
-      errorText: "net::ERR_PROXY_CONNECTION_FAILED",
-      hasUpstreamProxy: true,
-      receiptsAfterDispatch: [
-        receipt({
-          url: "http://127.0.0.1:4321/page",
-          allowed: false,
-          status: 502,
-          blockedReason: "upstream_proxy_connect_refused",
-        }),
-      ],
-    });
-    const upstreamRes = await navigate(upstreamFail, "http://127.0.0.1:4321/page");
-    expect(upstreamRes.receipt.outcome).toBe("action_failed");
-    expect(upstreamRes.receipt.detail).toContain("upstream_proxy_connect_refused");
+  test("a proxy that fails is a failure and no refusal", async () => {
+    const down = seen(`${SITE}/page`, "upstream_proxy_connect_refused", 502);
+    const [outcome, detail] = await fail(`${SITE}/page`, "net::ERR_PROXY_CONNECTION_FAILED", [down]);
+    expect(outcome).toBe("action_failed");
+    expect(detail).toContain("upstream_proxy_connect_refused");
+    const [unseen, why] = await fail(`${SECURE}/page`, NO_TUNNEL, [], { hasProxy: true });
+    expect(unseen).toBe("action_failed");
+    expect(why).toContain("upstream_proxy_failed");
+  });
+
+  test("a site that hangs up or cannot be reached is no refusal", async () => {
+    const RESET = "net::ERR_CONNECTION_RESET";
+    for (const [reason, status] of [
+      ["socket hang up", 502],
+      ["upstream_timeout", 504],
+    ] as const)
+      expect(await fail(`${SITE}/page`, RESET, [seen(`${SITE}/page`, reason, status)])).toEqual([
+        "source_blocked",
+        `${RESET}: ${reason}`,
+      ]);
+    const refused = seen(SECURE, "connect ECONNREFUSED", 502);
+    expect(await fail(`${SECURE}/page`, NO_TUNNEL, [refused])).toEqual([
+      "source_blocked",
+      `${NO_TUNNEL}: connect ECONNREFUSED`,
+    ]);
+  });
+
+  test("a page that the proxy wrote itself is not the site's", async () => {
+    const page = `${SITE}/page`;
+    const wrote = (reason?: string, status = 502, origin = page) =>
+      fail(page, "", [seen(origin, reason, status)], { status });
+    expect(await wrote("connect ECONNREFUSED")).toEqual(["source_blocked", "connect ECONNREFUSED"]);
+    expect(await wrote("offsite_redirect_blocked", 403)).toEqual([
+      "egress_refused",
+      "offsite_redirect_blocked",
+    ]);
+    // A site may well answer so itself, while something else fails.
+    expect(await wrote(undefined)).toEqual(["ok", undefined]);
+    expect(await wrote("connect ECONNREFUSED", 502, "https://ads.test/x")).toEqual(["ok", undefined]);
+  });
+
+  test("a page that sends itself elsewhere while it loads is refused when the session says so", async () => {
+    const goTo = async (from: string, to: string, policy: EgressPolicy = {}) => {
+      const chrome = new FakeChrome({ "Page.navigate": { frameId: "f-1" } });
+      chrome.page = () => to;
+      const egressPolicy = { allowLoopbackOrigins: [SITE, SECURE, "http://127.0.0.1"], ...policy };
+      const control = await chrome.control({ egressPolicy });
+      const { receipt } = await control.navigate(from, { waitUntil: "commit" });
+      return receipt.refusalReason ?? receipt.outcome;
+    };
+    const strict = { followOffsiteRedirects: false };
+    expect(await goTo(SITE, `${SECURE}/landing`)).toBe("ok");
+    expect(await goTo(SITE, `${SECURE}/landing`, strict)).toBe("offsite_redirect_blocked");
+    // From http to its own https address it is still the site that was asked for.
+    expect(await goTo("http://127.0.0.1", "https://127.0.0.1/", strict)).toBe("ok");
+    expect(await goTo(SECURE, SECURE.replace("https", "http"), strict)).toBe("offsite_redirect_blocked");
+    // It also shows pages of its own, for example instead of a site without HTTPS.
+    expect(await goTo(SITE, "chrome-error://chromewebdata/")).toBe("source_blocked");
   });
 });

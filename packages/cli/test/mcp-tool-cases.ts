@@ -2,7 +2,7 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { resolve } from "node:path";
-import { DEFAULT_MCP_TTL_MS } from "../src/mcp.ts";
+import { DEFAULT_TTL_MS as DEFAULT_MCP_TTL_MS } from "../src/mcp-sessions.ts";
 import { DIFF_TREE, harness, TREE } from "./mcp-harness.ts";
 
 const CLI_ENTRY = resolve(import.meta.dir, "../src/cli.ts");
@@ -28,17 +28,41 @@ describe("MCP step ops (fake browser)", () => {
         h.err(await h.call("browser_act", { sessionId, steps: [step] })).message;
       expect(await bad({ op: "upload", target: "@e2", files: [] })).toContain("files");
       expect(await bad({ op: "upload", target: "@e2" })).toContain("files");
-      expect(await bad({ op: "fill", target: "@e2", secret: "s" })).toContain('unknown field "secret"');
-      expect(await bad({ op: "type", target: "@e2", secret: "s" })).toContain('unknown field "secret"');
-      expect(await bad({ op: "fill", target: "@e2" })).toContain("value is required");
-      expect(await bad({ op: "type", target: "@e2" })).toContain("text is required");
-      expect(await bad({ op: "hover", target: "@e1", files: ["/x"] })).toContain('unknown field "files"');
-      expect(await bad({ op: "back", target: "@e1" })).toContain('unknown field "target"');
-      expect(await bad({ op: "hover" })).toContain("target is required");
+      expect(await bad({ op: "fill", target: "@e2", secret: "s" })).toContain('has no field "secret"');
+      expect(await bad({ op: "type", target: "@e2", secret: "s" })).toContain('has no field "secret"');
+      expect(await bad({ op: "fill", target: "@e2" })).toContain('fill needs "value"');
+      expect(await bad({ op: "type", target: "@e2" })).toContain('type needs "text"');
+      expect(await bad({ op: "hover", target: "@e1", files: ["/x"] })).toContain('has no field "files"');
+      expect(await bad({ op: "back", target: "@e1" })).toContain('has no field "target"');
+      expect(await bad({ op: "hover" })).toContain('hover needs "target"');
+      expect(await bad({ op: "click", target: "@e1", fn: "x" })).toContain('has no field "fn"');
+      expect(await bad({ op: "eval", fn: "1" })).toContain("--allow-eval");
+      expect(await bad({ op: "dance" })).toContain('there is no step "dance"');
       expect(h.log.runs).toHaveLength(1);
     } finally {
       await h.handler.close();
     }
+  });
+
+  test("a session is opened with what the call says, and nothing it does not", async () => {
+    const h = harness();
+    const open = { url: "https://a.test/", allow: ["*"] };
+    const nine = Array.from({ length: 9 }, (_, i) => `e${i}`);
+    for (const extensionIds of [nine, [7], "e1"])
+      expect(h.err(await h.call("browser_open", { ...open, extensionIds })).code).toBe("invalid_arguments");
+    expect(h.log.opens).toHaveLength(0);
+    const asked = { enablePdfViewer: false, extensionIds: ["ext-a", "ext-b"], ttlMs: 60_000 };
+    h.meta(await h.call("browser_open", { ...open, ...asked, readOnly: true, stripResources: true }));
+    h.meta(await h.call("browser_open", open));
+    expect(h.log.opens).toMatchObject([
+      {
+        ...{ allow: ["*"], ...asked },
+        egressPolicy: { readOnly: true, stripResourceTypes: ["image", "media", "font"] },
+      },
+      { allow: ["*"] },
+    ]);
+    expect(h.log.opens[1]?.enablePdfViewer).toBeUndefined();
+    await h.handler.close();
   });
 
   test("step schema documents every op and hides eval unless --allow-eval", async () => {
@@ -46,30 +70,19 @@ describe("MCP step ops (fake browser)", () => {
       const h = harness({ allowEval });
       const act = (await h.tools()).find((t) => t.name === "browser_act");
       if (!act) throw new Error("browser_act missing");
-      const item = (act.inputSchema.properties as { steps: { items: Record<string, unknown> } }).steps.items;
-      const ops = (item.properties as { op: { enum: string[] } }).op.enum;
-      expect(ops).toEqual(
-        expect.arrayContaining([
-          "click",
-          "hover",
-          "fill",
-          "type",
-          "press",
-          "select",
-          "scroll",
-          "back",
-          "forward",
-          "upload",
-          "waitFor",
-          "extract",
-          "goto",
-        ]),
+      const { items: item } = (
+        act.inputSchema.properties as { steps: { items: { description: string; properties: object } } }
+      ).steps;
+      const ops = item.description.split("; ").map((one) => one.split(" ")[0] ?? "");
+      expect(ops.toSorted()).toEqual(
+        [
+          ...["back", "click", "drag", "extract", "fill", "forward", "goto", "hover", "press", "reload"],
+          ...["scroll", "select", "type", "upload", "waitFor", ...(allowEval ? ["eval"] : [])],
+        ].toSorted(),
       );
-      expect(ops.includes("eval")).toBe(allowEval);
-      expect(Object.keys(item.properties as object)).not.toContain("secret");
-      expect(Object.keys(item.properties as object).includes("fn")).toBe(allowEval);
-      expect(String(item.description)).toContain("upload: target (file input) + files");
-      expect(item.additionalProperties).toBe(false);
+      expect(Object.keys(item.properties)).not.toContain("secret");
+      expect(Object.keys(item.properties).includes("fn")).toBe(allowEval);
+      expect(item.description).toContain("upload target, files");
       await h.handler.close();
     }
   });
@@ -79,7 +92,11 @@ describe("MCP results (fake browser)", () => {
   test("snapshot tree is a raw text block after compact metadata; TTL defaults to 5 minutes", async () => {
     const h = harness();
     try {
-      const openReply = await h.call("browser_open", { url: "https://a.test/", allow: ["https://a.test"] });
+      const openReply = await h.call("browser_open", {
+        url: "https://a.test/",
+        allow: ["https://a.test"],
+        snapshot: true,
+      });
       expect(h.log.opens[0]?.ttlMs).toBe(DEFAULT_MCP_TTL_MS);
       expect(DEFAULT_MCP_TTL_MS).toBe(300_000);
       expect(openReply.result?.content).toHaveLength(2);

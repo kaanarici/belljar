@@ -76,39 +76,25 @@ describe("US QWERTY keyboard synthesis fidelity", () => {
   test("real Chrome emits real ShiftLeft keydown/keyup around shifted chars and accurate US QWERTY codes for unshifted & non-ASCII text", async () => {
     const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 2 });
     const deadline = Date.now() + 30_000;
-    const acq = await provider.acquire(
-      {
-        principalId: "keyboard-fidelity",
-        engineDigest: provider.engineInfo.digest,
-        renderProfile: {
-          mode: "headless-new",
-          viewport: { width: 1280, height: 720, deviceScaleFactor: 1 },
-          locale: "en-US",
-          timeZone: "UTC",
-        },
-        egressPolicy: { allowLoopbackOrigins: [origin] },
-        deadlineMs: deadline,
+    const acq = provider.acquire({
+      principalId: "keyboard-fidelity",
+      renderProfile: {
+        mode: "headless-new",
+        viewport: { width: 1280, height: 720, deviceScaleFactor: 1 },
+        locale: "en-US",
+        timeZone: "UTC",
       },
-      "kbd-req-1",
-      deadline,
-    );
-    expect(acq.ok).toBe(true);
-    if (!acq.ok) return;
+      egressPolicy: { allowLoopbackOrigins: [origin] },
+      deadlineMs: deadline,
+    });
 
-    let leaseId = acq.leaseId;
-    let generation = acq.generation;
     try {
-      const { lease } = await provider.ready(acq);
-      leaseId = lease.leaseId;
-      generation = lease.generation;
-
-      const control = await provider.openControl(lease, "full");
+      const { control } = await acq.ready;
       const runtime = new RuntimeSession(control);
 
       await runtime.goto(`${origin}/`, { waitUntil: "load" });
       const snap = await runtime.snapshot();
-      const emailNode = snap.find({ role: "textbox" });
-      expect(emailNode).toBeDefined();
+      expect(snap.findAll({ role: "textbox" })).not.toBeEmpty();
       const t1 = await runtime.act({ op: "type", target: "#email", text: "a.b-c@d.com/x" });
       expect(t1.ok, t1.error).toBe(true);
       const t2 = await runtime.act({ op: "type", target: "#greeting", text: "Hello! café" });
@@ -197,8 +183,14 @@ describe("US QWERTY keyboard synthesis fidelity", () => {
         (e) => e.target === "greeting" && e.type === "keydown" && e.key === "Shift",
       ).length;
       expect(greetingShiftCount).toBe(2); // Only 'H' and '!' are shifted in "Hello! café"
+
+      // A key nobody has does not even move the focus.
+      const focused = () => control.evaluateIsolated<string>("document.activeElement?.id ?? ''");
+      expect(await focused()).toBe("greeting");
+      const refused = await runtime.act({ op: "press", key: "Banana", target: "#email" });
+      expect(refused).toMatchObject({ effect: "refused", evidence: { reason: "unknown_key" } });
+      expect(await focused()).toBe("greeting");
     } finally {
-      await provider.end(leaseId, generation, "completed").catch(() => {});
       await provider.close();
     }
   }, 30_000);

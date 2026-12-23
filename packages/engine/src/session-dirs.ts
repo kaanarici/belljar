@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-// Temporary directories that hold a session's data: Chrome's profile with its cookies, uploads, downloads, video
-// exports. Each name carries the host and process that own it, so a later process can remove what a crash left.
+// Temporary directories that hold a session's data: Chrome's profile with its cookies, uploads, downloads,
+// recordings. Each name carries the host and process that own it, so a later process can remove what a crash left.
+
 import { createHash } from "node:crypto";
 import { mkdtempSync, readlinkSync } from "node:fs";
 import { lstat, readdir, rm } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { debuglog } from "node:util";
-import { isProcessAlive } from "./process-group.ts";
+import { isProcessAlive } from "@belljar/contracts";
 
-const KINDS = ["profile", "files", "downloads", "export"] as const;
+const KINDS = ["profile", "downloads", "export", "extension", "recording", "vm"] as const;
 export type SessionDirKind = (typeof KINDS)[number];
 /**
  * A pid only means something where it was issued. Containers can share a temp directory and even a hostname
@@ -18,16 +19,20 @@ export type SessionDirKind = (typeof KINDS)[number];
 function processSpace(): string {
   return process.platform === "linux" ? readlinkSync("/proc/self/ns/pid") : "";
 }
-/** Names this host, and on Linux this container, among those that may share a directory. */
-export const HOST_ID = createHash("sha256")
-  .update(`${hostname()}\0${processSpace()}`)
-  .digest("hex")
-  .slice(0, 8);
-const OWNED = new RegExp(`^belljar-(?:${KINDS.join("|")})-${HOST_ID}-(\\d+)-[A-Za-z0-9]{6}$`);
+const HOST = createHash("sha256").update(`${hostname()}\0${processSpace()}`).digest("hex").slice(0, 8);
+const OWNED = new RegExp(`^belljar-(?:${KINDS.join("|")})-${HOST}-(\\d+)-[A-Za-z0-9]{6}$`);
+
+/** The process a session directory belongs to, unless it is of another host or no session directory at all. */
+export const sessionDirOwner = (name: string): number | undefined =>
+  Number(name.match(OWNED)?.[1]) || undefined;
+
+/** Of this process, and of no use without it. A microVM's is not: whoever takes the VM down needs it. */
+export const isOwnSessionDir = (name: string): boolean =>
+  sessionDirOwner(name) === process.pid && !name.startsWith("belljar-vm-");
 
 /** A new private (0700) directory owned by this process. */
 export function createSessionDir(kind: SessionDirKind, root = tmpdir()): string {
-  return mkdtempSync(join(root, `belljar-${kind}-${HOST_ID}-${process.pid}-`));
+  return mkdtempSync(join(root, `belljar-${kind}-${HOST}-${process.pid}-`));
 }
 
 /**
@@ -38,7 +43,7 @@ export async function sweepOrphanedSessionDirs(root = tmpdir()): Promise<number>
   let found = 0;
   const names = await readdir(root).catch((): string[] => []);
   for (const name of names) {
-    const pid = Number(name.match(OWNED)?.[1]);
+    const pid = sessionDirOwner(name);
     if (!pid || isProcessAlive(pid)) continue;
     const path = join(root, name);
     try {

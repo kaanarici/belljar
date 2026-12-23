@@ -1,17 +1,9 @@
 #!/usr/bin/env bun
 // SPDX-License-Identifier: Apache-2.0
 import { execFileSync } from "node:child_process";
-import {
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
+import { withPageCode } from "./page-code.ts";
 
 const rootDir = join(import.meta.dir, "..");
 const distDir = join(rootDir, "packages/sdk/dist");
@@ -21,9 +13,11 @@ const WORKSPACE_SPECIFIER_TARGETS: Record<string, string> = {
   "@belljar/contracts": "contracts/src/index.js",
   "@belljar/engine": "engine/src/index.js",
   "@belljar/engine/internal": "engine/src/internal.js",
+  "@belljar/engine/page": "engine/src/page/dom.js",
   "@belljar/bridge": "bridge/src/index.js",
   "@belljar/runtime": "runtime/src/index.js",
   "@belljar/sdk": "sdk/src/index.js",
+  "@belljar/sdk/internal": "sdk/src/internal.js",
 };
 
 function collectDtsFiles(dir: string): string[] {
@@ -108,6 +102,7 @@ const buildResult = await Bun.build({
   format: "esm",
   sourcemap: "external",
   splitting: false,
+  plugins: [withPageCode],
 });
 
 if (!buildResult.success) {
@@ -116,8 +111,6 @@ if (!buildResult.success) {
   }
   process.exit(1);
 }
-
-copyFileSync(join(rootDir, "packages/bridge/src/handoff-ui.html"), join(distDir, "handoff-ui.html"));
 
 execFileSync(process.execPath, ["x", "tsc", "-p", join(rootDir, "tsconfig.build.json")], {
   cwd: rootDir,
@@ -150,4 +143,4 @@ if (!existsSync(join(distDir, "index.js")) || !existsSync(join(distDir, "index.d
   process.exit(1);
 }
 
-console.log(`Built packages/sdk/dist (ESM + ${dtsFiles.length} self-contained .d.ts + handoff-ui.html)`);
+console.log(`Built packages/sdk/dist (ESM + ${dtsFiles.length} self-contained .d.ts)`);

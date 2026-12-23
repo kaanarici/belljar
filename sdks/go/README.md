@@ -1,17 +1,16 @@
-# Belljar Go SDK
+# Belljar for Go
 
-Go client for Belljar sessions, covering the unified operation catalog (`snapshot` and `watch`), navigation, actions, tabs, screenshots, human handoff, downloads and uploads, encrypted profiles, live view grants, and CDP endpoint grants.
-Zero third-party runtime dependencies (Go 1.22+ standard library only).
-
-## Install
+The [ten jobs](../../README.md#ten-jobs) in Go 1.22 or later, with nothing but the standard library. Steps are the same JSON as in [every other client](../../docs/STEPS.md), and [CI runs these samples](../../tests/readme-examples.test.ts), too.
 
 ```bash
 go get github.com/kaanarici/belljar/sdks/go
 ```
 
-For local sessions, make sure the compiled `belljar` binary is on `PATH` (or pass `BinaryPath` / set `BELLJAR_BIN`).
+The first session starts a private server that ends a minute after the last one. Built in a clone, that needs [Bun](https://bun.sh); elsewhere, the `belljar` program on `PATH` or in `BELLJAR_BIN`.
 
-## Usage
+## 1. Read a page
+
+Start the practice shop with `bun run shop` in another terminal.
 
 ```go
 package main
@@ -24,92 +23,116 @@ import (
 	belljar "github.com/kaanarici/belljar/sdks/go"
 )
 
+func must[T any](value T, err error) T {
+	if err != nil {
+		log.Fatal(err)
+	}
+	return value
+}
+
 func main() {
-	ctx := context.Background()
+	ctx, shop := context.Background(), "http://127.0.0.1:4000"
 	browser := belljar.CreateBrowser(belljar.Options{})
 	defer browser.Close()
+	session := must(browser.Open(ctx, belljar.OpenOptions{Allow: []string{shop}}))
+	defer session.Close(ctx, "")
 
-	session, err := browser.Open(ctx, belljar.OpenOptions{Allow: []string{"https://example.com"}})
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer session.Close(ctx, "client_ended")
-
-	if _, err := session.Goto(ctx, "https://example.com", nil); err != nil {
-		log.Fatal(err)
-	}
-	snap, err := session.Snapshot(ctx, belljar.SnapshotCatalogInput{IncludeProvenance: belljar.Ptr(true)})
-	if err != nil {
-		log.Fatal(err)
-	}
-	fmt.Println(snap["tree"])
-
-	// Tabs and screenshots
-	tab2, err := session.OpenTab(ctx, "https://example.com/about")
-	if err != nil {
-		log.Fatal(err)
-	}
-	shot, err := session.Screenshot(ctx)
-	if err != nil {
-		log.Fatal(err)
-	}
-	fmt.Println(shot.Format, shot.Bytes, shot.SHA256)
-	_ = session.CloseTab(ctx, tab2.TargetID)
-
-	initial, err := session.WatchPoll(ctx, belljar.WatchCatalogInput{After: belljar.Ptr(0), WaitMs: belljar.Ptr(0)})
-	if err != nil {
-		log.Fatal(err)
-	}
-	fmt.Println(initial["cursor"], len(initial["events"].([]any)))
+	must(session.Goto(ctx, shop, nil))
+	fmt.Println(must(session.Snapshot(ctx, belljar.SnapshotCatalogInput{}))["tree"])
 }
 ```
 
-Start a server on your own machine, or point at a router:
-
-```bash
-BELLJAR_DAEMON_API_KEY=dev-secret belljar daemon --port 8790
+```text
+page "Practice shop" (http://127.0.0.1:4000/)
+...
+  text "[Desk lamp @e5 /item/lamp] $49"
+...
 ```
 
-Log in once and save it, then open later sessions already signed in. The server keeps saved logins encrypted in `~/.belljar/profiles`, with their key beside them, so anyone who can read both files can use the logins. [Saved logins](../../docs/DEPLOYMENT.md#saved-logins) says how to keep the key elsewhere, and what to do behind a router.
+**The other samples go below the `defer session.Close` line.** `must` ends the program at the first error, which is right for a sample.
+
+## 2. Fill in a form
 
 ```go
-browser := belljar.CreateBrowser(belljar.Options{
-	Endpoint: "http://127.0.0.1:8790",
-	APIKey:   "dev-secret",
-})
-defer browser.Close()
-site := []string{"https://example.com"}
-
-first, err := browser.Open(ctx, belljar.OpenOptions{Allow: site})
-if err != nil {
-	log.Fatal(err)
-}
-if _, err := first.Goto(ctx, site[0], nil); err != nil {
-	log.Fatal(err)
-}
-// Sign in here, then keep the login. A session with nothing to keep is refused.
-if _, err := first.SaveProfile(ctx, belljar.SaveProfileOptions{ProfileID: "acct", AllowedOrigins: site}); err != nil {
-	log.Fatal(err)
-}
-_ = first.Close(ctx, "client_ended")
-
-session, err := browser.Open(ctx, belljar.OpenOptions{
-	Allow:   site,
-	Profile: &belljar.ProfileOptions{ProfileID: "acct", AllowedOrigins: site},
-})
-if err != nil {
-	log.Fatal(err)
-}
-defer session.Close(ctx, "client_ended")
-
-_, _ = session.Goto(ctx, site[0], nil) // already signed in
-_, _ = session.Upload(ctx, "hello.txt", strings.NewReader("hello")) // or an open *os.File, up to 100 MiB
-live, _ := session.CreateLiveViewGrant(ctx, belljar.LiveViewGrantOptions{Mode: "watch", TTLMs: 30_000})
-_, _ = session.FetchLiveFrame(ctx, live.Token)
-cdp, _ := session.CreateCdpGrant(ctx, belljar.CdpGrantOptions{Scope: "cdp_owner", TTLMs: 30_000})
-fmt.Println(cdp.DiscoveryURL, cdp.WSURL)
-_, _ = session.PauseHandoff(ctx, "manual")
-_, _ = session.ResumeHandoff(ctx, belljar.HandoffResumeOptions{Reviewed: true})
+must(session.Goto(ctx, shop+"/order", nil))
+must(session.Act(ctx, map[string]any{"op": "fill", "target": map[string]any{"name": "Name"}, "value": "Ada"}, nil))
+must(session.Act(ctx, map[string]any{"op": "click", "target": map[string]any{"name": "Send"}}, nil))
+fmt.Println(must(session.Act(ctx, map[string]any{"op": "extract", "selector": "h1"}, nil))["value"]) // Thank you, Ada
 ```
 
-`Goto` returns an `*EgressRefusedError` when the session may not reach the site, and waits up to 30 s for a page. `DownloadTo` streams a download into any `io.Writer`. A session lasts 5 minutes unless you set `TTLMs` (at most 24 hours; it ends sooner after 30 minutes without use). An interactive live view link keeps the session alive for its own `TTLMs`.
+## 3. and 4. Sign in without showing the password, and stay signed in
+
+```go
+mine := must(browser.Open(ctx, belljar.OpenOptions{Allow: []string{shop}, Profile: "acct"}))
+must(mine.Goto(ctx, shop+"/account", nil))
+if mine.Profile.IsNew() {
+	must(mine.RegisterSecret(ctx, "pw", os.Getenv("PW"), belljar.SecretOptions{AllowedOrigins: []string{shop}}))
+	for _, step := range []map[string]any{
+		{"op": "fill", "target": map[string]any{"name": "User"}, "value": "ada"},
+		{"op": "fill", "target": map[string]any{"name": "Password"}, "secret": "pw"},
+		{"op": "click", "target": map[string]any{"role": "button", "name": "Sign in"}},
+	} {
+		must(mine.Act(ctx, step, nil))
+	}
+	must(mine.SaveProfile(ctx, belljar.SaveProfileOptions{}))
+}
+fmt.Println(must(mine.Act(ctx, map[string]any{"op": "extract", "selector": "h1"}, nil))["value"]) // Hello, ada
+```
+
+Run it with `PW="correct horse 9"`. [What is hidden, and where logins are kept](../../docs/LOGINS.md).
+
+## 5. Upload and download
+
+```go
+if err := os.WriteFile("resume.txt", []byte("my resume"), 0o600); err != nil {
+	log.Fatal(err)
+}
+must(session.Goto(ctx, shop+"/files", nil))
+resume := must(session.UploadFile(ctx, "resume.txt"))
+must(session.Act(ctx, map[string]any{"op": "upload", "target": map[string]any{"name": "Resume"}, "files": []string{resume.Path}}, nil))
+must(session.Act(ctx, map[string]any{"op": "click", "target": map[string]any{"name": "Get CSV"}}, nil))
+file := must(session.WaitForDownload(ctx, 0)) // each call returns the next one
+fmt.Println(must(session.DownloadFile(ctx, file.Filename, "./report.csv")).Bytes) // 17
+```
+
+`Upload` takes any `io.Reader`. Both directions stream, up to 100 MiB.
+
+## 6. and 7. With your own model
+
+Not in Go. Use [TypeScript, the shell or MCP](../../docs/AGENT-TOOLS.md#with-your-own-model). In a loop of your own, pass `map[string]any{"throwOnRefusal": false}` to `Act` and hand every receipt to your model.
+
+## 8. Ask a person
+
+```go
+must(session.Goto(ctx, shop+"/pay", nil))
+must(session.PauseHandoff(ctx, "manual"))
+live := must(session.CreateLiveViewGrant(ctx, belljar.LiveViewGrantOptions{Mode: "interactive", TTLMs: 300_000}))
+fmt.Println("Pay at", live.URL, "and press Enter here") // Pay at http://127.0.0.1:... and press Enter here
+fmt.Scanln()
+fmt.Println(must(session.ResumeHandoff(ctx, belljar.HandoffResumeOptions{Reviewed: true})).State) // resumed
+```
+
+## 9. Give the browser to another program
+
+```go
+cdp := must(session.CreateCdpGrant(ctx, belljar.CdpGrantOptions{Scope: "cdp_owner", TTLMs: 30_000}))
+fmt.Println(cdp.WSURL) // ws://127.0.0.1:...
+```
+
+Any program that speaks Chrome's DevTools protocol can connect there. `Compatibility: "playwright"` is for Playwright.
+
+## 10. Run it on a server
+
+Set `BELLJAR_ENDPOINT` and `BELLJAR_API_KEY`. The program stays the same. [Start one](../../README.md#10-run-it-on-a-server).
+
+## When a step is refused
+
+```go
+_, err := session.Goto(ctx, "https://example.com", nil)
+var refused *belljar.ActionRefusalError
+if errors.As(err, &refused) {
+	fmt.Println(refused.Reason) // origin_not_allowed
+}
+```
+
+The error says what to do next, and comes beside the receipt. A step that may have worked is no error: [every outcome](../../docs/STEPS.md#did-it-work). `browser.Close()` returns `*SessionsLeftOpenError` when a server doesn't say that a session has ended; call it again to try again. When a step gets no answer and may have begun, you get an `*HTTPError` with the code `action_unknown_after_dispatch`: look at the page before you repeat it. A session is ended even if its context is over.

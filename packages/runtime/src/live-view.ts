@@ -1,444 +1,284 @@
+// SPDX-License-Identifier: Apache-2.0
+// The live view: a page, the pictures on it and what a person does there. A daemon serves it beside its other
+// routes; a local session serves it on this machine.
+import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import http from "node:http";
 import type net from "node:net";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import {
   ActionRefusalError,
-  BelljarError,
-  type BrowserControl,
+  badRequest,
+  constantTimeEqualUtf8,
   decodeLiveViewInput,
-  type HandoffInputEvent,
+  HttpError,
+  ignored,
+  jsonReply,
   type LiveViewMode,
   liveInputTurn,
-  safeTokenHashEqual,
+  readJson,
+  replyToError,
+  settlesWithin,
 } from "@belljar/contracts";
-import {
-  createBoundedHttpSseSink,
-  dispatchHumanInput as dispatchEngineHumanInput,
-  extractRequestToken,
-  getGuardedControlBridge,
-  leaseUse,
-  ScreencastSubscriberLimitError,
-  type SharedScreencast,
-  wrapSinkWithEnd,
-} from "@belljar/engine/internal";
-import { type LiveViewLeaseRef, type LiveViewToken, LiveViewTokenStore } from "./live-tokens.ts";
-import { createLiveViewNonce, liveViewPageHeaders, renderLiveViewPage } from "./live-view-page.ts";
+import { type ScreencastFrame, TooManyWatchersError } from "@belljar/engine/internal";
+import { renderLiveViewPage } from "./live-view-page.ts";
+import type { RuntimeSession } from "./session.ts";
 
-const LIVE_INPUT_MAX_BYTES = 16 * 1024;
-export const MAX_LIVE_VIEWERS = 16;
+const log = ignored("live view");
 
-type ScreencastSink = Parameters<SharedScreencast["addSink"]>[0];
-type ScreencastSinkOptions = NonNullable<Parameters<SharedScreencast["addSink"]>[2]>;
-export type LiveViewerHandle = Awaited<ReturnType<SharedScreencast["addSink"]>>;
+const HEARTBEAT_MS = 5_000;
+const MAX_INPUT_BYTES = 16 * 1024;
+const encoder = new TextEncoder();
 
-export class LiveViewerLimitError extends BelljarError {
-  readonly code = "LIVE_VIEWER_LIMIT" as const;
-  constructor() {
-    super(`live view is limited to ${MAX_LIVE_VIEWERS} concurrent viewers`, { retryable: true });
-    this.name = "LiveViewerLimitError";
-  }
+/** Whoever a live link was given to. */
+export interface LiveViewer {
+  readonly id: string;
+  readonly isInteractive: boolean;
+  readonly expiresAtMs: number;
+  /** The most pictures a second they get. */
+  readonly fps?: number;
 }
 
-/**
- * Adds one SSE viewer to the control's single shared screencast and tracks it in `viewers` (the
- * caller's own set, so detaching them never touches other subscribers). Refuses with
- * `LiveViewerLimitError` past `MAX_LIVE_VIEWERS` own viewers or when the shared stream is full.
- */
-export async function joinLiveView(
-  screencast: SharedScreencast,
-  viewers: Set<LiveViewerHandle>,
-  sink: ScreencastSink,
-  ttlMs: number,
-  options: ScreencastSinkOptions = {},
-): Promise<LiveViewerHandle> {
-  if (viewers.size >= MAX_LIVE_VIEWERS) throw new LiveViewerLimitError();
-  let viewer: LiveViewerHandle | undefined;
-  const end = () => {
-    if (viewer) viewers.delete(viewer);
-    sink.end();
-  };
-  try {
-    viewer = await screencast.addSink(wrapSinkWithEnd(sink, end), ttlMs, options);
-  } catch (error) {
-    throw error instanceof ScreencastSubscriberLimitError ? new LiveViewerLimitError() : error;
-  }
-  if (viewer.isActive()) viewers.add(viewer);
-  return viewer;
+export interface LiveCall {
+  readonly req: Request;
+  readonly requestId: string;
+  /** Checks the viewer's link, now and again after every wait; throws once it is no good. */
+  readonly open: () => { readonly viewer: LiveViewer; readonly runtime: RuntimeSession };
 }
 
-export function removeLiveViewers(viewers: Set<LiveViewerHandle>): void {
-  for (const viewer of [...viewers]) viewer.remove();
-  viewers.clear();
-}
-
-export { createLiveViewNonce, liveViewPageHeaders, renderLiveViewPage } from "./live-view-page.ts";
-/**
- * Forwards one input as the person `writer.id`: it claims or continues that person's interval through the
- * lease's writer gate, and every CDP command needs the ticket to still be live (stop, revoke, take-back).
- */
-export async function dispatchHumanInput(
-  control: BrowserControl,
-  event: HandoffInputEvent,
-  writer: { id: string; turn?: number },
-): Promise<{ turn: number }> {
-  const handle = getGuardedControlBridge(control);
-  if (!handle) throw new Error("Live input requires an active CDP session bridge");
-  handle.assertControlMutation("liveInput");
-  using ticket = handle.writers.enter({ kind: "human", id: writer.id }, writer.turn);
-  const { screencast } = handle;
-  const { dispatched } = await dispatchEngineHumanInput(handle, event, {
-    beforeEachStep: () => {
-      if (!ticket.live()) return false;
-      ticket.wrote();
-      return true;
+export function livePage(returnLabel?: string): Response {
+  const nonce = randomBytes(16).toString("base64");
+  const policy = `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'`;
+  return new Response(renderLiveViewPage(nonce, returnLabel), {
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "referrer-policy": "no-referrer",
+      "x-content-type-options": "nosniff",
+      "content-security-policy": policy,
     },
-    viewportSize: () => ({ width: screencast.width, height: screencast.height }),
   });
-  if (!dispatched) throw new ActionRefusalError("controller_busy", "Control was taken back mid-gesture");
-  return { turn: ticket.turn };
 }
 
-export interface LiveViewServerOptions {
-  control: BrowserControl;
-  lease: LiveViewLeaseRef;
-  tokenStore?: LiveViewTokenStore;
-  /** @deprecated Ignored: the control's single shared screencast owns stream settings. */
-  quality?: number;
-  /** @deprecated Ignored: the control's single shared screencast owns stream settings. */
-  maxWidth?: number;
-  /** @deprecated Ignored: the control's single shared screencast owns stream settings. */
-  maxHeight?: number;
-  /** @deprecated Ignored: the control's single shared screencast owns stream settings. */
-  everyNthFrame?: number;
-  /** Per-viewer frame cap. */
-  fps?: number;
-  /** Called after each accepted interactive input; returns the new human interaction sequence. */
-  onHumanInput?: () => number;
+const events = new WeakMap<ScreencastFrame, Uint8Array>();
+/** A picture as every viewer gets it, encoded once. */
+function eventOf(frame: ScreencastFrame): Uint8Array {
+  const event = events.get(frame) ?? encoder.encode(`event: frame\ndata: ${JSON.stringify(frame)}\n\n`);
+  events.set(frame, event);
+  return event;
 }
 
-export interface LiveViewServer {
-  readonly leaseId: string;
-  readonly generation: number;
-  readonly port: number;
-  /** Embeddable viewer page; append `#token=<token>`. */
-  readonly pageUrl: string;
-  readonly streamUrl: string;
-  readonly frameUrl: string;
-  readonly inputUrl: string;
-  readonly isClosed: boolean;
-  readonly activeViewers: number;
-  issueToken(ttlMs?: number, mode?: LiveViewMode): LiveViewToken;
-  revokeToken(tokenIdOrHash: string): boolean;
-  close(): Promise<void>;
-}
-
-const json = (res: http.ServerResponse, status: number, body: unknown): void => {
-  res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
-  res.end(JSON.stringify(body));
-};
-
-const deny = (res: http.ServerResponse, reason: string): void =>
-  json(res, 401, { error: "unauthorized", reason });
-
-function viewerAuthorization(
-  options: LiveViewServerOptions,
-  handle: NonNullable<ReturnType<typeof getGuardedControlBridge>>,
-  tokenStore: LiveViewTokenStore,
-  isClosed: () => boolean,
-) {
-  // Re-checked after every await: lease, generation, revocation, and expiry can change mid-request.
-  const authorize = (rawToken: string | undefined): ReturnType<LiveViewTokenStore["verify"]> => {
-    if (isClosed()) return { ok: false, reason: "live_view_closed" };
-    try {
-      handle.assertControlActive();
-    } catch {
-      return { ok: false, reason: "lease_inactive" };
-    }
-    return tokenStore.verify(rawToken, options.lease.leaseId, options.lease.generation);
+/** Pictures as they come. A viewer who cannot keep up skips to the newest one. */
+export async function liveStream({ open }: LiveCall): Promise<Response> {
+  const { viewer, runtime } = open();
+  const { writers, screencast } = runtime;
+  let latest: ScreencastFrame | undefined;
+  let news = Promise.withResolvers<void>();
+  let isOver = false;
+  let isCancelled = false;
+  let sentAtMs = 0;
+  let stopWatching = () => {};
+  const end = () => {
+    if (isOver) return;
+    isOver = true;
+    done();
+    news.resolve();
+    stopWatching();
+    leave();
+    // Losing the last view leaves whatever this person did for review.
+    writers.release(viewer.id);
   };
-
-  return authorize;
-}
-/** One input, or the person's return of control, from an interactive viewer. */
-async function handlePersonPost(
-  req: http.IncomingMessage,
-  res: http.ServerResponse,
-  options: LiveViewServerOptions,
-  handle: NonNullable<ReturnType<typeof getGuardedControlBridge>>,
-  isReturn: boolean,
-  authorize: () => ReturnType<LiveViewTokenStore["verify"]>,
-): Promise<void> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of req) {
-    size += (chunk as Buffer).byteLength;
-    if (size > LIVE_INPUT_MAX_BYTES) {
-      json(res, 413, { error: "payload_too_large" });
-      return;
-    }
-    chunks.push(chunk as Buffer);
-  }
-  let raw: unknown;
+  const done = runtime.control.use();
+  const leave = writers.addChannel(viewer.id, end);
   try {
-    raw = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  } catch {
-    raw = null;
+    stopWatching = await screencast.watch({
+      isViewer: true,
+      onFrame(frame) {
+        latest = frame;
+        news.resolve();
+      },
+      onEnd: end,
+    });
+  } catch (error) {
+    end();
+    if (error instanceof TooManyWatchersError)
+      throw new HttpError(429, "capacity_refused", "too_many_live_viewers", 1_000);
+    throw error;
   }
-  const recheck = authorize();
-  if (!recheck.ok) {
-    deny(res, recheck.reason);
-    return;
-  }
-  if (isReturn) {
-    try {
-      return json(res, 200, { ok: true, interval: handle.writers.returnControl(recheck.record.tokenId) });
-    } catch (error) {
-      if (!(error instanceof ActionRefusalError)) throw error;
-      return json(res, 409, { error: "return_failed", reason: error.reason });
+  if (isOver) stopWatching();
+  const next = async (): Promise<Uint8Array | undefined> => {
+    if (!isOver && !(await settlesWithin(news.promise, HEARTBEAT_MS))) {
+      open();
+      return encoder.encode(": ping\n\n");
     }
-  }
-  const decoded = decodeLiveViewInput(raw);
-  if (!decoded.ok) {
-    json(res, 400, { error: "bad_request", reason: decoded.reason });
-    return;
-  }
-  const sent = await dispatchHumanInput(options.control, decoded.value, {
-    id: recheck.record.tokenId,
-    turn: liveInputTurn(raw),
-  }).catch((error: unknown) => (error instanceof ActionRefusalError ? error.reason : "input_failed"));
-  if (typeof sent === "string")
-    return json(res, sent === "unknown_key" ? 400 : 409, { error: "input_failed", reason: sent });
-  json(res, 200, { ok: true, turn: sent.turn, humanInteractionSeq: options.onHumanInput?.() ?? 0 });
-  return;
-}
-
-function createViewerServer(
-  options: LiveViewServerOptions,
-  handle: NonNullable<ReturnType<typeof getGuardedControlBridge>>,
-  tokenStore: LiveViewTokenStore,
-  viewers: Set<LiveViewerHandle>,
-  isClosed: () => boolean,
-  {
-    pagePath,
-    streamPath,
-    framePath,
-    inputPath,
-    returnPath,
-  }: Record<"pagePath" | "streamPath" | "framePath" | "inputPath" | "returnPath", string>,
-) {
-  const { screencast } = handle;
-  const minFrameIntervalMs = options.fps ? Math.round(1000 / options.fps) : 0;
-  const authorize = viewerAuthorization(options, handle, tokenStore, isClosed);
-  return http.createServer(async (req, res) => {
-    const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
-    const path = parsedUrl.pathname;
-    if (
-      path !== pagePath &&
-      path !== streamPath &&
-      path !== framePath &&
-      path !== inputPath &&
-      path !== returnPath
-    ) {
-      json(res, 404, { error: "not_found" });
-      return;
-    }
-    const isInput = req.method === "POST" && (path === inputPath || path === returnPath);
-    if (req.method !== "GET" && !isInput) {
-      res.writeHead(405, {
-        "content-type": "application/json",
-        allow: path === inputPath || path === returnPath ? "POST" : "GET",
-      });
-      res.end(JSON.stringify({ error: "method_not_allowed" }));
-      return;
-    }
-    if (path === pagePath) {
-      const nonce = createLiveViewNonce();
-      res.writeHead(200, liveViewPageHeaders(nonce));
-      res.end(renderLiveViewPage(nonce));
-      return;
-    }
-
-    const rawToken = extractRequestToken(req, parsedUrl, !isInput);
-    const verified = authorize(rawToken);
-    if (!verified.ok) {
-      deny(res, verified.reason);
-      return;
-    }
-
-    if (isInput) {
-      if (verified.record.mode !== "interactive") {
-        json(res, 403, { error: "forbidden", reason: "live_view_watch_only" });
-        return;
-      }
-      return await handlePersonPost(req, res, options, handle, path === returnPath, () =>
-        authorize(rawToken),
-      );
-    }
-
-    if (path === framePath) {
-      leaseUse(options.control).touch();
-      const frame = await screencast.frame();
-      const recheck = authorize(rawToken);
-      if (!recheck.ok) {
-        deny(res, recheck.reason);
-        return;
-      }
-      if (!frame) {
-        res.writeHead(204);
-        res.end();
-        return;
-      }
-      const bytes = Buffer.from(frame.data, "base64");
-      res.writeHead(200, {
-        "content-type": "image/jpeg",
-        "cache-control": "no-store",
-        "content-length": String(bytes.byteLength),
-      });
-      res.end(bytes);
-      return;
-    }
-
-    if (viewers.size >= MAX_LIVE_VIEWERS) {
-      json(res, 429, { error: "too_many_viewers", limit: MAX_LIVE_VIEWERS });
-      return;
-    }
-    res.writeHead(200, {
+    const waitMs = viewer.fps ? sentAtMs + 1000 / viewer.fps - Date.now() : 0;
+    if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+    if (isOver || !latest) return undefined;
+    const event = eventOf(latest);
+    news = Promise.withResolvers();
+    latest = undefined;
+    sentAtMs = Date.now();
+    return event;
+  };
+  const stream = new ReadableStream<Uint8Array>(
+    {
+      start: (controller) => controller.enqueue(encoder.encode(": connected\n\n")),
+      async pull(controller) {
+        const event = await next().catch(log);
+        if (isCancelled) return;
+        if (event) return controller.enqueue(event);
+        end();
+        controller.close();
+      },
+      cancel() {
+        isCancelled = true;
+        end();
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  return new Response(stream, {
+    headers: {
       "content-type": "text/event-stream; charset=utf-8",
       "cache-control": "no-store",
-      connection: "keep-alive",
-      "x-belljar-live-view": verified.record.mode,
-    });
-    res.write(": connected\n\n");
-    let viewer: LiveViewerHandle | undefined;
-    const { tokenId, mode } = verified.record;
-    // As on a server: an interactive viewer's stream is that person's channel, and losing it leaves their writes held.
-    const dropChannel =
-      mode === "interactive" ? handle.writers.addChannel(tokenId, () => res.destroy()) : undefined;
-    req.on("close", () => {
-      viewer?.remove();
-      dropChannel?.();
-      if (dropChannel) handle.writers.release(tokenId);
-    });
-    try {
-      viewer = await joinLiveView(
-        screencast,
-        viewers,
-        createBoundedHttpSseSink(res),
-        Math.max(1, verified.record.expiresAtMs - Date.now()),
-        { tokenId: verified.record.tokenId, tokenHash: verified.record.tokenHash, minFrameIntervalMs },
-      );
-    } catch {
-      res.destroy();
-      return;
-    }
-    if (req.destroyed || !authorize(rawToken).ok) viewer.remove();
+      "x-accel-buffering": "no",
+      "live-view-mode": viewer.isInteractive ? "interactive" : "watch",
+    },
   });
 }
-export async function createLiveViewServer(options: LiveViewServerOptions): Promise<LiveViewServer> {
-  const handle = getGuardedControlBridge(options.control);
-  if (!handle) {
-    throw new Error("Live view requires an active CDP session bridge");
+
+export async function liveFrame({ open, requestId }: LiveCall): Promise<Response> {
+  const { data } = await open().runtime.screencast.frame();
+  open();
+  return new Response(Buffer.from(data, "base64"), {
+    headers: { "content-type": "image/jpeg", "cache-control": "no-store", "x-request-id": requestId },
+  });
+}
+
+/** What a person does, or their giving control back. */
+export async function liveInput({ req, requestId, open }: LiveCall, isReturn: boolean): Promise<Response> {
+  if (!open().viewer.isInteractive)
+    throw new HttpError(403, "forbidden", "live_view_watch_only", undefined, { retryable: false });
+  const body = await readJson(req, MAX_INPUT_BYTES);
+  const { viewer, runtime } = open();
+  const input = isReturn ? undefined : decodeLiveViewInput(body);
+  if (input && !input.ok) throw badRequest(input.reason);
+  try {
+    const done = input
+      ? await runtime.dispatchHumanInput(input.value, { id: viewer.id, turn: liveInputTurn(body) })
+      : { interval: runtime.writers.returnControl(viewer.id), turn: runtime.writers.turn };
+    return jsonReply(200, { ok: true, ...done }, requestId);
+  } catch (error) {
+    if (!(error instanceof ActionRefusalError)) throw error;
+    const status = error.reason === "unknown_key" ? 400 : 409;
+    throw new HttpError(status, "bad_request", `action_refused:${error.reason}`);
   }
-  handle.assertControlActive();
+}
 
-  const tokenStore = options.tokenStore ?? new LiveViewTokenStore();
-  let closed = false;
-  const viewers = new Set<LiveViewerHandle>();
+interface LocalView extends LiveViewer {
+  readonly token: string;
+  /** The person gave control back. */
+  readonly onReturn?: () => void;
+}
 
-  const pagePath = `/live-view/${options.lease.leaseId}`;
-  const streamPath = `${pagePath}/stream`;
-  const framePath = `${pagePath}/frame`;
-  const inputPath = `${pagePath}/input`;
-  const returnPath = `${pagePath}/return`;
+/** A local session's live views, served on this machine from the first one until the session ends. */
+export class LiveServer {
+  readonly #views = new Set<LocalView>();
+  readonly #server = http.createServer((req, res) => this.#serve(req, res));
+  readonly #path: string;
+  #listening?: Promise<string>;
 
-  const paths = { pagePath, streamPath, framePath, inputPath, returnPath };
-  const server = createViewerServer(options, handle, tokenStore, viewers, () => closed, paths);
+  constructor(
+    private readonly runtime: RuntimeSession,
+    private readonly returnLabel: string,
+  ) {
+    this.#path = `/live-view/${runtime.control.leaseId}`;
+  }
 
-  server.on("upgrade", (_req, socket) => {
-    socket.write("HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n");
-    socket.destroy();
-  });
+  async #listen(): Promise<string> {
+    this.#server.listen(0, "127.0.0.1");
+    await once(this.#server, "listening");
+    return `http://127.0.0.1:${(this.#server.address() as net.AddressInfo).port}${this.#path}`;
+  }
 
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const port = (server.address() as net.AddressInfo).port;
-  const origin = `http://127.0.0.1:${port}`;
+  /** `url` is the page. The token goes after it as `#token=`, which browsers do not send. */
+  async open({
+    mode,
+    ...options
+  }: Omit<LocalView, "id" | "token" | "isInteractive"> & { readonly mode: LiveViewMode }): Promise<{
+    readonly url: string;
+    readonly token: string;
+    close(): void;
+  }> {
+    this.#listening ??= this.#listen();
+    const url = await this.#listening;
+    const token = `pblv_${randomBytes(32).toString("base64url")}`;
+    const view: LocalView = { ...options, id: randomUUID(), token, isInteractive: mode === "interactive" };
+    this.#views.add(view);
+    // The person was asked, and may still come.
+    const done = view.isInteractive ? this.runtime.control.use() : undefined;
+    const close = () => {
+      clearTimeout(expiry);
+      done?.();
+      if (this.#views.delete(view)) this.runtime.writers.revoke(view.id);
+    };
+    const expiry = setTimeout(close, Math.max(1, view.expiresAtMs - Date.now())).unref();
+    return { url, token, close };
+  }
 
-  /** A link a person may drive counts as use until it expires or is revoked, by token id. */
-  const reviews = new Map<string, { tokenHash: string; drop: () => void }>();
-  let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
-  let unsubscribeControlClose: () => void = () => {};
-
-  const closeInternal = async (): Promise<void> => {
-    if (closed) return;
-    closed = true;
-    if (deadlineTimer !== undefined) {
-      clearTimeout(deadlineTimer);
-      deadlineTimer = undefined;
+  async #answer(req: Request, requestId: string): Promise<Response> {
+    const { pathname } = new URL(req.url);
+    const route = `${req.method} ${pathname.replace(this.#path, "")}`;
+    if (route === "GET ") return livePage(this.returnLabel);
+    const open = () => {
+      const sent = /^Bearer (.+)$/i.exec(req.headers.get("authorization") ?? "")?.[1] ?? "";
+      const viewer = [...this.#views].find(({ token }) => constantTimeEqualUtf8(sent, token));
+      if (viewer) return { viewer, runtime: this.runtime };
+      throw new HttpError(401, "unauthorized", "invalid_live_view_token");
+    };
+    const call = { req, requestId, open };
+    switch (route) {
+      case "GET /stream":
+        return liveStream(call);
+      case "GET /frame":
+        return liveFrame(call);
+      case "POST /input":
+        return liveInput(call, false);
+      case "POST /return": {
+        const { viewer } = open();
+        const returned = await liveInput(call, true);
+        viewer.onReturn?.();
+        return returned;
+      }
     }
-    unsubscribeControlClose();
-    tokenStore.revokeLease(options.lease.leaseId);
-    removeLiveViewers(viewers);
-    await new Promise<void>((resolve) => {
-      server.close(() => resolve());
-      server.closeAllConnections();
-    });
-  };
+    throw new HttpError(404, "not_found", "route_not_found");
+  }
 
-  unsubscribeControlClose = handle.onClose(() => {
-    void closeInternal();
-  });
-  // A review can extend the lease while the viewer is open, so read the deadline again when it comes.
-  const armDeadline = () => {
-    const leftMs = options.lease.deadlineMs - Date.now();
-    if (leftMs <= 0) void closeInternal();
-    else deadlineTimer = setTimeout(armDeadline, leftMs);
-  };
-  armDeadline();
+  async #serve(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    const { method = "GET", url = "/", headers } = req;
+    const requestId = randomUUID();
+    const body = method === "POST" ? Readable.toWeb(req) : undefined;
+    const asked = new Request(new URL(url, "http://127.0.0.1"), {
+      method,
+      headers,
+      body,
+      duplex: "half",
+    } as object);
+    const reply = await this.#answer(asked, requestId).catch((error) =>
+      replyToError(error, asked, requestId),
+    );
+    res.writeHead(reply.status, Object.fromEntries(reply.headers));
+    if (!reply.body) return void res.end();
+    // The viewer closing the page is not an error.
+    await pipeline(Readable.fromWeb(reply.body as never), res).catch(log);
+  }
 
-  return {
-    leaseId: options.lease.leaseId,
-    generation: options.lease.generation,
-    port,
-    pageUrl: `${origin}${pagePath}`,
-    streamUrl: `${origin}${streamPath}`,
-    frameUrl: `${origin}${framePath}`,
-    inputUrl: `${origin}${inputPath}`,
-    get isClosed(): boolean {
-      return closed;
-    },
-    get activeViewers(): number {
-      return viewers.size;
-    },
-    issueToken(ttlMs?: number, mode?: LiveViewMode): LiveViewToken {
-      if (closed) {
-        throw new Error(`Live view server for lease ${options.lease.leaseId} is closed`);
-      }
-      handle.assertControlActive();
-      const token = tokenStore.issue(options.lease, ttlMs, mode ? { mode } : {});
-      const { tokenId, tokenHash, expiresAtMs } = token;
-      if (mode === "interactive")
-        reviews.set(tokenId, { tokenHash, drop: leaseUse(options.control).hold(expiresAtMs) });
-      return token;
-    },
-    revokeToken(tokenIdOrHash: string): boolean {
-      const revoked = tokenStore.revokeToken(options.lease.leaseId, tokenIdOrHash);
-      if (revoked) {
-        for (const [id, { tokenHash, drop }] of reviews) {
-          if (id !== tokenIdOrHash && !safeTokenHashEqual(tokenHash, tokenIdOrHash)) continue;
-          drop();
-          reviews.delete(id);
-        }
-        handle.screencast.removeViewersMatching(
-          (meta) =>
-            meta.tokenId === tokenIdOrHash ||
-            (meta.tokenHash !== undefined && safeTokenHashEqual(meta.tokenHash, tokenIdOrHash)),
-        );
-      }
-      return revoked;
-    },
-    close(): Promise<void> {
-      return closeInternal();
-    },
-  };
+  close(): void {
+    for (const { id } of this.#views) this.runtime.writers.revoke(id);
+    this.#views.clear();
+    this.#server.close();
+    // By then a viewer who reads has seen the stream end.
+    setTimeout(() => this.#server.closeAllConnections(), 500).unref();
+  }
 }

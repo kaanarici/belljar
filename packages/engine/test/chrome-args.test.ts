@@ -2,27 +2,45 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BelljarError } from "@belljar/contracts";
-import {
-  assertSafeChromeExtraArgs,
-  buildChromeArgs,
-  ChromeArgRejectedError,
-  seedChromeWebRtcPreferences,
-} from "../src/chrome.ts";
-import { resolveMergedPersona } from "../src/persona.ts";
-import { LocalLeaseProvider } from "../src/pool.ts";
-import { makeRenderKey } from "../src/slot-setup.ts";
+import { BelljarError, type RenderProfile } from "@belljar/contracts";
+import { buildChromeArgs, type ChromeOptions, writePreferences } from "../src/chrome.ts";
+import { assertSafeChromeExtraArgs, ChromeArgRejectedError } from "../src/chrome-args-policy.ts";
+import { resolvePersona } from "../src/index.ts";
+import type { LeaseSpec } from "../src/lease.ts";
+import { LocalLeaseProvider } from "../src/local-provider.ts";
 
-const base = { renderProfile: { mode: "headless-new" as const }, proxyPort: 4321 };
+const base: ChromeOptions = {
+  executablePath: "chrome",
+  major: 159,
+  profile: { mode: "headless-new" },
+  proxyPort: 4321,
+};
 
 function rejected(extraArgs: string[]): string | null {
   try {
-    buildChromeArgs({ ...base, extraArgs }, "/tmp/profile");
+    assertSafeChromeExtraArgs(extraArgs);
     return null;
   } catch (error) {
     expect(error).toBeInstanceOf(ChromeArgRejectedError);
     expect(error).toBeInstanceOf(BelljarError);
     return error instanceof ChromeArgRejectedError ? error.code : String(error);
+  }
+}
+
+/** Every Chrome gets these. */
+const STOCK = {
+  webrtc: { ip_handling_policy: "disable_non_proxied_udp" },
+  net: { network_prediction_options: 2 },
+  profile: { default_content_setting_values: { webid_api: 2 } },
+};
+/** What Chrome finds in the profile folder it is started with. */
+function preferences(profile: Partial<RenderProfile>): unknown {
+  const dir = mkdtempSync(join(tmpdir(), "belljar-prefs-"));
+  try {
+    writePreferences(dir, { mode: "headless-new", ...profile });
+    return JSON.parse(readFileSync(join(dir, "Default", "Preferences"), "utf8"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -113,18 +131,10 @@ describe("Chrome extraArgs guard", () => {
     expect(buildChromeArgs(base, "/tmp/profile", "darwin")).toContain("--use-mock-keychain");
     expect(buildChromeArgs(base, "/tmp/profile", "linux")).not.toContain("--use-mock-keychain");
 
-    const dir = mkdtempSync(join(tmpdir(), "belljar-prefs-"));
-    try {
-      seedChromeWebRtcPreferences(dir, "de-DE,de;q=0.9,en-US;q=0.8");
-      const prefs = JSON.parse(readFileSync(join(dir, "Default", "Preferences"), "utf8")) as {
-        webrtc: { ip_handling_policy: string };
-        intl?: { accept_languages: string };
-      };
-      expect(prefs.webrtc.ip_handling_policy).toBe("disable_non_proxied_udp");
-      expect(prefs.intl?.accept_languages).toBe("de-DE,de,en-US");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+    expect(preferences({ acceptLanguage: "de-DE,de;q=0.9,en-US;q=0.8" })).toEqual({
+      ...STOCK,
+      intl: { accept_languages: "de-DE,de,en-US" },
+    });
 
     expect(
       () =>
@@ -135,35 +145,47 @@ describe("Chrome extraArgs guard", () => {
     ).toThrow(ChromeArgRejectedError);
   });
 
-  test("enablePdfViewer: false seeds always_open_pdf_externally, splits warm slots, and survives persona merges", () => {
-    const dir = mkdtempSync(join(tmpdir(), "belljar-prefs-pdf-"));
-    const prefsPath = join(dir, "Default", "Preferences");
-    try {
-      seedChromeWebRtcPreferences(dir);
-      const stock = '{"webrtc":{"ip_handling_policy":"disable_non_proxied_udp"}}';
-      expect(readFileSync(prefsPath, "utf8")).toBe(stock);
-      seedChromeWebRtcPreferences(dir, undefined, {});
-      expect(readFileSync(prefsPath, "utf8")).toBe(stock);
-      seedChromeWebRtcPreferences(dir, undefined, { disablePdfViewer: false });
-      expect(readFileSync(prefsPath, "utf8")).toBe(stock);
-      seedChromeWebRtcPreferences(dir, "de-DE", { disablePdfViewer: true });
-      expect(JSON.parse(readFileSync(prefsPath, "utf8"))).toEqual({
-        webrtc: { ip_handling_policy: "disable_non_proxied_udp" },
-        intl: { accept_languages: "de-DE" },
-        plugins: { always_open_pdf_externally: true },
-      });
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
+  test("PDFs are downloaded instead of shown only when asked for", () => {
+    expect(preferences({})).toEqual(STOCK);
+    expect(preferences({ enablePdfViewer: true })).toEqual(STOCK);
+    expect(preferences({ enablePdfViewer: false })).toEqual({
+      ...STOCK,
+      plugins: { always_open_pdf_externally: true },
+    });
+  });
+
+  test("a Chrome that waits serves only leases that want exactly what it was started with", () => {
+    class Kinds extends LocalLeaseProvider {
+      keyFor(profile: Partial<RenderProfile>, more: Partial<LeaseSpec> = {}) {
+        const renderProfile: RenderProfile = { mode: "headless-new", timeZone: "UTC", ...profile };
+        const spec = { principalId: "p", egressPolicy: {}, deadlineMs: 0, renderProfile, ...more };
+        return this.kindOf(spec).key;
+      }
     }
-
-    const stockKey = makeRenderKey({ mode: "headless-new", timeZone: "UTC" });
-    expect(makeRenderKey({ mode: "headless-new", timeZone: "UTC", enablePdfViewer: true })).toBe(stockKey);
-    expect(makeRenderKey({ mode: "headless-new", timeZone: "UTC", enablePdfViewer: false })).not.toBe(
-      stockKey,
-    );
-
-    const merged = resolveMergedPersona("desktop", { mode: "headless-new", enablePdfViewer: false });
-    expect(merged.renderProfile.enablePdfViewer).toBe(false);
-    expect(merged.persona.renderProfile.enablePdfViewer).toBe(false);
+    const kinds = new Kinds({ warmPoolSize: 0 });
+    const stock = kinds.keyFor({});
+    expect(stock).toBeDefined();
+    // Can be changed later, or is what it would be anyway.
+    for (const same of [{ colorScheme: "dark" }, { enablePdfViewer: true }, { locale: "en-US" }] as const)
+      expect(kinds.keyFor(same)).toBe(stock);
+    const { platform } = resolvePersona({ preset: "mobile" }).renderProfile;
+    const others: Partial<RenderProfile>[] = [
+      { timeZone: "Europe/Berlin" },
+      { locale: "de-DE" },
+      { acceptLanguage: "de" },
+      { viewport: { width: 800, height: 600 } },
+      { viewport: { width: 1280, height: 720, deviceScaleFactor: 2 } },
+      { screen: { width: 1920, height: 1080 } },
+      { windowPosition: { x: 10, y: 10 } },
+      { mode: "headed" },
+      { mobile: true },
+      { enablePdfViewer: false },
+      { platform },
+    ];
+    const keys = others.map((other) => kinds.keyFor(other));
+    keys.push(kinds.keyFor({}, { egressPolicy: { spkiPins: ["abc="] } }));
+    expect(new Set([stock, ...keys]).size).toBe(keys.length + 1);
+    // Extensions are loaded into a Chrome of their own.
+    expect(kinds.keyFor({}, { stagedExtensionDirs: ["/tmp/x"] })).toBeUndefined();
   });
 });

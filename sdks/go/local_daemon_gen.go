@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-// Code generated from scripts/catalog-gen-daemon.ts (CLI browse-state.ts protocol). DO NOT EDIT.
 
 package belljar
 
@@ -23,6 +22,7 @@ const (
 	daemonLocatorFile        = "daemon.json"
 	daemonKeyFile            = "daemon.key"
 	daemonJournalFile        = "daemon-journal.sqlite"
+	daemonLogFile            = "daemon.log"
 	daemonOwnerDir           = "o"
 	daemonHealthPath         = "/v1/health"
 	daemonLockTimeout        = 20000 * time.Millisecond
@@ -38,7 +38,6 @@ const (
 	envHome                  = "BELLJAR_HOME"
 	envXdgRuntimeDir         = "XDG_RUNTIME_DIR"
 	envBin                   = "BELLJAR_BIN"
-	envAllowLoopbackEgress   = "BELLJAR_ALLOW_LOOPBACK_EGRESS"
 	envIdleShutdownMs        = "BELLJAR_DAEMON_IDLE_MS"
 	envSessionOwners         = "BELLJAR_SESSION_OWNERS"
 )
@@ -131,16 +130,13 @@ func cleanLocalDaemonEnv(baseEnv []string) []string {
 	return out
 }
 
-func buildDaemonStartArgs(idleMs int, keyPath, locatorPath, journalPath string, allowLoopback bool) []string {
+func buildDaemonStartArgs(idleMs int, keyPath, locatorPath, journalPath string) []string {
 	args := []string{
-		"daemon", "--host", "127.0.0.1", "--port", "0", "--backend", "local", "--warm-pool", "0",
+		"daemon", "--host", "127.0.0.1", "--port", "0", "--backend", "local", "--warm-pool", "0", "--allow-loopback-egress",
 		"--idle-shutdown-ms", strconv.Itoa(idleMs),
 		"--api-key-file", keyPath,
 		"--locator-file", locatorPath,
 		"--journal-db", journalPath,
-	}
-	if allowLoopback {
-		args = append(args, "--allow-loopback-egress")
 	}
 	if os.Getenv(envSessionOwners) == "1" {
 		args = append(args, "--owner-dir", filepath.Join(filepath.Dir(locatorPath), daemonOwnerDir))
@@ -148,13 +144,13 @@ func buildDaemonStartArgs(idleMs int, keyPath, locatorPath, journalPath string, 
 	return args
 }
 
-func runCLIDaemonStop(ctx context.Context, binary, runtimeDir string, baseEnv []string, timeout time.Duration) (CLIDaemonStopResult, error) {
+func runCLIDaemonStop(ctx context.Context, command []string, runtimeDir string, baseEnv []string, timeout time.Duration) (CLIDaemonStopResult, error) {
 	if timeout <= 0 {
 		timeout = daemonStopCommandTimeout
 	}
 	stopCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(stopCtx, binary, "daemon", "stop", "--json")
+	cmd := exec.CommandContext(stopCtx, command[0], append(command[1:], "daemon", "stop", "--json")...)
 	cleaned := cleanLocalDaemonEnv(baseEnv)
 	env := make([]string, 0, len(cleaned)+1)
 	prefix := envRuntimeDir + "="

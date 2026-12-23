@@ -29,15 +29,13 @@ describe("MCP browser_yield (fake browser)", () => {
         status: "paused",
         handoffState: "paused_for_human",
         reason: "interactive_challenge",
-        handoffId: "h_1",
-        url: "http://127.0.0.1:4101",
-        viewerUrl: "http://127.0.0.1:4101/view#token=tok_1",
+        viewerUrl: "https://remote.test/live/1#token=lv_1",
       });
       expect(typeof started.expiresAtMs).toBe("number");
 
       // Idempotent while paused.
       const again = h.meta(await h.call("browser_yield", { sessionId }));
-      expect(again.handoffId).toBe("h_1");
+      expect(again.viewerUrl).toBe(started.viewerUrl);
 
       expect(h.meta(await h.call("browser_yield", { sessionId, action: "status" }))).toMatchObject({
         sessionId,
@@ -52,9 +50,9 @@ describe("MCP browser_yield (fake browser)", () => {
         sessionId,
         status: "waiting_for_person",
         state: "paused_for_human",
-        viewerUrl: "http://127.0.0.1:4101/view#token=tok_1",
+        viewerUrl: "https://remote.test/live/1#token=lv_1",
       });
-      expect(h.log.endpointClosures).toBe(0);
+      expect(h.log.liveViewClosures).toBe(0);
       ctl.personReturns?.();
       expect(h.meta(await h.call("browser_yield", { sessionId, action: "resume" }))).toMatchObject({
         sessionId,
@@ -73,12 +71,12 @@ describe("MCP browser_yield (fake browser)", () => {
         status: "cancelled",
         state: "paused_for_human",
       });
-      expect(h.log.endpointClosures).toBe(1);
+      expect(h.log.liveViewClosures).toBe(2);
 
       // Active endpoint is cleaned up on browser_close.
       h.meta(await h.call("browser_yield", { sessionId, action: "start" }));
       h.meta(await h.call("browser_close", { sessionId }));
-      expect(h.log.endpointClosures).toBe(2);
+      expect(h.log.liveViewClosures).toBe(3);
 
       // Active endpoint is cleaned up on handler.close().
       const s2 = String(
@@ -88,74 +86,13 @@ describe("MCP browser_yield (fake browser)", () => {
     } finally {
       await h.handler.close();
     }
-    expect(h.log.endpointClosures).toBe(3);
-    expect(h.log.handoffCalls).toEqual([
-      "endpoint:interactive_challenge",
+    expect(h.log.liveViewClosures).toBe(4);
+    expect(h.log.handoffCalls.slice(0, 4)).toEqual([
+      "pause:interactive_challenge",
+      "live_view:interactive",
+      "review:interactive_challenge",
       "resume",
-      "endpoint:auth_required",
-      "cancel",
-      "endpoint:manual",
-      "endpoint:manual",
     ]);
-  });
-
-  test("browser_yield falls back to pause + interactive openLiveView on remote sessions", async () => {
-    const ctl: FakeControl = {};
-    const h = harness({}, { remote: true, ctl });
-    try {
-      const sessionId = String(
-        h.meta(await h.call("browser_open", { url: "https://a.test/", allow: ["*"] })).sessionId,
-      );
-      const started = h.meta(
-        await h.call("browser_yield", { sessionId, reason: "auth_required", ttlMs: 45_000 }),
-      );
-      expect(started).toMatchObject({
-        sessionId,
-        status: "paused",
-        handoffState: "paused_for_human",
-        reason: "auth_required",
-        url: "https://remote.test/live/1#token=lv_1",
-        viewerUrl: "https://remote.test/live/1#token=lv_1",
-      });
-
-      expect(h.meta(await h.call("browser_yield", { sessionId, action: "status" }))).toMatchObject({
-        state: "paused_for_human",
-        active: true,
-        endpointStatus: "paused",
-      });
-      expect(h.meta(await h.call("browser_yield", { sessionId, action: "resume" }))).toMatchObject({
-        status: "waiting_for_person",
-        state: "paused_for_human",
-        viewerUrl: "https://remote.test/live/1#token=lv_1",
-      });
-      expect(h.log.liveViewClosures).toBe(0);
-      ctl.personReturns?.();
-      expect(h.meta(await h.call("browser_yield", { sessionId, action: "resume" }))).toMatchObject({
-        status: "resumed",
-        state: "active",
-      });
-      expect(h.log.liveViewClosures).toBe(1);
-
-      h.meta(await h.call("browser_yield", { sessionId, reason: "security_block" }));
-      expect(h.meta(await h.call("browser_yield", { sessionId, action: "cancel" }))).toMatchObject({
-        status: "cancelled",
-        state: "paused_for_human",
-      });
-      expect(h.log.liveViewClosures).toBe(2);
-      expect(h.log.handoffCalls).toEqual([
-        "pause:auth_required",
-        "live_view:interactive",
-        "review:auth_required",
-        "resume",
-        "resume",
-        "pause:security_block",
-        "live_view:interactive",
-        "review:security_block",
-        "cancel",
-      ]);
-    } finally {
-      await h.handler.close();
-    }
   });
 });
 
@@ -267,10 +204,10 @@ describe("MCP lifecycle races and stable tool identity (fake browser)", () => {
     }
   });
 
-  test("concurrent browser_yield starts share one viewer (local endpoint and remote live view)", async () => {
-    for (const remote of [false, true]) {
+  test("concurrent browser_yield starts share one viewer", async () => {
+    {
       const ctl: FakeControl = {};
-      const h = harness({}, { remote, ctl });
+      const h = harness({}, { ctl });
       try {
         const sessionId = String(
           h.meta(await h.call("browser_open", { url: "https://a.test/", allow: ["*"] })).sessionId,
@@ -283,57 +220,36 @@ describe("MCP lifecycle races and stable tool identity (fake browser)", () => {
         ]);
         gate.resolve();
         const [a, b] = (await both).map((r) => h.meta(r));
-        expect(a?.url).toBe(b?.url);
+        expect(a?.viewerUrl).toBe(b?.viewerUrl);
         expect(a?.status).toBe("paused");
-        const opened = h.log.handoffCalls.filter((c) => c.startsWith(remote ? "live_view" : "endpoint"));
+        const opened = h.log.handoffCalls.filter((call) => call.startsWith("live_view"));
         expect(opened).toHaveLength(1);
         h.meta(await h.call("browser_yield", { sessionId, action: "cancel" }));
-        expect(remote ? h.log.liveViewClosures : h.log.endpointClosures).toBe(1);
+        expect(h.log.liveViewClosures).toBe(1);
       } finally {
         await h.handler.close();
       }
     }
   });
 
-  test("an expired remote viewer is revoked and leaves the session paused (status check and timer)", async () => {
-    const ctl: FakeControl = {};
-    const h = harness({}, { remote: true, ctl });
+  test("an expired link leaves the session paused, and the next start makes a new one", async () => {
+    const h = harness();
     try {
-      const sessionId = String(
-        h.meta(await h.call("browser_open", { url: "https://a.test/", allow: ["*"] })).sessionId,
-      );
-      // Status path: the clock passes expiry before the timer fires.
+      const { sessionId } = h.meta(await h.call("browser_open", { url: "https://a.test/", allow: ["*"] }));
       h.meta(await h.call("browser_yield", { sessionId, ttlMs: 60_000 }));
-      try {
-        setSystemTime(new Date(Date.now() + 61_000));
-        // A failed revocation keeps the session paused and the viewer tracked.
-        ctl.liveViewCloseFails = true;
-        expect(h.meta(await h.call("browser_yield", { sessionId, action: "status" }))).toMatchObject({
-          state: "paused_for_human",
-          active: false,
-          endpointStatus: "expired",
-        });
-        expect(h.log.handoffCalls).not.toContain("cancel");
-        ctl.liveViewCloseFails = false;
-        expect(h.meta(await h.call("browser_yield", { sessionId, action: "status" }))).toMatchObject({
-          state: "paused_for_human",
-          active: false,
-        });
-      } finally {
-        setSystemTime();
-      }
-      expect(h.log.liveViewClosures).toBe(1);
-
-      // Timer path: nobody polls; the expiry timer revokes the viewer on its own.
-      h.meta(await h.call("browser_yield", { sessionId, ttlMs: 1_000 }));
-      await Bun.sleep(1_150);
-      expect(h.log.liveViewClosures).toBe(2);
-      expect(h.log.handoffCalls).not.toContain("cancel");
-      expect(h.meta(await h.call("browser_yield", { sessionId, action: "status" }))).toMatchObject({
+      setSystemTime(new Date(Date.now() + 61_000));
+      const yielded = async (action: string) => h.meta(await h.call("browser_yield", { sessionId, action }));
+      expect(await yielded("status")).toMatchObject({
         state: "paused_for_human",
         active: false,
+        endpointStatus: "expired",
       });
+      expect(await yielded("resume")).toMatchObject({ status: "waiting_for_person" });
+      expect(await yielded("start")).toMatchObject({ status: "paused", endpointStatus: "paused" });
+      expect(h.log.liveViewClosures).toBe(1);
+      expect(await yielded("status")).toMatchObject({ active: true });
     } finally {
+      setSystemTime();
       await h.handler.close();
     }
   });

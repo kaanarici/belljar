@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { attachSnapshotHelpers } from "@belljar/contracts";
-import { formatSnapshotTree, scanSnapshot, searchSnapshot } from "../src/index.ts";
+import { scanSnapshot } from "../src/snapshot-search.ts";
+
+const searchSnapshot = (...args: Parameters<typeof scanSnapshot>) => scanSnapshot(...args).matchText;
 
 const TREE = [
   'page "Shop" (https://shop.test/)',
@@ -99,32 +100,5 @@ describe("searchSnapshot", () => {
     expect(() => searchSnapshot(TREE, /(?:)/)).toThrow(RangeError);
     expect(() => searchSnapshot(TREE, "x".repeat(501))).toThrow(RangeError);
     expect(() => searchSnapshot(TREE, new RegExp(`(a+)+${"b".repeat(500)}`))).toThrow(RangeError);
-  });
-});
-
-describe("formatSnapshotTree", () => {
-  const base = {
-    snapshotId: 1,
-    url: "https://shop.test/",
-    title: "Shop",
-    tree: TREE,
-    nodes: {},
-    nodeCount: 14,
-    interactiveCount: 6,
-    estimatedTokens: 1,
-    savedTokens: 0,
-    webMcpTools: [],
-    snapshotMs: 1,
-    capturedAtMs: 1,
-  };
-
-  test("returns the full indented tree", () => {
-    expect(formatSnapshotTree(attachSnapshotHelpers({ ...base, diffMode: "full" }))).toBe(TREE);
-  });
-
-  test("refuses diff snapshots that lost their ancestors", () => {
-    expect(() => formatSnapshotTree(attachSnapshotHelpers({ ...base, diffMode: "diff" }))).toThrow(
-      RangeError,
-    );
   });
 });

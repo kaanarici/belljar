@@ -1,202 +1,84 @@
 // SPDX-License-Identifier: Apache-2.0
+// Sessions of a daemon that runs its browsers in virtual machines, on a made-up Firecracker.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { once } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import http from "node:http";
-import type net from "node:net";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { createCdpBridgeServer } from "@belljar/bridge";
-import type { RenderProfile } from "@belljar/contracts";
-import { QuietBrowserControl } from "@belljar/engine";
-import {
-  computeRenderProfileDigest,
-  FirecrackerLeaseProvider,
-  GUEST_INIT_PROTOCOL,
-  generateManifestSigningKeyPair,
-  sha256File,
-  signCohortManifest,
-} from "@belljar/sandbox";
-import { createMockFirecrackerSpawner } from "@belljar/sandbox/testing";
+import { existsSync } from "node:fs";
+import { localArtifacts } from "@belljar/contracts";
+import { FirecrackerLeaseProvider } from "@belljar/sandbox";
+import { Daemon, refusal } from "../../packages/daemon/test/harness.ts";
+import { type Behavior, fakeFirecracker, fakeImage } from "../../packages/sandbox/test/fake-vmm.ts";
 
-type CohortManifestPayload = Parameters<typeof signCohortManifest>[0];
-type MockFirecrackerInstance = Parameters<
-  NonNullable<NonNullable<Parameters<typeof createMockFirecrackerSpawner>[0]>["onVmmCreated"]>
->[0];
+const image = fakeImage();
+let site: ReturnType<typeof Bun.serve>;
+beforeAll(() => {
+  site = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("hello") });
+});
+afterAll(() => {
+  site.stop(true);
+  image.remove();
+});
 
-describe("sandbox + bridge integration", () => {
-  let artifactDir: string;
-  let kernelPath: string;
-  let rootfsPath: string;
-  let snapStatePath: string;
-  let snapMemPath: string;
-  let keyPair: { publicKeyPem: string; privateKeyPem: string };
-  let renderProfile: RenderProfile;
-  let targetServer: http.Server;
-  let targetOrigin: string;
+function machines(behavior: Behavior = {}, options: object = {}) {
+  const { vms, spawnVmm } = fakeFirecracker(behavior);
+  return { vms, backend: new FirecrackerLeaseProvider({ ...image, spawnVmm, ...options }) };
+}
 
-  const chromeDigest = "sha256-chrome-159-0-8154-58-pinned";
-
-  function buildManifestPayload(): CohortManifestPayload {
-    return {
-      version: "1.0",
-      cohortId: "belljar-fc-linux-x64-v1",
-      hostArch: "x86_64",
-      firecrackerVersion: "1.18.0",
-      kernelPath,
-      kernelSha256: sha256File(kernelPath),
-      rootfsPath,
-      rootfsSha256: sha256File(rootfsPath),
-      chromeDigest,
-      renderProfileDigest: computeRenderProfileDigest(renderProfile),
-      guestInitProtocol: GUEST_INIT_PROTOCOL,
-      snapshotFormatVersion: "fc-snap-v1",
-      snapshotStatePath: snapStatePath,
-      snapshotStateSha256: sha256File(snapStatePath),
-      snapshotMemPath: snapMemPath,
-      snapshotMemSha256: sha256File(snapMemPath),
-      chromePageCachePrewarmed: true,
-      issuedAt: "2026-12-08T00:00:00.000Z",
-    };
-  }
-
-  beforeAll(async () => {
-    artifactDir = mkdtempSync(join(tmpdir(), "belljar-fc-int-artifacts-"));
-    kernelPath = join(artifactDir, "vmlinux-6.1.188");
-    rootfsPath = join(artifactDir, "rootfs.ext4");
-    snapStatePath = join(artifactDir, "os-prechrome.state");
-    snapMemPath = join(artifactDir, "os-prechrome.mem");
-    writeFileSync(kernelPath, "mock-vmlinux-6.1.188-bytes");
-    writeFileSync(rootfsPath, "mock-ext4-rootfs-bytes");
-    writeFileSync(snapStatePath, "mock-firecracker-state-bytes");
-    writeFileSync(snapMemPath, "mock-firecracker-mem-prewarmed-chrome-page-cache");
-
-    keyPair = generateManifestSigningKeyPair();
-    renderProfile = {
-      mode: "headless-new",
-      viewport: { width: 1280, height: 720 },
-      locale: "en-US",
-    };
-
-    targetServer = http.createServer((_req, res) => {
-      res.writeHead(200, { "content-type": "text/plain" });
-      res.end("egress-port-5002-ok");
+describe("a daemon with virtual machines", () => {
+  test("gives a session a machine, says what it cannot do there, and takes it down", async () => {
+    const { vms, backend } = machines();
+    await using daemon = new Daemon({
+      backend,
+      artifacts: localArtifacts(`${image.payload.kernelPath}-files`),
     });
-    targetServer.listen(0, "127.0.0.1");
-    await once(targetServer, "listening");
-    targetOrigin = `http://127.0.0.1:${(targetServer.address() as net.AddressInfo).port}`;
+    const capacity = await daemon.ask("/v1/capacity", "GET", { token: "capacity-key" });
+    expect(capacity.body).toMatchObject({ isolation: "microvm_single_use", renderModes: ["headless-new"] });
+    expect(refusal(await daemon.create(undefined, { extensionIds: ["x"] }))).toEqual([
+      400,
+      "bad_request",
+      "extensions_unsupported_on_firecracker",
+    ]);
+    expect(vms).toEqual([]);
+
+    const session = await daemon.open({ egress: { allowLoopbackOrigins: [site.url.origin] } });
+    const [vm] = vms;
+    if (!vm) throw new Error("no machine");
+    expect((await session.status()).body.ready.receipt.isolationClass).toBe("microvm_single_use");
+    vm.chrome.page = () => "text of h1";
+    expect((await session.op("controlQueryText", { selector: "h1" })).body.value).toBe("text of h1");
+    expect((await vm.fetch(site.url.href)).status).toBe(200);
+    expect((await vm.fetch("http://10.0.0.1/")).status).toBe(403);
+    // Nothing there would keep a secret from leaving, and its proxy is the operator's.
+    const secret = { name: "pw", value: "correct horse battery", allowedOrigins: ["https://x.example"] };
+    expect(refusal(await session.ask("/secrets", "POST", { body: secret }))[2]).toBe("tripwire_unavailable");
+    expect(refusal(await session.ask("/proxy", "POST", { body: { proxy: null } }))).toEqual([
+      501,
+      "bad_request",
+      "proxy_rotation_unsupported",
+    ]);
+    expect((await session.end("?sync=1")).body).toMatchObject({ ok: true, reaping: false });
+    expect([vm.isAlive(), existsSync(vm.request.workDir)]).toEqual([false, false]);
   });
 
-  afterAll(async () => {
-    await new Promise<void>((resolve) => targetServer.close(() => resolve()));
-    rmSync(artifactDir, { recursive: true, force: true });
+  test("with network cards refuses rules only HTTP can keep, and the key may be used again", async () => {
+    const host = {
+      run: async () => "",
+      start: () => ({ pid: 1, isAlive: () => true, kill: async () => true }),
+      nameServer: { hostname: "127.0.0.1", port: 0 },
+    };
+    const { backend } = machines({}, { egressTransport: "netns_tap", host });
+    await using daemon = new Daemon({ backend });
+    expect(refusal(await daemon.create("x", { egress: { allowedOrigins: ["https://a.example"] } }))).toEqual([
+      400,
+      "bad_request",
+      "allowed_origins_requires_vsock_or_opt_in",
+    ]);
+    expect((await daemon.create("x", { egress: { allowPublicInternet: true } })).status).toBe(201);
   });
 
-  test("sandbox hash revocation closes observer control & WS immediately, and warmChrome passes BELLJAR_WARM_CHROME=1 with sealed pre-BIND egress", async () => {
-    const manifest = signCohortManifest(buildManifestPayload(), keyPair.privateKeyPem);
-    const createdVmms: MockFirecrackerInstance[] = [];
-
-    const provider = new FirecrackerLeaseProvider({
-      manifest,
-      manifestPublicKeyPem: keyPair.publicKeyPem,
-      bootStrategy: "warm_vm_pool",
-      warmVmPoolSize: 1,
-      warmChrome: true,
-      spawnVmm: createMockFirecrackerSpawner({
-        chromeDigest,
-        onVmmCreated: (vmm) => createdVmms.push(vmm),
-      }),
-    });
-
-    try {
-      await provider.warmup(1);
-      expect(provider.warmCount).toBe(1);
-      expect(createdVmms.length).toBe(1);
-
-      // Verify BELLJAR_WARM_CHROME=1 was passed in PUT /boot-source boot_args.
-      const bootCall = createdVmms[0]!.apiCalls.find((c) => c.method === "PUT" && c.path === "/boot-source");
-      expect(bootCall).toBeDefined();
-      expect(String((bootCall?.body as { boot_args?: string } | undefined)?.boot_args)).toContain(
-        "BELLJAR_WARM_CHROME=1",
-      );
-
-      // warm-idle-chrome invariant: before BIND, port 5002 egress MUST be 100% sealed (preBindAccepted=0)!
-      await expect(createdVmms[0]!.sendHttpOverEgressUds(`${targetOrigin}/pre-bind`)).rejects.toThrow();
-
-      const deadline = Date.now() + 10_000;
-      const pending = await provider.acquire(
-        {
-          principalId: "tenant-warm-chrome",
-          engineDigest: chromeDigest,
-          renderProfile,
-          egressPolicy: { allowLoopbackOrigins: [targetOrigin] },
-          deadlineMs: deadline,
-        },
-        "req-warm-chrome",
-        deadline,
-      );
-      expect(pending.ok).toBe(true);
-      if (!pending.ok) return;
-
-      const { lease, receipt } = await provider.ready(pending);
-      expect(receipt.bootMode).toBe("warm_pool");
-      const trace = provider.getSandboxTrace(lease.leaseId);
-      expect(trace?.chromePrewarmed).toBe(true);
-      expect(provider.getEgressListenerStats(lease.leaseId)?.acceptedConnections).toBe(0);
-      expect(
-        provider.getEgressListenerStats(lease.leaseId)?.rejectedSealedConnections,
-      ).toBeGreaterThanOrEqual(1);
-
-      // Post-BIND egress now succeeds.
-      const postBindRes = await createdVmms[0]!.sendHttpOverEgressUds(`${targetOrigin}/post-bind`);
-      expect(postBindRes.statusCode).toBe(200);
-      expect(provider.getEgressListenerStats(lease.leaseId)?.acceptedConnections).toBe(1);
-
-      // Open observer control + bridge WS using tokenHash, then revoke by tokenHash!
-      const obsToken = provider.issueControlToken(lease.leaseId, lease.generation, {
-        role: "observer",
-        capability: "read",
-      });
-      const obsControl = await provider.openControl(lease, "read", {
-        token: obsToken.token,
-        role: "observer",
-      });
-      expect(obsControl instanceof QuietBrowserControl).toBe(true);
-      const quietObs = obsControl as QuietBrowserControl;
-      expect(quietObs.tokenHash).toBe(obsToken.tokenHash);
-
-      const obsBridge = await createCdpBridgeServer({
-        control: obsControl,
-        leaseId: lease.leaseId,
-        generation: lease.generation,
-        role: "observer",
-        tokenHash: obsToken.tokenHash,
-      });
-
-      const obsWs = new WebSocket(`${obsBridge.wsUrl}?token=${encodeURIComponent(obsToken.token)}`);
-      await new Promise<void>((resolve, reject) => {
-        obsWs.addEventListener("open", () => resolve(), { once: true });
-        obsWs.addEventListener("error", () => reject(new Error("Sandbox observer WS failed")), {
-          once: true,
-        });
-      });
-      const closedPromise = new Promise<{ code: number; reason: string }>((resolve) => {
-        obsWs.addEventListener("close", (ev) => resolve({ code: ev.code, reason: ev.reason }), {
-          once: true,
-        });
-      });
-
-      // Revoke strictly by tokenHash (NOT tokenId)!
-      expect(provider.revokeControlToken(lease.leaseId, obsToken.tokenHash)).toBe(true);
-      expect(quietObs.isClosed).toBe(true);
-      const closeInfo = await closedPromise;
-      expect(closeInfo.code).toBe(4001);
-      expect(obsBridge.isClosed).toBe(true);
-
-      await provider.end(lease.leaseId, lease.generation, "completed");
-      expect(provider.liveTrackedPids).toEqual([]);
-    } finally {
-      await provider.close();
-    }
+  test("reports a machine that is not what was signed as a session that did not start", async () => {
+    const { vms, backend } = machines({ bound: { engineDigest: "sha256:other" } });
+    await using daemon = new Daemon({ backend });
+    const { body } = await daemon.create();
+    expect(body.status).toMatchObject({ state: "reaped", failureCode: "readiness_failed" });
+    expect(vms[0]?.isAlive()).toBe(false);
   });
 });

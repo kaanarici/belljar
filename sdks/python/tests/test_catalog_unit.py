@@ -6,7 +6,10 @@ import inspect
 import io
 import json
 import os
+import shutil
 import stat
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -15,18 +18,14 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+import belljar
 from belljar import (
-    CATALOG_CLIENT_VERSION,
     CATALOG_ERRORS,
     CATALOG_OP_FIELDS,
     CATALOG_OP_NAMES,
-    CATALOG_VERSION_HEADER,
-    GENERATED_CATALOG_MIN_CLIENT,
-    GENERATED_CATALOG_VERSION,
     BelljarHttpError,
     BrowserSession,
     CatalogClient,
-    CatalogClientV10,
     CatalogOpError,
     create_browser,
     stop_local_daemon,
@@ -40,6 +39,7 @@ from belljar._generated.local_daemon import (
     clean_local_daemon_env,
 )
 from belljar.client import _split_egress
+from belljar.held import HeldSession
 from belljar.transport import (
     HttpClient,
     HttpSessionTransport,
@@ -53,40 +53,33 @@ from belljar.transport import (
 class RecordingTransport:
     def __init__(self, reply: dict[str, Any] | None = None) -> None:
         self.transport_kind = "remote"
-        self.calls: list[tuple[str, dict[str, Any], str | None]] = []
+        self.calls: list[tuple[str, dict[str, Any]]] = []
         self.reply = reply or {}
 
     def invoke(
         self,
         op: str,
         args: dict[str, Any],
-        *,
-        client_version: str | None = None,
     ) -> dict[str, Any]:
-        self.calls.append((op, dict(args), client_version))
+        self.calls.append((op, dict(args)))
         return dict(self.reply)
 
 
 class CatalogUnitTest(unittest.TestCase):
     def test_generated_metadata(self) -> None:
-        self.assertEqual(GENERATED_CATALOG_VERSION, "1.1")
-        self.assertEqual(GENERATED_CATALOG_MIN_CLIENT, "1.0")
-        self.assertEqual(CATALOG_CLIENT_VERSION, "1.1")
-        self.assertEqual(CATALOG_VERSION_HEADER, "x-belljar-catalog-version")
         self.assertEqual(STATE_HEADER, "x-belljar-state")
         self.assertEqual(STATE_HEADER_NONE, "none")
         self.assertEqual(CATALOG_OP_NAMES, ("snapshot", "watch"))
-        self.assertIn("version_unsupported", CATALOG_ERRORS)
-        self.assertEqual(CATALOG_ERRORS["version_unsupported"], (426, False))
+        self.assertEqual(CATALOG_ERRORS["operation_busy"], (429, True))
 
-    def test_v11_client_serializes_wire_keys_and_omits_none(self) -> None:
+    def test_client_serializes_wire_keys_and_omits_none(self) -> None:
         transport = RecordingTransport({"tree": "root"})
         client = CatalogClient(transport)
         res = client.snapshot(max_nodes=50, include_provenance=True, interactive=False, query=None)
         self.assertEqual(res, {"tree": "root"})
         self.assertEqual(
             transport.calls,
-            [("snapshot", {"maxNodes": 50, "includeProvenance": True, "interactive": False}, "1.1")],
+            [("snapshot", {"maxNodes": 50, "includeProvenance": True, "interactive": False})],
         )
 
         transport.calls.clear()
@@ -97,24 +90,9 @@ class CatalogUnitTest(unittest.TestCase):
                 (
                     "watch",
                     {"after": 3, "waitMs": 1500, "pollIntervalMs": 25, "debounceMs": 0, "interactive": True},
-                    "1.1",
                 )
             ],
         )
-
-    def test_v10_client_excludes_v11_fields(self) -> None:
-        transport = RecordingTransport()
-        client_v10 = CatalogClientV10(transport)
-        snap_params = set(inspect.signature(client_v10.snapshot).parameters)
-        watch_params = set(inspect.signature(client_v10.watch).parameters)
-        self.assertNotIn("include_provenance", snap_params)
-        self.assertNotIn("interactive", watch_params)
-
-        client_v10.snapshot(interactive=True)
-        self.assertEqual(transport.calls, [("snapshot", {"interactive": True}, "1.0")])
-
-        with self.assertRaises(TypeError):
-            client_v10.snapshot(include_provenance=True)  # type: ignore[call-arg]
 
     def test_unknown_kwarg_rejected(self) -> None:
         client = CatalogClient(RecordingTransport())
@@ -129,10 +107,11 @@ class CatalogUnitTest(unittest.TestCase):
 
     def test_browser_session_forwards_all_catalog_fields(self) -> None:
         transport = RecordingTransport({"tree": "root", "cursor": 1, "events": []})
+        http_client = HttpClient("http://127.0.0.1:1")
         session = BrowserSession(
-            http=HttpClient("http://127.0.0.1:1"),
-            api_key="k",
-            lease_id="l",
+            http=http_client,
+            held=HeldSession(http_client, "k", {}, set()),
+            id="l",
             handle="h",
             generation=1,
             transport=transport,  # type: ignore[arg-type]
@@ -142,8 +121,8 @@ class CatalogUnitTest(unittest.TestCase):
         self.assertEqual(
             transport.calls,
             [
-                ("snapshot", {"maxNodes": 10, "includeProvenance": True}, "1.1"),
-                ("watch", {"after": 0, "interactive": True}, "1.1"),
+                ("snapshot", {"maxNodes": 10, "includeProvenance": True}),
+                ("watch", {"after": 0, "interactive": True}),
             ],
         )
         with self.assertRaises(TypeError):
@@ -153,12 +132,12 @@ class CatalogUnitTest(unittest.TestCase):
 
     def test_error_mapping_and_non_json_http_errors(self) -> None:
         body = json.dumps(
-            {"error": {"code": "version_unsupported", "reason": "bad_ver", "retryable": False}}
+            {"error": {"code": "invalid_argument", "reason": "bad_ver", "retryable": False}}
         ).encode("utf-8")
         with self.assertRaises(CatalogOpError) as ctx:
             _raise_http_error(426, body, None)
         self.assertEqual(ctx.exception.status, 426)
-        self.assertEqual(ctx.exception.code, "version_unsupported")
+        self.assertEqual(ctx.exception.code, "invalid_argument")
         self.assertFalse(ctx.exception.retryable)
         self.assertEqual(ctx.exception.reason, "bad_ver")
 
@@ -318,6 +297,31 @@ class CatalogUnitTest(unittest.TestCase):
         )
         self.assertEqual(_split_egress(["*"], None), {"allowPublicInternet": True})
 
+    def test_a_clone_runs_itself_and_an_installed_package_runs_what_is_on_path(self) -> None:
+        sdk = Path(belljar.__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copytree(sdk, Path(tmp) / "site" / "belljar")
+            tools = Path(tmp) / "bin"
+            tools.mkdir()
+
+            def found(where: Path, *programs: str) -> str:
+                for old in tools.iterdir():
+                    old.unlink()
+                for name in programs:
+                    (tools / name).write_text("#!/bin/sh\n")
+                    (tools / name).chmod(0o755)
+                code = "from belljar.transport import resolve_command; print(*resolve_command())"
+                env = {"PATH": str(tools), "PYTHONPATH": str(where), "PYTHONDONTWRITEBYTECODE": "1"}
+                run = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)
+                return run.stdout.strip() or run.stderr.strip().splitlines()[-1]
+
+            cli = sdk.parents[3] / "packages/cli/src/cli.ts"
+            self.assertEqual(found(sdk.parent, "bun", "belljar"), f"{tools / 'bun'} {cli}")
+            self.assertEqual(found(sdk.parent, "belljar"), str(tools / "belljar"))
+            self.assertIn("needs Bun, which runs this clone", found(sdk.parent))
+            self.assertEqual(found(Path(tmp) / "site", "bun", "belljar"), str(tools / "belljar"))
+            self.assertIn("set BELLJAR_ENDPOINT and BELLJAR_API_KEY to use a server", found(Path(tmp) / "site"))
+
     def test_daemon_launch_spec_owners_and_proxy_strip(self) -> None:
         rt = Path("/tmp/belljar-rt")
         locator = rt / "daemon.json"
@@ -327,28 +331,25 @@ class CatalogUnitTest(unittest.TestCase):
         try:
             os.environ.pop(ENV_SESSION_OWNERS, None)
             args_off = build_daemon_start_args(
-                "/bin/belljar",
+                ["/bin/belljar"],
                 idle_shutdown_ms=60_000,
                 key_path=key,
                 locator_path=locator,
                 journal_path=journal,
-                allow_loopback_egress=True,
             )
             self.assertNotIn("--owner-dir", args_off)
             self.assertIn("--allow-loopback-egress", args_off)
 
             os.environ[ENV_SESSION_OWNERS] = "1"
             args_on = build_daemon_start_args(
-                "/bin/belljar",
+                ["/bin/belljar"],
                 idle_shutdown_ms=60_000,
                 key_path=key,
                 locator_path=locator,
                 journal_path=journal,
-                allow_loopback_egress=False,
             )
             idx = args_on.index("--owner-dir")
             self.assertEqual(args_on[idx + 1], str(rt / DAEMON_OWNER_DIR))
-            self.assertNotIn("--allow-loopback-egress", args_on)
         finally:
             if prev is None:
                 os.environ.pop(ENV_SESSION_OWNERS, None)

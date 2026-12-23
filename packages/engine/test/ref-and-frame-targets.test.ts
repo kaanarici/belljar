@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { LocalLeaseProvider, QuietBrowserControl, resolvePersona } from "../src/index.ts";
-import {
-  buildSnapshotExpression,
-  ISOLATED_PRISTINE_DOM_HELPERS,
-  type RawSnapshotResult,
-} from "../src/internal.ts";
+import { LocalLeaseProvider, type QuietBrowserControl, resolvePersona } from "../src/index.ts";
 
 const html = (body: string) =>
   new Response(`<!doctype html><html><body>${body}</body></html>`, {
@@ -83,26 +78,18 @@ describe("real-Chrome ref resolution and same-site cross-origin frames", () => {
   async function withControl(run: (control: QuietBrowserControl) => Promise<void>): Promise<void> {
     const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     try {
-      const acquired = await provider.acquire(
-        {
-          principalId: "ref-frame-test",
-          engineDigest: provider.engineInfo.digest,
-          renderProfile: resolvePersona({ preset: "desktop", seed: 7 }).renderProfile,
-          egressPolicy: { allowLoopbackOrigins: [mainOrigin, frameOrigin] },
-          deadlineMs: Date.now() + 30_000,
-        },
-        "ref-frame-req",
-        Date.now() + 30_000,
-      );
-      if (!acquired.ok) throw new Error("lease acquire failed");
-      const ready = await provider.ready(acquired);
-      const control = await provider.openControl(ready.lease, "full", { token: ready.controlToken.token });
+      const acquired = provider.acquire({
+        principalId: "ref-frame-test",
+        renderProfile: resolvePersona({ preset: "desktop", seed: 7 }).renderProfile,
+        egressPolicy: { allowLoopbackOrigins: [mainOrigin, frameOrigin] },
+        deadlineMs: Date.now() + 30_000,
+      });
+      const { control } = await acquired.ready;
       try {
-        if (!(control instanceof QuietBrowserControl)) throw new Error("expected a QuietBrowserControl");
         await run(control);
       } finally {
         await control.close();
-        await provider.end(ready.lease.leaseId, ready.lease.generation, "completed");
+        await acquired.end("completed");
       }
     } finally {
       await provider.close();
@@ -112,9 +99,7 @@ describe("real-Chrome ref resolution and same-site cross-origin frames", () => {
   test("a relabelled connected node is refused as stale_snapshot while fill and contenteditable typing keep their ref", async () => {
     await withControl(async (control) => {
       await control.navigate(`${mainOrigin}/refs`, { waitUntil: "load", timeoutMs: 10_000 });
-      const snap = await control.evaluateIsolated<RawSnapshotResult>(
-        buildSnapshotExpression({ interactive: true }, { refs: "owner", snapshotId: 1 }),
-      );
+      const snap = await control.walk({ interactive: true }, { refs: "owner", snapshotId: 1 });
       const refOf = (name: string) => {
         const node = Object.values(snap.nodes).find((n) => n.name === name);
         if (!node) throw new Error(`no ref named ${name}: ${JSON.stringify(snap.nodes)}`);
@@ -122,8 +107,8 @@ describe("real-Chrome ref resolution and same-site cross-origin frames", () => {
       };
       const act = (ref: string, action: string) =>
         control.evaluateIsolated<{ ok: boolean; reason?: string; detail?: string; value?: string }>(`(() => {
-          ${ISOLATED_PRISTINE_DOM_HELPERS}
-          const r = __belljarResolvePinned(${JSON.stringify(ref)}, 1);
+          const { resolvePinned } = globalThis[Symbol.for("belljar.isolated.dom")];
+          const r = resolvePinned(${JSON.stringify(ref)}, 1);
           if (!r.ok) return { ok: false, reason: r.reason, detail: r.detail };
           const el = r.entry.el;
           ${action}
@@ -181,16 +166,14 @@ describe("real-Chrome ref resolution and same-site cross-origin frames", () => {
           : `document.getElementById("rows").innerHTML = ${JSON.stringify(names.map((n) => rowHtml(n, prefix)).join(""))}`,
       );
     await rebuild(initial);
-    const snap = await control.evaluateIsolated<RawSnapshotResult>(
-      buildSnapshotExpression({ interactive: true }, { refs: "owner", snapshotId: 1 }),
-    );
+    const snap = await control.walk({ interactive: true }, { refs: "owner", snapshotId: 1 });
     const renew = Object.values(snap.nodes).filter((n) => n.name === "Renew");
     expect(renew.length).toBe(2);
     const ref = renew[0]?.ref ?? "";
     const click = () =>
       control.evaluateIsolated<{ ok: boolean; reason?: string }>(`(() => {
-        ${ISOLATED_PRISTINE_DOM_HELPERS}
-        const r = __belljarResolvePinned(${JSON.stringify(ref)}, 1);
+        const { resolvePinned } = globalThis[Symbol.for("belljar.isolated.dom")];
+        const r = resolvePinned(${JSON.stringify(ref)}, 1);
         if (!r.ok) return { ok: false, reason: r.reason };
         r.entry.el.click();
         return { ok: true };
@@ -287,15 +270,13 @@ describe("real-Chrome ref resolution and same-site cross-origin frames", () => {
   test("a same-site cross-origin iframe kept in-process is listed, evaluable and placed", async () => {
     await withControl(async (control) => {
       await control.navigate(`${mainOrigin}/frames`, { waitUntil: "load", timeoutMs: 10_000 });
-      const snap = await control.evaluateIsolated<RawSnapshotResult>(
-        buildSnapshotExpression({ interactive: true }, { refs: "owner", snapshotId: 1 }),
-      );
+      const snap = await control.walk({ interactive: true }, { refs: "owner", snapshotId: 1 });
       expect(snap.crossOriginFrames?.length).toBe(1);
 
-      let frames = await control.listFrameTargets();
+      let frames = await control.targets.listFrames();
       for (let i = 0; i < 40 && frames.length === 0; i++) {
         await Bun.sleep(100);
-        frames = await control.listFrameTargets();
+        frames = await control.targets.listFrames();
       }
       expect(frames.length).toBe(1);
       const [frame] = frames;
@@ -303,19 +284,17 @@ describe("real-Chrome ref resolution and same-site cross-origin frames", () => {
       expect(frame.url).toBe(`${frameOrigin}/inner`);
       expect(frame.parentFrameIndex).toBeUndefined();
       expect(frame.ownerRect).toBeDefined();
-      expect((await control.listFrameTargets()).map((f) => f.frameIndex)).toEqual([frame.frameIndex]);
+      expect((await control.targets.listFrames()).map((f) => f.frameIndex)).toEqual([frame.frameIndex]);
 
-      expect(await control.evaluateIsolatedInFrame<string>(frame.frameIndex, "location.origin")).toBe(
-        frameOrigin,
-      );
+      expect(await control.evaluateIsolated<string>("location.origin", frame.frameIndex)).toBe(frameOrigin);
       expect(
-        await control.evaluateIsolatedInFrame<string>(
-          frame.frameIndex,
+        await control.evaluateIsolated<string>(
           `document.getElementById("inner").textContent`,
+          frame.frameIndex,
         ),
       ).toBe("Inner action");
 
-      const origin = await control.frameViewportOrigin(frame.frameIndex);
+      const origin = await control.targets.frameOrigin(frame.frameIndex);
       const expected = await control.evaluateIsolated<{ x: number; y: number }>(`(() => {
         const f = document.getElementById("child");
         const r = f.getBoundingClientRect();
@@ -325,8 +304,8 @@ describe("real-Chrome ref resolution and same-site cross-origin frames", () => {
       expect(Math.abs(origin.y - expected.y)).toBeLessThanOrEqual(1);
 
       await control.evaluateIsolated(`document.getElementById("child").remove()`);
-      expect(await control.listFrameTargets()).toEqual([]);
-      await expect(control.evaluateIsolatedInFrame(frame.frameIndex, "1")).rejects.toThrow(
+      expect(await control.targets.listFrames()).toEqual([]);
+      await expect(control.evaluateIsolated("1", frame.frameIndex)).rejects.toThrow(
         /unknown cross-origin frame/,
       );
     });

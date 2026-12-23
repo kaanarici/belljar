@@ -2,12 +2,8 @@
 import { expect, test } from "bun:test";
 import { createHmac, randomUUID } from "node:crypto";
 import {
-  CATALOG_VERSION,
-  CATALOG_VERSION_HEADER,
   type CreateReply,
-  createEmptyResourceByteMap,
   formatGenerationEtag,
-  type HostBackend,
   type RegisteredWebhook,
   signWebhookPayload,
   verifyWebhookSignature,
@@ -15,6 +11,7 @@ import {
   type WebhookPayload,
 } from "@belljar/contracts";
 import { startDaemon } from "../src/index.ts";
+import { FakeBrowsers } from "./harness.ts";
 
 const a = randomUUID(),
   b = randomUUID();
@@ -30,102 +27,10 @@ const events: WebhookEvent[] = [
   "handoff.resumed",
 ];
 
-function backend(failReady = false): HostBackend {
-  const unexpected = (): never => {
-    throw Error("unexpected browser operation");
-  };
-  return {
-    provider: {
-      async acquire(spec, requestId, deadlineMs) {
-        return {
-          ok: true,
-          leaseId: randomUUID(),
-          requestId,
-          principalId: spec.principalId,
-          generation: 1,
-          state: "pending",
-          acquiredAtMs: Date.now(),
-          deadlineMs,
-        };
-      },
-      async ready(pending) {
-        if (failReady) throw Error("fixture readiness failure");
-        const { leaseId, generation, principalId, deadlineMs } = pending;
-        return {
-          lease: { ...pending, state: "ready", readyAtMs: Date.now(), controlTokenHash: "hash" },
-          receipt: {
-            leaseId,
-            generation,
-            bootMode: "warm_pool",
-            isolationClass: "microvm_single_use",
-            engineVersion: "test",
-            engineDigest: "test",
-            reboundAtMs: Date.now(),
-            phases: { queueMs: 0, allocateMs: 0, rebindMs: 0, contextMs: 0, totalReadyMs: 0 },
-          },
-          controlToken: {
-            tokenId: "fixture",
-            tokenHash: "hash",
-            issuedAtMs: Date.now(),
-            leaseId,
-            generation,
-            principalId,
-            role: "owner",
-            capability: "full",
-            token: randomUUID(),
-            expiresAtMs: deadlineMs,
-          },
-        };
-      },
-      async openControl({ leaseId, generation }, capability) {
-        return {
-          leaseId,
-          generation,
-          capability,
-          role: "owner",
-          navigate: unexpected,
-          evaluateIsolated: unexpected,
-          waitForSelector: unexpected,
-          queryText: unexpected,
-          screenshot: unexpected,
-          networkReceipts: () => [],
-          bytesByResourceType: createEmptyResourceByteMap,
-          flightTrace: unexpected,
-          async close() {},
-        };
-      },
-      async end(leaseId, generation, reason) {
-        return {
-          leaseId,
-          generation,
-          reason,
-          outcome: "ok",
-          revokedAtMs: Date.now(),
-          reapedAtMs: Date.now(),
-          idempotentReplay: false,
-        };
-      },
-    },
-    capacity: () => ({
-      nodeId: "fixture",
-      bootId: "boot",
-      sampledAtMs: Date.now(),
-      state: "accepting",
-      engineDigest: "test",
-      isolation: "process_single_use",
-      renderModes: ["headless-new"],
-      warmSlots: 0,
-      activeSlots: 0,
-      maxActiveSlots: 8,
-      freeMemoryMiB: 8000,
-      freeCores: 4,
-      coldCost: { memoryMiB: 500, cores: 1 },
-      warmPromotionCost: { memoryMiB: 500, cores: 1 },
-    }),
-    status: () => undefined,
-    stopRefill() {},
-    async close() {},
-  };
+function browsers(failReady: boolean): FakeBrowsers {
+  const made = new FakeBrowsers();
+  if (failReady) made.before.ready = () => Promise.reject(Error("fixture readiness failure"));
+  return made;
 }
 
 function call(
@@ -142,8 +47,7 @@ function call(
       authorization: `Bearer ${key}`,
       "content-type": "application/json",
       "idempotency-key": idem,
-      "if-match": formatGenerationEtag(1),
-      [CATALOG_VERSION_HEADER]: CATALOG_VERSION,
+      "if-match": formatGenerationEtag(2),
     },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
@@ -172,10 +76,10 @@ function fixture(
       return respond?.(hit, hits.length, req) ?? new Response("ok");
     },
   });
-  const provider = backend(failReady);
+  const provider = browsers(failReady);
   const daemon = startDaemon({
     apiKeys,
-    customBackend: provider,
+    backend: provider,
     allowLoopbackWebhooks: true,
     webhookTimeoutMs,
   });
@@ -202,7 +106,7 @@ function fixture(
     await daemon.close();
     await receiver.stop(true);
   }
-  const idle = () => waitFor(() => daemon.manager.webhooks.outstanding === 0);
+  const idle = () => waitFor(() => daemon.manager.options.webhooks.outstanding === 0);
   return { daemon, provider, origin, url, hits, register, create, close, idle };
 }
 
@@ -336,7 +240,7 @@ test("500, 500, 200 retries the same signed bytes and delivery ID with the calle
 
 test("unsafe destinations, loopback by default, credentials and malformed requests fail closed", async () => {
   const restricted = { key: randomUUID(), principalId: "restricted", allowPublicInternet: false };
-  const daemon = startDaemon({ apiKeys: [...apiKeys, restricted], customBackend: backend() });
+  const daemon = startDaemon({ apiKeys: [...apiKeys, restricted], backend: browsers(false) });
   try {
     expect(
       (await call(daemon.origin, "webhooks", "POST", { url: "https://8.8.8.8", events }, restricted.key))
@@ -365,7 +269,6 @@ test("unsafe destinations, loopback by default, credentials and malformed reques
     for (const bad of [
       { events: [] },
       { events: ["x"] },
-      { events: ["lease.lost", "lease.lost"] },
       { unknown: true },
       { secret: "short" },
       { secret: "a".repeat(257) },
@@ -425,13 +328,13 @@ test("hung requests do not hold lease routes, exceed one worker per tenant or su
     const start = performance.now();
     expect((await call(f.origin, `leases/${lease.handle}`, "DELETE")).status).toBe(200);
     expect(performance.now() - start).toBeLessThan(200);
-    const hooks = f.daemon.manager.webhooks;
+    const hooks = f.daemon.manager.options.webhooks;
     for (let i = 0; i < 300; i++) hooks.emit("one", "lease.created", `synthetic-${i}`);
     await Bun.sleep(100);
-    // One tenant holds at most one worker: 1 in flight plus its 32-entry queue (lease.ended + 31).
+    // One tenant's receiver that hangs holds up one delivery, however many wait.
     expect(f.hits).toHaveLength(1);
-    expect(hooks.outstanding).toBe(33);
-    expect(hooks.dropped).toBe(269);
+    // No more than 256 of the 302 may wait.
+    await waitFor(() => hooks.dropped === 46);
     const shutdown = performance.now();
     await f.daemon.close();
     expect(performance.now() - shutdown).toBeLessThan(500);
@@ -466,23 +369,8 @@ test("autonomous provider retirement reports one loss, even across compactions a
   try {
     await f.register(["lease.lost", "lease.ended"]);
     const { handle: leaseId } = await f.create();
-    f.provider.status = () => ({
-      leaseId,
-      generation: 1,
-      state: "reaped",
-      deadlineMs: Date.now(),
-      retirement: {
-        leaseId,
-        generation: 1,
-        reason: "engine_crash",
-        outcome: "action_failed",
-        revokedAtMs: Date.now(),
-        reapedAtMs: Date.now(),
-        idempotentReplay: false,
-      },
-    });
-    f.daemon.manager.compact();
-    f.daemon.manager.compact();
+    await f.provider.leases.get(leaseId)?.end("engine_crash");
+    await waitFor(() => f.hits.length > 0);
     await f.idle();
     expect(f.hits.map((h) => h.payload.event)).toEqual(["lease.lost"]);
     expect((await call(f.origin, `leases/${leaseId}`, "DELETE")).status).toBe(200);

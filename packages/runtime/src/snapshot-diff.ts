@@ -1,199 +1,123 @@
-import { lineRef } from "./snapshot-tree.ts";
+// SPDX-License-Identifier: Apache-2.0
+// What changed between two pages, in as few lines as possible.
+import { lineRefs } from "./snapshot-tree.ts";
 
-function lineIdentityKey(line: string): string | null {
-  const ref = lineRef(line);
-  if (ref) return `ref:${ref}`;
-  const indentMatch = line.match(/^(\s*)(\S+)/);
-  const indent = indentMatch?.[1];
-  const head = indentMatch?.[2];
-  if (indent === undefined || head === undefined) return null;
-  if (head === "page") return "page";
-  return `${indent.length}:${head}`;
-}
+const MIN_EDITS = 32;
+const MAX_EDITS = 256;
+const MAX_WATCHED_EDITS = 2_048;
 
-export type DiffOp = { type: "equal" | "delete" | "insert"; line: string };
+type Edit = readonly [kind: " " | "-" | "+", line: string];
 
-/**
- * Exact O((N+M)D) Myers shortest-edit-script diff over snapshot lines.
- * Returns null if edit distance exceeds maxD (triggering automatic fallback to full tree).
- */
-function myersDiffOps(prev: readonly string[], curr: readonly string[], maxD: number): DiffOp[] | null {
-  const n = prev.length;
-  const m = curr.length;
-  if (n === 0) return curr.map((line) => ({ type: "insert", line }));
-  if (m === 0) return prev.map((line) => ({ type: "delete", line }));
-
-  const limit = Math.min(maxD, n + m);
-  const offset = limit;
-  const v = new Int32Array(2 * limit + 1);
-  const trace: Int32Array[] = [];
-
-  let foundD = -1;
-  for (let d = 0; d <= limit; d++) {
-    trace.push(v.slice());
-    for (let k = -d; k <= d; k += 2) {
-      let x: number;
-      const vDown = v[k + 1 + offset] ?? 0;
-      const vRight = v[k - 1 + offset] ?? 0;
-      if (k === -d || (k !== d && vRight < vDown)) {
-        x = vDown;
-      } else {
-        x = vRight + 1;
-      }
-      let y = x - k;
-      while (x < n && y < m && prev[x] === curr[y]) {
-        x++;
-        y++;
-      }
-      v[k + offset] = x;
-      if (x >= n && y >= m) {
-        foundD = d;
-        break;
-      }
-    }
-    if (foundD !== -1) break;
-  }
-
-  if (foundD === -1) return null;
-
-  const ops: DiffOp[] = [];
-  let x = n;
-  let y = m;
-  for (let d = foundD; d > 0; d--) {
-    const prevV = trace[d];
-    if (!prevV) break;
-    const k = x - y;
-    const prevDown = prevV[k + 1 + offset] ?? 0;
-    const prevRight = prevV[k - 1 + offset] ?? 0;
-    const prevK = k === -d || (k !== d && prevRight < prevDown) ? k + 1 : k - 1;
-    const prevX = prevV[prevK + offset] ?? 0;
-    const prevY = prevX - prevK;
-
-    while (x > prevX && y > prevY) {
-      ops.push({ type: "equal", line: prev[x - 1] ?? "" });
-      x--;
-      y--;
-    }
-    if (x === prevX) {
-      ops.push({ type: "insert", line: curr[y - 1] ?? "" });
-      y--;
-    } else {
-      ops.push({ type: "delete", line: prev[x - 1] ?? "" });
-      x--;
+/** The shortest way from one to the other (Myers' algorithm). Undefined when it takes more than `most` edits. */
+function shortestEdits(
+  before: readonly string[],
+  after: readonly string[],
+  most: number,
+): Edit[] | undefined {
+  const limit = Math.min(most, before.length + after.length);
+  // How many lines of `before` are done on each diagonal. One more on both sides, so that every one has neighbours.
+  const middle = limit + 1;
+  const done = new Int32Array(2 * limit + 3);
+  const rounds: Int32Array[] = [];
+  const next = (row: Int32Array, k: number, edits: number) => {
+    const [skipped, added] = [(row[middle + k - 1] ?? 0) + 1, row[middle + k + 1] ?? 0];
+    const isAdded = k === -edits || (k !== edits && skipped <= added);
+    return isAdded ? { from: k + 1, x: added } : { from: k - 1, x: skipped };
+  };
+  const isOver = (x: number, k: number) => x >= before.length && x - k >= after.length;
+  for (let edits = 0; edits <= limit; edits++) {
+    rounds.push(done.slice());
+    for (let k = -edits; k <= edits; k += 2) {
+      let { x } = next(done, k, edits);
+      while (x < before.length && x - k < after.length && before[x] === after[x - k]) x++;
+      done[middle + k] = x;
+      if (isOver(x, k)) return wayBack(edits);
     }
   }
-  while (x > 0 && y > 0) {
-    ops.push({ type: "equal", line: prev[x - 1] ?? "" });
-    x--;
-    y--;
+  return undefined;
+
+  function wayBack(edits: number): Edit[] {
+    const way: Edit[] = [];
+    let [x, y] = [before.length, after.length];
+    for (let left = edits; left >= 0; left--) {
+      const { from, x: reached } = next(rounds[left] ?? done, x - y, left);
+      for (; x > reached && y > reached - (x - y); y--) way.push([" ", before[--x] ?? ""]);
+      if (!left) break;
+      if (from > x - y) way.push(["+", after[--y] ?? ""]);
+      else way.push(["-", before[--x] ?? ""]);
+    }
+    return way.reverse();
   }
-  ops.reverse();
-  return ops;
 }
 
-/** Exact minimal line edit script; falls back to delete-all/insert-all past 2048 edits. */
-export function lineDiffOps(prev: readonly string[], curr: readonly string[]): DiffOp[] {
-  return (
-    myersDiffOps(prev, curr, Math.min(2048, prev.length + curr.length)) ?? [
-      ...prev.map((line): DiffOp => ({ type: "delete", line })),
-      ...curr.map((line): DiffOp => ({ type: "insert", line })),
-    ]
-  );
-}
-
-export interface SnapshotDiffResult {
-  changed: boolean;
-  text: string | null;
-}
-
-export function computeMyersLineDiff(
-  prevLines: readonly string[],
-  currLines: readonly string[],
-  snapshotId: number,
-  baseSnapshotId: number,
-): SnapshotDiffResult {
-  const maxD = Math.min(256, Math.max(32, Math.floor((prevLines.length + currLines.length) * 0.75)));
-  const ops = myersDiffOps(prevLines, currLines, maxD);
-  if (!ops) {
-    return { changed: true, text: null };
-  }
-
-  const out: string[] = [];
-  let i = 0;
-  while (i < ops.length) {
-    const op = ops[i];
-    if (!op || op.type === "equal") {
-      i++;
+/** Runs of edits, and the lines at which each begins. */
+function* changesIn(edits: readonly Edit[]) {
+  let [oldLine, newLine] = [1, 1];
+  let change: Edit[] = [];
+  for (const edit of [...edits, [" ", ""] as const]) {
+    if (edit[0] !== " ") {
+      change.push(edit);
       continue;
     }
-
-    const deletes: string[] = [];
-    const inserts: string[] = [];
-    while (i < ops.length) {
-      const cur = ops[i];
-      if (!cur || cur.type === "equal") break;
-      if (cur.type === "delete") deletes.push(cur.line);
-      else inserts.push(cur.line);
-      i++;
-    }
-
-    if (deletes.length > 0 && inserts.length > 0) {
-      // Match deletions and insertions sharing an id/ref/role key into compact `~ changed` lines.
-      const usedInserts = new Set<number>();
-      const insertByKey = new Map<string, number[]>();
-      for (const [j, insLine] of inserts.entries()) {
-        const key = lineIdentityKey(insLine);
-        if (!key) continue;
-        let bucket = insertByKey.get(key);
-        if (!bucket) {
-          bucket = [];
-          insertByKey.set(key, bucket);
-        }
-        bucket.push(j);
-      }
-
-      for (const delLine of deletes) {
-        const key = lineIdentityKey(delLine);
-        const bucket = key ? insertByKey.get(key) : undefined;
-        let matchedIdx: number | undefined;
-        if (bucket) {
-          for (;;) {
-            const candidate = bucket.shift();
-            if (candidate === undefined) break;
-            if (!usedInserts.has(candidate)) {
-              matchedIdx = candidate;
-              break;
-            }
-          }
-        }
-        if (matchedIdx !== undefined) {
-          usedInserts.add(matchedIdx);
-          out.push(`~ ${inserts[matchedIdx] ?? ""}`);
-        } else {
-          out.push(`- ${delLine}`);
-        }
-      }
-
-      for (const [j, insLine] of inserts.entries()) {
-        if (!usedInserts.has(j)) {
-          out.push(`+ ${insLine}`);
-        }
-      }
-    } else {
-      for (const delLine of deletes) out.push(`- ${delLine}`);
-      for (const insLine of inserts) out.push(`+ ${insLine}`);
-    }
+    const removed = change.filter(([kind]) => kind === "-");
+    const added = change.filter(([kind]) => kind === "+");
+    if (change.length) yield { oldLine, newLine, change, removed, added };
+    oldLine += removed.length + 1;
+    newLine += added.length + 1;
+    change = [];
   }
+}
 
-  if (out.length === 0) {
-    return {
-      changed: false,
-      text: `# diff snap=${snapshotId} base=${baseSnapshotId} (unchanged)`,
-    };
+/** What makes two lines the same element: its ref, or else its role and how deep it is. */
+function identityOf(line: string): string | undefined {
+  const [, indent = "", head] = /^(\s*)(\S+)/.exec(line) ?? [];
+  return lineRefs(line)[0] ?? (head && head !== "page" ? `${indent.length}:${head}` : head);
+}
+
+/** For a model: `-` is gone, `+` is new, `~` is an element that changed. Undefined when little is the same. */
+export function snapshotDiff(
+  before: readonly string[],
+  after: readonly string[],
+  snapshotId: number,
+  baseSnapshotId: number,
+): string | undefined {
+  const most = Math.floor((before.length + after.length) * 0.75);
+  const edits = shortestEdits(before, after, Math.min(MAX_EDITS, Math.max(MIN_EDITS, most)));
+  if (!edits) return undefined;
+  const lines: string[] = [];
+  for (const { removed, added } of changesIn(edits)) {
+    const left = added.map(([, line]) => ({ line, identity: identityOf(line) }));
+    for (const [, line] of removed) {
+      const identity = identityOf(line);
+      const at = identity === undefined ? -1 : left.findIndex((one) => one.identity === identity);
+      const [changed] = at < 0 ? [] : left.splice(at, 1);
+      lines.push(changed ? `~ ${changed.line}` : `- ${line}`);
+    }
+    for (const { line } of left) lines.push(`+ ${line}`);
   }
+  const head = `# diff snap=${snapshotId} base=${baseSnapshotId}`;
+  return lines.length ? [head, ...lines].join("\n") : `${head} (unchanged)`;
+}
 
-  return {
-    changed: true,
-    text: [`# diff snap=${snapshotId} base=${baseSnapshotId}`, ...out].join("\n"),
-  };
+/** For programs: hunks without context, as `diff -U0` writes them. */
+export function unifiedLineDiff(before: string, after: string) {
+  const [old, now] = [before.split("\n"), after.split("\n")];
+  const all: Edit[] = [
+    ...old.map((line) => ["-", line] as const),
+    ...now.map((line) => ["+", line] as const),
+  ];
+  const hunks: string[] = [];
+  let [addedLines, removedLines] = [0, 0];
+  for (const { oldLine, newLine, change, removed, added } of changesIn(
+    shortestEdits(old, now, MAX_WATCHED_EDITS) ?? all,
+  )) {
+    const [from, to] = [removed.length ? oldLine : oldLine - 1, added.length ? newLine : newLine - 1];
+    hunks.push(
+      `@@ -${from},${removed.length} +${to},${added.length} @@`,
+      ...change.map((edit) => edit.join("")),
+    );
+    addedLines += added.length;
+    removedLines += removed.length;
+  }
+  return { diff: hunks.join("\n"), addedLines, removedLines };
 }

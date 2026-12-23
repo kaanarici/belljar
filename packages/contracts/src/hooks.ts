@@ -31,13 +31,6 @@ export type RequestHookDecision =
   | { kind: "setHeaders"; headers: Record<string, string> }
   | ({ kind: "fulfill" } & FulfillRequestInit);
 
-export type HookDecision =
-  | BeforeActionHookDecision
-  | AfterActionHookDecision
-  | RefusalHookDecision
-  | GateHookDecision
-  | RequestHookDecision;
-
 export type { HookAuditEntry, HookDecisionKinds, HookFault, HookName };
 
 /** Returning nothing means the hook's neutral decision (allow / ok / giveUp / continue). */
@@ -63,21 +56,8 @@ export interface AfterActionHookContext extends HookContextBase {
   retry(step?: ActionStep): AfterActionHookDecision;
 }
 
-export type RefusalHookReason = Extract<
-  ActionRefusalReason,
-  | "target_not_found"
-  | "ambiguous_ref"
-  | "stale_snapshot"
-  | "target_occluded"
-  | "expect_unmet"
-  | "target_disabled"
-  | "target_invisible"
-  | "node_detached"
-  | "target_unstable"
->;
-
-/** Every reason `onRefusal` fires for; consumers should test membership here rather than keep a copy. */
-export const REFUSAL_HOOK_REASONS: readonly RefusalHookReason[] = [
+/** Every reason `onRefusal` fires for. */
+export const REFUSAL_HOOK_REASONS = [
   "target_not_found",
   "ambiguous_ref",
   "stale_snapshot",
@@ -87,7 +67,8 @@ export const REFUSAL_HOOK_REASONS: readonly RefusalHookReason[] = [
   "target_invisible",
   "node_detached",
   "target_unstable",
-];
+] as const satisfies readonly ActionRefusalReason[];
+export type RefusalHookReason = (typeof REFUSAL_HOOK_REASONS)[number];
 
 export interface RefusalHookContext extends HookContextBase {
   step: ActionStep;
@@ -169,7 +150,10 @@ export const GATE_HOOK_DEFAULT_TIMEOUT_MS = 60_000;
 export const GATE_HOOK_MAX_TIMEOUT_MS = 300_000;
 
 export interface AttachControllerOptions {
-  /** `exclusive` (default) holds the baton: `act`/`run`/`goto` refuse with `controller_busy` until release. */
+  /**
+   * `exclusive` (default) holds the baton: `act`/`run`/`goto` refuse with `controller_busy` until `release()`. After a
+   * controller that acted and went away without it they do until `handoff().resume(undefined, { reviewed: true })`.
+   */
   mode?: "exclusive" | "shared";
   ttlMs?: number;
   /** `playwright` relaxes quiet-CDP guards for a Playwright/Puppeteer client; `quiet` (default) keeps them. */
@@ -179,6 +163,7 @@ export interface AttachControllerOptions {
 export interface AttachedController extends GateCdpEndpoint {
   readonly mode: "exclusive" | "shared";
   readonly released: boolean;
-  release(): Promise<void>;
+  /** Takes control back, whatever it did, and returns the page as it left it. */
+  release(): Promise<PageSnapshot>;
   [Symbol.asyncDispose](): Promise<void>;
 }

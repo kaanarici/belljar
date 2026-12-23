@@ -1,25 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, test } from "bun:test";
-import type { CdpSessionBridge } from "../src/cdp-bridge.ts";
-import { probeTargetActivationListeners } from "../src/executor/listener-probe.ts";
-
-type Reply = Record<string, unknown>;
-
-/** A bridge that answers the probe's CDP calls from `answer` and records every `Runtime.evaluate` expression. */
-function fakeBridge(answer: (method: string, params: Reply) => Reply | undefined) {
-  const expressions: string[] = [];
-  const bridge = {
-    sessionId: "S1",
-    isClosed: false,
-    send: async (method: string, params: Reply = {}) => {
-      if (method === "Runtime.evaluate") expressions.push(String(params.expression));
-      if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "F1" } } };
-      if (method === "Page.createIsolatedWorld") return { executionContextId: 7 };
-      return answer(method, params) ?? {};
-    },
-  } as unknown as CdpSessionBridge;
-  return { bridge, expressions };
-}
+import { FakeChrome } from "../../engine/test/fake-chrome.ts";
+import { isHeard } from "../src/executor/listeners.ts";
 
 /** Minimal DOM: Node/Document prototypes carry the real getters; a form can shadow them with named children. */
 function fakeDom() {
@@ -33,6 +15,7 @@ function fakeDom() {
   for (const [name, get] of [
     ["parentNode", (n: Node) => n.parent],
     ["nodeType", (n: Node) => n.type],
+    ["tagName", (n: Node) => n.label.split("#")[0]?.toUpperCase()],
   ] as const) {
     Object.defineProperty(Node.prototype, name, {
       get(this: Node) {
@@ -61,44 +44,39 @@ function fakeDom() {
   return { run };
 }
 
-describe("activation listener probe", () => {
-  test("the ancestor walk cannot be redirected by a clobbered form.parentNode", async () => {
-    const { bridge, expressions } = fakeBridge(() => undefined);
-    await probeTargetActivationListeners(bridge, "press", undefined, undefined);
-    const path = fakeDom().run(expressions.find((e) => e !== "window") ?? "");
+describe("whether anything listens for an input", () => {
+  test("a form's field called parentNode cannot hide what is around the form", async () => {
+    const chrome = new FakeChrome();
+    await isHeard(await chrome.control(), "press");
+    const asked = chrome.of("Runtime.evaluate").map(({ params }) => String(params.expression));
+    const path = fakeDom().run(asked.find((expression) => expression !== "window") ?? "");
     expect(Array.isArray(path) ? path.map((n) => n.label) : path).toEqual([
-      "button",
-      "form#f",
-      "div#listener",
-      "body",
-      "html",
-      "document",
+      ...["button", "form#f", "div#listener", "body", "html", "document"],
     ]);
   });
 
-  test("a probe script that throws is unknown, never 'no listener'", async () => {
-    const { bridge } = fakeBridge((method, params) => {
-      if (method === "Runtime.evaluate") {
-        return params.expression === "window"
-          ? { result: { objectId: "win" } }
-          : { result: { objectId: "thrown" }, exceptionDetails: { text: "Uncaught" } };
-      }
-      if (method === "Runtime.getProperties") {
-        return {
-          result: [
-            { name: "0", value: { objectId: "n0" } },
-            { name: "length", value: { value: 1 } },
-          ],
-        };
-      }
-      if (method === "DOM.describeNode") return { node: { backendNodeId: 1 } };
-      if (method === "DOM.resolveNode") return { object: { objectId: "m0" } };
-      if (method === "DOMDebugger.getEventListeners") return { listeners: [] };
-      return undefined;
-    });
-    expect(await probeTargetActivationListeners(bridge, "press", undefined, undefined)).toEqual({
-      known: false,
-      hasListener: false,
-    });
+  /** A page of one element, `node`, and its window. Only `listener` listens. */
+  const page = (listener: string, isThrown = false) =>
+    new FakeChrome({
+      "Runtime.evaluate": ({ params }) =>
+        params.expression === "window"
+          ? { result: { objectId: "window" } }
+          : { result: { objectId: "path" }, ...(isThrown ? { exceptionDetails: { text: "Uncaught" } } : {}) },
+      "Runtime.getProperties": { result: [{ name: "0", value: { objectId: "n0" } }] },
+      "DOM.describeNode": { node: { backendNodeId: 1 } },
+      "DOM.resolveNode": { object: { objectId: "node" } },
+      "DOMDebugger.getEventListeners": ({ params }) => ({
+        listeners: params.objectId === listener ? [{ type: "keydown" }] : [{ type: "scroll" }],
+      }),
+    }).control();
+
+  test("the element or its window, or nobody", async () => {
+    expect((await isHeard(await page("node"), "press")).isHeard).toBe(true);
+    expect((await isHeard(await page("window"), "press")).isHeard).toBe(true);
+    expect((await isHeard(await page("nobody"), "press")).isHeard).toBe(false);
+  });
+
+  test("when the page could not be searched it is unknown, never nobody", async () => {
+    expect((await isHeard(await page("nobody", true), "press")).isHeard).toBeUndefined();
   });
 });
