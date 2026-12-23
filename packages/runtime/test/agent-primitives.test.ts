@@ -268,7 +268,7 @@ describe("agent primitives on real Chrome", () => {
     expect(missing.error).toStartWith('There is no button "Discard" on the page; there is button "');
     await session.act({ op: "click", target: { role: "button", name: "save" } });
     expect(await outText()).toBe("save");
-    await session.act({ op: "click", target: { role: "button", name: "Save d" } });
+    await session.act({ op: "click", target: { role: "button", name: "draft" } });
     expect(await outText()).toBe("draft");
     expect(await session.act({ op: "click", target: { role: "button" } })).toMatchObject({
       ok: false,

@@ -1,8 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 // The Chrome DevTools Protocol, spoken quietly: nothing a page could notice is ever switched on.
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { Readable, Writable } from "node:stream";
-import { BelljarError } from "@belljar/contracts";
+import { BelljarError, PageNotRespondingError, settlesWithin } from "@belljar/contracts";
 import { assertBoundWriterLive } from "./writer-gate.ts";
+
+/** Half of this without an answer, and a page is asked whether it still runs; the other half is for saying so. */
+const PATIENCE_MS = 15_000;
+/** For one that was silent the last time. */
+const AGAIN_MS = 500;
+/** A page that draws nothing yet takes no mouse and no keys, but it answers. */
+const INPUT_MS = 10_000;
+/** Whoever answers dialogs gets this long, and the page stands still meanwhile. */
+const DIALOG_MS = 6_000;
+const patience = new AsyncLocalStorage<number>();
+/** What `work` asks of a page may take this long while the page is silent. As long as it answers, there is no limit. */
+export const withPatience = <T>(ms: number, work: () => T): T => patience.run(ms, work);
+
+export class CdpTimeoutError extends Error {
+  override readonly name = "CdpTimeoutError";
+}
 
 export type CdpConnectionClosedReason = "pipe_closed" | "transport_closed" | "client_closed" | "wait_closed";
 export type Params = Record<string, unknown>;
@@ -108,6 +125,13 @@ export interface CdpSendOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   allowRawRuntimeEnable?: boolean;
+  /** Somebody else's own command: it is theirs to wait for. */
+  isRaw?: boolean;
+}
+interface Asked {
+  readonly heard: Promise<void>;
+  isHeard: boolean;
+  isLost: boolean;
 }
 interface Message {
   readonly id?: number;
@@ -140,10 +164,64 @@ export class QuietCdpClient {
   readonly #waits = new Set<Pending>();
   readonly #listeners = new Map<string, Set<EventHandler>>();
   readonly #anyListeners = new Set<AnyEventHandler>();
+  /** Pages that were asked whether they still run, and have not answered yet. */
+  readonly #asked = new Map<string, Asked>();
+  /** When a page last opened a dialog that is still there. */
+  readonly #dialogs = new Map<string, number>();
 
   constructor(private readonly transport: CdpTransport) {
     transport.onMessage((raw) => this.#onMessage(raw));
     transport.onClose(() => this.#onClosed());
+    this.on("Page.javascriptDialogOpening", (_, id = "") => void this.#dialogs.set(id, Date.now()));
+    this.on("Page.javascriptDialogClosed", (_, id = "") => void this.#dialogs.delete(id));
+  }
+
+  /** Whether a page did not answer when it was last asked. */
+  isLost(sessionId: string): boolean {
+    return this.#asked.get(sessionId)?.isLost === true;
+  }
+
+  /** Whether a page runs its code. `ms` is how long it may take to say so. */
+  async isAnswering(sessionId: string, ms: number): Promise<boolean> {
+    const asked = this.#ask(sessionId);
+    await settlesWithin(asked.heard, ms);
+    return asked.isHeard;
+  }
+
+  #ask(sessionId: string): Asked {
+    const known = this.#asked.get(sessionId);
+    if (known) return known;
+    const answer = this.send("Runtime.evaluate", { expression: "0" }, { sessionId, isRaw: true });
+    // An error is an answer too.
+    const hear = () => {
+      asked.isHeard = true;
+      this.#asked.delete(sessionId);
+    };
+    const asked: Asked = { heard: answer.then(hear, hear), isHeard: false, isLost: false };
+    this.#asked.set(sessionId, asked);
+    return asked;
+  }
+
+  /** Ends a command that nobody would ever answer. Returns how to stop watching over it. */
+  #attend(id: number, method: string, sessionId: string): () => void {
+    const limitMs = patience.getStore() ?? PATIENCE_MS;
+    const startedAtMs = Date.now();
+    const isInput = method.startsWith("Input.");
+    const look = async () => {
+      const asked = this.#ask(sessionId);
+      await settlesWithin(asked.heard, asked.isLost ? AGAIN_MS : limitMs / 2);
+      const call = this.#calls.get(id);
+      if (!call) return;
+      const isTalking = Date.now() - (this.#dialogs.get(sessionId) ?? 0) < DIALOG_MS;
+      if (!asked.isHeard && !isTalking) {
+        asked.isLost = true;
+        call.reject(new PageNotRespondingError());
+      } else if (isInput && !isTalking && Date.now() - startedAtMs >= Math.max(limitMs, INPUT_MS))
+        call.reject(new PageNotRespondingError("page_not_ready"));
+      else timer = setTimeout(look, limitMs / 2);
+    };
+    let timer = setTimeout(look, this.isLost(sessionId) ? 0 : limitMs / 2);
+    return () => clearTimeout(timer);
   }
 
   get isClosed(): boolean {
@@ -189,7 +267,7 @@ export class QuietCdpClient {
     const { promise, resolve, reject } = Promise.withResolvers<Params>();
     const abort = () =>
       over.reject(signal?.reason instanceof Error ? signal.reason : new Error(`${what} aborted`));
-    const late = () => over.reject(new Error(`${what} timed out after ${timeoutMs}ms`));
+    const late = () => over.reject(new CdpTimeoutError(`${what} timed out after ${timeoutMs}ms`));
     const timer = timeoutMs === undefined ? undefined : setTimeout(late, timeoutMs);
     const settle =
       <A>(done: (value: A) => void) =>
@@ -218,16 +296,22 @@ export class QuietCdpClient {
         new CdpConnectionClosedError("client_closed", `CDP client is closed (cannot send ${method})`),
       );
     const id = this.#nextId++;
+    const { sessionId, timeoutMs, isRaw = options.allowRawRuntimeEnable } = options;
     const sent = this.#pending<T>(method, `CDP ${method}`, options, (call) => {
       this.#calls.set(id, call);
-      return () => this.#calls.delete(id);
+      const isWatched = sessionId !== undefined && timeoutMs === undefined && !isRaw;
+      const stop = isWatched ? this.#attend(id, method, sessionId) : undefined;
+      return () => {
+        this.#calls.delete(id);
+        stop?.();
+      };
     });
     const call = this.#calls.get(id);
     if (!call) return sent;
     try {
       // A fenced writer's frame (stop, revoke, take-back) is refused here, before the pipe.
       assertBoundWriterLive(method);
-      this.transport.send(JSON.stringify({ id, method, params, sessionId: options.sessionId }));
+      this.transport.send(JSON.stringify({ id, method, params, sessionId }));
     } catch (error) {
       call.reject(error as Error);
     }

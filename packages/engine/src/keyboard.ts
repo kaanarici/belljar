@@ -132,15 +132,23 @@ for (const [plain, shifted, code, keyCode] of [
   printable(shifted, code, keyCode, plain);
 }
 
+const byAnyCase = new Map(
+  [...KEYS.keys(), "ControlOrMeta"].flatMap((name) => (name.length > 1 ? [[name.toLowerCase(), name]] : [])),
+);
+/** A key by its name, however that is capitalized. A letter is what it is. */
+const nameOfKey = (name: string) => (name.length > 1 ? byAnyCase.get(name.toLowerCase()) : undefined) ?? name;
+/** Those a page is likely to know. The others work too. */
+const COMMON =
+  "Enter, Tab, Escape, Backspace, Delete, Insert, Space, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Home, End, PageUp, PageDown and F1 to F24";
 const noSuchKey = (name: string) =>
   new ActionRefusalError(
     "unknown_key",
-    `Unknown key ${JSON.stringify(name)}: use one character, or a name such as Enter, Tab, Escape, Backspace, ArrowDown, PageDown, Home or F5. With Alt, Control, ControlOrMeta, Meta or Shift held it is written Control+a`,
+    `Unknown key ${JSON.stringify(name)}: use one character, or one of ${COMMON}. With Alt, Control, ControlOrMeta, Meta or Shift held it is written Control+a`,
   );
 
 /** Refuses a name no key has, so that nobody takes a slip for a key that was pressed. */
 export function resolveKeyDescriptor(name: string): KeyDescriptor {
-  const known = KEYS.get(name);
+  const known = KEYS.get(nameOfKey(name));
   if (known) return known;
   if ([...name].length === 1)
     return { key: name, code: "", keyCode: 0, shift: false, text: name, insertTextOnly: true };
@@ -162,12 +170,12 @@ export const heldKeys = (names: readonly string[]): HeldKey[] => {
 export function readChord(chord: string): { held: HeldKey[]; key: string; command?: string } {
   // The last plus may be the key itself.
   const [, before = "", last = chord] = /^(.+)\+(.+)$/su.exec(chord) ?? [];
-  const names = before ? before.split("+") : [];
+  const names = before ? before.split("+").map(nameOfKey) : [];
   if (!names.every((name) => name === "ControlOrMeta" || MODIFIERS.has(name))) throw noSuchKey(chord);
   const held = heldKeys(names);
   const isShifted = held.some(({ name }) => name === "Shift");
   // `Control+A` is how people write it. Nobody means Shift.
-  const plain = held.length && /^[A-Z]$/.test(last) ? last.toLowerCase() : last;
+  const plain = held.length && /^[A-Z]$/.test(last) ? last.toLowerCase() : nameOfKey(last);
   const { code } = resolveKeyDescriptor(plain);
   const shifted = [...KEYS.values()].find((one) => one.shift && one.code === code && one.text);
   const key = isShifted && shifted ? shifted.key : plain;

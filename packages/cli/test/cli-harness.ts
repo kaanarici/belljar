@@ -38,7 +38,7 @@ export async function spawned(args: readonly string[], env: Env = {}, input = ""
   const child = Bun.spawn([process.execPath, join(import.meta.dir, "../src/cli.ts"), ...args], {
     env: { ...process.env, ...env },
     stdin: new Blob([input]),
-    ...{ stdout: "pipe", stderr: "pipe", timeout: 30_000, killSignal: "SIGKILL" },
+    ...{ stdout: "pipe", stderr: "pipe", timeout: 60_000, killSignal: "SIGKILL" },
   });
   const [code, stdout, stderr] = await Promise.all([
     child.exited,

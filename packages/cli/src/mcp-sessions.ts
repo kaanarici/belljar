@@ -379,7 +379,7 @@ export class McpSessions {
     });
     try {
       for (const { name, value, ...scope } of secrets) await session.registerSecret(name, value, scope);
-      const navigation = aboutNavigation(await session.goto(url));
+      const navigation = aboutNavigation(await session.goto(url).catch(withoutPage));
       // Also when nobody wants to read it: it has the title, and later answers tell what changed since.
       const page = await session.snapshot({ diff: false, interactive });
       const policy = { ...policyFor(allow), ...egressPolicy };
@@ -448,8 +448,16 @@ export const aboutPage = ({ url, title, snapshotId, nodes, truncated }: PageSnap
   truncated,
 });
 /** How it ended, and why when the page did not load. */
-export const aboutNavigation = ({ receipt: { outcome, detail }, status }: NavigateResult) => ({
+type Navigation = Pick<NavigateResult, "receipt" | "status" | "isLoading">;
+export const aboutNavigation = ({ receipt: { outcome, detail }, status, isLoading }: Navigation) => ({
   outcome,
   detail,
   status,
+  isLoading,
 });
+/** A site that was too slow leaves a session that can try again, or go somewhere else. */
+function withoutPage(error: unknown): Navigation {
+  const { receipt } = Object(error) as { receipt?: Navigation["receipt"] };
+  if (receipt?.refusalReason === "timed_out") return { receipt };
+  throw error;
+}

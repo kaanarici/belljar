@@ -15,9 +15,14 @@ export class SessionsLeftOpenError extends BelljarError {
   constructor(
     readonly leaseIds: readonly (string | undefined)[],
     readonly errors: readonly unknown[],
+    /** Its address, when it did not answer. */
+    server?: string,
   ) {
     const names = leaseIds.map((id) => id ?? "one never confirmed").join(", ");
-    super(`${leaseIds.length} session(s) may still be open on the server: ${names}`, {
+    const where = server
+      ? `The Belljar server at ${server} does not answer, so nobody can say whether they ended. `
+      : "";
+    super(`${where}${leaseIds.length} session(s) may still be open on the server: ${names}`, {
       retryable: true,
       cause: errors[0],
     });
@@ -34,5 +39,14 @@ export class SessionClosedError extends BelljarError {
     super(message);
     this.name = "SessionClosedError";
     this.reason = reason;
+  }
+}
+
+/** Nobody listens at the address of the server. */
+export class ServerUnreachableError extends BelljarError {
+  readonly code = "endpoint_unavailable";
+  constructor(server: string, cause: unknown) {
+    super(`The Belljar server at ${server} does not answer`, { retryable: true, cause });
+    this.name = "ServerUnreachableError";
   }
 }
