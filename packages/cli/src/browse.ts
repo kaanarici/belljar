@@ -17,12 +17,14 @@ import {
 } from "@belljar/contracts";
 import { RemoteHttpError, RemoteServer } from "@belljar/sdk";
 import { FILE_VERBS } from "./browse-files.ts";
+import { BROWSE_HELP, helpOfVerb, unknownCommand } from "./browse-help.ts";
 import { MODEL_VERBS } from "./browse-model.ts";
 import { OPEN_OPTIONS, openSession } from "./browse-open.ts";
 import {
   assertArrived,
   closeSession,
   IN_BROWSE,
+  lostWithServer,
   OpenSession,
   refusalOf,
   type SessionVerb,
@@ -31,6 +33,7 @@ import {
 import {
   type Answer,
   badRequest,
+  CliError,
   type Flags,
   flag,
   type Options,
@@ -42,71 +45,12 @@ import { runtimeDir, SERVER_OPTIONS, serverFor } from "./local-daemon.ts";
 import { HUMANIZE_OPTIONS, humanizeFrom } from "./looks.ts";
 import { SavedSessions } from "./saved-sessions.ts";
 
-const HELP = [
-  "belljar browse <subcommand> [options]",
-  "",
-  "Subcommands:",
-  "  open <url> [--allow <o>...] [--ttl-ms MS] [--replace] [--read-only] [--stealth] [--persona P] [--geo G] [--humanize|--no-humanize] [--no-pdf-viewer]",
-  "      [--workspace ID]               Stage a persistent workspace's files where upload steps can read them",
-  "      [--extension-id ID]...         Load an uploaded confined MV3 extension (repeatable, max 8; see belljar extension)",
-  "  goto <url>                         Navigate the open session",
-  "  snapshot [--diff] [--query TEXT] [--interactive] [--max-nodes N] [--read-only]  Show bounded page tree",
-  "  watch [--after N] [--limit N] [--wait-ms MS] [--query TEXT] [--interactive]     Read changed events from cursor",
-  "  click <target>                     Click a control. A target is --name N [--role R] [--exact], such as",
-  "                                     --name Send --role button, or an @eN ref, or a CSS selector",
-  "  hover <target>                     Hover a target",
-  "  fill <target> [<value> | --stdin]  Fill an input (value is never echoed): fill --name Email ada@example.com",
-  "  type <target> [<text> | --stdin]   Type into a target key by key",
-  "  select <target> <value>            Choose a <select> option",
-  "  press <key> [<target>]             Press a key such as Enter or Tab",
-  "  scroll <deltaY>                    Scroll by px (use -- before negatives: scroll -- -400)",
-  "  back | forward                     History navigation",
-  "  act '<json-step>'                  Run one raw step. extract and eval print their value:",
-  '                                     \'{"op":"extract","selector":"h1"}\'  \'{"op":"eval","fn":"() => document.title"}\'',
-  '  do "<instruction>"                 Natural-language act: your model picks one step, Belljar runs it',
-  '  observe "<instruction>"            Typed candidate steps for an instruction (runs nothing)',
-  '  extract "<instruction>" --schema F Data that strictly matches the JSON schema in file F',
-  "  replay <transcript.jsonl>          Rerun recorded do steps with no model calls",
-  '  task "<goal>" [--schema F] [--max-steps N] [--cache F] [--on-drift fail|replan] [--judge]  Run bounded agent task',
-  "    Model flags: --model-url URL --model NAME (or BELLJAR_MODEL_URL, BELLJAR_MODEL, BELLJAR_MODEL_API_KEY_FILE, BELLJAR_MODEL_TIMEOUT_MS);",
-  "    --transcript F appends each model request, reply and receipt as JSON lines. No model is ever implied.",
-  "    Budget & secret flags: --max-tokens N, --max-cost-usd X (do/observe/extract); --allow-secret NAME (do/replay, bound to current origin).",
-  "  screenshot [--out <path>]          Save a PNG (default: a temp file) and print its path",
-  "  pdf [--out <path>] [--landscape] [--background]  Print the page to PDF; prints path, pages and sha256",
-  "  downloads                          List downloaded files with bytes and sha256",
-  "  download <filename> [--out <path>] Save one download (on-disk or unique suggested name)",
-  "  upload <localPath> [--name <file>] Stream a file (up to 100 MiB) to the lease; prints its remote path",
-  "  tabs [list | new [url] | switch <targetId> | close <targetId>]",
-  "  recording start [--max-frames N] | stop | status   Screencast recording of every tab the session shows",
-  "  recording export [--tab <targetId>] [--out <path>]  H.264 MP4 of one tab or the session (after stop)",
-  "  trace start [--id <id>] [--credentialed-gets] | stop [--out <path>] | status | list | download <id> [--out <path>]",
-  "  dialog accept|dismiss [--text T] [--persist]  Answer future dialogs: accept is one-shot unless --persist",
-  "  dialogs                            List JS dialogs answered so far",
-  "  handoff [--reason manual|auth_required|interactive_challenge|security_block]",
-  "  resume [--reviewed]                Take control back; returns a fresh snapshot (--reviewed after unexplained writes)",
-  "  stop                               Stop every writer now, even while handed off",
-  "  export-api --out <path>            Write observed JSON endpoints as an API spec",
-  "  status                             Lease, handoff state, tab count and unsupported features",
-  "  capabilities                       Which session features work here, and why others do not",
-  "  close                              Retire the lease",
-  "  ls                                 List saved sessions in the runtime dir",
-  "",
-  "--read-only on open: only GET/HEAD/OPTIONS leave the browser; writes and WebSockets are refused.",
-  "Stealth flags on open: --stealth, --persona <preset>, --geo <code>, --seed <v>, --locale <tag>, --timezone <tz>, --color-scheme <light|dark>, --humanize, --no-humanize, --humanize-speed <n>, --humanize-seed <n>",
-  "Input override flags on click/hover/fill/type/press/scroll/act: --humanize, --no-humanize, --humanize-speed <n>, --humanize-seed <n>",
-  "Durable flags on click/fill/type/press/select/act: --key K [--run R] --expect-text T|--expect-url U",
-  "  (prepared on disk before input; a lost reply exits 4 and the same key never sends twice)",
-  "  effect [<key>] [--run R]           Read the durable record of a keyed action",
-  "  settle <key> --applied|--not-applied --proof TEXT [--run R]  Close a held keyed action",
-  "Common options: --session NAME (default: default), --endpoint URL, --api-key-file <path>, --json",
-].join("\n");
-
 const DURABLE_OPTIONS = {
   ...HUMANIZE_OPTIONS,
-  key: option(),
-  run: option(),
-  "expect-text": option(),
-  "expect-url": option(),
+  key: option("<key>", "Take the step at most once under this key"),
+  run: option("<run>", "What the key belongs to (default: default)"),
+  "expect-text": option("<text>", "It worked if the page then has this text"),
+  "expect-url": option("<part>", "It worked if the address then has this in it"),
 };
 
 /** `--key` has the daemon write an action down before it takes it, with what will prove that it worked. */
@@ -125,7 +69,11 @@ const dialogLines = (dialogs: readonly Contracts.JavaScriptDialogEvent[] = []) =
     ({ type, message, handledAction }) => `Dialog ${type} ${JSON.stringify(message)} ${handledAction}`,
   );
 
-const AIM_OPTIONS = { name: option(), role: option(), exact: flag() };
+const AIM_OPTIONS = {
+  name: option("<name>", "The control with this in its name"),
+  role: option("<role>", "And of this kind: button, link, textbox, checkbox, ..."),
+  exact: flag("--name is the whole name"),
+};
 
 /** What a step aims at: a control by `--name` and `--role`, or else the first argument. */
 function aimed(
@@ -159,7 +107,7 @@ const taking = (
     if (hasFailed(receipt)) {
       // A page can make what was typed its own, and then nobody knows it by sight.
       const why = (effect === "refused" || !isTyped) && error;
-      const typed = (step.op === "fill" && step.value) || (step.op === "type" && step.text);
+      const typed = "value" in step ? step.value : "text" in step && step.text;
       const shown = why && typed ? why.replaceAll(typed, "[what was typed]") : why;
       const detail = tell(shown || `${op} failed (${effect})`);
       const reason = evidence.reason ?? outcome;
@@ -198,11 +146,18 @@ const DONE: Partial<Record<Contracts.ActionStep["op"], string>> = {
   forward: "Went forward",
 };
 
-/** What is typed, from the command line or, so that no process list shows it, from stdin. */
-function typed(given: string | undefined, flags: Flags): string {
-  const isPiped = flags.on("stdin");
-  if (isPiped === (given !== undefined)) throw badRequest("Pass either a value or --stdin");
-  return given ?? readFileSync(0, "utf8").replace(/\r?\n$/, "");
+const TYPED_OPTIONS = {
+  stdin: flag("Read what is typed from stdin, so that no process list shows it"),
+  secret: option("<name>", "Type a secret of browse open --secrets-file"),
+};
+/** What is typed: as it was given, from stdin, or a secret that only the browser knows. */
+function typed<const Field extends string>(field: Field, given: string | undefined, flags: Flags) {
+  const [isPiped, secret] = [flags.on("stdin"), flags.text("secret")];
+  if ([isPiped, secret, given].filter((one) => one !== undefined && one !== false).length !== 1)
+    throw badRequest("Pass a value, --stdin or --secret <name>");
+  if (secret) return { secret };
+  const text = given ?? readFileSync(0, "utf8").replace(/\r?\n$/, "");
+  return { [field]: text } as Record<Field, string>;
 }
 const AIMED = "<target> | --name N [--role R]";
 /** A step that aims at something and takes from `min` to `max` arguments more. */
@@ -231,17 +186,17 @@ const STEP_VERBS: Readonly<Record<string, SessionVerb>> = {
   hover: aiming("hover", "", [0, 0], (target) => ({ op: "hover", target }), HUMANIZE_OPTIONS),
   fill: aiming(
     "fill",
-    " [<value> | --stdin]",
+    " [<value> | --stdin | --secret NAME]",
     [0, 1],
-    (target, [value], flags) => ({ op: "fill", target, value: typed(value, flags) }),
-    { stdin: flag(), ...DURABLE_OPTIONS },
+    (target, [value], flags) => ({ op: "fill", target, ...typed("value", value, flags) }),
+    { ...TYPED_OPTIONS, ...DURABLE_OPTIONS },
   ),
   type: aiming(
     "type",
-    " [<text> | --stdin]",
+    " [<text> | --stdin | --secret NAME]",
     [0, 1],
-    (target, [text], flags) => ({ op: "type", target, text: typed(text, flags) }),
-    { stdin: flag(), ...DURABLE_OPTIONS },
+    (target, [text], flags) => ({ op: "type", target, ...typed("text", text, flags) }),
+    { ...TYPED_OPTIONS, ...DURABLE_OPTIONS },
   ),
   select: aiming(
     "select",
@@ -272,6 +227,13 @@ const STEP_VERBS: Readonly<Record<string, SessionVerb>> = {
   ),
   back: taking("back", [0, 0], () => ({ op: "back" }), {}),
   forward: taking("forward", [0, 0], () => ({ op: "forward" }), {}),
+  text: taking(
+    "text [<selector>] [--all]",
+    [0, 1],
+    ([selector], flags) => ({ op: "extract", selector, all: flags.on("all") || undefined }),
+    { all: flag("Of every match, as a JSON list") },
+  ),
+  eval: taking("eval '<javascript>'", [1, 1], ([fn = ""]) => ({ op: "eval", fn }), {}),
   act: taking("act '<json-step>'", [1, 1], ([json = ""]) => {
     try {
       return JSON.parse(json);
@@ -291,7 +253,10 @@ const reading = <T>(
 ) => ({
   usage: `${op} [options]`,
   options: Object.fromEntries(
-    fieldsOf(op).map(([name, { type }]) => [flagOf(name), type === "boolean" ? flag() : option()]),
+    fieldsOf(op).map(([name, { type, description }]) => [
+      flagOf(name),
+      type === "boolean" ? flag(description) : option(type === "string" ? "<text>" : "<n>", description),
+    ]),
   ),
   run(session: OpenSession, _args: readonly string[], flags: Flags) {
     const given = fieldsOf(op).map(([name, { type, min }]) => {
@@ -355,7 +320,10 @@ const PAGE_VERBS: Readonly<Record<string, SessionVerb>> = {
   dialog: {
     usage: "dialog accept|dismiss [--text <promptText>] [--persist]",
     takes: [1, 1],
-    options: { text: option(), persist: flag() },
+    options: {
+      text: option("<text>", "accept: what to answer a prompt"),
+      persist: flag("accept: all later ones, too"),
+    },
     async run(session, [action], flags) {
       const [promptText, isKept] = [flags.text("text"), flags.on("persist")];
       if (action !== "accept" && action !== "dismiss")
@@ -383,7 +351,7 @@ const PAGE_VERBS: Readonly<Record<string, SessionVerb>> = {
   },
   handoff: {
     usage: "handoff [--reason manual|auth_required|interactive_challenge|security_block]",
-    options: { reason: option() },
+    options: { reason: option("<reason>", "Why, for whoever looks at it") },
     async run(session, _args, flags) {
       const reason = flags.oneOf("reason", [
         "manual",
@@ -400,7 +368,7 @@ const PAGE_VERBS: Readonly<Record<string, SessionVerb>> = {
   },
   resume: {
     usage: "resume [--reviewed]",
-    options: { reviewed: flag() },
+    options: { reviewed: flag("You have looked at what was done to the page meanwhile") },
     async run(session, _args, flags) {
       const { value, meta } = await session.call(
         "handoffResume",
@@ -434,6 +402,9 @@ const PAGE_VERBS: Readonly<Record<string, SessionVerb>> = {
       const { leaseId, generation, deadlineMs, readOnly } = session.state;
       const { handoffState, turn, writer } = meta;
       const expiresInMs = Math.max(0, deadlineMs - Date.now());
+      const secrets = session.state.hasSecrets
+        ? (await session.request<Contracts.ListLeaseSecretsReply>("/secrets")).secrets
+        : [];
       const payload = {
         leaseId,
         generation,
@@ -444,17 +415,23 @@ const PAGE_VERBS: Readonly<Record<string, SessionVerb>> = {
         writer,
         tabs: tabs.length,
         readOnly,
-        capabilities: summarizeSessionCapabilities(capabilitiesOf(readOnly)),
+        secrets: secrets.map(({ name, allowedOrigins, type }) => ({ name, allowedOrigins, type })),
+        capabilities: summarizeSessionCapabilities(capabilitiesOf(session.state)),
       };
-      const who = writer ? ` writer=${writer}` : "";
-      const text = `Session "${session.name}" lease=${leaseId} gen=${generation} expiresIn=${Math.round(expiresInMs / 1000)}s handoff=${handoffState} turn=${turn ?? "?"}${who} tabs=${tabs.length} readOnly=${readOnly}`;
-      return { payload, text };
+      const paused = "PAUSED, take it back with: belljar browse resume";
+      const text = [
+        `Session "${session.name}" at ${tabs.find(({ active }) => active)?.url}`,
+        `expiresIn=${Math.round(expiresInMs / 1000)}s tabs=${tabs.length} readOnly=${readOnly}`,
+        secrets.length ? `secrets=${secrets.map(({ name }) => name).join(",")}` : "",
+        handoffState === "paused_for_human" ? paused : "",
+      ];
+      return { payload, text: text.filter(Boolean).join(" ") };
     },
   },
   capabilities: {
     usage: "capabilities",
     async run({ state }) {
-      const capabilities = capabilitiesOf(state.readOnly);
+      const capabilities = capabilitiesOf(state);
       const lines = SESSION_FEATURES.map((name) => {
         const feature = capabilities.features[name];
         return name.padEnd(20) + (feature.supported ? "yes" : `no (${feature.reason})`);
@@ -465,13 +442,14 @@ const PAGE_VERBS: Readonly<Record<string, SessionVerb>> = {
   },
 };
 
-const capabilitiesOf = (readOnly: boolean) =>
+const capabilitiesOf = ({ readOnly, hasSecrets }: OpenSession["state"]) =>
   describeSessionCapabilities({
     surface: "cli",
     transport: "remote",
     role: "owner",
     capability: "full",
     readOnly,
+    secretTripwire: hasSecrets,
   });
 
 /** One that needs no open session. */
@@ -491,6 +469,12 @@ async function effect(flags: Flags, path: string, json?: object): Promise<Answer
   }
 }
 
+/** Nothing was left to close, which is what was wanted. */
+const overWith = ({ code, message }: CliError): Answer => ({
+  payload: { alreadyEnded: true, code },
+  text: message,
+});
+
 const OTHER_VERBS: Readonly<Record<string, OtherVerb>> = {
   open: {
     usage: "open <url> [options]",
@@ -502,14 +486,14 @@ const OTHER_VERBS: Readonly<Record<string, OtherVerb>> = {
     usage: "close",
     run: (_args, flags, name, saved) =>
       saved.alone(name, async () => {
-        const session = savedSession(name, saved);
-        const retirement = await closeSession(saved, name, session, flags);
-        return retirement
-          ? { payload: { retirement }, text: `Closed session "${name}" (lease=${session.leaseId})` }
-          : {
-              payload: { alreadyEnded: true },
-              text: `Session "${name}" was already retired or expired; cleared local cursor.`,
-            };
+        if (saved.read(name).isLost) {
+          saved.forget(name);
+          return overWith(lostWithServer(name));
+        }
+        const ended = await closeSession(saved, name, savedSession(name, saved), flags);
+        return ended instanceof CliError
+          ? overWith(ended)
+          : { payload: { retirement: ended }, text: `Closed session "${name}"` };
       }),
   },
   ls: {
@@ -541,13 +525,18 @@ const OTHER_VERBS: Readonly<Record<string, OtherVerb>> = {
   effect: {
     usage: "effect [<key>] [--run R]",
     takes: [0, 1],
-    options: { run: option() },
+    options: { run: DURABLE_OPTIONS.run },
     run: ([key], flags) => effect(flags, key ? `/${encodeURIComponent(key)}` : ""),
   },
   settle: {
     usage: "settle <key> --applied|--not-applied --proof TEXT [--run R]",
     takes: [1, 1],
-    options: { run: option(), applied: flag(), "not-applied": flag(), proof: option() },
+    options: {
+      run: DURABLE_OPTIONS.run,
+      applied: flag("It was done"),
+      "not-applied": flag("It was not"),
+      proof: option("<text>", "How you know"),
+    },
     async run([key = ""], flags) {
       const [applied, proof] = [flags.on("applied"), flags.text("proof")];
       if (applied === flags.on("not-applied")) throw badRequest(`Usage: belljar browse ${this.usage}`);
@@ -571,6 +560,12 @@ function numbersLast(argv: readonly string[]): string[] {
   return [...argv.filter((arg) => !isNumber(arg)), "--", ...argv.filter(isNumber)];
 }
 
+const COMMON_OPTIONS = {
+  session: option("<name>", "Which one, if there are several (default: default)"),
+  ...SERVER_OPTIONS,
+  json: flag("Print all there is to know, as JSON"),
+};
+
 export function runBrowse([verb = "--help", ...argv]: readonly string[]): Promise<number> {
   const other = Object.hasOwn(OTHER_VERBS, verb) ? OTHER_VERBS[verb] : undefined;
   const onSession = Object.hasOwn(SESSION_VERBS, verb) ? SESSION_VERBS[verb] : undefined;
@@ -579,19 +574,21 @@ export function runBrowse([verb = "--help", ...argv]: readonly string[]): Promis
     usage: `browse ${usage}`,
     summary: "",
     takes,
-    options: { session: option(), ...SERVER_OPTIONS, json: flag(), ...options },
+    options: { ...options, ...COMMON_OPTIONS },
     async run(args: readonly string[], flags: Flags): Promise<Answer> {
       const name = flags.text("session") ?? "default";
       const saved = new SavedSessions(runtimeDir());
       const { payload, text } = other
         ? await other.run(args, flags, name, saved)
         : await saved.alone(name, async () => {
-            if (!onSession) throw badRequest(`Unknown browse subcommand: ${verb}\n\n${HELP}`);
+            if (!onSession) throw badRequest(unknownCommand(verb));
             return onSession.run(await OpenSession.find(name, saved, flags), args, flags);
           });
       return { payload: { ok: true, session: name, ...(payload as object) }, text };
     },
   };
   const given = verb === "scroll" ? numbersLast(argv) : argv;
-  return runCommand(command, /^(?:-h|--help)$/.test(verb) ? ["--help"] : given, HELP);
+  const isHelp = /^(?:-h|--help|help)$/.test(verb);
+  const help = other || onSession ? helpOfVerb(verb, usage, command.options) : BROWSE_HELP;
+  return runCommand(command, isHelp ? ["--help"] : given, help);
 }

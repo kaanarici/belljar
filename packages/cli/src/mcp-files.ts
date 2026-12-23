@@ -7,17 +7,18 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { MAX_TRACE_BYTES, saveAtomically, WIRE_LIMITS } from "@belljar/contracts";
 import { compileTrace, parseAndVerifyTrace, runCompiledWorkflow } from "@belljar/sdk";
 import { CliError } from "./command.ts";
-import type { McpSessions } from "./mcp-sessions.ts";
+import { arriving } from "./downloads.ts";
+import type { McpSession, McpSessions } from "./mcp-sessions.ts";
 import {
-  adding,
+  ADDING,
   answer,
   bool,
-  changing,
+  CHANGING,
   invalid,
-  looking,
   loose,
   oneOf,
   type Tool,
+  type ToolResult,
   text,
 } from "./mcp-tool.ts";
 
@@ -97,29 +98,23 @@ export class OutputDir {
   }
 }
 
-const OUT = text(
-  "New file inside the server's output dir (absolute or relative to it; never overwritten); default: a fresh subdir",
-);
+const OUT = text();
 
 export const fileTools = (sessions: McpSessions, dir: OutputDir): Tool[] => [
   sessions.tool({
-    name: "browser_downloads",
-    description:
-      "List files the session downloaded with filename, bytes, sha256 and the page's suggested filename. Two same-name downloads are two entries.",
-    hints: looking("List downloads"),
-    run: async ({ session }) => answer({ downloads: await session.listDownloads() }),
-  }),
-  sessions.tool({
     name: "browser_download",
-    description:
-      "Save one download (by filename or a unique suggested filename) to a new file and return its path, bytes and sha256.",
-    fields: { filename: text("Filename from browser_downloads"), outPath: OUT },
-    needs: ["filename"],
-    hints: adding("Save download"),
+    description: "List downloads, or save the one with filename. outPath is a new file in the output folder.",
+    fields: { filename: text(), outPath: OUT },
+    hints: ADDING,
     async run({ session }, { filename: wanted, outPath }) {
+      if (wanted === undefined) return answer({ downloads: await session.listDownloads() });
       let about = {};
       const path = await dir.save(outPath, wanted, async (draft) => {
-        const { filename, bytes, sha256 } = await session.downloadFile(wanted, draft);
+        const { filename, bytes, sha256 } = await arriving(
+          wanted,
+          () => session.downloadFile(wanted, draft),
+          () => session.listDownloads(),
+        );
         about = { filename, bytes, sha256 };
       });
       return answer({ ...about, path });
@@ -127,10 +122,13 @@ export const fileTools = (sessions: McpSessions, dir: OutputDir): Tool[] => [
   }),
   sessions.tool({
     name: "browser_upload",
-    description: `Stage base64 bytes (up to ${WIRE_LIMITS.MAX_JSON_UPLOAD_BYTES} bytes) as a file for an upload step; pass the returned path as files[] of an {op:"upload"} step.`,
-    fields: { filename: text("File name the page will see"), contentBase64: text("File content, base64") },
+    description: "Send a file; its path goes into files of an upload step.",
+    fields: {
+      filename: text(),
+      contentBase64: text(),
+    },
     needs: ["filename", "contentBase64"],
-    hints: adding("Stage upload"),
+    hints: ADDING,
     async run({ session }, { filename, contentBase64 }) {
       if (contentBase64.length > (WIRE_LIMITS.MAX_JSON_UPLOAD_BYTES * 4) / 3 + 4)
         throw new CliError("payload_too_large", "contentBase64 exceeds the upload limit");
@@ -140,15 +138,9 @@ export const fileTools = (sessions: McpSessions, dir: OutputDir): Tool[] => [
   }),
   sessions.tool({
     name: "browser_pdf",
-    description:
-      "Print the current page to PDF (Page.printToPDF), save it to a new file and return path, pageCount, bytes and sha256.",
-    fields: {
-      outPath: OUT,
-      landscape: bool("Landscape orientation"),
-      printBackground: bool("Print CSS backgrounds"),
-      pageRanges: text('Pages to print, e.g. "1-3, 5"'),
-    },
-    hints: adding("Print PDF"),
+    description: "Save the page as PDF. Secrets are not covered in it.",
+    fields: { outPath: OUT, landscape: bool(), printBackground: bool(), pageRanges: text("1-3, 5") },
+    hints: ADDING,
     async run({ session }, { outPath, ...how }) {
       const { data, pageCount, mimeType } = await session.pdf(how);
       const file = await dir.saveBytes(outPath, "page.pdf", async () => data);
@@ -158,19 +150,21 @@ export const fileTools = (sessions: McpSessions, dir: OutputDir): Tool[] => [
   sessions.tool({
     name: "browser_trace",
     description:
-      "Start, stop, list, or download signed .belljartrace recordings on a session. Files stay inside the output dir with 0600 permissions.",
+      "Record the session as a signed file, and replay one without a model. replay takes traceId or tracePath, and publicKeyPath or allowUnpinned; it stops where the page differs, and fills no secret.",
     fields: {
-      action: oneOf(
-        ["start", "stop", "list", "download"],
-        'Trace operation: "start", "stop", "list", or "download"',
-      ),
-      traceId: text("Trace id (optional for start, required for download)"),
-      recordCredentialedGets: bool("start: include credentialed JSON GET metadata (default: false)"),
-      out: text("stop/download: new file path inside the MCP output dir (never overwritten)"),
+      action: oneOf(["start", "stop", "list", "download", "replay"]),
+      traceId: text(),
+      outPath: OUT,
+      recordCredentialedGets: bool(),
+      tracePath: text(),
+      publicKeyPath: text(),
+      allowUnpinned: bool("Trust the key in the file"),
+      params: loose<Record<string, string>>(""),
     },
     needs: ["action"],
-    hints: adding("Record or download trace"),
-    async run(on, { action, traceId, recordCredentialedGets, out }) {
+    hints: CHANGING,
+    async run(on, { action, traceId, recordCredentialedGets, outPath: out, ...how }) {
+      if (action === "replay") return replay(on, dir, { traceId, ...how });
       const { session } = on;
       if (action === "list") return answer({ ok: true, ...(await session.listTraces()) });
       if (action === "start") {
@@ -199,30 +193,28 @@ export const fileTools = (sessions: McpSessions, dir: OutputDir): Tool[] => [
       return answer({ ok: true, ...signed, ...file });
     },
   }),
-  sessions.tool({
-    name: "browser_trace_replay",
-    description:
-      "Verify, compile, and deterministically replay a signed .belljartrace by traceId or confined tracePath. Fails closed without a pinned key unless allowUnpinned is true; never authorizes secrets.",
-    fields: {
-      traceId: text("Trace id recorded on or archived for this session"),
-      tracePath: text("Path to a .belljartrace file inside the MCP output dir"),
-      publicKeyPath: text("Path to a pinned Ed25519 public key PEM inside the MCP output dir"),
-      allowUnpinned: bool("Allow tracePath verified only against its embedded key (default: false)"),
-      params: loose<Record<string, string>>("Optional string parameter map for compiled workflow steps"),
-    },
-    hints: changing("Replay signed trace"),
-    async run({ session, policy }, { traceId, tracePath, publicKeyPath, allowUnpinned, params = {} }) {
-      if (Boolean(traceId) === Boolean(tracePath))
-        throw invalid("Provide exactly one of traceId or tracePath");
-      const bad = Object.entries(params).find(([, value]) => typeof value !== "string");
-      if (bad) throw invalid(`params.${bad[0]} must be a string`);
-      const key = publicKeyPath && dir.read(publicKeyPath, "publicKeyPath", MAX_KEY_BYTES);
-      const ndjson = tracePath
-        ? dir.read(tracePath, "tracePath", MAX_TRACE_BYTES)
-        : (await session.downloadTrace(traceId ?? "")).ndjson;
-      const workflow = compileTrace(parseAndVerifyTrace(ndjson, key), { allowUnpinnedKey: allowUnpinned });
-      const run = { session, egressPolicy: policy, forbidSecrets: true, params };
-      return answer(await runCompiledWorkflow(workflow, run));
-    },
-  }),
 ];
+
+interface Replay {
+  readonly traceId?: string;
+  readonly tracePath?: string;
+  readonly publicKeyPath?: string;
+  readonly allowUnpinned?: boolean;
+  readonly params?: Readonly<Record<string, string>>;
+}
+async function replay(
+  { session, policy }: McpSession,
+  dir: OutputDir,
+  { traceId, tracePath, publicKeyPath, allowUnpinned, params = {} }: Replay,
+): Promise<ToolResult> {
+  if (Boolean(traceId) === Boolean(tracePath)) throw invalid("Provide exactly one of traceId or tracePath");
+  const bad = Object.entries(params).find(([, value]) => typeof value !== "string");
+  if (bad) throw invalid(`params.${bad[0]} must be a string`);
+  const key = publicKeyPath && dir.read(publicKeyPath, "publicKeyPath", MAX_KEY_BYTES);
+  const ndjson = tracePath
+    ? dir.read(tracePath, "tracePath", MAX_TRACE_BYTES)
+    : (await session.downloadTrace(traceId ?? "")).ndjson;
+  const workflow = compileTrace(parseAndVerifyTrace(ndjson, key), { allowUnpinnedKey: allowUnpinned });
+  const run = { session, egressPolicy: policy, forbidSecrets: true, params };
+  return answer(await runCompiledWorkflow(workflow, run));
+}

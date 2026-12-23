@@ -83,19 +83,19 @@ async function checkAgent({ state, agentBrowser, model, queued, acted }: ReturnT
     const listed = (await rpc("tools/list")).result?.tools ?? [];
     const agentTool = listed.find((t) => t.name === "browser_agent_run");
     expect(agentTool).toBeDefined();
-    const maxStepsProp = (agentTool?.inputSchema.properties as { maxSteps?: Record<string, unknown> })
-      ?.maxSteps;
-    expect(maxStepsProp?.minimum).toBe(1);
-    expect(maxStepsProp?.maximum).toBe(100);
-
     const sessionId = String(
       meta(await call("browser_open", { url: "https://shop.example/search", allow: ["*"] })).sessionId,
     );
 
     // Out-of-bounds maxSteps rejected before the first model HTTP call.
-    expect(err(await call("browser_agent_run", { sessionId, goal: "x", maxSteps: 101 })).code).toBe(
-      "invalid_arguments",
-    );
+    for (const [maxSteps, message] of [
+      [0, "maxSteps must be >= 1"],
+      [101, "maxSteps must be <= 100"],
+    ])
+      expect(err(await call("browser_agent_run", { sessionId, goal: "x", maxSteps }))).toEqual({
+        code: "invalid_arguments",
+        message: String(message),
+      });
     expect(state.httpCalls).toBe(0);
 
     // Multi-step task + strict schema + redacted fill readback + follow-up.

@@ -14,10 +14,10 @@ Needs Bun 1.4.4+ and Google Chrome (auto-detected, or set `BELLJAR_CHROME_PATH`)
 ```bash
 git clone https://github.com/kaanarici/belljar.git && cd belljar
 bun install
-bun run belljar browse --help
+bun run belljar open https://news.ycombinator.com
 ```
 
-From the clone, use `bun run belljar` wherever this guide says `belljar`. `bun run doctor` launches Chrome; help does not.
+From the clone, use `bun run belljar` wherever this guide says `belljar`. Each command has its own `--help`.
 
 ## Pick a surface
 
@@ -33,15 +33,16 @@ From the clone, use `bun run belljar` wherever this guide says `belljar`. `bun r
 4. Re-snapshot after navigation, or when an action is refused with `stale_snapshot`, `ambiguous_ref` or `target_not_found`.
 
 ```bash
-belljar browse open https://news.ycombinator.com --allow https://news.ycombinator.com
-belljar browse open https://news.ycombinator.com --allow https://news.ycombinator.com --read-only
+belljar open https://news.ycombinator.com             # one page, in one go
+belljar browse open https://news.ycombinator.com      # keep it open; --read-only lets no write out
 belljar browse snapshot                 # full tree with @eN refs
 belljar browse snapshot --interactive   # controls with context on long pages
 belljar browse click @e12               # prints the effect, and the tab if it opened one
 belljar browse click --name Send --role button   # by what the page calls it; no snapshot needed
 belljar browse fill --name Email ada@example.com
-belljar browse act '{"op":"extract","selector":"h1"}'                # prints the text
-belljar browse act '{"op":"eval","fn":"() => document.title"}'       # prints the value
+belljar browse text h1                  # the text of the page, or of what a selector matches
+belljar browse eval document.title      # the value of any JavaScript
+belljar browse fill --name Password --secret pw   # see "Secrets and TOTP"
 belljar browse snapshot --diff          # only lines that changed
 belljar browse fill @e4 --stdin < value.txt   # value never echoed
 belljar browse hover @e9
@@ -49,12 +50,11 @@ belljar browse back
 belljar browse scroll 600
 belljar browse dialog accept            # accept the NEXT dialog only, then dismiss (--persist keeps accepting, --text fills a prompt)
 belljar browse dialogs                  # list auto-handled dialogs
-belljar browse status                   # lease, readOnly, handoff state, tabs, unsupported features
-belljar browse capabilities             # transport, role, readOnly, and which features browse can invoke
+belljar browse status                   # address, time left, tabs, secrets, and whether it is paused
 belljar browse close
 ```
 
-Use `interactive: true` on MCP `browser_open` or `browser_snapshot`, or on SDK `session.snapshot()`, to find controls. Omit it to verify page text after acting. Each view tracks its own changes.
+Use `interactive: true` on MCP `browser_snapshot` or SDK `session.snapshot()` to find controls. Omit it to verify page text after acting. Each view tracks its own changes.
 
 Rules that keep you out of trouble:
 
@@ -82,13 +82,24 @@ Steps for `act()`, with their fields: `goto` (`url`), `click` and `hover` (`targ
 
 `act()`, `run()` and `goto()` throw for a refused or failed step, with `reason` and `receipt` on the error. In a loop that hands results to a model, pass `{ throwOnRefusal: false }` and read `receipt.ok` and `receipt.error`.
 
-`session.capabilities()` reports transport (`local` or `remote`), role, capability and `readOnly`, plus whether each feature (`watch`, recordings, downloads, uploads, dialogs, cookies, raw CDP, Playwright mode, live view, handoff, profiles, tabs, fork, humanize, request hooks, secrets) works on this session and the reason when it does not. Check it before reaching for a local-only feature on a remote session. `belljar browse capabilities` and MCP `browser_capabilities` list only features that surface can invoke (dialogs, tabs, handoff, humanize); others read `not_exposed_on_surface`. Local sessions on Node 24 report raw CDP and Playwright mode as `bun_runtime_required`.
+`session.capabilities()` reports transport (`local` or `remote`), role, capability and `readOnly`, plus whether each feature (`watch`, recordings, downloads, uploads, dialogs, cookies, raw CDP, Playwright mode, live view, handoff, profiles, tabs, fork, humanize, request hooks, secrets) works on this session and the reason when it does not. Check it before reaching for a local-only feature on a remote session. `belljar browse capabilities` and MCP `browser_sessions` with a `sessionId` list only features that surface can invoke; others read `not_exposed_on_surface`. Local sessions on Node 24 report raw CDP and Playwright mode as `bun_runtime_required`.
 
 Errors are typed: `ActionRefusalError` (with `reason` and `receipt`), its subclass `EgressRefusedError` (with `url`), `LeaseRefusedError` (`outcome`, `reason`, `retryAfterMs`), `SessionClosedError` (`reason`, for example `gate_ended`), `ActionUnknownAfterDispatchError` (it may have happened: look at the page, do not repeat it), `SessionsLeftOpenError` (`leaseIds`; call `browser.close()` again).
 
 ## Secrets and TOTP
 
 Never type a password or one-time code yourself. Register it once; fill it by name.
+
+In the shell and over MCP the person lists them in a file only they can read (`chmod 600`). Ask for one if you need a login and have no secret for it:
+
+```json
+{ "secrets": [{ "name": "app_pw", "env": "APP_PW", "allowedOrigins": ["https://app.example.com"] }] }
+```
+
+- Shell: `belljar browse open <url> --secrets-file secrets.json`, then `belljar browse fill --name Password --secret app_pw`.
+- MCP: `belljar mcp --secrets-file secrets.json`. `browser_open` answers with the names, and `browser_fill_secret` fills one: `{"sessionId":"...","target":{"name":"Password"},"secret":"app_pw","submit":true}`.
+
+`"type": "totp"` makes a base32 seed fill the code of the moment. In the SDK:
 
 ```ts
 browser.registerSecret("app_pw", process.env.APP_PW ?? "", { allowedOrigins: ["https://app.example.com"] });
@@ -139,11 +150,27 @@ Replay matches by role and name and fails closed when the page drifts. Inspect a
 
 ## MCP
 
-```json
-{ "mcpServers": { "belljar": { "command": "bun", "args": ["/abs/path/to/belljar/packages/cli/src/cli.ts", "mcp"] } } }
+```bash
+claude mcp add belljar -- bun "$PWD/packages/cli/src/cli.ts" mcp   # in the clone
+belljar mcp --print-config                                         # JSON for any other client
 ```
 
-Tools: `browser_open` (pass `allow`, optional `readOnly`), `browser_snapshot`, `browser_act`, `browser_dialog` (one-shot accept by default, `persist: true` to keep accepting, dismiss, or list handled dialogs), `browser_screenshot`, `browser_tabs`, `browser_network_requests`, `browser_network_request`, `browser_detect_handoff`, `browser_yield` (human review: give the person `viewerUrl`; `resume` answers `waiting_for_person` until they press Return control there), `browser_call` (discovered tools), `browser_sessions`, `browser_capabilities`, `browser_close`.
+Answers are short unless you ask for more. `browser_open` gives the address, title and status, `browser_act` and `browser_fill_secret` what changed; `snapshot: true` on any of them adds the whole page.
+
+- `browser_open` (`url`, `allow`): a new session. `readOnly: true` lets no write out.
+- `browser_snapshot`: the page as text with refs. On a long page use `search`, or `interactive` for controls only.
+- `browser_act`: `steps`, with the fields listed above, after `gotoUrl` if given. `eval` needs a server started with `--allow-eval`.
+- `browser_fill_secret`: a password or one-time code by name.
+- `browser_screenshot`, `browser_pdf`, `browser_tabs`, `browser_watch` (wait for the page to change).
+- `browser_dialog`: answer the next alert, confirm or prompt; arm it before the step that opens one.
+- `browser_download`: list downloads, or save one with `filename`. `browser_upload`: send a file, whose path an `upload` step takes.
+- `browser_network_requests`: what the page loaded; with `requestId` and `part`, headers or body.
+- `browser_yield`: give the person `viewerUrl` for a CAPTCHA, login or payment. `resume` answers `waiting_for_person` until they press Return control there. `detect` tells whether the page needs a person.
+- `browser_fetch`: a page as markdown without a browser, 20,000 characters at a time.
+- `browser_call`: a tool the site brought along, named in `dynamicTools`.
+- `browser_trace`: record a run, and `replay` it without a model.
+- `browser_sessions`: open sessions, or one with its features and secrets. `browser_close` ends one.
+- With a model of the operator's (`--model-url`): `browser_nl_act`, `browser_nl_observe`, `browser_nl_extract`, `browser_nl_replay` and `browser_agent_run`.
 
 ## Playwright escape hatch
 

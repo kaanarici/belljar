@@ -30,13 +30,18 @@ import {
 import { costLimits } from "./model-costs.ts";
 
 const MODEL_OPTIONS = {
-  "model-url": option(),
-  model: option(),
-  transcript: option(),
-  "max-tokens": option(),
-  "max-cost-usd": option(),
+  "model-url": option("<url>", "Where the model answers"),
+  model: option("<name>", "Its name there"),
+  transcript: option("<path>", "Append each request, reply and receipt to this file, as JSON lines"),
+  "max-tokens": option("<n>", "Stop at so many tokens"),
+  "max-cost-usd": option(
+    "<x>",
+    "Stop at this cost, by the prices in BELLJAR_PRICE_INPUT_PER_M and _OUTPUT_PER_M",
+  ),
 };
-const SECRET_OPTIONS = { "allow-secret": repeated() };
+const SECRET_OPTIONS = {
+  "allow-secret": repeated("<name>", "A secret it may fill on the site that is open now (repeatable)"),
+};
 
 const driverOf = (session: OpenSession): AgentDriver => ({
   snapshot: async () => (await session.call("snapshot", { diff: false })).value,
@@ -168,7 +173,7 @@ export const MODEL_VERBS: Readonly<Record<string, SessionVerb>> = {
   }),
   extract: asking(
     'extract "<instruction>" --schema <file>',
-    { schema: option() },
+    { schema: option("<file>", "The JSON schema") },
     async (nl, instruction, _session, flags) => {
       const schema = schemaFrom(flags);
       if (!schema) throw badRequest('Usage: belljar browse extract "<instruction>" --schema <file>');
@@ -199,11 +204,11 @@ export const MODEL_VERBS: Readonly<Record<string, SessionVerb>> = {
     options: {
       ...MODEL_OPTIONS,
       ...SECRET_OPTIONS,
-      schema: option(),
-      "max-steps": option(),
-      cache: option(),
-      "on-drift": option(),
-      judge: flag(),
+      schema: option("<file>", "JSON schema that the result has to match"),
+      "max-steps": option("<n>", "Stop after so many steps"),
+      cache: option("<file>", "Keep the steps that worked here, and repeat them for the same goal"),
+      "on-drift": option("<fail|replan>", "When such a step no longer fits (default: fail)"),
+      judge: flag("Have the model check the end against the page"),
     },
     run: (session, [goal = ""], flags) => runTask(session, goal, flags),
   },

@@ -468,7 +468,7 @@ describe("Phase 3 real-Chrome E2E: per-lease secrets, TOTP, FleetRouter & MCP", 
       expect(opened.isError).toBeUndefined();
       const openMeta = JSON.parse(opened.content[0]?.text ?? "{}") as { sessionId: string };
 
-      const listed = await call(2, "browser_list_secrets", { sessionId: openMeta.sessionId });
+      const listed = await call(2, "browser_sessions", { sessionId: openMeta.sessionId });
       expect(listed.isError).toBeUndefined();
       const listedText = listed.content[0]?.text ?? "";
       expect(listedText).toContain("mcp_pass");
@@ -484,7 +484,7 @@ describe("Phase 3 real-Chrome E2E: per-lease secrets, TOTP, FleetRouter & MCP", 
       expect(fillPass.isError).toBeUndefined();
       expect(fillPass.content.map((c) => c.text).join("\n")).not.toContain(passwordVal);
 
-      const fillTotp = await call(4, "browser_totp", {
+      const fillTotp = await call(4, "browser_fill_secret", {
         sessionId: openMeta.sessionId,
         target: "#otp",
         secret: "mcp_totp",

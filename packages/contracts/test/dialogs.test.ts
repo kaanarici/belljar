@@ -116,7 +116,7 @@ describe("session capability rules", () => {
       "tabs",
       "humanize",
     ]);
-    expect(cli.features.secrets).toEqual({ supported: false, reason: "not_exposed_on_surface" });
+    expect(cli.features.secrets).toEqual({ supported: false, reason: "secret_tripwire_unwired" });
     expect(cli.features.rawCdp).toEqual({ supported: false, reason: "not_exposed_on_surface" });
     expect(
       describeSessionCapabilities({ transport: "remote", role: "owner", capability: "read", surface: "cli" })
