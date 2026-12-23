@@ -91,6 +91,7 @@ console.log(receipt.effect);
 - A second `snapshot()` tells only what changed since the one before, if the page is still the same document. `diff: false` always returns all of it.
 - To find controls on a long page, use `session.snapshot({ interactive: true, diff: false })`, `browse snapshot --interactive` or `interactive: true` on MCP `browser_open` and `browser_snapshot`. The view keeps the page header and each control's ancestors. Use a full snapshot to read status messages. Each view tracks its own diffs.
 - To use a daemon or router instead of local Chrome, pass `createBrowser({ endpoint, apiKey })`. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). When every browser is busy, `open()` throws `LeaseRefusedError`; `open({ waitMs: 60_000 })` waits for one instead.
+- A session on a server is yours until the server says it is gone. If a connection breaks while one is made or ended, the client asks again under the same key. If nobody answers, `browser.close()` throws `SessionsLeftOpenError` with the ids that may still be open, and calling it again tries again. An action that was sent and not answered, or cancelled on the way, throws `ActionUnknownAfterDispatchError`: look at the page before you repeat it. One cancelled before that is never sent.
 - On Node 24+, install the SDK tarball, or run `bun run build` and import `packages/sdk/dist/index.js` (self-contained ESM with `.d.ts`).
 
 ### Give it a task
@@ -196,7 +197,7 @@ await session.act({ op: "fill", target: "@e7", secret: "db_pw" }); // @e7: the p
 
 On a daemon or router, register it on the session: `await session.registerSecret("db_pw", value, { allowedOrigins })`. The value is held in the daemon's memory until the lease ends.
 
-The value is redacted from receipts, snapshots and traces. Requests that carry it to another origin are blocked and reported, including URL-encoded and base64 copies. Other transformations (encryption, splitting, compression) are not detected, so keep the allow-list tight.
+The value is redacted from receipts, snapshots and traces, and covered in screenshots ([limits](SECURITY.md#secrets-in-pictures)). Requests that carry it to another origin are blocked and reported, including URL-encoded and base64 copies. Other transformations (encryption, splitting, compression) are not detected, so keep the allow-list tight.
 
 ### Forks and speculative branches
 

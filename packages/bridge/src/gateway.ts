@@ -3,6 +3,7 @@
 // driver sees of the browser is this lease's own pages.
 import {
   ActionRefusalError,
+  CatalogOpError,
   type ControlRole,
   ignored,
   record,
@@ -244,6 +245,8 @@ export class CdpGateway {
   #onEvent(method: string, params: Params, sessionId: string | undefined): void {
     if (!sessionId) this.#onTargetEvent(method, params);
     if (!sessionId || !this.#isOwnSession(sessionId) || method.startsWith("Fetch.")) return;
+    // Those are for people, with every secret in them.
+    if (method === "Page.screencastFrame" && this.#control.hasSecrets) return;
     if (this.options.role === "observer" && !isObserverEvent(method)) return;
     for (const client of this.#clients.values()) {
       const isNamed = client.attaches || sessionId !== this.#control.sessionId;
@@ -327,6 +330,7 @@ export class CdpGateway {
     } catch (error) {
       if (error instanceof CommandRefused) fail(REFUSED, error.message);
       else if (error instanceof ActionRefusalError) fail(REFUSED, `${error.reason}: ${error.message}`);
+      else if (error instanceof CatalogOpError) fail(REFUSED, `${error.reason}: ${error.message}`);
       else if (error instanceof TabError) fail(REFUSED, "Cannot close foreign or last lease target");
       else if (error instanceof CdpProtocolError) fail(error.cdpCode, "cdp_protocol_error");
       else {
@@ -352,6 +356,10 @@ export class CdpGateway {
     const session = sessionId ?? this.#control.sessionId;
     if (!this.#isOwnSession(session)) throw new CommandRefused("Session is not owned by this lease");
     switch (method) {
+      case "Page.startScreencast":
+        if (this.#control.hasSecrets)
+          throw new CommandRefused("No screencast in a session with secrets: take PNG screenshots instead");
+        break;
       case "Browser.getVersion":
       case "Browser.setDownloadBehavior":
         return this.#askBrowser(method, params);

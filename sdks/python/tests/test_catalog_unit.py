@@ -35,6 +35,7 @@ from belljar._generated.local_daemon import (
     clean_local_daemon_env,
 )
 from belljar.client import _split_egress
+from belljar.held import HeldSession
 from belljar.transport import (
     HttpClient,
     HttpSessionTransport,
@@ -102,9 +103,10 @@ class CatalogUnitTest(unittest.TestCase):
 
     def test_browser_session_forwards_all_catalog_fields(self) -> None:
         transport = RecordingTransport({"tree": "root", "cursor": 1, "events": []})
+        http_client = HttpClient("http://127.0.0.1:1")
         session = BrowserSession(
-            http=HttpClient("http://127.0.0.1:1"),
-            api_key="k",
+            http=http_client,
+            held=HeldSession(http_client, "k", {}, set()),
             lease_id="l",
             handle="h",
             generation=1,

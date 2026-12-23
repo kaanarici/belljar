@@ -30,6 +30,7 @@ from belljar import (
     UploadReceipt,
     create_browser,
 )
+from belljar.held import HeldSession
 from belljar.transport import HttpClient, HttpSessionTransport, MAX_RESPONSE_BYTES
 
 PNG_HEADER_BYTES = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01"
@@ -115,7 +116,7 @@ def _make_session(origin: str, *, handle: str = "lease-1", generation: int = 3, 
     )
     return BrowserSession(
         http=http_client,
-        api_key="api_key_1",
+        held=HeldSession(http_client, "api_key_1", {}, set()),
         lease_id=handle,
         handle=handle,
         generation=generation,

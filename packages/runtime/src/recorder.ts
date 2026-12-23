@@ -5,6 +5,7 @@ import { copyFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import {
   defined,
+  ignored,
   type RecordingManifest,
   type RecordingTabTimeline,
   type RecordingVideoExport,
@@ -43,6 +44,20 @@ interface Recording {
   /** Videos being made of it: its frames have to stay. */
   exports: number;
   stopWatching?: () => void;
+  /** The newest picture nobody has checked yet, and the checking of it. */
+  unchecked?: ScreencastFrame;
+  checking?: Promise<void>;
+  /** No secret could be read when the last check ended. */
+  wasClean?: boolean;
+}
+
+/** What a recording asks about the pages of a session with secrets. Without one it keeps every picture. */
+export interface SecretWatch {
+  readonly hasSecrets: boolean;
+  /** Whether somebody who sees the tab in front could read a secret now. */
+  showsSecret(): Promise<boolean>;
+  /** A picture of the tab in front, or undefined while a secret can be read there. */
+  cleanFrame(): Promise<ScreencastFrame | undefined>;
 }
 
 export class Recorder {
@@ -53,6 +68,7 @@ export class Recorder {
   constructor(
     private readonly screencast: () => Screencast,
     private readonly lease: { readonly leaseId: string; readonly generation: number },
+    private readonly secrets?: SecretWatch,
   ) {}
 
   get dir(): string | null {
@@ -94,7 +110,7 @@ export class Recorder {
     this.#recording = recording;
     try {
       const stopWatching = await this.screencast().watch({
-        onFrame: (frame) => this.#save(recording, frame),
+        onFrame: (frame) => this.#onFrame(recording, frame),
       });
       // It may have been stopped while the screencast was starting.
       if (recording.stoppedAtMs || this.#recording !== recording) stopWatching();
@@ -106,6 +122,33 @@ export class Recorder {
       throw error;
     }
     return this.manifest();
+  }
+
+  #onFrame(recording: Recording, frame: ScreencastFrame): void {
+    if (!this.secrets?.hasSecrets) {
+      this.#save(recording, frame);
+      return;
+    }
+    recording.unchecked = frame;
+    recording.checking ??= this.#check(recording, this.secrets).finally(() => {
+      recording.checking = undefined;
+    });
+  }
+
+  /**
+   * Leaves out pictures a secret can be read in: a JPEG cannot be painted over. A picture is good if no secret
+   * was there before it and none is now. After one was, only a new picture is sure to be without it.
+   */
+  async #check(recording: Recording, secrets: SecretWatch): Promise<void> {
+    for (let frame = recording.unchecked; frame; frame = recording.unchecked) {
+      recording.unchecked = undefined;
+      const { wasClean } = recording;
+      recording.wasClean = !(await secrets.showsSecret().catch(() => true));
+      if (!recording.wasClean) continue;
+      const clean = wasClean ? frame : await secrets.cleanFrame().catch(ignored("recorder: picture"));
+      if (clean) this.#save(recording, clean);
+      else recording.wasClean = false;
+    }
   }
 
   #save(recording: Recording, { data, tabId, width, height, ...frame }: ScreencastFrame): void {
@@ -149,6 +192,13 @@ export class Recorder {
     if (!tab || tab.closed || stoppedAtMs || startedAtMs === undefined) return;
     tab.closed = true;
     tab.endOffsetMs = Date.now() - startedAtMs;
+  }
+
+  /** Stops once the last pictures are checked. */
+  async finish(): Promise<RecordingManifest> {
+    this.#recording?.stopWatching?.();
+    await this.#recording?.checking;
+    return this.stop();
   }
 
   stop(): RecordingManifest {

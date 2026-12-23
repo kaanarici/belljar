@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import json
 import os
 import secrets
 import shutil
 import signal
+import socket
+import ssl
 import subprocess
 import threading
 import time
@@ -200,13 +203,13 @@ class HttpClient:
                 exc.close()
             _raise_http_error(status_code, raw, retry_after)
             raise  # unreachable
-        except urllib.error.URLError as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise BelljarHttpError(
                 status=0,
                 code="network_error",
                 retryable=True,
-                reason=str(exc.reason),
-            ) from None
+                reason=str(getattr(exc, "reason", None) or exc),
+            ) from exc
 
     def request_json(
         self,
@@ -229,7 +232,17 @@ class HttpClient:
         )
         if status == 204 or not raw:
             return status, None, resp_headers
-        return status, json.loads(raw.decode("utf-8")), resp_headers
+        try:
+            return status, json.loads(raw.decode("utf-8")), resp_headers
+        except ValueError as exc:
+            # Cut off on the way.
+            raise BelljarHttpError(status=0, code="network_error", retryable=True, reason=str(exc)) from exc
+
+
+def is_unanswered(error: BelljarHttpError) -> bool:
+    """Whether the server may have done what it was asked: it was sent, and nothing came back."""
+    unsent = (ConnectionRefusedError, socket.gaierror, ssl.SSLError)
+    return error.status == 0 and not isinstance(getattr(error.__cause__, "reason", None), unsent)
 
 
 def _write_private_file(path: Path, content: str) -> None:
@@ -496,14 +509,22 @@ class HttpSessionTransport:
         }
         if idempotency_key is not None:
             headers["idempotency-key"] = idempotency_key
-        _, data, _ = self._http.request_json(
-            "POST",
-            self._lease_path("/ops"),
-            bearer=self._grant_token,
-            headers=headers,
-            body={"op": op, "args": args},
-            timeout=timeout,
-        )
+        try:
+            _, data, _ = self._http.request_json(
+                "POST",
+                self._lease_path("/ops"),
+                bearer=self._grant_token,
+                headers=headers,
+                body={"op": op, "args": args},
+                timeout=timeout,
+            )
+        except BelljarHttpError as exc:
+            # A look at the page can be repeated. Everything else that has a key may have happened.
+            if idempotency_key is None or op == "snapshot" or not is_unanswered(exc):
+                raise
+            raise BelljarHttpError(
+                status=0, code="action_unknown_after_dispatch", retryable=False, reason=exc.reason
+            ) from exc
         meta = data.get("meta") if isinstance(data, dict) and isinstance(data.get("meta"), dict) else {}
         value = data["value"] if isinstance(data, dict) else None
         return value, meta

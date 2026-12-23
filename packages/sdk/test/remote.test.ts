@@ -7,8 +7,8 @@ import http from "node:http";
 import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isProcessAlive } from "@belljar/contracts";
-
+import { formatGenerationEtag, isProcessAlive } from "@belljar/contracts";
+import { Daemon } from "../../daemon/test/harness.ts";
 import {
   type BrowserSession,
   createBrowser,
@@ -16,6 +16,7 @@ import {
   UnsupportedRemoteOperationError,
   verifyReceipt,
 } from "../src/index.ts";
+import { connect } from "./connect.ts";
 import { type SpawnedDaemon, spawnTestDaemon } from "./test-daemon.ts";
 
 function serveFixture(req: http.IncomingMessage, res: http.ServerResponse) {
@@ -232,4 +233,47 @@ describe("RemoteLeaseProvider SDK parity & 1-RTT budget", () => {
       await browser.close();
     }
   }, 30_000);
+
+  test("a cancelled click does not reach the page, and a profile the server keeps does", async () => {
+    const cookies: (string | undefined)[] = [];
+    const site = http.createServer((req, res) => {
+      cookies.push(req.headers.cookie);
+      const cookie = req.url === "/login" && { "set-cookie": "theme=dark; Path=/; Max-Age=600" };
+      res.writeHead(200, { "content-type": "text/html", ...cookie });
+      res.end('<title>0</title><button onclick="document.title++">Go</button>');
+    });
+    await once(site.listen(0, "127.0.0.1"), "listening");
+    const origin = `http://127.0.0.1:${(site.address() as net.AddressInfo).port}`;
+    const local = { warmPoolSize: 0, maxConcurrent: 1 };
+    await using server = new Daemon({ backend: undefined, local, encryptionKey: new Uint8Array(32).fill(7) });
+    const { browser } = connect(server);
+    try {
+      const session = await browser.open({ allow: [origin] });
+      await session.goto(`${origin}/login`);
+      const click = { op: "click", target: "button" } as const;
+      const clicks = async () => (await session.tabs())[0]?.title;
+      const cancelled = session.act(click, { signal: AbortSignal.abort() });
+      await expect(cancelled).rejects.toMatchObject({ code: "aborted", message: "action_aborted" });
+      expect((await session.act(click)).ok).toBe(true);
+      expect(await clicks()).toBe("1");
+      const at = `/v1/leases/${session.lease.leaseId}`;
+      const { owner } = (await server.ask(`${at}?include=owner`)).body;
+      const attach = { op: "attach", capability: "full" };
+      const headers = { "if-match": formatGenerationEtag(session.lease.generation) };
+      const { grant } = (
+        await server.ask(`${at}/control`, "POST", { token: owner.token, headers, body: attach })
+      ).body;
+      const body = { profileId: "work" };
+      const saved = await server.ask(`${at}/profile/save`, "POST", { token: grant.token, headers, body });
+      expect(saved.status).toBe(200);
+      await session.close();
+      const next = await browser.open({ allow: [origin], profile: { profileId: "work" } });
+      await next.goto(origin);
+      expect(cookies.at(-1) ?? cookies.at(-2)).toBe("theme=dark");
+      expect(next.profileVersion).toBeUndefined();
+    } finally {
+      await browser.close();
+      site.close();
+    }
+  }, 60_000);
 });

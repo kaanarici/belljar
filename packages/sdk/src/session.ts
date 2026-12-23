@@ -16,6 +16,7 @@ import {
   type OpenHandoffEndpointOptions,
   type SaveSessionProfileOptions,
 } from "./custody.ts";
+import { isGone } from "./held-session.ts";
 import { HookBus, refusalHookReason, withTarget } from "./hooks.ts";
 import * as NetworkInspection from "./network-inspection.ts";
 import type { DownloadedLeaseTrace, DownloadTraceOptions } from "./remote-files.ts";
@@ -107,12 +108,14 @@ export class BrowserSession {
       localBridgeAvailable: typeof Bun !== "undefined",
     });
   }
+  /** What was asked for when it was opened. A session from `attachSession` does not know, and says `{}`. */
   get egressPolicy(): Contracts.EgressPolicy {
     return structuredClone(this.#origin.egressPolicy);
   }
   get forkMetadata(): Contracts.ForkSessionMetadata | undefined {
     return this.#origin.forkMetadata;
   }
+  /** Of the profile that was put into the browser from here. A server does not say which version it used. */
   get profileVersion(): number | undefined {
     return this.#profileVersion;
   }
@@ -563,7 +566,10 @@ export class BrowserSession {
     this.#custody.closedReason ??= reason;
     this.#hooks.close();
     await this.#custody.close();
-    this.#retirement = await this.#on.end(reason);
+    this.#retirement = await this.#on.end(reason).catch((error: unknown) => {
+      if (isGone(error)) this.#origin.onClosed(this);
+      throw error;
+    });
     this.#origin.onClosed(this);
     return this.#retirement;
   }

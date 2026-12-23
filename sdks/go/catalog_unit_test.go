@@ -325,9 +325,11 @@ func TestWatchCloseConcurrentRace(t *testing.T) {
 		t.Fatal(err)
 	}
 	tr := NewHTTPSessionTransport(hc, "h1", 1, "grant", "local")
+	held := (&holder{}).hold(hc, "k", nil)
+	held.path = "/v1/leases/h1"
 	sess := &BrowserSession{
 		http:       hc,
-		apiKey:     "k",
+		held:       held,
 		LeaseID:    "l",
 		Handle:     "h1",
 		Generation: 1,

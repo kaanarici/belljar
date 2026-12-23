@@ -4,6 +4,27 @@ import { BelljarError, type RetirementReason } from "@belljar/contracts";
 /** Why a session stopped: its retirement reason, or `gate_ended` when an `onGate` hook returned `end()`. */
 export type SessionClosedReason = RetirementReason | "gate_ended";
 
+/**
+ * The server did not confirm that these ended, so they may stay open until their time is up. The client still
+ * holds them: `close()` tries again.
+ */
+export class SessionsLeftOpenError extends BelljarError {
+  readonly code = "sessions_left_open";
+
+  /** `leaseIds` has `undefined` for one that was asked for and never confirmed. */
+  constructor(
+    readonly leaseIds: readonly (string | undefined)[],
+    readonly errors: readonly unknown[],
+  ) {
+    const names = leaseIds.map((id) => id ?? "one never confirmed").join(", ");
+    super(`${leaseIds.length} session(s) may still be open on the server: ${names}`, {
+      retryable: true,
+      cause: errors[0],
+    });
+    this.name = "SessionsLeftOpenError";
+  }
+}
+
 /** Thrown by every call on a session that is closed or closing. */
 export class SessionClosedError extends BelljarError {
   readonly code = "session_closed";
