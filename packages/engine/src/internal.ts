@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-export { buildAcceptLanguages } from "./chrome.ts";
+export { buildAcceptLanguages, launchChrome } from "./chrome.ts";
 export type {
   CrossOriginFramePlaceholder,
   RawSnapshotResult,

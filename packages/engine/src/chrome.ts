@@ -47,6 +47,10 @@ export interface ChromeOptions {
   readonly extraArgs?: readonly string[];
   /** Lets CDP load extensions. */
   readonly hasExtensions?: boolean;
+  /** Decrypts with the keychain of the machine, which may ask its user. */
+  readonly hasSystemKeychain?: boolean;
+  /** Puts something into its new profile before it starts. */
+  readonly prepare?: (userDataDir: string) => void;
 }
 
 export interface LaunchedChrome {
@@ -140,7 +144,7 @@ export function buildChromeArgs(
     `--user-data-dir=${userDataDir}`,
     "--no-first-run",
     "--no-default-browser-check",
-    ...(platform === "darwin" ? ["--use-mock-keychain"] : []),
+    ...(platform === "darwin" && !options.hasSystemKeychain ? ["--use-mock-keychain"] : []),
     "--disable-blink-features=AutomationControlled",
     "--disable-background-networking",
     "--disable-breakpad",
@@ -194,6 +198,7 @@ export function writePreferences(userDataDir: string, profile: RenderProfile): v
 function spawnChrome(options: ChromeOptions, userDataDir: string) {
   const { executablePath, profile, caBundlePem } = options;
   writePreferences(userDataDir, profile);
+  options.prepare?.(userDataDir);
   const args = buildChromeArgs(options, userDataDir);
   // Some servers send only their own certificate, which no pin covers.
   const isSeeded = caBundlePem !== undefined && seedChromeNssDb(userDataDir, caBundlePem);
