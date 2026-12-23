@@ -2,13 +2,13 @@
 // What a router calls a session. The handle itself says which daemon has it and whose it is, sealed with a
 // secret all replicas share, so any of them can find a session without asking the database.
 import { createCipheriv, createDecipheriv, createHmac } from "node:crypto";
+import { WIRE_LIMITS } from "@belljar/contracts";
 
 export interface Route {
   readonly nodeId: string;
   readonly bootId: string;
   readonly leaseId: string;
   readonly principalId: string;
-  readonly deadlineMs: number;
 }
 
 export const MIN_ROUTE_SECRET_BYTES = 32;
@@ -23,9 +23,9 @@ export class Handles {
     this.#key = createHmac("sha256", secret).update("belljar route handle").digest();
   }
 
-  /** The same session always gets the same handle. */
-  seal({ nodeId, bootId, leaseId, principalId, deadlineMs }: Route): string {
-    const plain = JSON.stringify([nodeId, bootId, leaseId, principalId, deadlineMs]);
+  /** The same session always gets the same handle. It can still be given more time, so its end is no part of it. */
+  seal({ nodeId, bootId, leaseId, principalId }: Route, openedAtMs: number): string {
+    const plain = JSON.stringify([nodeId, bootId, leaseId, principalId, openedAtMs]);
     const iv = createHmac("sha256", this.#key).update(plain).digest().subarray(0, 12);
     const cipher = createCipheriv("aes-256-gcm", this.#key, iv);
     const sealed = Buffer.concat([cipher.update(plain), cipher.final()]);
@@ -39,10 +39,9 @@ export class Handles {
       const cipher = createDecipheriv("aes-256-gcm", this.#key, raw.subarray(0, 12));
       cipher.setAuthTag(raw.subarray(12, 28));
       const plain = Buffer.concat([cipher.update(raw.subarray(28)), cipher.final()]);
-      const [nodeId, bootId, leaseId, principalId, deadlineMs] = JSON.parse(plain.toString());
-      return Date.now() < deadlineMs + KEEP_MS
-        ? { nodeId, bootId, leaseId, principalId, deadlineMs }
-        : undefined;
+      const [nodeId, bootId, leaseId, principalId, openedAtMs] = JSON.parse(plain.toString());
+      const isKept = Date.now() < openedAtMs + WIRE_LIMITS.MAX_REVIEWED_SESSION_MS + KEEP_MS;
+      return isKept ? { nodeId, bootId, leaseId, principalId } : undefined;
     } catch {
       return undefined;
     }

@@ -104,7 +104,7 @@ export class Placement {
       const { acquired, bootId = "" } = reply;
       const { leaseId, deadlineMs } = acquired;
       const { nodeId } = node;
-      await this.sessions.add({ leaseId, principalId: intent.tenantId, nodeId, bootId, deadlineMs });
+      await this.sessions.add({ leaseId, principalId: intent.tenantId, nodeId, bootId }, deadlineMs);
       const change = { state: "accepted", bootId, acquired } as const;
       if (!(await this.intents.change(intent, change))) return undefined;
       this.creates.accepted += 1;

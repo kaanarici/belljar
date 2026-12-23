@@ -21,21 +21,19 @@ interface Row {
   principal_id: string;
   node_id: string;
   boot_id: string;
-  deadline_ms: number;
 }
 const toRoute = (row: Row): Route => ({
   leaseId: row.lease_id,
   principalId: row.principal_id,
   nodeId: row.node_id,
   bootId: row.boot_id,
-  deadlineMs: row.deadline_ms,
 });
 
 export class Sessions {
   constructor(private readonly db: Promise<Db>) {}
 
   /** Before anyone is told of it. */
-  add({ leaseId, principalId, nodeId, bootId, deadlineMs }: Route): Promise<void> {
+  add({ leaseId, principalId, nodeId, bootId }: Route, deadlineMs: number): Promise<void> {
     const row = {
       lease_id: leaseId,
       principal_id: principalId,

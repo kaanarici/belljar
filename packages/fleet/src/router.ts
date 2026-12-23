@@ -240,10 +240,10 @@ export function startRouter(options: RouterOptions): RouterServer {
     const waitMs = Math.min(WIRE_LIMITS.MAX_CREATE_WAIT_MS, Number(wait));
     const placed = await placement.create(key, asked.value, waitMs, asCaller(caller));
     const { node, bootId, reply, status, isNew } = placed;
-    const { leaseId, deadlineMs } = reply.acquired;
-    const route = { nodeId: node.nodeId, bootId, leaseId, principalId, deadlineMs };
+    const { leaseId, acquiredAtMs } = reply.acquired;
+    const route = { nodeId: node.nodeId, bootId, leaseId, principalId };
     if (isNew) void report("lease.created", route);
-    const handle = handles.seal(route);
+    const handle = handles.seal(route, acquiredAtMs);
     return jsonReply(status, { ...reply, handle }, requestId, { location: HTTP_V1_ROUTES.lease(handle) });
   }
 
@@ -266,8 +266,8 @@ export function startRouter(options: RouterOptions): RouterServer {
         if (!answer.ok || !isTheirs || !bootId) throw new Error(`HTTP ${answer.status}`);
         const { leases } = (await answer.json()) as ListLeasesReplyV1;
         return leases.map((lease) => {
-          const { leaseId, expiresAtMs: deadlineMs } = lease;
-          return { ...lease, handle: handles.seal({ nodeId, bootId, leaseId, principalId, deadlineMs }) };
+          const { leaseId, createdAtMs } = lease;
+          return { ...lease, handle: handles.seal({ nodeId, bootId, leaseId, principalId }, createdAtMs) };
         });
       } catch (error) {
         if (error instanceof HttpError) throw error;
