@@ -34,7 +34,8 @@ function join(run: readonly Part[]) {
   let unread = 0;
   const endText = () => {
     const line = text.replace(/\s+/g, " ");
-    if (line && (line !== " " || parts.length)) parts.push(line.slice(0, MAX_CHARS));
+    const isCut = line.length > MAX_CHARS;
+    if (line && (line !== " " || parts.length)) parts.push(isCut ? `${line.slice(0, MAX_CHARS)}…` : line);
     unread += Math.max(0, line.length - MAX_CHARS);
     text = "";
   };

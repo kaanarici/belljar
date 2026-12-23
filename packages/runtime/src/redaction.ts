@@ -6,9 +6,6 @@ import type { RawSnapshotResult } from "@belljar/engine/internal";
 
 const REDACTED = "[REDACTED]";
 
-const isTexts = (items: readonly unknown[]): items is string[] =>
-  items.every((item) => typeof item === "string");
-
 /** Maps every string in plain data, the names of fields too: a page can put a secret in either. */
 export function mapStrings<T>(
   value: T,
@@ -17,7 +14,10 @@ export function mapStrings<T>(
 ): T {
   const walk = (item: unknown): unknown => {
     if (typeof item === "string") return map(item);
-    if (Array.isArray(item)) return isTexts(item) ? mapRow(item) : item.map(walk);
+    if (Array.isArray(item)) {
+      const row = mapRow(item.filter((one) => typeof one === "string")).values();
+      return item.map((one) => (typeof one === "string" ? row.next().value : walk(one)));
+    }
     if (!isPlainObject(item)) return item;
     return Object.fromEntries(Object.entries(item).map(([name, field]) => [map(name), walk(field)]));
   };

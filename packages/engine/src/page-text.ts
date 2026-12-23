@@ -195,11 +195,11 @@ export class PageText {
     const found = needles.find(all);
     const places = pieces.flatMap(({ layoutIndex, node, text, isField, from }, i) => {
       const end = pieces[i + 1]?.from ?? all.length;
-      const hits = found.filter(([start, stop]) => start < end && stop > from);
+      const hits = found.filter((hit) => hit.from < end && hit.to > from);
       if (!hits.length) return [];
       if (isField) return this.#place(this.#boxOf(node), node, "field");
       return this.#lines(layoutIndex, node, text, (at) =>
-        hits.some(([start, stop]) => from + at >= start && from + at < stop),
+        hits.some((hit) => from + at >= hit.from && from + at < hit.to),
       );
     });
     return [...places, ...this.#canvases(needles)];

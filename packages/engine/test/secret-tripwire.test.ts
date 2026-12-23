@@ -236,12 +236,22 @@ describe("SecretVault scoping, streaming, and snapshot redaction", () => {
     ["Visa4111 1111 1111 1111, 4111 1111…", "Visa[REDACTED:card], [REDACTED:card]"],
     ["HUNTER-GREEN-42, Hunter Green 42", "[REDACTED:pw], [REDACTED:pw]"],
     ["İ 482\u200b913 𝒳 482\u00ad913", "İ [REDACTED:code] 𝒳 [REDACTED:code]"],
+    ["4111 1111 1111 111112/27", "[REDACTED:card]12/27"],
+    [
+      "482\u202a913, 482\ufe0f913, 482\ue000913, 4 | 8 | 2 | 9 | 1 | 3",
+      Array(4).fill("[REDACTED:code]").join(", "),
+    ],
+    ["HUNTER-GREEN-42-BLUE-TIGER", "[REDACTED:pw]"],
+    ["İSTANBUL-KAPI, ISTANBUL KAPI, STRASSE 2024", "[REDACTED:tr], [REDACTED:tr], [REDACTED:de]"],
     ["Order 1482 9137, 482914, 482 91, 1,482,913", "Order 1482 9137, 482914, 482 91, 1,482,913"],
   ])("redact covers what is still read as the secret, and nothing like it: %s", (text, shown) => {
     const vault = new SecretVault();
     vault.register("card", "4111111111111111", ALLOWED);
     vault.register("code", "482913", ALLOWED);
     vault.register("pw", "hunter-green-42", ALLOWED);
+    vault.register("other", "green-42-blue-tiger", ALLOWED);
+    vault.register("tr", "istanbul-kapi", ALLOWED);
+    vault.register("de", "straße-2024", ALLOWED);
     expect(vault.redact(text)).toBe(shown);
     expect(vault.redact(shown)).toBe(shown);
   });
@@ -256,12 +266,24 @@ describe("SecretVault scoping, streaming, and snapshot redaction", () => {
       expect(vault.redactRow(other)).toEqual(other);
   });
 
-  test("a page full of cut-off words does not hold up a server that has a long secret", () => {
+  test("no page holds up a server that has many or long secrets", () => {
     const vault = new SecretVault();
-    vault.register("key", "Aa0-".repeat(4_000), ALLOWED);
-    const text = "Read more… ".repeat(50_000);
+    const marks = (i: number) => `k${i * 7919}$Wq&é"${i}\\/+xK9pZ`;
+    for (let i = 0; i < 60; i++) vault.register(`s${i}`, marks(i), ALLOWED);
+    vault.register("long", "ab".repeat(8_000), ALLOWED);
+    const beginnings = Array.from({ length: 60 }, (_, i) => `${marks(i).slice(0, 12).toUpperCase()}… `).join(
+      "",
+    );
+    for (const text of ["…".repeat(300_000), "Read more… ".repeat(50_000), beginnings.repeat(300)]) {
+      const start = performance.now();
+      const shown = vault.redact(text);
+      expect(performance.now() - start).toBeLessThan(1_000);
+      expect(shown.includes("K0$WQ")).toBe(false);
+      expect(shown === text).toBe(text !== beginnings.repeat(300));
+    }
     const start = performance.now();
-    expect(vault.redact(text)).toBe(text);
+    expect(vault.redact(`${"AB".repeat(300_000)}${"AB".repeat(7_999)}`)).toBe("[REDACTED:long]");
+    expect(vault.redact(`${"AB".repeat(7_999)} `.repeat(40).replaceAll(" ", "!"))).not.toContain("[");
     expect(performance.now() - start).toBeLessThan(2_000);
   });
 });

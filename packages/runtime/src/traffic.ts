@@ -86,7 +86,8 @@ function readBody(
     } catch (error) {
       ignored("traffic: body")(error);
     }
-  return { json: false, body: text.slice(0, maxText) };
+  // The mark says that there is more, and keeps the beginning of a secret from standing at the end as if it were none.
+  return { json: false, body: text.length > maxText ? `${text.slice(0, maxText)}…` : text };
 }
 
 export class Traffic {

@@ -2,14 +2,14 @@
 import { setImmediate as nextLoop } from "node:timers/promises";
 import type * as Contracts from "@belljar/contracts";
 import { isValidSecretName, SecretVaultError } from "@belljar/contracts";
-import { dense, densePlaces, Needles } from "../needles.ts";
+import { dense, densePlaces, type Found, MIN_READABLE, Needles } from "../needles.ts";
 import { CopyFinder, copiesOf, remainsOf, STEP, written } from "./secret-copies.ts";
 import { decodeBase32, generateTotp, TOTP_PERIOD_MS } from "./totp.ts";
 
 export const SECRET_SCAN_BODY_LIMIT = 256 * 1024;
 const DEFAULT_MIN_LENGTH = 6;
-/** Without what a reader skips, a shorter secret is too common to look for. */
-const MIN_DENSE_LENGTH = 6;
+/** A number this long is a card's or a key's, whatever digit stands beside it. */
+const MIN_LONG_NUMBER = 12;
 const MIN_TOTP_KEY_BYTES = 10;
 /** A code still works in the window after its own. */
 const TOTP_GUARDED_WINDOWS = 2;
@@ -339,13 +339,17 @@ export class SecretVault implements Contracts.SecretResolver {
 
   redact(text: string): string {
     if (!this.size) return text;
-    let out = text;
-    for (const charset of charsetsOf(text)) out = this.#redactCopies(out, charset);
-    // What was just written is no text of the page.
-    return out
-      .split(this.#tags)
-      .map((part, i) => (i % 2 ? part : this.#redactReadable(part)))
-      .join("");
+    const found = [
+      ...charsetsOf(text).flatMap((charset) => this.#copiesIn(text, charset)),
+      ...this.#readIn(text),
+    ];
+    found.sort((a, b) => a.from - b.from || b.to - a.to);
+    let [out, done] = ["", 0];
+    for (const { name, from, to } of found) {
+      if (from >= done) out += `${text.slice(done, from)}[REDACTED:${name}]`;
+      done = Math.max(done, to);
+    }
+    return out + text.slice(done);
   }
   /** For texts that stand beside each other, such as fields for one digit each: a secret may take up several. */
   redactRow(texts: readonly string[]): string[] {
@@ -358,69 +362,58 @@ export class SecretVault implements Contracts.SecretResolver {
       if (part) starts.set(length, i);
       length += part.length;
     }
-    for (const { name, needles } of this.#readable)
-      for (const [from, to] of needles.find(parts.join(""))) {
-        const first = starts.get(from);
-        const next = to === length ? parts.length : starts.get(to);
-        // Where it takes up only a part of a text, the rest is about something else.
-        if (first === undefined || next === undefined || next - first < 2) continue;
-        for (let i = first; i < next; i++) if (parts[i]) out[i] = `[REDACTED:${name}]`;
-      }
+    for (const { name, from, to } of this.#readable.find(parts.join(""))) {
+      const first = starts.get(from);
+      const next = to === length ? parts.length : starts.get(to);
+      // Where it takes up only a part of a text, the rest is about something else.
+      if (to - from < MIN_READABLE || first === undefined || next === undefined || next - first < 2) continue;
+      for (let i = first; i < next; i++) if (parts[i]) out[i] = `[REDACTED:${name}]`;
+    }
     return out;
   }
-  /** Copies that are not exact, but that a person or a model still reads as the secret. */
-  #redactReadable(text: string): string {
-    const compact = dense(text);
-    if (compact.length < MIN_DENSE_LENGTH) return text;
-    const found = this.#readable.flatMap(({ name, needles }) =>
-      needles.find(compact).map(([from, to]) => ({ name, from, to })),
-    );
-    if (!found.length) return text;
+
+  #copiesIn(text: string, charset: "utf8" | "latin1"): Found[] {
+    const bytes = Buffer.from(text, charset);
+    const copies = this.#copies.find(bytes, () => true).sort((a, b) => a.start - b.start);
+    const isPlain = bytes.length === text.length;
+    let [at, chars] = [0, 0];
+    return copies.map(({ start, end, owner }) => {
+      if (!isPlain) chars += bytes.toString(charset, at, start).length;
+      at = start;
+      const from = isPlain ? start : chars;
+      const to = isPlain ? end : from + bytes.toString(charset, start, end).length;
+      return { name: owner.secret.handle.name, from, to };
+    });
+  }
+  /** Where a text has what is no exact copy, but is still read as a secret. */
+  #readIn(text: string): Found[] {
+    const found = this.#readable.find(dense(text)).filter(({ from, to }) => to - from >= MIN_READABLE);
+    if (!found.length) return found;
     const places = densePlaces(text);
     const isDigit = (at: number) => /\d/.test(text.charAt(at));
-    found.sort((a, b) => a.from - b.from || b.to - a.to);
-    let [out, done] = ["", 0];
-    for (const { name, from, to } of found) {
+    return found.flatMap(({ name, from, to }) => {
       const [start = 0, last = 0] = [places[from], places[to - 1]];
       const end = last + String.fromCodePoint(text.codePointAt(last) ?? 0).length;
-      if (start < done) continue;
       // A code is not a part of a longer number.
-      if ((isDigit(start) && isDigit(start - 1)) || (isDigit(last) && isDigit(end))) continue;
-      out += `${text.slice(done, start)}[REDACTED:${name}]`;
-      done = text.charAt(end) === "…" ? end + 1 : end;
-    }
-    return out + text.slice(done);
+      const isInNumber = (isDigit(start) && isDigit(start - 1)) || (isDigit(last) && isDigit(end));
+      if (isInNumber && to - from < MIN_LONG_NUMBER) return [];
+      return { name, from: start, to: text.charAt(end) === "…" ? end + 1 : end };
+    });
   }
-  #redactCopies(text: string, charset: "utf8" | "latin1"): string {
-    const bytes = Buffer.from(text, charset);
-    const copies = this.#copies.find(bytes, () => true);
-    copies.sort((a, b) => a.start - b.start || b.end - a.end);
-    let [out, from] = ["", 0];
-    for (const { start, end, owner } of copies) {
-      if (start >= from)
-        out += `${bytes.toString(charset, from, start)}[REDACTED:${owner.secret.handle.name}]`;
-      from = Math.max(from, end);
-    }
-    return copies.length ? out + bytes.toString(charset, from) : text;
-  }
-
-  /** What each secret looks like where somebody shows it. */
-  spellings(): readonly string[] {
-    return this.#once("spellings", () => [...new Set(this.#all().flatMap(spellingsOf))]);
-  }
-  get #readable(): readonly { readonly name: string; readonly needles: Needles }[] {
-    return this.#once("readable", () =>
-      this.#all().map((secret) => ({
-        name: secret.handle.name,
-        needles: new Needles(spellingsOf(secret).filter((text) => dense(text).length >= MIN_DENSE_LENGTH)),
-      })),
+  /** What the secrets look like where somebody shows them, also as a part of an address. */
+  get needles(): Needles {
+    return this.#once("needles", () =>
+      this.#looks((texts) => [...texts, ...written(texts).map(({ bytes }) => `${bytes}`)]),
     );
   }
-  get #tags(): RegExp {
-    return this.#once("tags", () => {
-      const names = this.#all().map(({ handle }) => handle.name.replaceAll(".", "\\."));
-      return new RegExp(`(\\[REDACTED:(?:${names.join("|")})\\])`);
-    });
+  /** Copies in an address are found as they are, so a text is searched only for what a person reads. */
+  get #readable(): Needles {
+    return this.#once("readable", () => this.#looks((texts) => texts));
+  }
+  #looks(as: (texts: readonly string[]) => readonly string[]): Needles {
+    const looksOf = ({ value, guarded, issued, handle }: StoredSecret) =>
+      as([value, ...guarded, ...issued.map(({ code }) => code)]).map((look) => [look, handle.name] as const);
+    return new Needles(this.#all().flatMap(looksOf));
   }
 
   /** Stops filling and registering while the session closes; guarding and redaction go on. */
@@ -480,11 +473,6 @@ export class SecretVault implements Contracts.SecretResolver {
     };
   }
 }
-
-const spellingsOf = ({ value, guarded, issued }: StoredSecret): string[] => [
-  value,
-  ...written([...guarded, ...issued.map(({ code }) => code)]).map(({ bytes }) => bytes.toString()),
-];
 
 /** Header values with every secret redacted. */
 export function scrubHeaderValues(
