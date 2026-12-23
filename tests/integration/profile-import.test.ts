@@ -17,9 +17,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli } from "@belljar/cli";
 import { isProcessAlive } from "@belljar/contracts";
-import { LoginFolder, startDaemon } from "@belljar/daemon";
+import { startDaemon } from "@belljar/daemon";
 import { createPipeTransport, inspectChromeBinary, QuietCdpClient } from "@belljar/engine";
 import { launchChrome } from "@belljar/engine/internal";
+import { LoginFolder } from "@belljar/runtime";
 import { createBrowser } from "@belljar/sdk";
 
 const dir = mkdtempSync(join(tmpdir(), "belljar-import-"));
@@ -152,7 +153,7 @@ test("a login goes into the folder a server opens, and nothing else of that Chro
   try {
     for (const [profile, greeting] of [
       [undefined, "Signed out"],
-      [{ profileId: "mine" }, "Hello Alice"],
+      ["mine", "Hello Alice"],
     ] as const) {
       const session = await browser.open({ allow: [home], profile });
       await session.goto(home);

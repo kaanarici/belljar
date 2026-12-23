@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+import { access } from "node:fs/promises";
+import { basename } from "node:path";
 import type * as Contracts from "@belljar/contracts";
 import {
   ActionRefusalError,
@@ -6,6 +8,7 @@ import {
   ignored,
   MAX_SNAPSHOT_NODES,
   MAX_SNAPSHOT_TEXT,
+  SecretVaultError,
 } from "@belljar/contracts";
 import type * as Runtime from "@belljar/runtime";
 import {
@@ -16,16 +19,17 @@ import {
 } from "@belljar/runtime";
 import type * as Backend from "./backend.ts";
 import {
+  ATTACHED,
   type AttachedCdpController,
   Custody,
   type HandoffEndpoint,
   type OpenHandoffEndpointOptions,
-  type SaveSessionProfileOptions,
 } from "./custody.ts";
+import { allOrNothing, type CapturedState, capture, hydrate } from "./fork-state.ts";
 import { isGone } from "./held-session.ts";
 import { HookBus, refusalHookReason, withTarget } from "./hooks.ts";
 import * as NetworkInspection from "./network-inspection.ts";
-import { assertArrived, assertDone } from "./refusal.ts";
+import { advised, assertArrived, assertDone } from "./refusal.ts";
 import type { DownloadedLeaseTrace, DownloadTraceOptions } from "./remote-files.ts";
 import { UnsupportedRemoteOperationError } from "./remote-http.ts";
 
@@ -54,12 +58,11 @@ export interface SnapshotSearchMatch extends Contracts.SnapshotSearchMatchWire {
 export interface SessionOrigin {
   readonly egressPolicy: Contracts.EgressPolicy;
   readonly forkMetadata?: Contracts.ForkSessionMetadata;
-  readonly profileVersion?: number;
-  fork(
+  /** Opens one empty browser at each call, which guards what `parent` guards. */
+  copies(
     parent: BrowserSession,
-    count: number,
     options: Contracts.ForkSessionOptions,
-  ): Promise<BrowserSession[]>;
+  ): Promise<() => Promise<BrowserSession>>;
   onClosed(session: BrowserSession): void;
 }
 
@@ -79,15 +82,15 @@ export class BrowserSession {
   #inGate = false;
   /** How often one was set. */
   #dialogPolicies = 0;
-  #profileVersion?: number;
+  #profile?: Contracts.OpenedProfile;
   #closing?: Promise<Contracts.RetirementReceipt>;
   #retirement?: Contracts.RetirementReceipt;
 
   constructor(on: Backend.SessionBackend, origin: SessionOrigin) {
     this.#on = on;
     this.#origin = origin;
-    this.#profileVersion = origin.profileVersion;
-    this.#custody = new Custody(on, (store, options) => this.saveProfile(store, options));
+    this.#profile = on.profile;
+    this.#custody = new Custody(on);
     ({
       lease: this.lease,
       readiness: this.readiness,
@@ -128,12 +131,9 @@ export class BrowserSession {
   get forkMetadata(): Contracts.ForkSessionMetadata | undefined {
     return this.#origin.forkMetadata;
   }
-  /** Of the profile the browser was given, or that was last saved from here. */
-  get profileVersion(): number | undefined {
-    return this.#profileVersion;
-  }
-  get downloadDirectory(): string | null {
-    return this.#on.downloadDirectory;
+  /** The saved login of `open({ profile })`. `isNew` until it is saved for the first time: the session began empty. */
+  get profile(): (Contracts.OpenedProfile & { readonly isNew: boolean }) | undefined {
+    return this.#profile && { ...this.#profile, isNew: this.#profile.version === 0 };
   }
   /** The snapshot whose refs are good now. */
   get latestSnapshotId(): number {
@@ -192,6 +192,7 @@ export class BrowserSession {
     const detection = known ?? (await this.detectHandoff().catch(log));
     if (!detection?.needed) return known;
     this.#inGate = true;
+    let hasDriver = false;
     try {
       const gate = {
         detection,
@@ -200,11 +201,21 @@ export class BrowserSession {
         screenshot: () => this.screenshot(),
         snapshot: () => this.snapshot({ readOnly: true }),
         openLiveView: (options?: Backend.OpenLiveViewOptions) => this.openLiveView(options),
-        openCdpEndpoint: (options?: Backend.OpenCdpEndpointOptions) => this.openCdpEndpoint(options),
+        openCdpEndpoint: (options?: Backend.OpenCdpEndpointOptions) => {
+          hasDriver ||= options?.role !== "observer";
+          return this.openCdpEndpoint(options);
+        },
       };
       if (await this.#hooks.onGate(gate, audit)) {
         this.#custody.closedReason = "gate_ended";
         await this.close("client_ended");
+      } else if (hasDriver) {
+        // The hook drove the page itself and says to go on: nobody else has to look first.
+        await this.handoff()
+          .resume(undefined, { reviewed: true })
+          .catch((error: unknown) => {
+            if ((error as { reason?: string }).reason !== "not_paused") throw error;
+          });
       }
     } finally {
       this.#inGate = false;
@@ -221,7 +232,7 @@ export class BrowserSession {
     if (denied !== undefined) throw new ActionRefusalError("hook_denied", denied);
     if (step.op !== "goto")
       throw new ActionRefusalError("hook_denied", "beforeAction may only replace goto with another goto");
-    const result = await on.goto(step.url, options);
+    const result = await on.goto(step.url, options).catch((error: unknown) => Promise.reject(advised(error)));
     if (result.receipt.outcome !== "egress_refused") await this.#gate(undefined, undefined, audit);
     return assertArrived(step.url, result, options);
   }
@@ -230,12 +241,7 @@ export class BrowserSession {
   async act(step: Contracts.ActionStep, options?: Contracts.ActOptions): Promise<Contracts.ActReceipt> {
     const receipt = await this.#acting(async () =>
       this.#custody.isHeld
-        ? refusedActReceipt(
-            this.lease,
-            step,
-            "controller_busy",
-            "An exclusive controller is attached; its release() gives control back",
-          )
+        ? refusedActReceipt(this.lease, step, "controller_busy", ATTACHED)
         : this.#act(step, { ...options }),
     );
     return assertDone(receipt, [step], options);
@@ -298,11 +304,7 @@ export class BrowserSession {
   ): Promise<Contracts.BatchActionReceipt> {
     const receipt = await this.#acting(async () =>
       this.#custody.isHeld
-        ? refusedBatchReceipt(
-            this.lease,
-            "controller_busy",
-            "An exclusive controller is attached; its release() gives control back",
-          )
+        ? refusedBatchReceipt(this.lease, "controller_busy", ATTACHED)
         : this.#run(steps, { ...options }),
     );
     return assertDone(receipt, steps, options);
@@ -428,11 +430,17 @@ export class BrowserSession {
     if (secrets) return secrets;
     throw new Error("this daemon does not keep secrets");
   }
+  /**
+   * Gives this session a secret for `secret` steps and `fillSecret`. It is filled only on its `allowedOrigins`, sent
+   * nowhere else, and hidden in what the session returns. `process.env.PW` that is not set is refused by name.
+   */
   async registerSecret(
     name: string,
-    value: string,
+    value: string | undefined,
     options: Contracts.RegisterSecretOptions,
   ): Promise<Contracts.SecretHandle> {
+    if (!value)
+      throw new SecretVaultError("invalid_secret", `${name} is empty. Is its environment variable set?`);
     return this.#secrets.register(name, value, options);
   }
   async listSecrets(): Promise<Contracts.SecretHandle[]> {
@@ -483,14 +491,9 @@ export class BrowserSession {
 
   // Files
 
-  enableDownloads(): Promise<string | null> {
-    return this.#on.enableDownloads();
-  }
-  waitForDownload(timeoutMs?: number): Promise<Contracts.DownloadReceipt> {
-    return this.#on.waitForDownload(timeoutMs);
-  }
-  downloads(): Contracts.DownloadReceipt[] {
-    return this.#on.downloads();
+  /** The next finished download that no earlier call returned. `downloadFile` fetches it. Default: 10 seconds. */
+  async waitForDownload(timeoutMs?: number): Promise<Contracts.LeaseDownloadEntry> {
+    return this.#open.waitForDownload(timeoutMs);
   }
   /** What the page downloaded. Two files of one name stay two files. */
   async listDownloads(): Promise<Contracts.LeaseDownloadEntry[]> {
@@ -500,9 +503,13 @@ export class BrowserSession {
   async downloadFile(filename: string, destPath?: string): Promise<Contracts.DownloadedFile> {
     return this.#open.downloadFile(filename, destPath);
   }
-  /** Bytes, or the file at a path. The receipt's `path` is what `upload` steps take. */
-  async uploadFile(filename: string, source: Uint8Array | string): Promise<Contracts.LeaseUploadReceipt> {
-    return this.#open.uploadFile(filename, source);
+  /**
+   * Gives the session a file of yours, or `content` under that name. An `upload` step takes the `path` this returns,
+   * and no other file of this machine.
+   */
+  async uploadFile(path: string, content?: Uint8Array): Promise<Contracts.LeaseUploadReceipt> {
+    if (!content) await access(path);
+    return this.#open.uploadFile(basename(path), content ?? path);
   }
 
   // Recordings
@@ -569,34 +576,39 @@ export class BrowserSession {
     return this.#open.rotateProxy(request);
   }
 
-  /** Saves this session's login, encrypted, for later sessions of the same principal. Local sessions only. */
-  async saveProfile(
-    store: Runtime.EncryptedProfileStore,
-    { profileId, allowedOrigins, ...options }: SaveSessionProfileOptions,
-  ): Promise<Contracts.EncryptedProfileMetadata> {
-    const captured = await this.#open.captureProfileData(allowedOrigins);
-    const saved = store.save({ principalId: this.lease.principalId, profileId, ...captured, ...options });
-    this.#profileVersion = saved.version;
+  /** Saves this session's login, encrypted, under the name it was opened with. */
+  async saveProfile(options: Backend.SaveProfileOptions = {}): Promise<Contracts.EncryptedProfileMetadata> {
+    const { name } = this.#profile ?? {};
+    if (!name)
+      throw new Error('This session has no profile to save: open it with open({ profile: "a-name" })');
+    const saved = await this.#open.saveProfile(name, options);
+    this.#profile = { name, version: saved.version };
     return saved;
   }
 
   /**
-   * Fresh browsers with this session's cookies, storage and open tabs, its hooks, and an egress policy that
-   * can only be narrower.
+   * Fresh browsers with this session's cookies, storage and open tabs, its secrets and hooks, and an egress policy
+   * that can only be narrower.
    */
   async fork(count = 1, options: Contracts.ForkSessionOptions = {}): Promise<BrowserSession[]> {
     const wanted = options.count ?? count;
     if (!Number.isInteger(wanted) || wanted < 1 || wanted > MAX_FORK_COUNT)
       throw new RangeError(`fork count must be an integer in 1..${MAX_FORK_COUNT}`);
     await this.#ready();
-    const clones = await this.#origin.fork(this, wanted, options);
+    const state = await capture(this.#on);
+    // Asked for after that, so that it covers whatever the state may hold.
+    const open = await this.#origin.copies(this, options);
+    return allOrNothing(Array.from({ length: wanted }, async () => (await open()).#become(this, state)));
+  }
+  /** Its hooks are there before its first page. They are not asked about the steps that only make the copy. */
+  async #become(original: BrowserSession, state: CapturedState): Promise<this> {
     try {
-      const { registrations } = this.#hooks;
-      for (const clone of clones) for (const { hooks, options } of registrations) clone.use(hooks, options);
-      await Promise.all(clones.map((clone) => clone.#armed()));
-      return clones;
+      for (const { hooks, options } of original.#hooks.registrations) this.use(hooks, options);
+      await this.#armed();
+      await hydrate(this.#on, state);
+      return this;
     } catch (error) {
-      await Promise.allSettled(clones.map((clone) => clone.close("client_ended")));
+      await this.close("engine_crash").catch(log);
       throw error;
     }
   }

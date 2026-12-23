@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Giving a session to a person and taking it back.
 import type * as Contracts from "@belljar/contracts";
-import { ActionRefusalError, REFUSAL_WORDS, type TabInfo } from "@belljar/contracts";
+import { ActionRefusalError, PAUSED, REFUSAL_WORDS, type TabInfo, UNREVIEWED } from "@belljar/contracts";
 import type { QuietBrowserControl } from "@belljar/engine";
 import { AUTOMATION } from "@belljar/engine/internal";
 import { detectHandoff } from "./handoff-detection.ts";
@@ -15,6 +15,10 @@ export class HandoffController {
   /** `paused_for_human` while a pause, a person, a driver or a stop keeps automation from writing. */
   get state(): Contracts.HandoffState {
     return this.control.writers.paused ? "paused_for_human" : "active";
+  }
+  /** Why it is paused, in words that say what to do about it. */
+  get words(): string {
+    return this.control.writers.isUnreviewed ? UNREVIEWED : PAUSED;
   }
   events(): Contracts.HandoffEvent[] {
     return [...this.#events];

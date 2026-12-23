@@ -133,6 +133,9 @@ jobs:
       fail-fast: false
       matrix:
         runner: ["ubuntu-24.04", "ubuntu-24.04-arm"]
+    env:
+      BELLJAR_ENDPOINT: http://127.0.0.1:8790
+      BELLJAR_API_KEY: belljar_sk_container_check
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -142,13 +145,13 @@ jobs:
       - name: Run it as documented and open a page
         run: |
           docker run -d --name belljar --init --shm-size=1g --cap-add=SYS_ADMIN -p 8790:8790 \
-            -e BELLJAR_DAEMON_API_KEY=belljar_sk_container_check belljar
+            -e BELLJAR_API_KEY belljar
           timeout 60 sh -c 'until curl -fsS http://127.0.0.1:8790/readyz; do sleep 0.5; done' || { docker logs belljar; exit 1; }
           docker exec belljar google-chrome-stable --version
           bun install --frozen-lockfile
           cat > /tmp/open.ts <<'TS'
           import { createBrowser } from "@belljar/sdk";
-          await using browser = createBrowser({ endpoint: "http://127.0.0.1:8790", apiKey: "belljar_sk_container_check" });
+          await using browser = createBrowser();
           await using session = await browser.open({ allow: ["https://github.com"] });
           await session.goto("https://github.com/kaanarici/belljar");
           console.log((await session.snapshot()).title);
@@ -158,8 +161,8 @@ jobs:
         run: |
           cat > ./crash.ts <<'TS'
           import { createBrowser } from "@belljar/sdk";
-          const browser = createBrowser({ endpoint: "http://127.0.0.1:8790", apiKey: "belljar_sk_container_check" });
-          const session = await browser.open({ allow: ["https://github.com"], enableDownloads: true });
+          const browser = createBrowser();
+          const session = await browser.open({ allow: ["https://github.com"] });
           await session.uploadFile("resume.pdf", new TextEncoder().encode("a person's file"));
           process.exit(0);
           TS

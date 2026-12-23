@@ -20,11 +20,12 @@ import {
 import {
   type FetchOutputFormat,
   fetchPage,
+  LOCAL_PRINCIPAL,
+  LoginFolder,
   MAX_FETCH_MAX_BYTES,
   type NetworkRequestPart,
 } from "@belljar/sdk";
 import { policyFor } from "./allow.ts";
-import { CliError } from "./command.ts";
 import {
   aboutNavigation,
   aboutPage,
@@ -82,12 +83,13 @@ function openTool(sessions: McpSessions, ceiling: readonly string[]): Tool {
       readOnly: bool("Only GET, HEAD, OPTIONS"),
       ttlMs: whole(1_000, WIRE_LIMITS.MAX_TTL_MS, `Default ${DEFAULT_TTL_MS}`),
       secrets: texts("Default: all for these sites"),
+      profile: text("Saved login; new: empty"),
       stripResources: bool("No images, media, fonts"),
       enablePdfViewer: bool("false: download PDFs"),
       extensionIds: texts("", { maxItems: MAX_EXTENSIONS_PER_LEASE }),
       maxBytes: whole(1),
       stealth: loose("Human-like", "boolean", "object"),
-      persona: loose("A preset such as mobile, or { preset, geo, locale, ... }", ...["string", "object"]),
+      persona: loose("mobile, or { preset, geo, locale, ... }", ...["string", "object"]),
       humanize: HUMANIZE,
     },
     needs: ceiling.length ? ["url"] : ["url", "allow"],
@@ -108,11 +110,11 @@ function openTool(sessions: McpSessions, ceiling: readonly string[]): Tool {
  * table. How often a watch looks, and how it cuts what it saw, is for programs.
  */
 const WORDS: Readonly<Record<string, string>> = {
-  maxNodes: "Default 500",
-  maxTextLength: "Default 3000",
+  maxNodes: "",
+  maxTextLength: "",
   interactive: "Only controls",
   diffOnly: "Only what changed",
-  search: "Only lines with this text",
+  search: "",
   contextLines: "",
   after: "",
   waitMs: "",
@@ -187,7 +189,7 @@ const dialogTool = (sessions: McpSessions): Tool =>
   sessions.tool({
     name: "browser_dialog",
     description:
-      "Before a step that opens an alert, confirm or prompt: accept the next, or all with persist. Others are dismissed. list: those answered.",
+      "Before a step that opens an alert, confirm or prompt: accept the next, or all with persist. Others are dismissed.",
     fields: {
       action: oneOf(["accept", "dismiss", "list"]),
       promptText: text(),
@@ -243,7 +245,7 @@ const networkTool = (sessions: McpSessions): Tool =>
       urlPattern: text(),
       resourceType: text(),
       onlyFailed: bool(),
-      limit: whole(1, 500, `Default ${LISTED_REQUESTS}`),
+      limit: whole(1, 500),
       requestId: text(),
       part: oneOf(PARTS),
       maxBodyChars: whole(0, 1_000_000),
@@ -282,7 +284,7 @@ const yieldTool = (sessions: McpSessions): Tool =>
   sessions.tool({
     name: "browser_yield",
     description:
-      "Have a person take over: CAPTCHA, login, 2FA, payment. start pauses the session and gives a viewerUrl for them. Until they press Return control there it stays paused, also after cancel, and resume does not work. detect: is a person needed?",
+      "Have a person take over: CAPTCHA, login, 2FA, payment. start gives a viewerUrl for them, and pauses until they press Return control there: resume and cancel can't end that. detect: is a person needed?",
     fields: {
       action: oneOf(["start", "status", "resume", "cancel", "detect"]),
       reason: oneOf(REASONS),
@@ -406,6 +408,18 @@ export const pageTools = (
       });
     },
   }),
+  sessions.tool({
+    name: "browser_save_profile",
+    description: "Keep the login for this profile's next session.",
+    hints: ADDING,
+    fields: {},
+    async run({ session }) {
+      if (!session.profile)
+        throw invalid("This session has no profile to save: pass profile, a name, to browser_open");
+      const { profileId, version, allowedOrigins } = await session.saveProfile();
+      return answer({ profile: profileId, version, allowedOrigins });
+    },
+  }),
   tool({
     name: "browser_close",
     description: "End a session.",
@@ -434,24 +448,19 @@ export const fetchTool = (sessions: McpSessions, ceiling: readonly string[], isR
       url: text(),
       allow: texts("", { minItems: 1 }),
       format: oneOf(FORMATS),
-      maxChars: whole(1, undefined, `Default ${FETCHED_CHARS}`),
-      from: whole(0, undefined, "Skip so many characters"),
-      profileId: text(),
+      maxChars: whole(1),
+      from: whole(0),
+      profile: text(),
       maxBytes: whole(1, MAX_FETCH_MAX_BYTES),
       timeoutMs: whole(1, 120_000),
     },
     needs: ceiling.length ? ["url"] : ["url", "allow"],
     hints: LOOKING,
-    async run({ url = "", allow: given, profileId, maxChars = FETCHED_CHARS, from = 0, ...rest }) {
+    async run({ url = "", allow: given, profile, maxChars = FETCHED_CHARS, from = 0, ...rest }) {
       const how = { ...rest, readOnly: true };
       assertWebUrl(url);
       const allow = sessions.allow(given);
       const { allowPublicInternet, allowedOrigins = [], allowLoopbackOrigins } = policyFor(allow);
-      if (profileId && !isRemote)
-        throw new CliError(
-          "profile_store_unavailable",
-          "profileId requires a remote endpoint or configured profile store",
-        );
       const {
         content,
         headers: _,
@@ -460,13 +469,16 @@ export const fetchTool = (sessions: McpSessions, ceiling: readonly string[], isR
       } = isRemote
         ? await sessions.browser.fetch(url, {
             ...how,
-            profileId,
+            profile,
             allowPublicInternet,
             allowedOrigins,
             allowLoopbackOrigins,
           })
         : await fetchPage(url, {
             ...how,
+            profile: profile
+              ? { store: new LoginFolder().store, profileId: profile, principalId: LOCAL_PRINCIPAL }
+              : undefined,
             allowedOrigins: allowPublicInternet ? [...allowedOrigins, "*"] : allowedOrigins,
             allowLoopbackOrigins,
           });

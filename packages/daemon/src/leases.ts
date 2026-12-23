@@ -21,11 +21,11 @@ import {
   type Webhooks,
   WS_CLOSE_CODES,
 } from "@belljar/contracts";
-import type { BrowserLease, LeaseSpec } from "@belljar/engine";
+import type { BrowserLease, LeaseSpec, StoredSecret } from "@belljar/engine";
 import type { Kind, LeaseProvider, Machine } from "@belljar/engine/internal";
 import { type EncryptedProfileStore, RuntimeSession, resolveSessionRender } from "@belljar/runtime";
 import { NetnsPolicyIncompatibleError } from "@belljar/sandbox";
-import { auditEgress } from "./audit.ts";
+import { auditEgress, registered } from "./audit.ts";
 import { type Actor, egressFor } from "./auth.ts";
 import { archiveLease, mountWorkspace, stageExtensions } from "./files.ts";
 import { type Grant, Grants } from "./grants.ts";
@@ -204,9 +204,8 @@ export class LeaseManager {
     if (asked.engineDigest && asked.engineDigest !== engineDigest) throw badRequest("engine_digest_mismatch");
     const isMicrovm = isolation === "microvm_single_use";
     if (extensionIds.length && isMicrovm) throw badRequest("extensions_unsupported_on_firecracker");
-    const profile = profileId
-      ? await loadProfile(profiles, audit, principalId, profileId, asked.profileAllowedOrigins)
-      : undefined;
+    const profile = profileId ? await loadProfile(profiles, audit, principalId, profileId) : undefined;
+    const secrets = asked.secretsOf ? this.#secretsOf(asked.secretsOf, actor) : [];
     const render = await resolveSessionRender(asked, {
       defaults: { mode: "headless-new", viewport: { width: 1280, height: 720 }, locale: "en-US" },
       modes: renderModes,
@@ -236,7 +235,7 @@ export class LeaseManager {
         lease.failureCode ??= "host_memory_exhausted";
         return this.end(lease, "engine_crash");
       };
-      lease.starting = this.#run(lease, profile);
+      lease.starting = this.#run(lease, profile, secrets);
       lease.retiring = browser.gone.then(async (receipt) => {
         await lease.starting;
         return this.#retire(lease, receipt);
@@ -281,8 +280,23 @@ export class LeaseManager {
     }
   }
 
+  /** What a copy of this session guards too. Without it there is no copy: it would let out what the original holds. */
+  #secretsOf(leaseId: string, { principalId, keyId }: Actor): readonly StoredSecret[] {
+    const original = this.leases.get(leaseId);
+    if (original?.principalId !== principalId || original.keyId !== keyId)
+      throw notFound(original && principalId);
+    // Its browser may be gone, and its secrets with it, a moment before the lease says so.
+    if (original.isOver || original.browser.endedBy)
+      throw new HttpError(410, "lease_expired", "copied_session_ended");
+    return original.browser.vault?.contents() ?? [];
+  }
+
   /** Has its session ready, or says in `failureCode` why there is none. */
-  async #run(lease: Lease, profile: Awaited<ReturnType<typeof loadProfile>> | undefined): Promise<void> {
+  async #run(
+    lease: Lease,
+    profile: Awaited<ReturnType<typeof loadProfile>> | undefined,
+    secrets: readonly StoredSecret[],
+  ): Promise<void> {
     const { principalId, keyId, leaseId, asked, render, browser } = lease;
     const { audit, artifacts } = this.options;
     let runtime: RuntimeSession | undefined;
@@ -304,6 +318,10 @@ export class LeaseManager {
         secretVault: browser.vault,
         principalId,
       });
+      // Before anything of the original is in it.
+      await browser.vault?.copyFrom(secrets, () => ready.control.guarded());
+      for (const { handle } of secrets)
+        audit.record(registered(lease, handle, { copiedFrom: asked.secretsOf }));
       await runtime
         .enableDownloads()
         .catch((error: unknown) => log(`lease: downloads not enabled: ${error}`));
@@ -351,7 +369,9 @@ export class LeaseManager {
       owner: grant && this.grants.toWire(grant),
       attachedCapability: grant && session?.capability,
       egress: browser.spec.egressPolicy,
-      profileVersion: lease.profileVersion,
+      profile: lease.asked.profileId
+        ? { name: lease.asked.profileId, version: lease.profileVersion }
+        : undefined,
       retirement,
       failureCode: lease.failureCode ?? (lease.hasFailedToEnd ? "reap_failed" : undefined),
     };

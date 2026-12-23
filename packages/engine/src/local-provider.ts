@@ -31,7 +31,6 @@ export interface LocalLeaseProviderOptions extends ChromeMachineOptions {
    * tell, such as on a Mac under Node.
    */
   admission?: Contracts.HostAdmissionOptions | false;
-  secretVault?: SecretVault;
 }
 
 /** Whoever opens eight sessions at once in a program of their own gets them where they fit. */
@@ -72,7 +71,7 @@ export class LocalLeaseProvider extends LeaseProvider<ChromeKind, ChromeMachine>
     return this.machines.flatMap(({ pid }) => pid ?? []);
   }
 
-  protected override newVault = () => new SecretVault(this.options.secretVault, MAX_SECRETS_PER_LEASE);
+  protected override newVault = () => new SecretVault(MAX_SECRETS_PER_LEASE);
 
   #kind(profile: Contracts.RenderProfile, spkiPins = this.options.defaultSpkiPins): ChromeKind {
     const pins = mergeSpkiPins(spkiPins, this.options.caBundlePem);

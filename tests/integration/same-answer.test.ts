@@ -445,21 +445,20 @@ describe("files", () => {
     writeFileSync(env.TOO_BIG, Buffer.alloc(100 * MIB + 1));
     const python = await clients.python(
       `
-import hashlib, time
+import hashlib
 with browser.open(allow=["${origin}"]) as session:
     session.goto("${origin}/files")
     with open(os.environ["TOO_BIG"], "rb") as f:
         try:
-            session.upload("big.bin", f)
+            session.upload_file("big.bin", f)
         except belljar.BelljarHttpError as error:
             print(error.code, error)
     session.act({"op": "click", "target": "#big"})
-    while not session.list_downloads():
-        time.sleep(0.1)
-    print(hashlib.sha256(session.download("big.bin")).hexdigest())
-    session.download_to("big.bin", "python.bin")
+    big = session.download_file(session.wait_for_download(30).filename)
+    print(big.sha256 if hashlib.sha256(big.data).hexdigest() == big.sha256 else "not what it says")
+    session.download_file("big.bin", "python.bin")
     with open(os.environ["UPLOAD"], "rb") as f:
-        path = session.upload("python.bin", f).path
+        path = session.upload_file("python.bin", f).path
     session.act({"op": "upload", "target": "input", "files": [path]})
     print(session.act({"op": "click", "target": "button"})["ok"])`,
       env,
@@ -484,20 +483,13 @@ with browser.open(allow=["${origin}"]) as session:
 	fmt.Println(err)
 	_, err = session.Act(ctx, map[string]any{"op": "click", "target": "#big"}, nil)
 	check(err)
-	for {
-		files, err := session.ListDownloads(ctx)
-		check(err)
-		if len(files) > 0 {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	raw, err := session.Download(ctx, "big.bin")
+	file, err := session.WaitForDownload(ctx, 30*time.Second)
 	check(err)
-	fmt.Printf("%x\\n", sha256.Sum256(raw))
-	resume, err := os.Open(os.Getenv("UPLOAD"))
+	raw, err := session.DownloadFile(ctx, file.Filename, "")
 	check(err)
-	receipt, err := session.Upload(ctx, "go.bin", resume)
+	fmt.Printf("%x\\n", sha256.Sum256(raw.Data))
+	check(os.Rename(os.Getenv("UPLOAD"), "go.bin"))
+	receipt, err := session.UploadFile(ctx, "go.bin")
 	check(err)
 	_, err = session.Act(ctx, map[string]any{"op": "upload", "target": "input", "files": []string{receipt.Path}}, nil)
 	check(err)
@@ -524,7 +516,7 @@ with browser.open(allow=["${origin}"]) as session:
 with browser.open(allow=[]) as session:
     for name in ("a", "b", "c"):
         try:
-            session.upload(name, bytes(90 * 1024 * 1024))
+            session.upload_file(name, bytes(90 * 1024 * 1024))
         except belljar.BelljarHttpError as error:
             print(name, error.reason)`);
     expect(python).toMatchObject({ code: 0, out: `c ${reason}\n` });

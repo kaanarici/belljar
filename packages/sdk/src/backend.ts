@@ -2,6 +2,7 @@
 // What a session can do, whether its browser runs in this process or on a daemon.
 import type * as Contracts from "@belljar/contracts";
 import type { HandoffController, RuntimeSession } from "@belljar/runtime";
+import type { SessionSpec } from "./open-options.ts";
 import type { DownloadedLeaseTrace, DownloadTraceOptions } from "./remote-files.ts";
 
 export interface OpenCdpEndpointOptions {
@@ -54,6 +55,16 @@ export interface LiveViewEndpoint {
   close(): Promise<void>;
 }
 
+export interface SaveProfileOptions {
+  /**
+   * Whose cookies and storage to keep. Default: every site the session names in `allow` and, with `"*"`, the site it
+   * is on.
+   */
+  readonly allowedOrigins?: readonly string[];
+  /** Refuses with a version conflict when somebody saved it since this version. */
+  readonly expectedVersion?: number;
+}
+
 export interface SessionSecrets {
   register(
     name: string,
@@ -67,21 +78,18 @@ export interface SessionSecrets {
 export type SessionHandoff = Pick<
   HandoffController,
   "state" | "events" | "detect" | "exportState" | "importState" | "pause" | "resume" | "cancel"
->;
+> &
+  Partial<Pick<HandoffController, "words">>;
 
 export interface SessionBackend
   extends Pick<
     RuntimeSession,
     | "act"
     | "apiExchanges"
-    | "captureProfileData"
     | "closeTab"
     | "cookieHeader"
     | "detectHandoff"
-    | "downloadDirectory"
     | "downloadFile"
-    | "downloads"
-    | "enableDownloads"
     | "exportApiSpec"
     | "exportRecording"
     | "exportRecordingVideo"
@@ -116,15 +124,18 @@ export interface SessionBackend
   isOver(): Promise<boolean>;
   /** As the server that has it says. */
   readonly egressPolicy?: Contracts.EgressPolicy;
-  readonly profileVersion?: number;
+  readonly profile?: Contracts.OpenedProfile;
   readonly lease: Contracts.ReadyLease;
   readonly readiness: Contracts.ReadinessReceipt;
   readonly persona?: Contracts.ResolvedPersona;
   readonly humanize?: boolean | Contracts.HumanizeOptions;
   readonly renderProfile?: Contracts.RenderProfile;
   readonly capability: Contracts.ControlCapability;
+  saveProfile(profileId: string, options: SaveProfileOptions): Promise<Contracts.EncryptedProfileMetadata>;
   /** Undefined when nothing here would catch a secret on its way out. */
   readonly secrets?: SessionSecrets;
+  /** What a copy has to be opened with to guard what this session guards. */
+  guards(): Promise<Pick<SessionSpec, "secrets" | "secretsOf">>;
   dialogs(): Contracts.JavaScriptDialogEvent[] | Promise<Contracts.JavaScriptDialogEvent[]>;
   /** Forgets an "accept the next dialog" that the next action did not use up. */
   dropOneShotDialog(): Promise<void>;

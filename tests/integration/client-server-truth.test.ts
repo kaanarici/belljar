@@ -106,13 +106,14 @@ describe.each(CLIENTS)("%s", (_name, connect) => {
   test("a session says which version of its saved profile it got", async () => {
     const client = connect(router.origin, origin);
     try {
-      expect((await client.tell("open")).profileVersion || undefined).toBeUndefined();
+      expect((await client.tell("open")).profile ?? undefined).toBeUndefined();
       const { post, op } = await besides();
       await op("goto", { url: `${origin}/` });
+      await op("controlEvaluateIsolated", { expression: "document.cookie = 'sid=1'" });
       const body = { profileId: "work", allowedOrigins: [origin] };
       const { version } = (await post("/profile/save", body)).body;
       expect((await post("/profile/save", body)).body.version).toBe(version + 1);
-      expect(await client.tell("open-with-profile")).toMatchObject({ ok: true, profileVersion: version + 1 });
+      expect(await client.tell("open-with-profile")).toMatchObject({ ok: true, profile: version + 1 });
     } finally {
       await client.tell("close");
       await client.stop();

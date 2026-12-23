@@ -24,6 +24,8 @@ class BelljarHttpError(Exception):
         self.reason = reason
         self.retry_after_ms = retry_after_ms
         self.request_id = request_id
+        # The server's own words, without the codes.
+        self.said = message
 
 
 class SessionsLeftOpenError(Exception):

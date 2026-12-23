@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -157,21 +156,34 @@ class HandoffCancelResult:
 
 @dataclass(frozen=True)
 class DownloadEntry:
+    """A finished download. ``filename`` is unique; ``suggested_filename`` is what the site called it."""
+
     filename: str
     bytes: int
-    suggested_filename: str | None = None
-    sha256: str | None = None
+    suggested_filename: str
+    sha256: str
+    url: str
 
     @classmethod
     def from_wire(cls, raw: dict[str, Any]) -> DownloadEntry:
-        suggested = raw.get("suggestedFilename")
-        digest = raw.get("sha256")
         return cls(
             filename=str(raw["filename"]),
-            bytes=int(raw.get("bytes", 0)),
-            suggested_filename=str(suggested) if isinstance(suggested, str) else None,
-            sha256=str(digest) if isinstance(digest, str) else None,
+            bytes=int(raw["bytes"]),
+            suggested_filename=str(raw["suggestedFilename"]),
+            sha256=str(raw["sha256"]),
+            url=str(raw["url"]),
         )
+
+
+@dataclass(frozen=True)
+class DownloadedFile:
+    """A download that was fetched: its content in ``data``, or in the file at ``path``."""
+
+    filename: str
+    bytes: int
+    sha256: str
+    data: bytes | None = field(default=None, repr=False)
+    path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -194,9 +206,30 @@ class UploadReceipt:
 
 
 @dataclass(frozen=True)
-class ProfileOptions:
-    profile_id: str
-    allowed_origins: Sequence[str] | None = None
+class OpenedProfile:
+    """The saved login a session was opened with. Version 0 has never been saved."""
+
+    name: str
+    version: int
+
+    @property
+    def is_new(self) -> bool:
+        """Whether nothing was saved under this name yet, so the session began empty."""
+        return self.version == 0
+
+
+@dataclass(frozen=True)
+class SecretHandle:
+    """A registered secret, without its value."""
+
+    name: str
+    allowed_origins: tuple[str, ...]
+    type: str = "literal"
+
+    @classmethod
+    def from_wire(cls, raw: dict[str, Any]) -> SecretHandle:
+        origins = tuple(str(origin) for origin in raw["allowedOrigins"])
+        return cls(name=str(raw["name"]), allowed_origins=origins, type=str(raw.get("type", "literal")))
 
 
 @dataclass(frozen=True)

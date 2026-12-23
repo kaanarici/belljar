@@ -5,11 +5,11 @@ import { OP_ERRORS } from "./op-error.ts";
 
 interface HttpErrorExtra {
   readonly retryable?: boolean;
+  /** What to tell the caller in words. Never anything a page wrote. */
+  readonly message?: string;
   /** Who was refused, for the audit log. */
   readonly principalId?: string;
   readonly credentialId?: string;
-  /** For people, where the reason alone says too little. */
-  readonly message?: string;
 }
 
 export class HttpError extends Error {
@@ -22,7 +22,7 @@ export class HttpError extends Error {
     readonly retryAfterMs?: number,
     readonly extra: HttpErrorExtra = {},
   ) {
-    super(reason ? `${code}: ${reason}` : code);
+    super(extra.message ?? (reason ? `${code}: ${reason}` : code));
   }
 }
 

@@ -5,9 +5,9 @@ import { Database } from "bun:sqlite";
 import { copyFileSync, existsSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { isLoopbackHost, messageOf, type SessionCookieState } from "@belljar/contracts";
-import { LoginFolder } from "@belljar/daemon";
 import { createPipeTransport, inspectChromeBinary, QuietCdpClient } from "@belljar/engine";
 import { launchChrome } from "@belljar/engine/internal";
+import { LOCAL_PRINCIPAL, LoginFolder } from "@belljar/sdk";
 import { badRequest, CliError, type Command, type Flags, flag, option, repeated } from "./command.ts";
 
 const READ_MS = 15_000;
@@ -167,10 +167,10 @@ async function importLogin(flags: Flags) {
   const profileId = flags.text("profile") ?? "default";
   if (!/^(?!\.{1,2}$)[\w.-]{1,128}$/.test(profileId))
     throw new CliError("invalid_profile_id", `Invalid --profile id "${profileId}"`);
-  const principalId = flags.text("principal", "BELLJAR_DAEMON_PRINCIPAL") ?? "local-user";
+  const principalId = flags.text("principal", "BELLJAR_DAEMON_PRINCIPAL") ?? LOCAL_PRINCIPAL;
   const folder = new LoginFolder({
-    dir: flags.text("store-dir", "BELLJAR_PROFILE_DIR"),
-    keyFile: flags.text("key-file", "BELLJAR_PROFILE_KEY_FILE"),
+    dir: flags.text("store-dir"),
+    keyFile: flags.text("key-file"),
   });
   const source = findCookies(from, flags.text("chrome-profile") ?? "Default");
   const saved = folder.store.load({ principalId, profileId });

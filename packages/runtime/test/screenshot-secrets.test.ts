@@ -5,7 +5,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { LocalLeaseProvider, type QuietBrowserControl, SecretVault } from "@belljar/engine";
+import { LocalLeaseProvider, type QuietBrowserControl, type SecretVault } from "@belljar/engine";
 import { RuntimeSession } from "../src/session.ts";
 
 const CODE = "482913";
@@ -52,7 +52,7 @@ describe("pictures of a page with a registered secret", () => {
   let end: () => Promise<void>;
   let origin = "";
   let page = "";
-  const vault = new SecretVault();
+  let vault: SecretVault;
 
   beforeAll(async () => {
     server = Bun.serve({
@@ -76,16 +76,17 @@ describe("pictures of a page with a registered secret", () => {
     origin = `http://127.0.0.1:${server.port}`;
     // Another site, so its frames have a process and a CDP session of their own.
     const other = `http://localhost:${server.port}`;
-    vault.register("code", CODE, { allowedOrigins: [origin] });
-    vault.register("password", PASSWORD, { allowedOrigins: [origin] });
     for (const [name, html] of Object.entries(PAGES)) PAGES[name] = html.replace("OTHER", other);
-    provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1, secretVault: vault });
+    provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
     const lease = provider.acquire({
       principalId: "screenshot-secrets",
       renderProfile: { mode: "headless-new", viewport: { width: 1000, height: 700 } },
       egressPolicy: { allowLoopbackOrigins: [origin, other] },
       deadlineMs: Date.now() + 170_000,
     });
+    vault = lease.vault as SecretVault;
+    vault.register("code", CODE, { allowedOrigins: [origin] });
+    vault.register("password", PASSWORD, { allowedOrigins: [origin] });
     ({ control } = await lease.ready);
     session = new RuntimeSession(control, { secretVault: vault });
     end = async () => {

@@ -86,7 +86,7 @@ export const TRACE: Command = {
       const text = `Replayed ${result.stepsExecuted} HTTP step(s) (${result.traceId})`;
       return { payload: { ...result, keyPinned }, text };
     }
-    await using browser = createBrowser(server ?? { warmPoolSize: 0, maxConcurrent: 1 });
+    await using browser = createBrowser(server ?? { endpoint: "", warmPoolSize: 0, maxConcurrent: 1 });
     await using session = await browser.open({ allow });
     const result = await runCompiledWorkflow(workflow, { ...run, session });
     const text = `Replayed ${result.stepsExecuted} step(s) (${result.traceId})`;

@@ -93,7 +93,7 @@ describe("flags", () => {
       });
     const file = join(dir, "key");
     writeFileSync(file, "from-file\n", { mode: 0o600 });
-    const both = { BELLJAR_DAEMON_API_KEY: "from-env" };
+    const both = { BELLJAR_API_KEY: "from-env" };
     expect(parseDaemonOptions(["--api-key-file", file], both)["api-key"]).toBe("from-file");
     expect(parseDaemonOptions([], both)["api-key"]).toBe("from-env");
   });
@@ -244,7 +244,7 @@ describe("sessions on the CLI's own daemon", () => {
         "pdf",
         "dialogs",
       ] as const),
-      ...(["handoff", "tabs", "humanize", "secrets"] as const),
+      ...(["handoff", "profiles", "tabs", "humanize", "secrets"] as const),
     ]);
   }, 30_000);
 
