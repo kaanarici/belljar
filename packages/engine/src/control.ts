@@ -8,6 +8,7 @@ import {
   EgressRefusedError,
   ignored,
   isDnsFailure,
+  PageNotRespondingError,
   SNAPSHOT_NODES,
 } from "@belljar/contracts";
 import type { Params, QuietCdpClient } from "./cdp.ts";
@@ -325,7 +326,13 @@ export class QuietBrowserControl {
 
   async navigate(url: string, options?: Contracts.NavigateOptions): Promise<Contracts.NavigateResult> {
     this.assertOpen("navigate");
-    if (this.#told < this.#wanted) await this.guarded();
+    if (this.#told < this.#wanted)
+      await this.guarded().catch(async (error) => {
+        if (!(error instanceof PageNotRespondingError)) throw error;
+        // To go elsewhere is the way out of a page that is stuck.
+        await this.targets.endScripts();
+        await this.guarded();
+      });
     const went = await navigate(this, url, options);
     this.actions.push(went.receipt);
     return went;
