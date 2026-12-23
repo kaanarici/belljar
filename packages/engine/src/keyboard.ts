@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // The keys of a US keyboard, as Chrome wants to hear about them.
+import { ActionRefusalError } from "@belljar/contracts";
 
 /** Chrome's bit for Shift among the modifiers. */
 export const CDP_MODIFIER_SHIFT = 8;
@@ -50,6 +51,7 @@ const printable = (key: string, code: string, keyCode: number, plain = key) =>
 for (const [name, keyCode] of Object.entries({
   Backspace: 8,
   Tab: 9,
+  Pause: 19,
   CapsLock: 20,
   Escape: 27,
   PageUp: 33,
@@ -60,14 +62,39 @@ for (const [name, keyCode] of Object.entries({
   ArrowUp: 38,
   ArrowRight: 39,
   ArrowDown: 40,
+  PrintScreen: 44,
   Insert: 45,
   Delete: 46,
+  ContextMenu: 93,
+  NumLock: 144,
+  ScrollLock: 145,
+  BrowserBack: 166,
+  BrowserForward: 167,
+  AudioVolumeMute: 173,
+  AudioVolumeDown: 174,
+  AudioVolumeUp: 175,
+  MediaTrackNext: 176,
+  MediaTrackPrevious: 177,
+  MediaStop: 178,
+  MediaPlayPause: 179,
 }))
   named(name, keyCode);
-named("Enter", 13, "Enter", "Enter", "\r");
+for (const name of ["Enter", "NumpadEnter"]) named(name, 13, "Enter", name, "\r");
+named("Return", 13, "Enter", "Enter", "\r");
+named("Esc", 27, "Escape", "Escape");
+named("Del", 46, "Delete", "Delete");
 named("Space", 32, " ", "Space", " ");
 printable(" ", "Space", 32);
-for (let n = 1; n <= 12; n++) named(`F${n}`, 111 + n);
+for (let n = 1; n <= 24; n++) named(`F${n}`, 111 + n);
+for (const [key, name, keyCode] of [
+  ...Array.from({ length: 10 }, (_, n) => [String(n), n, 96 + n] as const),
+  ["*", "Multiply", 106],
+  ["+", "Add", 107],
+  ["-", "Subtract", 109],
+  [".", "Decimal", 110],
+  ["/", "Divide", 111],
+] as const)
+  named(`Numpad${name}`, keyCode, key, `Numpad${name}`, key);
 for (const [key, left, right] of [
   ["Shift", 16, 16],
   ["Control", 17, 17],
@@ -105,12 +132,19 @@ for (const [plain, shifted, code, keyCode] of [
   printable(shifted, code, keyCode, plain);
 }
 
+const noSuchKey = (name: string) =>
+  new ActionRefusalError(
+    "unknown_key",
+    `Unknown key ${JSON.stringify(name)}: use one character, or a name such as Enter, Tab, Escape, Backspace, ArrowDown, PageDown, Home or F5. With Alt, Control, ControlOrMeta, Meta or Shift held it is written Control+a`,
+  );
+
+/** Refuses a name no key has, so that nobody takes a slip for a key that was pressed. */
 export function resolveKeyDescriptor(name: string): KeyDescriptor {
   const known = KEYS.get(name);
   if (known) return known;
-  const isCharacter = [...name].length === 1;
-  const unknown = { key: name, code: isCharacter ? "" : name, keyCode: 0, shift: false };
-  return isCharacter ? { ...unknown, text: name, insertTextOnly: true } : unknown;
+  if ([...name].length === 1)
+    return { key: name, code: "", keyCode: 0, shift: false, text: name, insertTextOnly: true };
+  throw noSuchKey(name);
 }
 
 export interface HeldKey {
@@ -124,18 +158,17 @@ export const heldKeys = (names: readonly string[]): HeldKey[] => {
   return [...MODIFIERS].flatMap(([name, bit]) => (own.includes(name) ? [{ name, bit }] : []));
 };
 
-/** Takes `Control+Shift+a` apart. Undefined when there is no such key. */
-export function readChord(chord: string): { held: HeldKey[]; key: string; command?: string } | undefined {
+/** Takes `Control+Shift+a` apart. */
+export function readChord(chord: string): { held: HeldKey[]; key: string; command?: string } {
   // The last plus may be the key itself.
   const [, before = "", last = chord] = /^(.+)\+(.+)$/su.exec(chord) ?? [];
   const names = before ? before.split("+") : [];
-  if (!names.every((name) => name === "ControlOrMeta" || MODIFIERS.has(name))) return undefined;
+  if (!names.every((name) => name === "ControlOrMeta" || MODIFIERS.has(name))) throw noSuchKey(chord);
   const held = heldKeys(names);
   const isShifted = held.some(({ name }) => name === "Shift");
   // `Control+A` is how people write it. Nobody means Shift.
   const plain = held.length && /^[A-Z]$/.test(last) ? last.toLowerCase() : last;
-  const { code, insertTextOnly } = resolveKeyDescriptor(plain);
-  if (!KEYS.has(plain) && !insertTextOnly) return undefined;
+  const { code } = resolveKeyDescriptor(plain);
   const shifted = [...KEYS.values()].find((one) => one.shift && one.code === code && one.text);
   const key = isShifted && shifted ? shifted.key : plain;
   const command = MAC_COMMANDS[[...held.map(({ name }) => name), plain].join("+")];

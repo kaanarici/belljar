@@ -45,6 +45,37 @@ describe("a lease vault on the browser's", () => {
     expect(lease.allowsWebSocket("wss://other.example.com/ws")).toBe(false);
   });
 
+  test("a secret counts from when it is registered in either until it is deleted there", () => {
+    const { browser, lease } = layers();
+    const caught = () =>
+      ["browser-later-5", "lease-later-66"].map(
+        (value) => lease.inspectOutbound({ url: `${EVIL}?a=${value}` })?.secretName,
+      );
+    expect(caught()).toEqual([undefined, undefined]);
+    browser.register("B2", "browser-later-5", { allowedOrigins: [API] });
+    expect(caught()).toEqual(["B2", undefined]);
+    lease.register("L2", "lease-later-66", { allowedOrigins: [API] });
+    expect(caught()).toEqual(["B2", "L2"]);
+    browser.delete("B2");
+    lease.delete("L2");
+    expect(caught()).toEqual([undefined, undefined]);
+    expect(lease.redact("browser-later-5 lease-later-66")).toBe("browser-later-5 lease-later-66");
+  });
+
+  test("an event about a secret of one does not show the other's", () => {
+    const browser = new SecretVault();
+    const lease = new SecretVault(browser);
+    browser.register("one", "correcthorse", { allowedOrigins: [API] });
+    lease.register("two", "batterystaple", { allowedOrigins: [API] });
+    const url = "https://correcthorse.evil.test/?p=batterystaple";
+    const body = lease.bodyScanner(url)?.push(Buffer.from("batterystaple")).exfil;
+    for (const event of [lease.inspectOutbound({ url }), lease.unscannableBody(url), body])
+      expect([event?.url, event?.targetOrigin]).toEqual([
+        "https://[REDACTED:one].evil.test/?p=[REDACTED:two]",
+        "https://[REDACTED:one].evil.test",
+      ]);
+  });
+
   test("listeners hear registrations in either and stop once told", () => {
     const { browser, lease } = layers();
     let calls = 0;

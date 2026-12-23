@@ -20,7 +20,7 @@ export interface Grant {
   readonly principalId: string;
   readonly scope: GrantScope;
   readonly capability: ControlCapability;
-  readonly expiresAtMs: number;
+  expiresAtMs: number;
   readonly compatibility?: CdpCompatibilityMode;
   /** The grant this one was issued with. */
   readonly issuerGrantId?: string;
@@ -66,9 +66,17 @@ export class Grants {
   issue(details: Omit<Grant, "grantId">): Grant {
     const grant: Grant = { grantId: `gr_${makeId()}`, ...details };
     this.#grants.set(grant.grantId, grant);
-    const expire = () => this.#end(grant, "expired");
-    grant.expiry = setTimeout(expire, Math.max(0, grant.expiresAtMs - Date.now())).unref();
+    this.#expireLater(grant);
     return grant;
+  }
+
+  #expireLater(grant: Grant): void {
+    const expire = () => {
+      // It may have been given more time.
+      if (Date.now() < grant.expiresAtMs) this.#expireLater(grant);
+      else this.#end(grant, "expired");
+    };
+    grant.expiry = setTimeout(expire, Math.max(0, grant.expiresAtMs - Date.now())).unref();
   }
 
   toWire({ grantId, generation, scope, capability, expiresAtMs }: Grant): GrantWire {

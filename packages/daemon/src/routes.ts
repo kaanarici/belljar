@@ -443,9 +443,9 @@ const saveProfile: Route = async (call) => {
   const { managed, runtime } = Live.openFiles(call, true);
   if (!profiles) throw badRequest("profile_store_unavailable");
   const { principalId, leaseId } = managed;
-  const captured = await runtime.captureProfileData(allowedOrigins);
-  const saved = await profiles
-    .saveAsync({ principalId, profileId, ...captured, expectedVersion })
+  const saved = await runtime
+    .captureProfileData(allowedOrigins)
+    .then((captured) => profiles.saveAsync({ principalId, profileId, ...captured, expectedVersion }))
     .catch((error: unknown) => {
       throw profileRefusal(error);
     });

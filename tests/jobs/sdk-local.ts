@@ -114,6 +114,13 @@ job("a page cannot reach an origin outside the allow list", async ({ other, orig
     s.receipts().some((r: Json) => !r.allowed && r.url.startsWith(other.origin)),
     "receipt records the block",
   );
+  // A public site that is not on the list, asked for by the page and by the agent.
+  await s.goto(`${origin}/leak?to=https://example.com`);
+  await s.act({ op: "click", target: "#b" });
+  await until(async () => (await tree(s)).includes("blocked"), "public site blocked");
+  const isNamed = (r: Json) => r.host === "example.com" && r.blockedReason === "origin_not_allowed";
+  ok(s.receipts().some(isNamed), "named reason");
+  await throws(() => s.goto("https://example.com/"), /origin_not_allowed/, "goto of a public site");
 });
 job(
   "fill, type, select, check, press and submit a form; the site gets exactly one post",
@@ -338,12 +345,20 @@ job(
       await click(s, "Sign in");
       await until(() => site.posts("/session").length, "login");
       eq(new URLSearchParams(site.posts("/session")[0]!.body).get("pw"), pw, "site got it");
+      const recording = s.startTraceRecording({ traceId: "leaks" });
+      const shown: unknown[] = [];
       for (const p of ["/leak", "/leak64"]) {
         await s.goto(`${origin}${p}?to=${encodeURIComponent(other.origin)}`);
         await s.act({ op: "fill", target: "#s", secret: "pw" });
-        await s.act({ op: "click", target: "#b" });
+        shown.push(await s.act({ op: "click", target: "#b" }, { returnSnapshot: "full" }));
         await until(async () => /blocked/.test(await tree(s)), `${p} blocked`);
+        // The page writes it down in plain text.
+        const echo = await s.act({ op: "extract", selector: "#echo" });
+        has(echo.value, "You typed", "echo");
+        shown.push(echo, await tree(s), s.listNetworkRequests(), s.apiExchanges());
       }
+      shown.push(await recording.stop(), s.receipts());
+      for (const form of [pw, encodeURIComponent(pw), btoa(pw)]) hasNot(shown, form, "what the page echoes");
       eq(other.hits.filter((h) => h.path.startsWith("/collect")).length, 0, "nothing left");
       ok(seen.length >= 2, `reported ${seen.length}`);
       eq([seen[0].secretName, seen[0].targetOrigin], ["pw", other.origin], "event");
@@ -819,16 +834,19 @@ job("read-only egress lets reads out and stops writes", async ({ site, origin })
   ok(site.hits.length > 0, "reads went out");
   eq(s.capabilities().readOnly, true, "readOnly reported");
 });
-job("offsite redirects are refused unless allowed", async ({ other, origin }) => {
-  await using x = await open(origin);
-  const n = other.hits.length;
-  const away = `${origin}/redirect?to=${encodeURIComponent(`${other.origin}/about`)}`;
-  await throws(() => x.session.goto(away), /offsite_redirect_blocked/, "blocked");
-  eq(other.hits.length, n, "not reached");
-  await using y = await open(origin, {
-    egressPolicy: { followOffsiteRedirects: true, allowLoopbackOrigins: [other.origin] },
-  });
-  await y.session.goto(`${origin}/redirect?to=${encodeURIComponent(`${other.origin}/about`)}`);
+job("a redirect goes where the session may go, and nowhere else", async ({ other, origin }) => {
+  const elsewhere = `${origin}/redirect?to=${encodeURIComponent(`${other.origin}/about`)}`;
+  const isAllowed = { allowLoopbackOrigins: [other.origin] };
+  for (const egressPolicy of [{}, { ...isAllowed, followOffsiteRedirects: false }]) {
+    await using x = await open(origin, { egressPolicy });
+    const n = other.hits.length;
+    await throws(() => x.session.goto(elsewhere), /redirect/, "refused");
+    const r = await x.session.goto(elsewhere, { throwOnRefusal: false });
+    eq(r.receipt.outcome, "egress_refused", "outcome");
+    eq(other.hits.length, n, "not reached");
+  }
+  await using y = await open(origin, { egressPolicy: isAllowed });
+  await y.session.goto(elsewhere);
   has((await y.session.snapshot()).url, other.origin, "followed when allowed");
 });
 job("fetch without Chrome: markdown, ssrf guard", async ({ origin }) => {

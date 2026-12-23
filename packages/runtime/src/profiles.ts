@@ -1,10 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // Saved cookies and storage, sealed for one principal and one list of origins.
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
-import { linkSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import type { EncryptedProfileMetadata, EncryptedProfileRecord, ProfileBundleData } from "@belljar/contracts";
-import { BelljarError, defined } from "@belljar/contracts";
+import { BelljarError, defined, isPlainObject, messageOf, moveToFree } from "@belljar/contracts";
 
 export type ProfileAuthErrorReason =
   | "invalid_key"
@@ -39,6 +49,37 @@ export class ProfileVersionConflictError extends BelljarError {
       `Profile version conflict for ${principalId}/${profileId}: expected version ${expectedVersion}, actual version ${actualVersion}`,
     );
     this.name = "ProfileVersionConflictError";
+  }
+}
+
+/** It would sign nobody in. The message is for whoever asked. */
+export class ProfileRefusedError extends BelljarError {
+  readonly code = "PROFILE_REFUSED";
+  constructor(
+    readonly reason: "invalid_origin" | "no_page" | "empty",
+    detail: string,
+  ) {
+    super(detail);
+    this.name = "ProfileRefusedError";
+  }
+}
+
+/** The folder of saved logins or its key cannot be used. The message is for whoever runs this machine. */
+export class ProfileStoreError extends BelljarError {
+  readonly code = "PROFILE_STORE_FAILED";
+  constructor(
+    readonly reason:
+      | "folder_missing"
+      | "key_missing"
+      | "key_damaged"
+      | "key_wrong"
+      | "login_damaged"
+      | "storage_failed",
+    detail: string,
+    options?: ErrorOptions,
+  ) {
+    super(`Saved logins (${reason}): ${detail}`, options);
+    this.name = "ProfileStoreError";
   }
 }
 
@@ -97,58 +138,143 @@ export class MemoryProfileStorage implements ProfileStorage {
   delete = (key: string): boolean => this.#records.delete(key);
 }
 
-/** One folder per profile, one file per version. A version is written once, so of two writers one loses. */
+/** Runs `work` on a file or a folder, which the error names when the disk says no. */
+export function onDisk<T>(path: string, work: () => T): T {
+  try {
+    return work();
+  } catch (error) {
+    if (error instanceof BelljarError) throw error;
+    throw new ProfileStoreError("storage_failed", `${path}: ${messageOf(error)}`, { cause: error });
+  }
+}
+
+/** Writes a new private file, and returns once the disk has it. */
+export function writeThrough(path: string, text: string): void {
+  const file = openSync(path, "wx", 0o600);
+  try {
+    writeFileSync(file, text);
+    fsyncSync(file);
+  } finally {
+    closeSync(file);
+  }
+}
+
+/** Undefined when there is no such file, null when it holds no login. */
+function readLogin(path: string): EncryptedProfileRecord | null | undefined {
+  if (!existsSync(path)) return undefined;
+  const text = readFileSync(path, "utf8");
+  try {
+    const login = JSON.parse(text);
+    const texts = ["principalId", "profileId", "keyId", "iv", "authTag", "ciphertext"];
+    const isWhole =
+      isPlainObject(login) &&
+      texts.every((field) => typeof login[field] === "string") &&
+      Number.isInteger(login.version) &&
+      Array.isArray(login.allowedOrigins);
+    return isWhole ? (login as unknown as EncryptedProfileRecord) : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface FileProfileStorageOptions {
+  /** Somebody chose the folder. When it is not there its disk is probably missing too, so none is made. */
+  readonly mustExist?: boolean;
+  /** Throws unless this login opens. Asked of every one that is read, and of a new one before it counts. */
+  readonly confirm?: (login: EncryptedProfileRecord, path: string) => void;
+}
+
+/** One file per login and version. A version is written once, so of two writers one loses. */
 export class FileProfileStorage implements ProfileStorage {
-  constructor(readonly directory: string) {
-    mkdirSync(directory, { recursive: true, mode: 0o700 });
-  }
+  constructor(
+    readonly directory: string,
+    private readonly options: FileProfileStorageOptions = {},
+  ) {}
 
-  #folder = (key: string) => join(this.directory, encodeURIComponent(key));
-  #versions(key: string): number[] {
-    try {
-      const names = readdirSync(this.#folder(key));
-      return names
-        .map((name) => Number.parseInt(name, 10))
-        .filter((version) => version > 0)
-        .sort((a, b) => b - a);
-    } catch {
-      return [];
+  /** Every version there is, the latest first. */
+  #files() {
+    const { directory } = this;
+    if (!existsSync(directory)) {
+      if (!this.options.mustExist) return [];
+      const why = "If it holds logins, its disk is not mounted. If it is new, create it first.";
+      throw new ProfileStoreError("folder_missing", `${directory} is not there. ${why}`);
     }
+    return readdirSync(directory)
+      .flatMap((name) => {
+        const [, login = "", version] = /^(.+)\.(\d+)\.json$/.exec(name) ?? [];
+        return version ? { login, version: Number(version), path: join(directory, name) } : [];
+      })
+      .sort((a, b) => b.version - a.version);
+  }
+  #versions = (key: string) => this.#files().filter(({ login }) => login === encodeURIComponent(key));
+
+  /** Null for nothing at all. One that cannot be read or opened must not pass for that. */
+  get(key: string): EncryptedProfileRecord | null {
+    return onDisk(this.directory, () => {
+      for (;;) {
+        const [latest] = this.#versions(key);
+        if (!latest) return null;
+        const { path } = latest;
+        const login = readLogin(path);
+        // A newer one has just taken its place.
+        if (login === undefined) continue;
+        if (!login)
+          throw new ProfileStoreError(
+            "login_damaged",
+            `${path} is damaged; restore it, or remove it to start over`,
+          );
+        if (login.revokedAtMs === undefined) this.options.confirm?.(login, path);
+        return login;
+      }
+    });
   }
 
-  get(key: string): EncryptedProfileRecord | null {
-    const [latest] = this.#versions(key);
-    return latest === undefined
-      ? null
-      : JSON.parse(readFileSync(join(this.#folder(key), `${latest}.json`), "utf8"));
+  /** The latest version of every login, null for a damaged one. */
+  *all(): Generator<EncryptedProfileRecord | null, void> {
+    const files = onDisk(this.directory, () => this.#files());
+    // The latest is written last, so it stays.
+    for (const path of new Map(files.reverse().map((file) => [file.login, file.path])).values()) {
+      const login = onDisk(path, () => readLogin(path));
+      if (login !== undefined) yield login;
+    }
   }
 
   put(key: string, record: EncryptedProfileRecord, expectedVersion?: number): void {
-    const folder = this.#folder(key);
-    mkdirSync(folder, { recursive: true, mode: 0o700 });
-    assertLatest(record, expectedVersion, this.#versions(key)[0] ?? 0);
-    const [draft, path] = [join(folder, `.${randomUUID()}`), join(folder, `${record.version}.json`)];
-    try {
-      writeFileSync(draft, JSON.stringify(record), { mode: 0o600 });
-      linkSync(draft, path);
-    } catch (error) {
-      if ((error as { code?: string }).code !== "EEXIST") throw error;
-      assertLatest(record, record.version - 1, this.#versions(key)[0] ?? 0);
-    } finally {
-      rmSync(draft, { force: true });
-    }
-    const [latest = 0, ...older] = this.#versions(key);
-    if (latest > record.version) {
-      rmSync(path, { force: true });
-      assertLatest(record, record.version - 1, latest);
-    }
-    for (const version of older) rmSync(join(folder, `${version}.json`), { force: true });
+    const { directory, options } = this;
+    onDisk(directory, () => {
+      assertLatest(record, expectedVersion, this.#versions(key)[0]?.version ?? 0);
+      if (!options.mustExist) mkdirSync(directory, { recursive: true, mode: 0o700 });
+      const draft = join(directory, `.tmp-${randomUUID()}`);
+      const path = join(directory, `${encodeURIComponent(key)}.${record.version}.json`);
+      try {
+        writeThrough(draft, JSON.stringify(record));
+        // As it lies on the disk, and before it takes the place of an earlier one.
+        const kept = readLogin(draft);
+        if (!kept)
+          throw new ProfileStoreError("storage_failed", `${draft} does not read back as it was written`);
+        if (kept.revokedAtMs === undefined) options.confirm?.(kept, path);
+        moveToFree(draft, path);
+      } catch (error) {
+        if ((error as { code?: string }).code !== "EEXIST") throw error;
+        assertLatest(record, record.version - 1, this.#versions(key)[0]?.version ?? 0);
+      } finally {
+        rmSync(draft, { force: true });
+      }
+      const [latest, ...older] = this.#versions(key);
+      if (latest && latest.version > record.version) {
+        rmSync(path, { force: true });
+        assertLatest(record, record.version - 1, latest.version);
+      }
+      for (const old of older) rmSync(old.path, { force: true });
+    });
   }
 
   delete(key: string): boolean {
-    const isThere = this.#versions(key).length > 0;
-    rmSync(this.#folder(key), { recursive: true, force: true });
-    return isThere;
+    return onDisk(this.directory, () => {
+      const versions = this.#versions(key);
+      for (const { path } of versions) rmSync(path, { force: true });
+      return versions.length > 0;
+    });
   }
 }
 
@@ -158,37 +284,57 @@ export const generateProfileMasterKey = (): Uint8Array => new Uint8Array(randomB
 export const profileStorageKey = (principalId: string, profileId: string): string =>
   `${createHash("sha256").update(principalId).digest("hex").slice(0, 32)}:${profileId}`;
 
+/** The origins of full addresses. Cookies are looked up by these, so with anything else there would be none. */
 export function normalizeAllowedOrigins(origins: readonly string[]): string[] {
-  const named = origins.map((origin) => origin.trim()).filter(Boolean);
-  return [...new Set(named.map((origin) => URL.parse(origin)?.origin ?? origin))].sort();
+  const named = origins.map((raw) => {
+    const url = URL.parse(raw.trim());
+    if (url && /^https?:$/.test(url.protocol) && !url.hostname.includes("*")) return url.origin;
+    throw new ProfileRefusedError(
+      "invalid_origin",
+      `The allowed origin ${JSON.stringify(raw)} is not a full address such as https://example.com or http://127.0.0.1:8080.`,
+    );
+  });
+  return [...new Set(named)].sort();
 }
 
 const toMetadata = ({ iv: _iv, authTag: _tag, ciphertext: _data, ...metadata }: EncryptedProfileRecord) =>
   metadata satisfies EncryptedProfileMetadata;
 
-const aadOf = ({
-  principalId,
-  profileId,
-  version,
-  allowedOrigins,
-}: Pick<EncryptedProfileRecord, "principalId" | "profileId" | "version"> & {
-  allowedOrigins: readonly string[];
-}) =>
-  Buffer.from([principalId, profileId, version, normalizeAllowedOrigins(allowedOrigins).join(",")].join("|"));
+type Named = Pick<EncryptedProfileRecord, "principalId" | "profileId" | "version" | "allowedOrigins">;
+const aadOf = ({ principalId, profileId, version, allowedOrigins }: Named) =>
+  Buffer.from([principalId, profileId, version, [...allowedOrigins].sort().join(",")].join("|"));
+
+/**
+ * What a record holds. It is sealed to its principal, id, version and origins, so one that was moved or edited does
+ * not open, and neither does one asked for under another name.
+ */
+export function unseal(
+  record: EncryptedProfileRecord,
+  key: Uint8Array,
+  as: Omit<Named, "version"> = record,
+): ProfileBundleData {
+  const { version, iv, authTag, ciphertext } = record;
+  const cipher = createDecipheriv("aes-256-gcm", key, Buffer.from(iv, "base64"));
+  cipher.setAAD(aadOf({ ...as, version })).setAuthTag(Buffer.from(authTag, "base64"));
+  const plain = Buffer.concat([cipher.update(Buffer.from(ciphertext, "base64")), cipher.final()]);
+  return JSON.parse(plain.toString());
+}
+
+type MasterKey = Uint8Array | (() => Uint8Array);
 
 export interface EncryptedProfileStoreOptions {
-  /** 32 bytes. */
-  masterKey?: Uint8Array;
+  /** 32 bytes, or what returns them each time they are needed. */
+  masterKey?: MasterKey;
   keyId?: string;
   /** Keys that older profiles may still be sealed with. */
-  keys?: Record<string, Uint8Array>;
+  keys?: Record<string, MasterKey>;
   activeKeyId?: string;
   /** Default: in memory. */
   storage?: ProfileStorage | AsyncProfileStorage;
 }
 
 export class EncryptedProfileStore {
-  readonly #keys = new Map<string, Buffer>();
+  readonly #keys = new Map<string, MasterKey>();
   readonly #storage: ProfileStorage | AsyncProfileStorage;
   #activeKeyId = "";
 
@@ -207,17 +353,49 @@ export class EncryptedProfileStore {
       throw new ProfileAuthError("invalid_key", "store", "at least one 32-byte master key is required");
   }
 
-  rotateKey(keyId: string, masterKey: Uint8Array): void {
-    if (masterKey.byteLength !== 32)
+  rotateKey(keyId: string, masterKey: MasterKey): void {
+    if (typeof masterKey !== "function" && masterKey.byteLength !== 32)
       throw new ProfileAuthError("invalid_key", keyId, `AES-256-GCM key "${keyId}" must be exactly 32 bytes`);
-    this.#keys.set(keyId, Buffer.from(masterKey));
+    this.#keys.set(keyId, typeof masterKey === "function" ? masterKey : Buffer.from(masterKey));
     this.#activeKeyId = keyId;
+  }
+  #key(keyId: string, profileId: string): Uint8Array {
+    const key = this.#keys.get(keyId);
+    if (!key) throw new ProfileAuthError("unknown_key_id", profileId);
+    return typeof key === "function" ? key() : key;
+  }
+
+  /** What the login that is to be replaced holds. If it does not open, replacing it would lose it for good. */
+  #replaced(record: EncryptedProfileRecord): ProfileBundleData {
+    try {
+      return unseal(record, this.#key(record.keyId, record.profileId));
+    } catch (error) {
+      if (error instanceof ProfileStoreError) throw error;
+      throw new ProfileStoreError(
+        "login_damaged",
+        `the login saved as "${record.profileId}" does not open with this key, so it was not replaced`,
+        { cause: error },
+      );
+    }
   }
 
   #seal(params: SaveProfileParams, existing: EncryptedProfileRecord | null): EncryptedProfileRecord {
-    const { principalId, profileId, nowMs = Date.now(), ttlMs, expectedVersion } = params;
+    const { principalId, profileId, nowMs = Date.now(), ttlMs, expectedVersion, data } = params;
     if (existing?.revokedAtMs !== undefined)
       throw new ProfileAuthError("profile_revoked", profileId, "cannot overwrite a revoked profile");
+    const replaced = existing && this.#replaced(existing);
+    const hasCookies = data.cookies.length > 0;
+    if (!hasCookies && replaced?.cookies.length)
+      throw new ProfileRefusedError(
+        "empty",
+        `Nothing was saved: the session has no cookies for these origins. The login saved as "${profileId}" has some and was kept.`,
+      );
+    const stored = data.origins.flatMap((one) => [one.localStorage, one.sessionStorage, one.indexedDb]);
+    if (!hasCookies && !stored.some((kept) => Object.keys(kept ?? {}).length))
+      throw new ProfileRefusedError(
+        "empty",
+        "Nothing was saved: there are no cookies and no storage for these origins. Sign in first, and check the origins.",
+      );
     const version = (existing?.version ?? 0) + 1;
     const keyId = this.#activeKeyId;
     const metadata = defined({
@@ -232,8 +410,8 @@ export class EncryptedProfileStore {
       expiresAtMs: params.expiresAtMs ?? (ttlMs === undefined ? undefined : nowMs + ttlMs),
     } as const);
     const iv = randomBytes(12);
-    const cipher = createCipheriv("aes-256-gcm", this.#keys.get(keyId) as Buffer, iv).setAAD(aadOf(metadata));
-    const ciphertext = Buffer.concat([cipher.update(JSON.stringify(params.data)), cipher.final()]);
+    const cipher = createCipheriv("aes-256-gcm", this.#key(keyId, profileId), iv).setAAD(aadOf(metadata));
+    const ciphertext = Buffer.concat([cipher.update(JSON.stringify(data)), cipher.final()]);
     const record = {
       ...metadata,
       iv: iv.toString("base64"),
@@ -246,19 +424,17 @@ export class EncryptedProfileStore {
 
   #open(record: EncryptedProfileRecord | null, params: LoadProfileParams): LoadedProfile | null {
     if (!record) return null;
-    const { principalId, profileId, allowedOrigins = record.allowedOrigins, nowMs = Date.now() } = params;
+    const { principalId, profileId, nowMs = Date.now() } = params;
+    const allowedOrigins = params.allowedOrigins
+      ? normalizeAllowedOrigins(params.allowedOrigins)
+      : record.allowedOrigins;
     const refuse = (reason: ProfileAuthErrorReason) => new ProfileAuthError(reason, profileId);
     if (record.revokedAtMs !== undefined) throw refuse("profile_revoked");
     if (record.expiresAtMs !== undefined && nowMs > record.expiresAtMs) throw refuse("profile_expired");
-    const key = this.#keys.get(record.keyId);
-    if (!key) throw refuse("unknown_key_id");
+    const key = this.#key(record.keyId, profileId);
     try {
-      // Sealed to the principal, id, version and origins: a record moved or edited does not open.
-      const aad = aadOf({ principalId, profileId, version: record.version, allowedOrigins });
-      const cipher = createDecipheriv("aes-256-gcm", key, Buffer.from(record.iv, "base64"));
-      cipher.setAAD(aad).setAuthTag(Buffer.from(record.authTag, "base64"));
-      const plain = Buffer.concat([cipher.update(Buffer.from(record.ciphertext, "base64")), cipher.final()]);
-      return { metadata: toMetadata(record), data: JSON.parse(plain.toString()) };
+      const data = unseal(record, key, { principalId, profileId, allowedOrigins });
+      return { metadata: toMetadata(record), data };
     } catch {
       throw refuse("aad_or_tag_mismatch");
     }

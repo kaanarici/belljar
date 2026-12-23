@@ -7,6 +7,8 @@ import {
   HTTP_V1_ROUTES,
   HttpError,
   isLoopbackHost,
+  ReviewTooLongError,
+  WIRE_LIMITS,
   WS_CLOSE_CODES,
 } from "@belljar/contracts";
 import { exceeds, forbidden, lower } from "./auth.ts";
@@ -88,6 +90,20 @@ function capabilityFor(request: Issue, by: Grant): Contracts.ControlCapability {
   return "full";
 }
 
+/** Keeps the session, and the tokens that end with it, for the whole review. */
+function extendForReview({ browser, maxTtlMs, owner, session }: Lease, untilMs: number): void {
+  const { deadlineMs } = browser.spec;
+  try {
+    browser.extendForReview(untilMs, maxTtlMs);
+  } catch (error) {
+    if (!(error instanceof ReviewTooLongError)) throw error;
+    const { reason, message } = error;
+    throw new HttpError(400, "bad_request", reason, undefined, { message });
+  }
+  for (const grant of [owner, session])
+    if (grant?.expiresAtMs === deadlineMs) grant.expiresAtMs = browser.spec.deadlineMs;
+}
+
 function issue(
   manager: LeaseManager,
   lease: Lease,
@@ -108,14 +124,18 @@ function issue(
     throw new HttpError(409, "idempotency_conflict", "issue_args_mismatch");
   if (issued && !grants.live(issued.grant.grantId)) throw forbidden("grant_revoked");
   if (!issued) {
-    const { ttlMs } = request;
+    const capability = capabilityFor(request, by);
+    const isReview = request.scope === "live_view" && request.mode === "interactive";
+    const { ttlMs = isReview ? WIRE_LIMITS.DEFAULT_REVIEW_MS : Number.POSITIVE_INFINITY } = request;
+    const untilMs = Date.now() + ttlMs;
+    if (isReview) extendForReview(lease, untilMs);
     const grant = grants.issue({
       leaseId,
       generation,
       principalId,
       scope: request.scope,
-      capability: capabilityFor(request, by),
-      expiresAtMs: ttlMs ? Math.min(by.expiresAtMs, Date.now() + ttlMs) : by.expiresAtMs,
+      capability,
+      expiresAtMs: Math.min(by.expiresAtMs, untilMs),
       fps: request.scope === "live_view" ? request.fps : undefined,
       // The person was asked, and may still come.
       onOver:

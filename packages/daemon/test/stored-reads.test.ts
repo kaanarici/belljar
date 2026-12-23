@@ -9,7 +9,6 @@ import {
   formatGenerationEtag,
   type GraduatedReadPlan,
   HTTP_V1_ROUTES,
-  localArtifacts,
   type RecordingManifest,
   type RegisteredWebhook,
   sealGraduatedReadPlan,
@@ -19,7 +18,6 @@ import {
 } from "@belljar/contracts";
 import { EncryptedProfileStore, generateProfileMasterKey, RuntimeSession } from "@belljar/runtime";
 import { type DaemonOptions, startDaemon } from "../src/index.ts";
-import { artifactProfiles } from "../src/profiles.ts";
 import { FakeBrowsers } from "./harness.ts";
 
 const KEY_A = `belljar_sk_ctrl_a_${randomUUID()}`;
@@ -346,13 +344,8 @@ describe("durable graduated reads on the daemon", () => {
 });
 
 describe("profile-authenticated graduated reads on the daemon", () => {
-  const encryptionKey = generateProfileMasterKey();
-  const artifacts = localArtifacts(join(dir, "artifacts"));
-  const profiles = new EncryptedProfileStore({
-    masterKey: encryptionKey,
-    storage: artifactProfiles(artifacts),
-  });
-  const durable = { controlDb: freshDb(), artifacts, encryptionKey };
+  const profiles = new EncryptedProfileStore({ masterKey: generateProfileMasterKey() });
+  const durable = { controlDb: freshDb(), profiles };
   const saveProfile = (profileId: string, ttlMs = 60_000) =>
     profiles.saveAsync({
       ttlMs,

@@ -26,6 +26,7 @@ import {
 import { policyFor } from "./allow.ts";
 import { CliError } from "./command.ts";
 import {
+  aboutNavigation,
   aboutPage,
   assertWebUrl,
   DEFAULT_TTL_MS,
@@ -56,7 +57,6 @@ import {
 } from "./mcp-tool.ts";
 
 const HUMANIZE = loose("", "boolean", "object");
-const NAVIGATION = { waitUntil: "load", timeoutMs: 30_000 } as const;
 
 function decoded<T>(name: string, decode: (raw: unknown) => DecodeResult<T>, raw: unknown): T | undefined {
   if (raw === undefined) return undefined;
@@ -160,17 +160,16 @@ const actTool = (sessions: McpSessions, allowEval: boolean): Tool =>
         const steps = (raw as unknown[]).map((step, i) => parseStep(step, i, allowEval));
         if (!steps.length && gotoUrl === undefined) throw invalid("Provide steps and/or gotoUrl");
         const how = decoded("humanize", decodeHumanizeInput, humanize);
-        const went = gotoUrl === undefined ? undefined : await session.goto(gotoUrl, NAVIGATION);
-        const { url, status, receipt } = went ?? {};
-        const navigation = receipt && { url, outcome: receipt.outcome, status };
+        const went = gotoUrl === undefined ? undefined : await session.goto(gotoUrl);
+        const navigation = went && { url: went.url, ...aboutNavigation(went) };
         const returnSnapshot = LOOKS[`${wish}`];
         const run = steps.length
           ? await session.run(steps, { returnSnapshot, throwOnRefusal: false, humanize: how })
           : undefined;
         const look = () => (wish === false ? undefined : session.snapshot({ diff: !wish }));
         const page = run ? run.snapshot : await look();
-        on.url = run?.url ?? url ?? on.url;
-        const about = run ? compactRun(run) : { ok: receipt?.outcome === "ok", title: page?.title };
+        on.url = run?.url ?? went?.url ?? on.url;
+        const about = run ? compactRun(run) : { ok: navigation?.outcome === "ok", title: page?.title };
         const snapshot = page && { snapshotId: page.snapshotId, diffMode: page.diffMode };
         const shown = await on.show({ ...about, navigation, snapshot }, page, wish === true);
         return answerOf(!!run && hasFailed(run), shown);

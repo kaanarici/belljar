@@ -17,6 +17,7 @@ import type { FirecrackerLeaseProviderOptions, SignedCohortManifest } from "@bel
 import { type DaemonOptions, startDaemon } from "./factory.ts";
 import { type DaemonConfig, daemonUsage, parseDaemonOptions } from "./options.ts";
 import { Owners } from "./owners.ts";
+import { LoginFolder, type LoginPlace } from "./profiles.ts";
 
 function firecrackerOptions(config: DaemonConfig): FirecrackerLeaseProviderOptions {
   const { "fc-manifest": manifestPath, "fc-manifest-key": key } = config;
@@ -31,7 +32,7 @@ function firecrackerOptions(config: DaemonConfig): FirecrackerLeaseProviderOptio
   ] as const)
     if (config[name] && config[name] !== signed)
       throw new OptionError(`--${name} (${config[name]}) does not match the signed manifest (${signed})`);
-  const warmVmPoolSize = config["fc-warm-pool"] ?? config["warm-pool"];
+  const warmVmPoolSize = config["fc-warm-pool"] ?? config["warm-pool"] ?? 0;
   return {
     manifest,
     manifestPublicKeyPem: key.includes("BEGIN PUBLIC KEY") ? key : readFileSync(key, "utf8"),
@@ -79,7 +80,7 @@ function readCaBundle(path: string | undefined): string | undefined {
 const admissionFor = ({ "max-memory-mib": maxMemoryMiB }: DaemonConfig) =>
   maxMemoryMiB === 0 ? (false as const) : { maxMemoryMiB };
 
-function daemonOptions(config: DaemonConfig): DaemonOptions {
+function daemonOptions(config: DaemonConfig, logins: LoginFolder): DaemonOptions {
   const { "router-service-token": routerToken, "admin-token": adminToken } = config;
   return {
     nodeId: config["node-id"],
@@ -87,7 +88,7 @@ function daemonOptions(config: DaemonConfig): DaemonOptions {
     port: config.port,
     local: {
       maxConcurrent: config["max-concurrent"],
-      warmPoolSize: config["warm-pool"],
+      warmPoolSize: config["warm-pool"] ?? "demand",
       executablePath: config["chrome-path"],
       extraChromeArgs: config["chrome-arg"],
     },
@@ -111,13 +112,14 @@ function daemonOptions(config: DaemonConfig): DaemonOptions {
     journalDb: config["journal-db"],
     auditDb: config["audit-db"],
     controlDb: config["control-db"],
+    profiles: logins.store,
     encryptionKey: encryptionKey(config),
     artifacts: openArtifacts(config),
   };
 }
 
 /** Sessions in processes of their own, each a daemon with this one's options and room for one session. */
-async function startOwners(config: DaemonConfig, options: DaemonOptions) {
+async function startOwners(config: DaemonConfig, options: DaemonOptions, logins: LoginPlace) {
   const dir = config["owner-dir"];
   const apiKey = options.apiKeys[0]?.key;
   if (!dir || !apiKey) return {};
@@ -152,6 +154,7 @@ async function startOwners(config: DaemonConfig, options: DaemonOptions) {
     env: { ...process.env, BELLJAR_DAEMON_API_KEY: apiKey },
     admission: new HostAdmission(admissionFor(config), config["max-concurrent"]),
     apiKey,
+    logins,
   });
   await owners.adopt();
   return { ...shared, owners };
@@ -166,8 +169,11 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
   try {
     const config = parseDaemonOptions(argv);
     const { "idle-shutdown-ms": idleShutdownMs, "locator-file": locator } = config;
-    const options = daemonOptions(config);
-    const owned = await startOwners(config, options);
+    const folder = new LoginFolder({ dir: config["profile-dir"], keyFile: config["profile-key-file"] });
+    const { dir, keyFile } = folder;
+    const logins = { dir, keyFile, principalId: config.principal };
+    const options = daemonOptions(config, folder);
+    const owned = await startOwners(config, options, logins);
     const daemon = startDaemon({ ...options, ...owned, idleShutdownMs, onIdleShutdown: done.resolve });
     await daemon.ready;
     for (const signal of ["SIGTERM", "SIGINT"] as const)
@@ -176,7 +182,7 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
     const where = { url, pid: process.pid, nodeId, bootId };
     const { backend, "async-reap": asyncReap = false } = config;
     if (locator)
-      writeAtomicPrivateFile(locator, `${JSON.stringify({ ...where, startedAtMs: Date.now() })}\n`);
+      writeAtomicPrivateFile(locator, `${JSON.stringify({ ...where, logins, startedAtMs: Date.now() })}\n`);
     else console.log(JSON.stringify({ event: "daemon_listening", ...where, backend, asyncReap }));
   } catch (error) {
     console.error(error instanceof OptionError ? error.message : `belljar-daemon: ${error}`);

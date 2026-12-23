@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-export { buildAcceptLanguages } from "./chrome.ts";
+export { buildAcceptLanguages, launchChrome } from "./chrome.ts";
 export type {
   CrossOriginFramePlaceholder,
   RawSnapshotResult,
@@ -11,6 +11,7 @@ export { Ring } from "./egress/ring.ts";
 export {
   evaluateTargetPolicy,
   hostMatchesPattern,
+  leavesSite,
   parseTargetUrl,
   resolveAndValidateTarget,
 } from "./egress/target-policy.ts";

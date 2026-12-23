@@ -10,9 +10,13 @@ export interface PageOpField {
   readonly mcp?: boolean;
 }
 
-/** The most nodes one snapshot reads. */
+/** What one snapshot reads of a page. A `query` or a `search` reads as far as anything may. */
+export const SNAPSHOT_NODES = 500;
 export const MAX_SNAPSHOT_NODES = 10_000;
-
+/** The longest piece of text that is not cut. */
+export const MAX_SNAPSHOT_TEXT = 100_000;
+/** The longest answer to a `query` or a `search`. */
+export const MAX_SEARCH_TOKENS = 25_000;
 const SNAPSHOT_FIELDS = {
   maxNodes: {
     type: "integer",
@@ -24,7 +28,7 @@ const SNAPSHOT_FIELDS = {
   maxTextLength: {
     type: "integer",
     min: 1,
-    max: 100_000,
+    max: MAX_SNAPSHOT_TEXT,
     mcp: true,
     description: "Maximum characters of one piece of text (default 3000). What is cut is counted.",
   },

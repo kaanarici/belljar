@@ -20,11 +20,16 @@ export class Dialogs {
   policy: Contracts.JavaScriptDialogPolicy = "dismiss";
   /** The last ones. */
   readonly answered = new Ring<Contracts.JavaScriptDialogEvent>(KEPT);
+  readonly #tabs = new WeakMap<Contracts.JavaScriptDialogEvent, string>();
 
   constructor(
     private readonly cdp: QuietCdpClient,
     private readonly targets: Targets,
   ) {}
+
+  answeredOn(sessionId: string): Contracts.JavaScriptDialogEvent[] {
+    return this.answered.toArray().filter((event) => this.#tabs.get(event) === sessionId);
+  }
 
   follow(): () => void {
     return this.cdp.on("Page.javascriptDialogOpening", (params, sessionId) => {
@@ -47,11 +52,16 @@ export class Dialogs {
   }
 
   async #answer({ type, message, url, defaultPrompt }: Opening, sessionId: string): Promise<void> {
+    const openedAtMs = Date.now();
     const dialog = { type, message, url: redactUrl(url), defaultPrompt };
     const { accept, promptText = defaultPrompt ?? "" } = await this.#decide(dialog);
     const params = { accept, promptText: accept && type === "prompt" ? promptText : undefined };
-    await this.cdp.send("Page.handleJavaScriptDialog", params, sessionId);
     const handledAction = accept ? "accepted" : "dismissed";
-    this.answered.push({ ...dialog, handledAction, timestampMs: Date.now() });
+    const event = { ...dialog, handledAction, openedAtMs, timestampMs: Date.now() } as const;
+    // The page goes on as soon as it has the answer. What its handler does then has to bear a later time.
+    while (Date.now() === event.timestampMs) await new Promise((resolve) => setImmediate(resolve));
+    await this.cdp.send("Page.handleJavaScriptDialog", params, sessionId);
+    this.#tabs.set(event, sessionId);
+    this.answered.push(event);
   }
 }

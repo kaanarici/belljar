@@ -216,8 +216,9 @@ async function perform(
   }
 
   const departure = new Departure(control);
+  const { sessionId: tab } = control;
   let aim: Aim = { place: new Place(control) };
-  let [downloadsBefore, receiptsBefore, dialogsBefore] = [0, 0, 0];
+  let [downloadsBefore, receiptsBefore] = [0, 0];
   const begin = async () => {
     // Asked for before anything else of the step, so this is known by now.
     await run.isWatching;
@@ -226,7 +227,6 @@ async function perform(
     departure.reset();
     downloadsBefore = traffic.downloads.count;
     receiptsBefore = control.log.receipts.total;
-    dialogsBefore = control.dialogs.answered.total;
   };
   try {
     const { timeoutMs } = step as { timeoutMs?: number };
@@ -271,6 +271,7 @@ async function perform(
     const isInPage = place.frameIndex === undefined;
     const settlement = new Settlement({
       control,
+      tab,
       traffic,
       departure,
       place,
@@ -280,7 +281,6 @@ async function perform(
       wasMet,
       downloadsBefore,
       receiptsBefore,
-      dialogsBefore,
       snapshot: isLast && isInPage && step.op !== "eval" ? run.snapshot : undefined,
     });
     const settled = await settlement.settle();

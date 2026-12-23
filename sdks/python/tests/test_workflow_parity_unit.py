@@ -7,9 +7,12 @@ import hashlib
 import http.server
 import io
 import json
+import os
+import tempfile
 import threading
 import unittest
 import urllib.error
+import urllib.parse
 from collections.abc import Callable
 from typing import Any
 
@@ -332,8 +335,8 @@ class WorkflowParityUnitTest(unittest.TestCase):
         blob_sha = hashlib.sha256(raw_blob).hexdigest()
 
         def handle(req: http.server.BaseHTTPRequestHandler) -> None:
-            if req.command == "POST" and req.path.startswith("/v1/leases/lease-1/uploads?filename="):
-                filename = urllib.parse.unquote(req.path.split("=", 1)[1])
+            if req.command == "POST" and req.path.startswith("/v1/leases/lease-1/uploads?"):
+                filename = urllib.parse.parse_qs(urllib.parse.urlsplit(req.path).query)["filename"][0]
                 if filename == "../bad":
                     _send_json(req, 400, {"error": {"code": "bad_request", "reason": "invalid_filename"}})
                     return
@@ -409,10 +412,13 @@ class WorkflowParityUnitTest(unittest.TestCase):
             got = sess.download("report final.bin")
             self.assertEqual(got, raw_blob)
 
-            with self.assertRaises(BelljarHttpError) as too_big:
-                sess.download("report final.bin", max_bytes=16)
-            self.assertEqual(too_big.exception.status, 413)
-            self.assertEqual(too_big.exception.code, "payload_too_large")
+            with tempfile.TemporaryDirectory() as folder:
+                path = os.path.join(folder, "report.bin")
+                sess.download_to("report final.bin", path)
+                with open(path, "rb") as saved:
+                    self.assertEqual(saved.read(), raw_blob)
+                with self.assertRaises(FileExistsError):
+                    sess.download_to("report final.bin", path)
 
             with self.assertRaises(BelljarHttpError) as bad_dl:
                 sess.download("a/b")
@@ -498,6 +504,15 @@ class WorkflowParityUnitTest(unittest.TestCase):
                     save_req = srv.requests[-1]
                     self.assertEqual(save_req["headers"]["authorization"], "Bearer sess_tok")
                     self.assertEqual(save_req["body"]["expectedVersion"], 1)
+
+                    sent = len(srv.requests)
+                    partial = ["127.0.0.1:9000", "example.com", "ftp://example.com", "https://*.example.com", ""]
+                    for origins in [*([origin] for origin in partial), "https://example.com"]:
+                        with self.assertRaises(ValueError):
+                            sess.save_profile("acct-1", allowed_origins=origins)
+                        with self.assertRaises(ValueError):
+                            browser.open(profile="acct-1", profile_allowed_origins=origins)
+                    self.assertEqual(len(srv.requests), sent)
 
                     with self.assertRaises(BelljarHttpError) as conflict:
                         sess.save_profile("acct-1", expected_version=0)

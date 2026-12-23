@@ -12,6 +12,7 @@ import { Daemon } from "../../daemon/test/harness.ts";
 import {
   type BrowserSession,
   createBrowser,
+  EncryptedProfileStore,
   generateReceiptSigningKeyPair,
   UnsupportedRemoteOperationError,
   verifyReceipt,
@@ -247,7 +248,8 @@ describe("RemoteLeaseProvider SDK parity & 1-RTT budget", () => {
     await once(site.listen(0, "127.0.0.1"), "listening");
     const origin = `http://127.0.0.1:${(site.address() as net.AddressInfo).port}`;
     const local = { warmPoolSize: 0, maxConcurrent: 1 };
-    await using server = new Daemon({ backend: undefined, local, encryptionKey: new Uint8Array(32).fill(7) });
+    const profiles = new EncryptedProfileStore({ masterKey: new Uint8Array(32).fill(7) });
+    await using server = new Daemon({ backend: undefined, local, profiles });
     const { browser } = connect(server);
     try {
       const session = await browser.open({ allow: [origin] });

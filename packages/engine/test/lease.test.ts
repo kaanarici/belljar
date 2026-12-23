@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // What holds for every browser that is lent out, whatever kind it is.
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { availableParallelism } from "node:os";
 import {
   IncompleteCloseError,
   LeaseExpiredError,
   LeaseRefusedError,
   type RetirementReason,
+  WIRE_LIMITS,
 } from "@belljar/contracts";
 import type { LeaseSpec } from "../src/lease.ts";
 import { FakeBrowsers } from "./fake-browsers.ts";
@@ -78,6 +79,47 @@ describe("a lease", () => {
     await expect(starting.ready).rejects.toThrow(LeaseExpiredError);
     expect(used(browsers)).toBe(0);
     expect(() => browsers.acquire(spec({ deadlineMs: Date.now() - 1 }))).toThrow("deadline_already_expired");
+  });
+
+  test("lasts longer for a review, but never longer than an operator allows, and says how long that is", async () => {
+    await using browsers = new FakeBrowsers({ maxConcurrent: 2 });
+    const minute = 60_000;
+    const open = () => {
+      const lease = browsers.acquire(spec({ deadlineMs: Date.now() + minute }));
+      return { lease, at: lease.acquiredAtMs };
+    };
+    const limited = open();
+    const { control, lease: known } = await limited.lease.ready;
+    limited.lease.extendForReview(limited.at + 10 * minute, 10 * minute);
+    for (const { deadlineMs } of [limited.lease.spec, known, control.options])
+      expect(deadlineMs).toBe(limited.at + 10 * minute);
+    // It never gets shorter.
+    limited.lease.extendForReview(limited.at + 2 * minute);
+    expect(limited.lease.spec.deadlineMs).toBe(limited.at + 10 * minute);
+    expect(() => limited.lease.extendForReview(limited.at + 10 * minute + 1, 10 * minute)).toThrow(
+      "at most 10 minutes",
+    );
+    const usual = open();
+    const most = WIRE_LIMITS.MAX_TTL_MS + minute;
+    usual.lease.extendForReview(usual.at + most, WIRE_LIMITS.MAX_TTL_MS);
+    expect(usual.lease.spec.deadlineMs).toBe(usual.at + most);
+    expect(() => usual.lease.extendForReview(usual.at + most + 1, WIRE_LIMITS.MAX_TTL_MS)).toThrow(
+      "at most 24 hours and 1 minute",
+    );
+    for (const ms of [Number.NaN, Number.POSITIVE_INFINITY, 0])
+      expect(() => usual.lease.extendForReview(ms)).toThrow("positive finite");
+    await usual.lease.end("completed");
+    expect(() => usual.lease.extendForReview(Date.now() + 40 * minute)).toThrow(LeaseExpiredError);
+  });
+
+  test("that got more time ends when that is up", async () => {
+    await using browsers = new FakeBrowsers();
+    const lease = browsers.acquire(spec({ deadlineMs: Date.now() + 40 }));
+    await lease.ready;
+    lease.extendForReview(Date.now() + 200);
+    await Bun.sleep(100);
+    expect(lease.retirement).toBeUndefined();
+    expect(await lease.gone).toMatchObject({ reason: "deadline_expired" });
   });
 
   test("whose browser does not start gives its place back", async () => {
@@ -268,6 +310,113 @@ describe("browsers that wait", () => {
     await browsers.acquire(spec()).ready;
     await Bun.sleep(10);
     expect([waiting(browsers), browsers.calls.start]).toEqual([0, 1]);
+  });
+});
+
+describe("browsers ahead of demand", () => {
+  /** A machine with all the room in the world, unless the test takes it away. */
+  const roomy = () => ({
+    availableMiB: 90_000,
+    cpuPressure: 0,
+    read() {
+      const { availableMiB, cpuPressure } = this;
+      return { cores: 100, memoryMiB: 100_000, availableMiB, cpuPressure };
+    },
+    memoryOf: () => new Map<number, number>(),
+  });
+  const onDemand = (host = roomy()) =>
+    new FakeBrowsers({ warmPoolSize: "demand", maxConcurrent: undefined, admission: { host } });
+  afterEach(() => {
+    setSystemTime();
+  });
+  const later = (ms: number) => setSystemTime(new Date(Date.now() + ms));
+  const use = async (browsers: FakeBrowsers, locale = "en-US") => {
+    const lease = browsers.acquire(inLocale(locale));
+    const { receipt } = await lease.ready;
+    await lease.end("completed");
+    return receipt.bootMode;
+  };
+
+  test("one is ready while sessions keep coming, two in a rush, and none once they stop", async () => {
+    await using browsers = onDemand();
+    expect(await use(browsers)).toBe("cold_spawn");
+    await Bun.sleep(20);
+    // One session says nothing about the next.
+    expect(waiting(browsers)).toBe(0);
+    later(50_000);
+    expect(await use(browsers)).toBe("cold_spawn");
+    await until(() => waiting(browsers) === 1, "one that waits");
+    expect(await use(browsers)).toBe("warm_pool");
+    expect(await use(browsers)).toBe("warm_pool");
+    await until(() => waiting(browsers) === 2, "two in a rush");
+    later(20_000);
+    await until(() => waiting(browsers) === 1, "one again");
+    later(61_000);
+    await until(() => browsers.machines.length === 0, "none that nobody will need");
+  });
+
+  test("sessions that come minutes apart cost no browser that nobody uses", async () => {
+    await using browsers = onDemand();
+    for (let i = 0; i < 4; i++) {
+      expect(await use(browsers)).toBe("cold_spawn");
+      later(61_000);
+    }
+    await Bun.sleep(20);
+    expect(browsers.calls.start).toBe(4);
+  });
+
+  test("are not started on a busy machine, and make way for a session that needs the memory", async () => {
+    const host = roomy();
+    host.cpuPressure = 0.4;
+    await using browsers = onDemand(host);
+    await use(browsers);
+    await use(browsers);
+    await Bun.sleep(20);
+    expect(browsers.calls.start).toBe(2);
+    host.cpuPressure = 0;
+    later(1_000);
+    await until(() => waiting(browsers) === 1, "one once there is time");
+    host.availableMiB = 5_000;
+    later(1_000);
+    const refused = () => browsers.acquire(inLocale("de-DE"));
+    expect(refused).toThrow("host_memory_ceiling");
+    await until(() => browsers.machines.length === 0, "it made way");
+  });
+
+  test("are never more than two, however many kinds are asked for, and serve the latest kinds", async () => {
+    await using browsers = onDemand();
+    for (const locale of ["de-DE", "fr-FR", "en-US"]) for (let i = 0; i < 3; i++) await use(browsers, locale);
+    await until(() => waiting(browsers) === 2, "two of all kinds");
+    await Bun.sleep(1_100);
+    expect(browsers.machines.length).toBe(2);
+    expect(await use(browsers, "en-US")).toBe("warm_pool");
+  });
+
+  test("one that has to go for want of memory is not lent out meanwhile", async () => {
+    const host = roomy();
+    await using browsers = onDemand(host);
+    await use(browsers);
+    await use(browsers);
+    await until(() => waiting(browsers) === 1, "one that waits");
+    const [spare] = browsers.machines;
+    const gate = hold();
+    browsers.before.end = () => gate.promise;
+    host.availableMiB = 100;
+    await until(() => browsers.calls.end === 3, "it is told to go");
+    host.availableMiB = 90_000;
+    later(1_000);
+    expect(browsers.acquire(spec()).machine).not.toBe(spare as never);
+    gate.resolve();
+  });
+
+  test("go with the provider, also those that still start", async () => {
+    const browsers = onDemand();
+    await use(browsers);
+    browsers.before.ready = () => Bun.sleep(20);
+    await use(browsers);
+    await until(() => browsers.calls.start === 3, "one that starts");
+    await browsers.close();
+    expect(browsers.machines).toEqual([]);
   });
 });
 

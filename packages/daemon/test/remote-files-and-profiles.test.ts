@@ -16,13 +16,11 @@ import {
   type EncryptedProfileMetadata,
   formatGenerationEtag,
   type LeaseStatus,
-  localArtifacts,
   type OpReply,
 } from "@belljar/contracts";
 import { LocalLeaseProvider, type QuietBrowserControl } from "@belljar/engine";
-import { EncryptedProfileStore, generateProfileMasterKey } from "@belljar/runtime";
+import { EncryptedProfileStore, FileProfileStorage, generateProfileMasterKey } from "@belljar/runtime";
 import { startDaemon } from "../src/index.ts";
-import { artifactProfiles } from "../src/profiles.ts";
 
 const API_KEY_A = "belljar_sk_files_alpha_secret_0123456789";
 const API_KEY_B = "belljar_sk_files_beta_secret_9876543210";
@@ -221,9 +219,10 @@ describe("remote lease files and encrypted profiles", () => {
   });
 
   const profileDir = mkdtempSync(join(tmpdir(), "belljar-profiles-"));
-  const profileArtifacts = localArtifacts(profileDir);
+  const storeWith = (masterKey: Uint8Array) =>
+    new EncryptedProfileStore({ masterKey, storage: new FileProfileStorage(profileDir) });
   afterAll(() => rmSync(profileDir, { recursive: true, force: true }));
-  const startNode = (encryptionKey?: Uint8Array, onControl?: (control: QuietBrowserControl) => void) => {
+  const startNode = (masterKey?: Uint8Array, onControl?: (control: QuietBrowserControl) => void) => {
     const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 2 });
     if (onControl) {
       const acquire = provider.acquire.bind(provider);
@@ -248,7 +247,7 @@ describe("remote lease files and encrypted profiles", () => {
         { keyId: "key-b", key: API_KEY_B, principalId: "tenant-beta", allowLoopbackOrigins: [fixtureOrigin] },
       ],
       capacityReaderKeys: [CAP_KEY],
-      ...(encryptionKey ? { encryptionKey, artifacts: profileArtifacts } : {}),
+      ...(masterKey ? { profiles: storeWith(masterKey) } : {}),
     });
   };
   const egress = () => ({ egress: { allowLoopbackOrigins: [fixtureOrigin] } });
@@ -417,7 +416,7 @@ describe("remote lease files and encrypted profiles", () => {
       ).grant.token;
       await op(beta, betaSession, {
         op: "goto",
-        args: { url: `${fixtureOrigin}/`, options: { waitUntil: "load" } },
+        args: { url: `${fixtureOrigin}/set`, options: { waitUntil: "load" } },
       });
       const crossSave = await leaseFetch(beta, "/profile/save", betaSession, {
         method: "POST",
@@ -456,7 +455,7 @@ describe("remote lease files and encrypted profiles", () => {
 
   test("a lease deleted during profile restore closes its runtime and control instead of leaking them", async () => {
     const masterKey = generateProfileMasterKey();
-    const store = new EncryptedProfileStore({ masterKey, storage: artifactProfiles(profileArtifacts) });
+    const store = storeWith(masterKey);
     await store.saveAsync({
       principalId: "tenant-alpha",
       profileId: "race",

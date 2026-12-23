@@ -6,7 +6,15 @@ import {
   EgressRefusedError,
   type SessionCookieState,
 } from "@belljar/contracts";
-import { Egress, type EgressOptions, type EgressReply, EgressStop, redactUrl } from "@belljar/engine";
+import {
+  Egress,
+  type EgressOptions,
+  type EgressReply,
+  EgressStop,
+  parseTargetUrl,
+  redactUrl,
+} from "@belljar/engine";
+import { leavesSite } from "@belljar/engine/internal";
 
 /** The only headers of the caller's that follow a redirect to another site: any other may carry a credential. */
 const CROSS_SITE_SAFE = new Set(["accept", "accept-language", "accept-encoding", "user-agent"]);
@@ -99,8 +107,12 @@ async function follow(
       body = undefined;
       keepHeaders((name) => !BODY_HEADERS.has(name));
     }
+    const from = parseTargetUrl(href);
     href = URL.parse(answered.location, href)?.href ?? "";
-    if (URL.parse(href)?.origin !== origin)
+    const to = parseTargetUrl(href);
+    if (options.policy.followOffsiteRedirects === false && from && to && leavesSite(from, to))
+      throw new EgressStop("offsite_redirect_blocked");
+    if (to?.origin !== origin)
       keepHeaders((name) => CROSS_SITE_SAFE.has(name) || (body !== undefined && BODY_HEADERS.has(name)));
   }
 }
