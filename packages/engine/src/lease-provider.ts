@@ -49,9 +49,9 @@ export interface LeaseProviderOptions {
 }
 
 export abstract class LeaseProvider<K extends Kind, M extends Machine> {
-  readonly #warmPoolSize: number;
+  #warmPoolSize: number;
   /** The kinds that were asked for, and when their last three sessions came, where that decides how many are ready. */
-  readonly #demand?: Map<string, { readonly kind: K; readonly came: readonly number[] }>;
+  #demand?: Map<string, { readonly kind: K; readonly came: readonly number[] }>;
   #look?: ReturnType<typeof setInterval>;
   /** Not lent out any more. */
   readonly #leaving = new Set<Running<M>>();
@@ -193,6 +193,14 @@ export abstract class LeaseProvider<K extends Kind, M extends Machine> {
       if (isOver) this.#demand?.delete(key);
     }
     if (this.#demand?.size) return;
+    clearInterval(this.#look);
+    this.#look = undefined;
+  }
+
+  /** So many of each kind are ready from now on, whether or not sessions keep coming. */
+  protected keepReady(count: number): void {
+    this.#warmPoolSize = Math.max(0, count);
+    this.#demand = undefined;
     clearInterval(this.#look);
     this.#look = undefined;
   }

@@ -30,6 +30,7 @@ export type RetirementReason =
   | "deadline_expired"
   | "idle_expired"
   | "engine_crash"
+  | "host_memory_exhausted"
   | "pool_shutdown";
 
 export interface PendingLease {

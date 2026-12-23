@@ -17,17 +17,24 @@ import { LeaseProvider } from "./lease-provider.ts";
 
 export interface LocalLeaseProviderOptions extends ChromeMachineOptions {
   /**
-   * Browsers of each kind to have ready, once one was asked for (default: 2). With `demand` it is one or two, only while
-   * sessions keep coming and only where `admission` has room to spare.
+   * Browsers of each kind to have ready, once one was asked for. With `demand` (default) it is one or two, only while
+   * sessions keep coming and only where `admission` has room to spare. A script with one session starts one browser.
    */
   warmPoolSize?: number | "demand";
+  /** At most so many sessions at once (default: as many as the machine has room for). */
   maxConcurrent?: number;
   defaultRenderProfile?: Contracts.RenderProfile;
   defaultSpkiPins?: readonly string[];
-  /** Has the machine decide how many there can be (`{}` will do). Without it only `maxConcurrent` counts. */
+  /**
+   * How the machine decides how many there can be, by its free memory and how busy its processors are. With `false`
+   * only `maxConcurrent` counts (then 8 unless you say). That is also the default on a Mac under Node, which cannot
+   * tell there.
+   */
   admission?: Contracts.HostAdmissionOptions | false;
   secretVault?: SecretVault;
 }
+
+const canMeasure = process.platform !== "darwin" || process.versions.bun !== undefined;
 
 const DEFAULT_PROFILE: Contracts.RenderProfile = {
   mode: "headless-new",
@@ -39,7 +46,7 @@ export class LocalLeaseProvider extends LeaseProvider<ChromeKind, ChromeMachine>
   protected override readonly onExfilAttempt?: LocalLeaseProviderOptions["onExfilAttempt"];
 
   constructor(private readonly options: LocalLeaseProviderOptions = {}) {
-    const { warmPoolSize = 2, maxConcurrent, admission } = options;
+    const { warmPoolSize = "demand", maxConcurrent, admission = canMeasure ? {} : false } = options;
     super({ admission, maxConcurrent, warmPoolSize });
     assertSafeChromeExtraArgs(options.extraChromeArgs ?? []);
     inspectChromeBinary(options.executablePath);
@@ -105,8 +112,9 @@ export class LocalLeaseProvider extends LeaseProvider<ChromeKind, ChromeMachine>
     return new ChromeMachine(this.options, ...how);
   }
 
-  /** Has browsers ready before anybody asks for one. */
+  /** Has browsers ready before anybody asks for one. Who says how many has them replaced from then on. */
   warmup(profile = this.options.defaultRenderProfile ?? DEFAULT_PROFILE, count?: number): Promise<void> {
+    if (count !== undefined && typeof this.options.warmPoolSize !== "number") this.keepReady(count);
     return this.fill(this.#kind(profile), count);
   }
 }

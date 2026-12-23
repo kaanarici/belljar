@@ -108,9 +108,10 @@ export class BelljarBrowser {
   get liveTrackedPids(): number[] {
     return this.#local?.liveTrackedPids ?? [];
   }
-  /** Starts browsers ahead of time. */
+  /** Starts browsers ahead of time (default: `warmPoolSize`, or two), and replaces those that are used. */
   async warmup(count?: number, profile = this.#options.defaultRenderProfile ?? DEFAULT_RENDER) {
-    await this.#local?.warmup(profile, count);
+    const isCounted = typeof this.#options.warmPoolSize === "number";
+    await this.#local?.warmup(profile, count ?? (isCounted ? undefined : 2));
   }
 
   /** For `fillSecret` and `secret` steps in every session. On a daemon, register it on the session instead. */
