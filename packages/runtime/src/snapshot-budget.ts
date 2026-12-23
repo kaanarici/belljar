@@ -4,7 +4,7 @@ import { attachSnapshotHelpers, type PageSnapshot } from "@belljar/contracts";
 import { onlyControls } from "./snapshot-lines.ts";
 import { lineRefs, nodesOn, treeLayout } from "./snapshot-tree.ts";
 
-const CHARS_PER_TOKEN = 4;
+export const CHARS_PER_TOKEN = 4;
 const LEAST_TOKENS = 32;
 
 export const estimateTokens = (text: string): number => Math.ceil(text.length / CHARS_PER_TOKEN);
@@ -24,7 +24,12 @@ export function assertSnapshotBudget(budgetTokens: number): void {
  * Leaves out text until the rest fits: first what is neither a landmark nor a control, the deepest before the
  * others, and then lines from the end. Refs stay what they are.
  */
-export function trimTree(lines: readonly string[], nodes: PageSnapshot["nodes"], budgetTokens: number) {
+export function trimTree(
+  lines: readonly string[],
+  nodes: PageSnapshot["nodes"],
+  budgetTokens: number | undefined,
+) {
+  if (budgetTokens === undefined) return { lines, nodes, kept: lines.length };
   assertSnapshotBudget(budgetTokens);
   const most = budgetTokens * CHARS_PER_TOKEN;
   let chars = lines.join("\n").length;

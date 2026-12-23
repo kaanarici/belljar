@@ -39,7 +39,7 @@ import { prepareReceiptEvidence, type ReceiptSigning, signPreparedReceiptEvidenc
 import { Recorder, type RecordingVideoExportOptions } from "./recorder.ts";
 import { redactSecrets } from "./redaction.ts";
 import * as SessionFiles from "./session-files.ts";
-import { captureSnapshot, describeSource, SnapshotTracker } from "./snapshot.ts";
+import { captureSnapshot, describeSource, SnapshotTracker, withLimits } from "./snapshot.ts";
 import {
   type FinishedTrace,
   type SessionTraceHandle,
@@ -500,7 +500,7 @@ export class RuntimeSession {
     if (!wantsSnapshot(options) || this.control.capability === "read") return undefined;
     const snapshotId = this.#snapshots.latestSnapshotId + 1;
     const scope = { refs: "owner", snapshotId } as const;
-    return { snapshotId, wanted: { options: snapshotOptions(options), scope } };
+    return { snapshotId, wanted: { options: withLimits(snapshotOptions(options)), scope } };
   }
 
   async #lookAfter(

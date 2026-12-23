@@ -133,6 +133,10 @@ export function parseApiKeys(list: string | undefined) {
     const [, principalId, keyId, key] = /^([^:]+):([^:]+):(.+)$/.exec(item) ?? [];
     if (!principalId || !keyId || !key)
       throw new OptionError(`Invalid API key on line ${i + 1} (expected tenantId:keyId:key)`);
+    if (principalId === "local-user")
+      throw new OptionError(
+        'A tenant cannot be named "local-user": nodes keep their operator\'s own logins under it.',
+      );
     return { principalId, keyId, key };
   });
   if (!keys.length)

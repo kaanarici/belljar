@@ -1,8 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 import type * as Contracts from "@belljar/contracts";
-import { ActionRefusalError, describeSessionCapabilities, ignored } from "@belljar/contracts";
+import {
+  ActionRefusalError,
+  describeSessionCapabilities,
+  ignored,
+  MAX_SNAPSHOT_NODES,
+  MAX_SNAPSHOT_TEXT,
+} from "@belljar/contracts";
 import type * as Runtime from "@belljar/runtime";
-import { executeSandboxedScript, refusedActReceipt, refusedBatchReceipt } from "@belljar/runtime";
+import {
+  executeSandboxedScript,
+  refusedActReceipt,
+  refusedBatchReceipt,
+  scanSnapshot,
+} from "@belljar/runtime";
 import type * as Backend from "./backend.ts";
 import {
   type AttachedCdpController,
@@ -28,6 +39,15 @@ export interface FillSecretOptions extends Contracts.ActOptions {
   readonly mode?: "fill" | "type";
   /** Between keys, for `type`. */
   readonly delayMs?: number;
+}
+
+export interface SearchSnapshotOptions extends Runtime.SnapshotSearchOptions {
+  /** Searches this one instead of the page as it is now. */
+  readonly snapshot?: Contracts.PageSnapshot;
+  readonly snapshotOptions?: Contracts.SnapshotOptions;
+}
+export interface SnapshotSearchMatch extends Contracts.SnapshotSearchMatchWire {
+  readonly snapshotId: number;
 }
 
 /** Where a session came from. */
@@ -328,6 +348,33 @@ export class BrowserSession {
     options?: Contracts.SnapshotOptions & Contracts.SnapshotCatalogInput,
   ): Promise<Contracts.PageSnapshot> {
     return this.#open.snapshot(options);
+  }
+  /** The lines that hold this text, with refs you can click. Reads up to 10,000 nodes, unlike a snapshot. */
+  async searchSnapshot(
+    pattern: string | RegExp,
+    { snapshot, snapshotOptions, ...options }: SearchSnapshotOptions = {},
+  ): Promise<SnapshotSearchMatch> {
+    const look = { diff: false, ...snapshotOptions };
+    const { budgetTokens = look.budgetTokens } = options;
+    const wanted = { ...options, budgetTokens };
+    if (!snapshot && typeof pattern === "string") {
+      const { snapshotId, searchMatch } = await this.snapshot({ ...look, ...wanted, search: pattern });
+      if (searchMatch) return { snapshotId, ...searchMatch };
+    }
+    const whole = {
+      maxNodes: MAX_SNAPSHOT_NODES,
+      maxTextLength: MAX_SNAPSHOT_TEXT,
+      ...look,
+      budgetTokens: undefined,
+    };
+    const page =
+      snapshot ??
+      (await this.snapshot(whole).catch((error: { code?: string }) => {
+        // Too much for one reply of a server. The usual view says where it ends.
+        if (error.code !== "payload_too_large") throw error;
+        return this.snapshot({ ...look, budgetTokens: undefined });
+      }));
+    return { snapshotId: page.snapshotId, ...scanSnapshot(page.tree, pattern, wanted) };
   }
   async watchPoll(options?: Contracts.WatchCatalogInput): Promise<Contracts.WatchCatalogResult> {
     return this.#open.watchPoll(options);

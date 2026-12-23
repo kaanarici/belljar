@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { type FileHandle, open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -65,7 +65,40 @@ test("a write that makes no progress fails and leaves no file", async () => {
 test("saveAtomically publishes the complete content despite short writes", async () => {
   shortWrites(2);
   const dest = join(dir, "nested", "file.txt");
-  await saveAtomically(dest, chunks("abc", "defg"), 1024);
+  await saveAtomically(dest, chunks("abc", "defg"), 1024, { isNew: true });
   expect(readFileSync(dest, "utf8")).toBe("abcdefg");
   expect(readdirSync(join(dir, "nested"))).toEqual(["file.txt"]);
 });
+
+test("a name as long as a filesystem allows is saved", async () => {
+  const dest = join(dir, `${"n".repeat(236)}.csv`);
+  await saveAtomically(dest, chunks("abc"), 1024, { isNew: true });
+  expect(readFileSync(dest, "utf8")).toBe("abc");
+});
+
+// exFAT, the usual format of a shared USB drive, has no hard links.
+test.if(process.platform === "darwin")(
+  "an exFAT drive gets the file, and keeps one that is there",
+  async () => {
+    const image = join(dir, "usb.dmg");
+    const mount = join(dir, "usb");
+    const hdiutil = (...args: string[]) => expect(Bun.spawnSync(["hdiutil", ...args]).exitCode).toBe(0);
+    hdiutil("create", "-size", "8m", "-fs", "ExFAT", "-volname", "BJTEST", image);
+    hdiutil("attach", image, "-nobrowse", "-mountpoint", mount);
+    try {
+      const dest = join(mount, "report.csv");
+      await saveAtomically(dest, chunks("mine"), 1024, { isNew: true });
+      // A file over half the drive: there is only ever one copy of it, finished before it gets its name.
+      const large = join(mount, "large.bin");
+      await saveAtomically(large, new Uint8Array(4.5 * 1024 * 1024), 8 * 1024 * 1024, { isNew: true });
+      expect(statSync(large).size).toBe(4.5 * 1024 * 1024);
+      const again = saveAtomically(dest, chunks("other"), 1024, { isNew: true });
+      await expect(again).rejects.toMatchObject({ code: "EEXIST" });
+      expect(readFileSync(dest, "utf8")).toBe("mine");
+      expect(readdirSync(mount).filter((name) => name.endsWith(".partial"))).toEqual([]);
+    } finally {
+      hdiutil("detach", mount, "-force");
+    }
+  },
+  60_000,
+);

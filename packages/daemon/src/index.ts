@@ -5,3 +5,4 @@ export type { DaemonServer } from "./http.ts";
 export type { DaemonBackend, DrainResult } from "./leases.ts";
 export { runDaemonMain } from "./main.ts";
 export { parseDaemonOptions } from "./options.ts";
+export { LoginFolder } from "./profiles.ts";

@@ -145,6 +145,8 @@ job(
     await s.act({ op: "fill", target: "#s", secret: "db_pw" });
     await s.act({ op: "click", target: "#b" });
     await until(async () => (await tree(s)).includes("blocked"), "blocked");
+    has(await tree(s), "You typed", "echo");
+    hasNot(await tree(s), pw, "what the page echoes");
     eq(other.hits.filter((h) => h.path.startsWith("/collect")).length, 0, "nothing left");
     hasNot(d.log(), pw, "daemon log");
     eq(await s.deleteSecret("db_pw"), true, "deleted");

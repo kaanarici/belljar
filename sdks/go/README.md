@@ -74,32 +74,46 @@ func main() {
 
 `Goto` and `Act` return an `*ActionRefusalError` for a step that was refused or failed, beside the receipt. Its text says what to do next, and `Reason` is a code such as `target_not_found` or `origin_not_allowed`. A step that may have worked is no error: its receipt has the `effect` `unverifiable` or `suspected_noop`. A loop that hands every receipt to a model passes `map[string]any{"throwOnRefusal": false}`. A click that opens a tab names it in `receipt["openedTab"]`.
 
-For an explicit daemon or routed fleet endpoint (with profiles, files, handoff, live view, and CDP grants):
+Start a server on your own machine, or point at a router:
+
+```bash
+BELLJAR_DAEMON_API_KEY=dev-secret belljar daemon --port 8790
+```
+
+Log in once and save it, then open later sessions already signed in. The server keeps saved logins encrypted in `~/.belljar/profiles`, with their key beside them, so anyone who can read both files can use the logins. [Saved logins](../../docs/DEPLOYMENT.md#saved-logins) says how to keep the key elsewhere, and what to do behind a router.
 
 ```go
 browser := belljar.CreateBrowser(belljar.Options{
-	Endpoint: "http://127.0.0.1:8787",
-	APIKey:   "...",
+	Endpoint: "http://127.0.0.1:8790",
+	APIKey:   "dev-secret",
 })
 defer browser.Close()
+site := []string{"https://example.com"}
+
+first, err := browser.Open(ctx, belljar.OpenOptions{Allow: site})
+if err != nil {
+	log.Fatal(err)
+}
+if _, err := first.Goto(ctx, site[0], nil); err != nil {
+	log.Fatal(err)
+}
+// Sign in here, then keep the login. A session with nothing to keep is refused.
+if _, err := first.SaveProfile(ctx, belljar.SaveProfileOptions{ProfileID: "acct", AllowedOrigins: site}); err != nil {
+	log.Fatal(err)
+}
+_ = first.Close(ctx, "client_ended")
 
 session, err := browser.Open(ctx, belljar.OpenOptions{
-	Allow: []string{"https://example.com"},
-	Profile: &belljar.ProfileOptions{
-		ProfileID:      "acct",
-		AllowedOrigins: []string{"https://example.com"},
-	},
+	Allow:   site,
+	Profile: &belljar.ProfileOptions{ProfileID: "acct", AllowedOrigins: site},
 })
 if err != nil {
 	log.Fatal(err)
 }
 defer session.Close(ctx, "client_ended")
 
-_, _ = session.Upload(ctx, "hello.txt", []byte("hello"))
-_, _ = session.SaveProfile(ctx, belljar.SaveProfileOptions{
-	ProfileID:      "acct",
-	AllowedOrigins: []string{"https://example.com"},
-})
+_, _ = session.Goto(ctx, site[0], nil) // already signed in
+_, _ = session.Upload(ctx, "hello.txt", strings.NewReader("hello")) // or an open *os.File, up to 100 MiB
 live, _ := session.CreateLiveViewGrant(ctx, belljar.LiveViewGrantOptions{Mode: "watch", TTLMs: 30_000})
 _, _ = session.FetchLiveFrame(ctx, live.Token)
 cdp, _ := session.CreateCdpGrant(ctx, belljar.CdpGrantOptions{Scope: "cdp_owner", TTLMs: 30_000})
@@ -108,7 +122,7 @@ _, _ = session.PauseHandoff(ctx, "manual")
 _, _ = session.ResumeHandoff(ctx, belljar.HandoffResumeOptions{Reviewed: true})
 ```
 
-A session lasts one minute unless you set `TTLMs` (at most 24 hours; it ends sooner after 30 minutes without use).
+`Goto` returns an `*EgressRefusedError` when the session may not reach the site, and waits up to 30 s for a page. `DownloadTo` streams a download into any `io.Writer`. A session lasts 5 minutes unless you set `TTLMs` (at most 24 hours; it ends sooner after 30 minutes without use). An interactive live view link keeps the session alive for its own `TTLMs`.
 
 ## When the connection breaks
 

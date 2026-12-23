@@ -50,6 +50,7 @@ class ActionRefusalError(Exception):
         self.reason = reason
         self.detail = detail
         self.receipt = receipt
+        self.url = url
 
 
 class EgressRefusedError(ActionRefusalError):

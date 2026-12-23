@@ -154,6 +154,109 @@ const collectAmbientResources = (layout) => {
 };
 `;
 
+/**
+ * Keeps our own press from the page once its target has lost its place: a list can move, or be drawn again, between
+ * the check of the target and the press, which would then land on whatever is there now. Only on proof. Either the
+ * target's row has another place in its list and the press lands on a control of another entry that leads elsewhere,
+ * or the row now shows something else while another row shows what it said.
+ */
+const PRESS_GUARD = `
+  const PRESS_EVENTS = [
+    "pointerdown", "mousedown", "pointerup", "mouseup", "click", "dblclick", "auxclick", "contextmenu",
+  ];
+  // What a page may act on. Until then the target can still lose its place.
+  const ACTED_ON = ["pointerdown", "click", "auxclick", "contextmenu"];
+  const guardPress = (entry, rect, presses) => {
+    const NEAR = 10;
+    // The rows around a row, each as the set of its texts, field values and image addresses.
+    const readRows = (row) => {
+      const rows = [row];
+      for (let n = row.previousElementSibling, i = 0; n && i < NEAR; i++, n = n.previousElementSibling) rows.unshift(n);
+      const at = rows.length - 1;
+      for (let n = row.nextElementSibling, i = 0; n && i < NEAR; i++, n = n.nextElementSibling) rows.push(n);
+      const texts = rows.map((one) => {
+        const found = __pRowTextNodes(one, []).map((node) => __pNodeValue(node).trim());
+        for (const img of one.querySelectorAll("img")) found.push(__pAttr(img, "src") || "");
+        for (const field of one.querySelectorAll("input:not([type=password]),textarea")) found.push(__pVal(field));
+        return new Set(found.filter(Boolean));
+      });
+      return { own: texts[at], others: texts.filter((_, i) => i !== at) };
+    };
+    const address = entry.el.closest("a[href]")?.href;
+    // Says why a press is not for this row. The page may have put another one there, found on the way of the event.
+    const guardRow = (row, find) => {
+      const before = readRows(row);
+      const unique = [...before.own].filter((text) => !before.others.some((other) => other.has(text)));
+      const list = row.parentNode;
+      const placeOf = (el) => Array.prototype.indexOf.call(list.children, el);
+      const place = placeOf(row);
+      const landsInAnother = (path) => {
+        if (row.parentNode !== list || placeOf(row) === place) return false;
+        const at = path.findIndex((node) => node.parentNode === list);
+        if (at < 0 || path[at] === row) return false;
+        const control =
+          row === entry.el
+            ? path[at]
+            : path.slice(0, at + 1).find((n) => n.nodeType === 1 && __pIsInteractive(n, __pInferRole(n)));
+        return Boolean(control) && (!address || control.closest("a[href]")?.href !== address);
+      };
+      // A number or a time may well move on to the next row, so it proves nothing.
+      const showsAnother = (path) => {
+        // Where the list was built anew, the row that is there now is another one.
+        const there = unique.length && (__pConnected(row) ? row : find(path));
+        if (!there) return false;
+        const now = readRows(there);
+        return (
+          !unique.some((text) => now.own.has(text)) &&
+          unique.some((text) => /\\p{L}{2}/u.test(text) && now.others.some((other) => other.has(text)))
+        );
+      };
+      return (path, isPress) => {
+        if (isPress && landsInAnother(path)) return "another row is in its place";
+        return showsAnother(path) ? "its place now shows another row" : "";
+      };
+    };
+    const isRow = (el) => el.nodeType === 1 && (__pIsRow(el) || __pIsRepeatingCard(el, __pTag(el)));
+    const around = __pRowContainer(entry.el);
+    const guards = [
+      ...(isRow(entry.el) ? [guardRow(entry.el, (path) => path.find(isRow))] : []),
+      ...(around ? [guardRow(around, ([el]) => __pRowContainer(el))] : []),
+    ];
+
+    let aimedAt = { x: rect.cx, y: rect.cy };
+    const isOurs = (ev) => {
+      let { clientX: x, clientY: y } = ev;
+      if (ev.currentTarget !== window) {
+        // In a frame, which may have moved since.
+        const box = __belljarViewportRect(entry);
+        x += box.cx - box.localCx;
+        y += box.cy - box.localCy;
+      }
+      return Math.abs(x - aimedAt.x) < 2 && Math.abs(y - aimedAt.y) < 2;
+    };
+    let isOwn = false;
+    let heldBack = "";
+    return {
+      aim: (x, y) => { aimedAt = { x, y }; },
+      heldBack: () => heldBack,
+      handle: (ev) => {
+        if (!ev.isTrusted || !isOurs(ev)) return;
+        const isPress = ev.type === "pointerdown";
+        // Somebody else may press there as well, but only later.
+        if (isPress) isOwn = presses-- > 0;
+        if (!isOwn) return;
+        if (!heldBack && ACTED_ON.includes(ev.type)) {
+          const path = ev.composedPath();
+          for (const why of guards) heldBack ||= why(path, isPress);
+        }
+        if (!heldBack) return;
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+      },
+    };
+  };
+`;
+
 // What a page has set in motion shows in the ids Chrome hands out for timers, frames and idle calls: they are
 // numbered through for the whole window, whichever world asks.
 const PENDING = `
@@ -197,7 +300,7 @@ const OBSERVER = `
     try { if (obsState.cleanupTurn) obsState.cleanupTurn(); } catch {}
   };
 
-  const observeAction = (el, target, expectedSnapshotId) => {
+  const observeAction = (el, target, expectedSnapshotId, press) => {
     const layout = ensureLayoutState();
     cleanupActionObs(globalThis.__belljarActionObs);
 
@@ -221,6 +324,8 @@ const OBSERVER = `
       urlChangedInInputTurn: false,
       invalidEventFired: false,
       submitEventFired: false,
+      inputSpans: [],
+      press,
       changedAt: 0,
       ownTimers: 0,
       ids: nextIds(),
@@ -295,6 +400,11 @@ const OBSERVER = `
       "pointerup",
       "mouseup",
       "click",
+      "dblclick",
+      "auxclick",
+      "contextmenu",
+      "dragstart",
+      "drop",
       "keydown",
       "keyup",
       "input",
@@ -302,11 +412,25 @@ const OBSERVER = `
       "submit",
       "invalid",
     ];
+    // When the page's handlers of each input event ran. A page does one thing at a time and a dialog stops it, so a
+    // dialog within such a span was theirs. Every node on the way of the event notes the end once the page's own
+    // listeners there are done, so that it counts even if one of them stops the event.
+    const endMarks = [];
+    const noteSpan = (ev) => {
+      const span = [Date.now(), Date.now()];
+      obsState.inputSpans.push(span);
+      const mark = (seen) => { if (seen === ev) span[1] = Date.now(); };
+      for (const node of ev.composedPath()) {
+        node.addEventListener(ev.type, mark);
+        endMarks.push([node, ev.type, mark]);
+      }
+    };
     const onInputEvent = (ev) => {
       if (!ev) return;
       if (ev.type === "submit") obsState.submitEventFired = true;
       if (!ev.isTrusted) return;
       if (ev.type === "invalid") obsState.invalidEventFired = true;
+      noteSpan(ev);
       if (!obsState.inInputTurn) {
         obsState.urlBeforeInput = typeof location !== "undefined" ? location.href : obsState.urlBeforeInput;
       }
@@ -349,7 +473,12 @@ const OBSERVER = `
         try { et.addEventListener(TURN_EVENTS[j], onInputEvent, true); } catch {}
       }
     }
+    // On the window, before every listener the page has further in.
+    const pressViews = press ? eventTargets.map((doc) => doc.defaultView).filter(Boolean) : [];
+    for (const view of pressViews) for (const type of PRESS_EVENTS) view.addEventListener(type, press.handle, true);
     obsState.cleanupTurn = () => {
+      for (const [node, type, mark] of endMarks.splice(0)) node.removeEventListener(type, mark);
+      for (const view of pressViews) for (const type of PRESS_EVENTS) view.removeEventListener(type, press.handle, true);
       if (obsState.turnTimer !== null) {
         try { clearTimeout(obsState.turnTimer); } catch {}
         obsState.turnTimer = null;
@@ -526,9 +655,9 @@ const AT_POINT = `
       const el = drillHit(doc, x, y);
       const inner = el && frameChain.length < 8 && /^I?FRAME$/.test(__pTag(el)) && __pIframeDoc(el);
       if (!inner) return el && { el, frameChain };
-      const box = __pRect(el);
-      x -= box.left + el.clientLeft;
-      y -= box.top + el.clientTop;
+      const { x: left, y: top } = __pFrameOrigin(el);
+      x -= left;
+      y -= top;
       frameChain.push(el);
       doc = inner;
     }
@@ -703,9 +832,9 @@ const HIT_TEST = `
       let py = r2.localCy;
       for (let fi = entry.frameChain.length - 1; fi >= 0; fi--) {
         const frameEl = entry.frameChain[fi];
-        const fr = __pRect(frameEl);
-        px += fr.left;
-        py += fr.top;
+        const { x, y } = __pFrameOrigin(frameEl);
+        px += x;
+        py += y;
         const frameDoc = __pOwnerDoc(frameEl) || document;
         const frameHit = drillHit(frameDoc, px, py);
         if (frameHit && !isSameOrDescendant(frameEl, frameHit)) {
@@ -760,7 +889,7 @@ const WATCH = `
     __pTag(el) === "SELECT" && el.multiple
       ? JSON.stringify([...el.selectedOptions].map((option) => option.value))
       : __pVal(el);
-  const watch = (el, target = null, expectedSnapshotId = null) => {
+  const watch = (el, target = null, expectedSnapshotId = null, press = null) => {
     const layout = ensureLayoutState();
     if (!el) {
       const known = { ambientResourcePaths: collectAmbientResources(layout), ambientNavSeen: layout.ambientNavCount > 0 };
@@ -774,9 +903,9 @@ const WATCH = `
     const tag = __pTag(el).toLowerCase();
     const ambientResourcePaths = collectAmbientResources(layout);
     const ambientNavSeen = layout.ambientNavCount > 0;
-    const obsState = observeAction(el, target, expectedSnapshotId);
-      const { targetRoot, targetDoc } = obsState;
-      if (tag === "canvas") obsState.paint = new Map([[el, paintOf(el)]]);
+    const obsState = observeAction(el, target, expectedSnapshotId, press);
+    const { targetRoot, targetDoc } = obsState;
+    if (tag === "canvas") obsState.paint = new Map([[el, paintOf(el)]]);
     const targetRole = __pInferRole(el);
     const targetType = tag === "input" ? (__pAttr(el, "type") || "text").toLowerCase() : "";
     const targetIsCheckboxLike =
@@ -827,11 +956,11 @@ export const ACTIONS: PageModule = {
   source: `(() => {
   const {
     __belljarP, __pTag, __pId, __pAttr, __pConnected, __pText, __pShadow, __pOwnerDoc, __pRootNode, __pRect,
-    __pIframeDoc, __pVal, __pChecked, __pDisabled, __pStrictlyVisible, __pInferRole, __belljarViewportRect,
-    __belljarResolvePinned, __belljarSnapshotSlot, snapshot, __pUp, __pLabelFor, __pIsInteractive, __pClean,
-    __pChildNodes, __pChildren, __pHasAttr,
+    __pIframeDoc, __pVal, __pChecked, __pDisabled, __pStrictlyVisible, __pInferRole, __pIsInteractive, __pNodeValue,
+    __pRowTextNodes, __pIsRow, __pIsRepeatingCard, __pRowContainer, __pFrameOrigin, __belljarViewportRect, __belljarResolvePinned,
+    __belljarSnapshotSlot, snapshot, __pUp, __pLabelFor, __pClean, __pChildNodes, __pChildren, __pHasAttr,
   } = globalThis[Symbol.for("belljar.isolated.dom")];
-  ${ACTIVE_ELEMENT}${LAYOUT_STATE}${PENDING}${OBSERVER}${AT_POINT}${LOOKS}${HIT_TEST}${WATCH}
+  ${ACTIVE_ELEMENT}${LAYOUT_STATE}${PRESS_GUARD}${PENDING}${OBSERVER}${AT_POINT}${LOOKS}${HIT_TEST}${WATCH}
   return Object.freeze({
   // The ref the caller's own snapshot gave to an element that was looked up by name.
   ownRef: ({ ref }) => {
@@ -841,7 +970,7 @@ export const ACTIONS: PageModule = {
   },
   // Finds the target, waits until it holds still and can be hit, and starts watching what the input does.
   target: async (a) => {
-    const { target, expectedSnapshotId, requireEnabled, requireHitTest, stabilityMs, also, isDrop, stays } = a;
+    const { target, expectedSnapshotId, requireEnabled, requireHitTest, stabilityMs, presses, also, isDrop, stays } = a;
     const layout = ensureLayoutState();
     const resolved = __belljarResolvePinned(target, expectedSnapshotId);
     if (!resolved.ok) {
@@ -931,12 +1060,15 @@ export const ACTIONS: PageModule = {
       globalThis.__belljarDrop = entry;
       return own;
     }
-    const pre = watch(el, target, expectedSnapshotId);
+    const press = presses ? guardPress(entry, r2, presses) : null;
+    const pre = watch(el, target, expectedSnapshotId, press);
     const self = globalThis[Symbol.for("belljar.isolated.action")];
     const wanted = { target, snapshotId: expectedSnapshotId, phase: "prepare" };
     const done = also && (also === "focus" ? self.focus(wanted) : self.fill(wanted));
     return { ...own, done, pre };
   },
+  // Says where in the window of this page the press will land.
+  aimPress: ({ x, y }) => { globalThis.__belljarActionObs?.press?.aim(x, y); },
   // Starts watching for a step that names no element: at a point, where the focus is, or anywhere.
   observe: ({ at, isFocus, isPressed } = {}) => {
     const focused = isFocus && !at ? __belljarActive() : null;
@@ -972,6 +1104,7 @@ export const ACTIONS: PageModule = {
     const obsState = globalThis.__belljarActionObs;
     const el = obsState?.targetEl;
     if (!el) return { isCanvas: false };
+    obsState.press?.aim(at.x, at.y);
     let under = hitAt(at.x, at.y)?.el;
     while (under && under !== el) under = upFrom(under);
     if (!under) return null;
@@ -1094,6 +1227,8 @@ export const ACTIONS: PageModule = {
       urlChangedInInputTurn,
       invalidEventFired,
       submitEventFired,
+      heldBack: obsState?.press?.heldBack() || undefined,
+      inputSpans: obsState?.inputSpans,
       domDigest: __belljarDomDigest(extraRoot && extraRoot !== document ? extraRoot : null),
       observerPresent: Boolean(obsState),
     };
@@ -1362,9 +1497,9 @@ export const ACTIONS: PageModule = {
       if (!hit || (hitTag !== "IFRAME" && hitTag !== "FRAME")) return false;
       const inner = __pIframeDoc(hit);
       if (!inner) return true;
-      const r = __pRect(hit);
-      px -= r.left;
-      py -= r.top;
+      const { x, y } = __pFrameOrigin(hit);
+      px -= x;
+      py -= y;
       doc = inner;
     }
     return false;

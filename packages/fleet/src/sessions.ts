@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // The sessions this fleet has placed. Only the daemon that runs one knows when it is over, so each is asked
 // about until its daemon has said, also after this router or that daemon was away.
-import type { Db } from "@belljar/contracts";
+import type { Db, PendingLease } from "@belljar/contracts";
 import { KEEP_MS, type Route } from "./handles.ts";
 import { askStore } from "./intents.ts";
 
@@ -24,27 +24,28 @@ interface Row {
   principal_id: string;
   node_id: string;
   boot_id: string;
-  deadline_ms: number;
 }
 const toRoute = (row: Row): Route => ({
   leaseId: row.lease_id,
   principalId: row.principal_id,
   nodeId: row.node_id,
   bootId: row.boot_id,
-  deadlineMs: row.deadline_ms,
 });
 
 export class Sessions {
   constructor(private readonly db: Promise<Db>) {}
 
   /** Before anyone is told of it. */
-  add({ leaseId, principalId, nodeId, bootId, deadlineMs }: Route, createdAtMs: number): Promise<void> {
+  add(
+    { principalId, nodeId, bootId }: Route,
+    { leaseId, acquiredAtMs, deadlineMs }: PendingLease,
+  ): Promise<void> {
     const row = {
       lease_id: leaseId,
       principal_id: principalId,
       node_id: nodeId,
       boot_id: bootId,
-      created_at_ms: createdAtMs,
+      created_at_ms: acquiredAtMs,
       deadline_ms: deadlineMs,
       ask_after_ms: 0,
     };

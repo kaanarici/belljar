@@ -378,7 +378,7 @@ func TestFilesUploadListDownloadBinaryAndErrors(t *testing.T) {
 	ctx := context.Background()
 	sess := makeTestSession(t, srv.URL, "lease-1", 1, "sess_tok")
 
-	receipt, err := sess.Upload(ctx, "payload.bin", rawBlob)
+	receipt, err := sess.Upload(ctx, "payload.bin", bytes.NewReader(rawBlob))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -393,7 +393,7 @@ func TestFilesUploadListDownloadBinaryAndErrors(t *testing.T) {
 		t.Fatalf("Upload = %+v, want %+v", receipt, wantReceipt)
 	}
 
-	_, err = sess.Upload(ctx, "../bad", []byte("x"))
+	_, err = sess.Upload(ctx, "../bad", strings.NewReader("x"))
 	var httpErr *HTTPError
 	if !errors.As(err, &httpErr) || httpErr.Status != 400 || httpErr.Reason != "invalid_filename" {
 		t.Fatalf("expected 400 invalid_filename, got %v", err)
@@ -409,9 +409,10 @@ func TestFilesUploadListDownloadBinaryAndErrors(t *testing.T) {
 		t.Fatalf("Download mismatch len=%d err=%v", len(got), err)
 	}
 
-	_, err = sess.DownloadWithLimit(ctx, "report final.bin", 16)
-	if !errors.As(err, &httpErr) || httpErr.Status != 413 || httpErr.Code != "payload_too_large" {
-		t.Fatalf("expected 413 payload_too_large, got %v", err)
+	// A source of unknown length is counted as it is sent.
+	_, err = sess.Upload(ctx, "big.bin", io.MultiReader(bytes.NewReader(make([]byte, MaxUploadBytes+1))))
+	if !errors.As(err, &httpErr) || httpErr.Code != "payload_too_large" {
+		t.Fatalf("expected payload_too_large, got %v", err)
 	}
 
 	_, err = sess.Download(ctx, "a/b")
@@ -519,6 +520,16 @@ func TestProfilesOpenOptionAndSaveProfile(t *testing.T) {
 	var httpErr *HTTPError
 	if !errors.As(err, &httpErr) || httpErr.Status != 409 || httpErr.Reason != "profile_version_conflict" {
 		t.Fatalf("expected 409 profile_version_conflict, got %v", err)
+	}
+
+	for _, partial := range []string{"127.0.0.1:9000", "example.com", "ftp://example.com", "https://*.example.com", ""} {
+		origins := []string{partial}
+		if _, err := sess.SaveProfile(ctx, SaveProfileOptions{ProfileID: "acct-1", AllowedOrigins: origins}); err == nil || !strings.Contains(err.Error(), "not a full address") {
+			t.Fatalf("SaveProfile with origin %q: %v", partial, err)
+		}
+		if _, err := browser.Open(ctx, OpenOptions{Profile: &ProfileOptions{ProfileID: "acct-1", AllowedOrigins: origins}}); err == nil || !strings.Contains(err.Error(), "not a full address") {
+			t.Fatalf("Open with origin %q: %v", partial, err)
+		}
 	}
 
 	if _, err := browser.Open(ctx, OpenOptions{Profile: &ProfileOptions{ProfileID: ""}}); err == nil {
@@ -724,7 +735,7 @@ func TestClosedSessionRejectsNewMethods(t *testing.T) {
 		{"CancelHandoff", func() error { _, e := sess.CancelHandoff(ctx); return e }()},
 		{"ListDownloads", func() error { _, e := sess.ListDownloads(ctx); return e }()},
 		{"Download", func() error { _, e := sess.Download(ctx, "a.bin"); return e }()},
-		{"Upload", func() error { _, e := sess.Upload(ctx, "a.bin", []byte("hi")); return e }()},
+		{"Upload", func() error { _, e := sess.Upload(ctx, "a.bin", strings.NewReader("hi")); return e }()},
 		{"SaveProfile", func() error { _, e := sess.SaveProfile(ctx, SaveProfileOptions{ProfileID: "p1"}); return e }()},
 		{"CreateLiveViewGrant", func() error { _, e := sess.CreateLiveViewGrant(ctx, LiveViewGrantOptions{}); return e }()},
 		{"FetchLiveFrame", func() error { _, e := sess.FetchLiveFrame(ctx, "tok"); return e }()},

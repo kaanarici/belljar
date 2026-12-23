@@ -62,5 +62,7 @@ export function toDialogPolicy(
 
 export interface JavaScriptDialogEvent extends JavaScriptDialogInfo {
   handledAction: "accepted" | "dismissed";
+  openedAtMs: number;
+  /** When it was answered. */
   timestampMs: number;
 }

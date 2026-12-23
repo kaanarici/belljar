@@ -26,6 +26,7 @@ import {
 } from "@belljar/contracts";
 import type { Server } from "bun";
 import type { Actor } from "./auth.ts";
+import { isSamePlace, type LoginPlace, refusedProfile } from "./profiles.ts";
 import { readBody } from "./routes.ts";
 
 const START_MS = 20_000;
@@ -37,6 +38,7 @@ interface Owner {
   readonly slot: string;
   readonly url: string;
   readonly pid: number;
+  readonly logins: LoginPlace;
   readonly place: Place;
   leaseId?: string;
   isOver?: boolean;
@@ -51,6 +53,8 @@ export interface OwnersOptions {
   readonly admission: HostAdmission;
   /** The one API key owners take, as this daemon does. */
   readonly apiKey: string;
+  /** Where this daemon looks for logins. An owner of an earlier one may keep them elsewhere. */
+  readonly logins: LoginPlace;
 }
 
 /** Another user who could write here could pose as a session. */
@@ -111,10 +115,10 @@ export class Owners {
 
   /** The owner that wrote this slot's file. */
   async #adopt(slot: string, given?: Place): Promise<Owner> {
-    const { url, pid } = JSON.parse(readFileSync(this.#path(slot, "json"), "utf8"));
+    const { url, pid, logins } = JSON.parse(readFileSync(this.#path(slot, "json"), "utf8"));
     const leaseId = (await this.#leasesOf({ url }))[0]?.leaseId;
     const place = given ?? this.options.admission.adopt();
-    const owner: Owner = { slot, url, pid, place, leaseId };
+    const owner: Owner = { slot, url, pid, logins, place, leaseId };
     place.pid = () => pid;
     place.evict = () => this.#end(owner, "engine_crash");
     this.#owners.set(slot, owner);
@@ -239,6 +243,13 @@ export class Owners {
   ): Promise<Response | undefined | false> {
     const owner = [...this.#owners.values()].find((candidate) => candidate.leaseId === leaseId);
     if (!owner) return false;
+    if (url.pathname.endsWith("/profile/save") && !isSamePlace(owner.logins, this.options.logins))
+      throw refusedProfile(
+        500,
+        "internal_error",
+        "other_server",
+        "This session was opened by a server that kept its logins elsewhere. Open a new session.",
+      );
     try {
       const to = { inside: owner.url, leaseId, outside: origin, handle: leaseId };
       const answer = await relayLease(req, url, server, to);

@@ -9,8 +9,13 @@ import { debuglog } from "node:util";
 import { defined, type ResourceType, type StrippableResourceType } from "@belljar/contracts";
 import { EgressStop, endOfHead, take } from "./dial.ts";
 import { Egress, type EgressOptions, type Exchange } from "./lease-egress.ts";
-import { SECRET_SCAN_BODY_LIMIT } from "./secret-vault.ts";
-import { parseConnectAuthority, parseTargetUrl, resolveAndValidateTarget } from "./target-policy.ts";
+import { pushInTurns, SECRET_SCAN_BODY_LIMIT } from "./secret-vault.ts";
+import {
+  leavesSite,
+  parseConnectAuthority,
+  parseTargetUrl,
+  resolveAndValidateTarget,
+} from "./target-policy.ts";
 
 const log = debuglog("belljar");
 const TLS_RECORD = 0x16;
@@ -121,7 +126,7 @@ export class HostEgressBroker extends Egress {
     if (!scanner) return req;
     const rest = async function* (this: HostEgressBroker) {
       for await (const chunk of req) {
-        const { forward, exfil } = scanner.push(chunk);
+        const { forward, exfil } = await pushInTurns(scanner, chunk);
         if (exfil) throw this.leak(exchange, exfil);
         yield forward;
       }
@@ -169,7 +174,7 @@ export class HostEgressBroker extends Egress {
   async #checkRedirect({ binding: { policy }, target }: Exchange, location: string): Promise<void> {
     const next = parseTargetUrl(location);
     if (!next) throw new EgressStop("offsite_redirect_invalid");
-    if (next.origin !== target.origin && !policy.followOffsiteRedirects)
+    if (policy.followOffsiteRedirects === false && leavesSite(target, next))
       throw new EgressStop("offsite_redirect_blocked");
     const address = await resolveAndValidateTarget(next, policy, false);
     if (!address.allowed) throw new EgressStop(`redirect_${address.reason}`);

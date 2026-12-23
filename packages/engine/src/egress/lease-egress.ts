@@ -67,7 +67,7 @@ export interface Exchange {
   readonly method: string;
   readonly resourceType: Contracts.ResourceType;
   /** As the receipt shows them. */
-  readonly shown: { readonly url: string; readonly requestHeaders: Record<string, string> };
+  readonly shown: Pick<Contracts.NetworkReceipt, "method" | "url" | "origin" | "host" | "requestHeaders">;
   readonly requestId: string;
   readonly startedAtMs: number;
   bytesSent: number;
@@ -130,7 +130,7 @@ export class Egress {
   readonly #fallbacks: readonly UpstreamProxy[];
   readonly #ca?: string[];
   /** How long a connection may take, or stay silent. */
-  protected readonly timeoutMs: number;
+  protected timeoutMs = DEFAULT_TIMEOUT_MS;
   #receipts = new Ring<Contracts.NetworkReceipt>(MAX_RECEIPTS_PER_LEASE);
   readonly #listeners = new Set<(receipt: Contracts.NetworkReceipt) => void>();
   readonly #sockets = new Set<net.Socket>();
@@ -141,12 +141,11 @@ export class Egress {
   #cuts = 0;
 
   constructor(private readonly options: EgressOptions = {}) {
-    const { upstreamProxy, fallbackUpstreamProxies = [], caBundlePem, upstreamTimeoutMs } = options;
+    const { upstreamProxy, fallbackUpstreamProxies = [], caBundlePem } = options;
     this.#defaultProxy = upstreamProxy && parseProxy(upstreamProxy);
     this.#proxy = this.#defaultProxy;
     this.#fallbacks = fallbackUpstreamProxies.map((proxy) => parseProxy(proxy));
     this.#ca = caBundlePem ? [...tls.rootCertificates, ...parsePemCertificates(caBundlePem)] : undefined;
-    this.timeoutMs = upstreamTimeoutMs ?? DEFAULT_TIMEOUT_MS;
   }
 
   // The lease
@@ -168,6 +167,14 @@ export class Egress {
     this.#binding = { leaseId, generation, policy, vault };
     this.#receipts = new Ring(MAX_RECEIPTS_PER_LEASE);
     this.#usage = newUsage();
+    this.timeoutMs = this.options.upstreamTimeoutMs ?? DEFAULT_TIMEOUT_MS;
+  }
+
+  /** Gives sites at least this long until the lease ends, on open connections too. */
+  waitForSites(ms: number): void {
+    if (ms <= this.timeoutMs) return;
+    this.timeoutMs = ms;
+    for (const socket of this.#sockets) if (socket.timeout) socket.setTimeout(ms);
   }
 
   revoke(): void {
@@ -222,8 +229,7 @@ export class Egress {
       throw binding ? new EgressStop("invalid_url", 400) : new EgressStop("no_active_lease");
     }
     const { vault } = binding;
-    const shown = redactUrl(url);
-    const requestHeaders = this.#headersShown(headers, vault);
+    const shown = (text: string) => vault?.redact(text) ?? text;
     return {
       binding,
       target,
@@ -231,7 +237,13 @@ export class Egress {
       resourceType,
       requestId: randomUUID(),
       startedAtMs: Date.now(),
-      shown: { url: vault?.redact(shown) ?? shown, requestHeaders },
+      shown: {
+        method: shown(method),
+        url: shown(redactUrl(url)),
+        origin: shown(target.origin),
+        host: shown(target.hostname),
+        requestHeaders: this.#headersShown(headers, vault),
+      },
       bytesSent: 0,
       bytesReceived: 0,
     };
@@ -367,7 +379,7 @@ export class Egress {
 
   /** Writes the exchange's one receipt. */
   protected record(exchange: Exchange, status: number, outcome: Outcome = {}): void {
-    const { binding, target, method, resourceType, requestId, startedAtMs, shown } = exchange;
+    const { binding, resourceType, requestId, startedAtMs, shown } = exchange;
     if (exchange.isRecorded || this.#binding !== binding) return;
     exchange.isRecorded = true;
     const { blockedReason } = outcome;
@@ -378,10 +390,7 @@ export class Egress {
       requestId,
       leaseId: binding.leaseId,
       generation: binding.generation,
-      method,
       resourceType,
-      origin: target.origin,
-      host: target.hostname,
       ...shown,
       startedAtMs,
       durationMs: Date.now() - startedAtMs,

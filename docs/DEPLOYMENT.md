@@ -19,8 +19,6 @@ BELLJAR_DAEMON_API_KEY=dev-secret bun packages/cli/src/cli.ts daemon --host 127.
 # SDK: createBrowser({ endpoint: "http://127.0.0.1:8790", apiKey: "dev-secret" })
 ```
 
-Saving a login as an encrypted profile needs `--control-encryption-key-file <file>` on the daemon: 32 random bytes, hex or base64. Add an artifact store to keep profiles after a restart. Every SDK opens a session with one by its id: `browser.open({ profile: { profileId: "work" } })` in TypeScript, `profile=` in Python, `Profile` in Go. A profile the server does not have opens nothing. A TypeScript `profile` with a `store` is a local one, and a server refuses it.
-
 ### Single router (SQLite, WireGuard, Caddy TLS)
 
 - One `FleetRouter` on one host, with its create-intent ledger in a local SQLite file (mode `0600`).
@@ -181,6 +179,37 @@ sudo BELLJAR_INSTALL_ROLE=router bash deploy/install.sh
 
 **Chrome is bring-your-own** on bare hosts ([THIRD_PARTY.md](../THIRD_PARTY.md)). Install Google Chrome Stable at a standard path or point `BELLJAR_CHROME_PATH` at it.
 
+## Saved logins
+
+`session.save_profile("acct", ...)` in Python, or `session.SaveProfile` in Go, keeps a session's cookies and storage on the server. Every SDK opens a session with them by that name: `browser.open({ profile: { profileId: "acct" } })` in TypeScript, `profile=` in Python, `Profile` in Go. A login the server doesn't have opens nothing. A TypeScript `profile` with a `store` is a local one, and a server refuses it. The daemon encrypts each one with AES-256-GCM and ties it to the API key's principal and the allowed origins.
+
+- **One machine** needs no setup. The daemon keeps them in `~/.belljar/profiles`, with the key beside them in `master.key`. Both are created by the first save and readable only by your user; opening a login never creates either. Anyone who can read both can use the logins, so keep the key on another disk or in a mounted secret if that matters. `belljar profile import` and `belljar fetch --profile` use the same folder.
+- **A folder or key you choose** (`--profile-dir`, `--profile-key-file`) must be there already; Belljar doesn't create it. If it is missing, its disk is probably not mounted, and a login saved in its place would vanish once it is. Point `--profile-dir` at a folder on the disk, not at the mount point itself, which is still there when the disk isn't. For logins on such a disk use this flag and not `BELLJAR_HOME`, whose folders are created when missing. Make a key with `(umask 077; openssl rand -hex 32 > /path/to/key)`.
+- **Several nodes behind a router** must share one `--profile-dir` and one key file. Otherwise each node keeps its own: a session on another node answers `profile_not_found`, or opens an older login saved there.
+- **Tenants of a router** each have their own logins. The router won't start with a tenant named `local-user`, because that is the name a node saves its operator's own logins under. If you set `BELLJAR_DAEMON_PRINCIPAL` on a node, a tenant with that name shares them.
+- **In a container** put the folder and the key on a volume, or the logins go with the container.
+
+**What "saved" means.** Each save and each open uses the key and the folder as they are on disk at that moment, also in a server that has been running for weeks. A login is only reported as saved once it has been read back from the disk and opened with that key. So a server restarted with the same settings opens it. With `--owner-dir` a session can outlive its server; if the next one has another folder, key file or `BELLJAR_DAEMON_PRINCIPAL`, that session's saves are refused.
+
+**What is refused.** Belljar can't tell whether a site has signed you in, only whether there is anything to keep. A save with no cookies and no storage is refused, and so is one without cookies over a login that has some; to give a login up, remove its file or use another name. `allowed_origins` takes full addresses, such as `https://example.com` or `http://127.0.0.1:8080`, because cookies are looked up by them.
+
+**Keep a copy of the key.** Without it nobody can open the logins. A new key is made only for a folder that holds none, and a login that doesn't open is never replaced. When something is wrong with the folder, the key or a login, saving and opening give the same reason. A full or read-only disk only stops saving. The daemon prints the file it is about (with `--owner-dir`, only the request gets the reason):
+
+| Reason                        | What it means                                                                                     | What to do                                                           |
+| ----------------------------- | ------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| `profile_folder_missing`      | The folder you chose isn't there                                                                  | Mount its disk, or create it if it is new                            |
+| `profile_key_missing`         | The folder holds logins but the key file isn't there, or a key file you chose isn't               | Mount its disk or restore the key                                    |
+| `profile_key_damaged`         | The key file isn't a key                                                                          | Restore it from a copy                                               |
+| `profile_key_wrong`           | None of the logins in the folder opens with this key: it isn't their key, or they are all damaged | Restore the right key or the logins, or start over in another folder |
+| `profile_login_damaged`       | This login's file can't be read, or doesn't open though others do                                 | Restore the file, or remove it and save the login again              |
+| `profile_aad_or_tag_mismatch` | The login opens, but not for the allowed origins in this request                                  | Ask for it with the same `allowed_origins` it was saved with         |
+| `profile_storage_failed`      | The disk is full, read-only or not accessible                                                     | Read the daemon's message                                            |
+| `profile_version_conflict`    | The login changed since the version in `expected_version`, or while this save was under way       | Open it again, or save without `expected_version`                    |
+| `profile_other_server`        | The session was opened by a server with another folder, key file or principal                     | Open a new session                                                   |
+| `profile_empty`               | There are no cookies and no storage to keep, or no cookies while the login saved before has some  | Sign in first, and check `allowed_origins`                           |
+| `profile_no_page`             | The session isn't on a website yet                                                                | Open the site and sign in first                                      |
+| `profile_invalid_origin`      | An allowed origin isn't a full `http` or `https` address                                          | Write it as `https://example.com`                                    |
+
 ## CLI flags and environment variables
 
 **Secret precedence.** For both daemon and router, `--*-file` flags win, then `BELLJAR_*_FILE` variables, then inline `BELLJAR_*` variables. The shipped systemd units rely on this order.
@@ -204,6 +233,8 @@ sudo BELLJAR_INSTALL_ROLE=router bash deploy/install.sh
 | `--max-concurrent`                       | `BELLJAR_DAEMON_MAX_CONCURRENT`                                                    | n/a              | Most sessions at once. Without it, [as many as the machine has room for](#how-many-sessions-a-daemon-takes)                                                                                                                                                                                 |
 | `--max-memory-mib`                       | `BELLJAR_DAEMON_MAX_MEMORY_MIB`                                                    | n/a              | Most memory all sessions together may use, where that is less than the machine or container has. `0` looks at neither memory nor processors and leaves it to `--max-concurrent` (then `8`)                                                                                                  |
 | `--warm-pool`                            | `BELLJAR_DAEMON_WARM_POOL`                                                         | on demand        | Chrome browsers kept started for the next session: a fixed number, or by default one or two while sessions keep coming                                                                                                                                                                      |
+| `--profile-dir`                          | `BELLJAR_PROFILE_DIR`                                                              | see description  | Encrypted [saved logins](#saved-logins). Default `~/.belljar/profiles`, created when needed; another folder must exist. Nodes behind one router must share it                                                                                                                               |
+| `--profile-key-file`                     | `BELLJAR_PROFILE_KEY_FILE`                                                         | see description  | 32-byte key for saved logins; must exist. Default `<profile-dir>/master.key`, created `0600` by the first save in a folder without logins                                                                                                                                                   |
 | `--allow-loopback-egress`                | `BELLJAR_DAEMON_ALLOW_LOOPBACK_EGRESS=1`                                           | `false`          | Let leases on the direct API key request `allowLoopbackOrigins` (services on the daemon host). Off even when bound to `127.0.0.1`, because a router or reverse proxy in front makes the bind address meaningless. Router-forwarded tenants never get it. Never enable on multi-tenant hosts |
 | `--async-reap`                           | `BELLJAR_DAEMON_ASYNC_REAP`                                                        | `false`          | Return `200 { ok: true, reaping: true }` after synchronous revocation while reaping in background                                                                                                                                                                                           |
 | `--idle-shutdown-ms`                     | n/a                                                                                | n/a              | Exit cleanly after idle timeout with 0 active leases                                                                                                                                                                                                                                        |

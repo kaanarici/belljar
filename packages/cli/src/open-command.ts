@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // `belljar open`: one page in a browser that is gone afterwards.
+import { NAVIGATION_TIMEOUT_MS } from "@belljar/contracts";
 import { createBrowser, EgressRefusedError } from "@belljar/sdk";
 import { pageUrl, parseAllow } from "./allow.ts";
 import { CliError, type Command, EXIT_ERROR, endOf, flag, option, repeated } from "./command.ts";
 import { looksFrom, STEALTH_OPTIONS } from "./looks.ts";
-
-const DEFAULT_TIMEOUT_MS = 15_000;
 
 export const OPEN: Command = {
   usage: "open <url> [options]",
@@ -17,20 +16,20 @@ export const OPEN: Command = {
       "<origin>",
       "Site it may reach (repeatable; default: the one of <url>; '*' = all public sites)",
     ),
-    "timeout-ms": option("<ms>", "Navigation timeout in milliseconds (default: 15000)"),
+    "timeout-ms": option("<ms>", "Navigation timeout in milliseconds (default: 30000)"),
     ...STEALTH_OPTIONS,
     json: flag("Emit JSON output"),
   },
   async run([target = ""], flags) {
     const given = flags.list("allow");
     const allow = parseAllow(given.length ? given : [pageUrl(target)], { isLoopbackAllowed: true });
-    const timeoutMs = flags.whole("timeout-ms") ?? DEFAULT_TIMEOUT_MS;
+    const timeoutMs = flags.whole("timeout-ms") ?? NAVIGATION_TIMEOUT_MS;
     const looks = looksFrom(flags);
     try {
       await using browser = createBrowser({ warmPoolSize: 0, maxConcurrent: 1 });
       const ttlMs = Math.max(30_000, timeoutMs * 2);
       await using session = await browser.open({ allow, ...looks, ttlMs });
-      const { url, status, navMs, receipt } = await session.goto(target, { waitUntil: "load", timeoutMs });
+      const { url, status, navMs, receipt } = await session.goto(target, { timeoutMs });
       const snapshot = await session.snapshot({ diff: false });
       const about = { url, status, navMs, persona: session.persona, snapshot };
       if (receipt.outcome === "ok") return { payload: { ok: true, ...about }, text: snapshot.tree };

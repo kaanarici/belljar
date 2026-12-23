@@ -21,8 +21,12 @@ stay blocked, also with '*'. The list cannot grow later.
   {"secrets":[{"name":"pw","env":"APP_PASSWORD","allowedOrigins":["https://app.example.com"]}]}
 Then: belljar browse fill --name Password --secret pw`,
   ],
-  goto: ["Go to another page"],
-  snapshot: ["Print the page as text, with an @eN ref for each control"],
+  goto: ["Go to another page", "It gets 30 seconds to load."],
+  snapshot: [
+    "Print the page as text, with an @eN ref for each control",
+    `Of a long page it prints 500 lines and controls, from the screen on, and says what it left out.
+--search, --query and --max-nodes read up to 10000.`,
+  ],
   text: ["Print the text of the page, or of what a CSS selector matches"],
   click: ["Click a control: click --name Send", `${TARGET}\n\n${KEYED}`],
   drag: ["Drag one thing onto another: drag --name Write --to-name Done", `${TARGET}\n\n${KEYED}`],
@@ -40,7 +44,10 @@ Then: belljar browse fill --name Password --secret pw`,
   screenshot: ["Save a picture and print its path"],
   pdf: ["Save the page as a PDF"],
   downloads: ["List what was downloaded"],
-  download: ["Save one download"],
+  download: [
+    "Save one download",
+    "It goes to a new private folder under its own name, or to --out: a folder, or a new file. No file is overwritten.",
+  ],
   upload: ["Send a file to the session, for an upload step of act"],
   tabs: ["List, open, switch to or close tabs"],
   dialog: [

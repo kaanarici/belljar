@@ -376,17 +376,18 @@ const __pUp = (node) => {
   return parent;
 };
 const __pIsElement = (node) => (__belljarP.nodeType ? __belljarP.nodeType.call(node) : node.nodeType) === 1;
-/** Rendered row text (open shadow trees, then light children) without form-control values or contenteditable text. */
-const __pRowText = (node, out) => {
+const __pNodeValue = (node) => (__belljarP.nodeValue ? __belljarP.nodeValue.call(node) : node.nodeValue) || "";
+/** A row's text nodes (open shadow trees, then light children) without form-control values or contenteditable text. */
+const __pRowTextNodes = (node, out) => {
   const sr = __pIsElement(node) ? __pShadow(node) : null;
-  if (sr) __pRowText(sr, out);
+  if (sr) __pRowTextNodes(sr, out);
   const children = __pChildNodes(node);
   for (let i = 0; i < children.length; i++) {
     const child = children[i];
     const nt = __belljarP.nodeType ? __belljarP.nodeType.call(child) : child.nodeType;
-    if (nt === 3) out.push((__belljarP.nodeValue ? __belljarP.nodeValue.call(child) : child.nodeValue) || "");
+    if (nt === 3) out.push(child);
     else if (nt === 1 && !__P_LABEL_CONTROLS.has(__pTag(child)) && !__BELLJAR_SKIP_TAGS.has(__pTag(child))) {
-      if (__pAttr(child, "contenteditable") !== "true") __pRowText(child, out);
+      if (__pAttr(child, "contenteditable") !== "true") __pRowTextNodes(child, out);
     }
   }
   return out;
@@ -498,13 +499,12 @@ const __pIsRepeatingCard = (el, targetTag, shapeCache) => {
   }
   return false;
 };
+const __pIsRow = (el) =>
+  __P_ROW_TAGS.has(__pTag(el)) || __P_ROW_ROLES.has((__pAttr(el, "role") || "").toLowerCase());
 /** The nearest semantic row or item across shadow boundaries, else the nearest repeating card, else null. */
 const __pRowContainer = (el, shapeCache) => {
   const targetTag = __pTag(el);
-  for (let cur = __pUp(el); cur && __pIsElement(cur); cur = __pUp(cur)) {
-    const role = (__pAttr(cur, "role") || "").toLowerCase();
-    if (__P_ROW_TAGS.has(__pTag(cur)) || __P_ROW_ROLES.has(role)) return cur;
-  }
+  for (let cur = __pUp(el); cur && __pIsElement(cur); cur = __pUp(cur)) if (__pIsRow(cur)) return cur;
   for (let cur = __pUp(el); cur && __pIsElement(cur); cur = __pUp(cur)) {
     if (__P_PAGE_TAGS.has(__pTag(cur))) return null;
     if (__pIsRepeatingCard(cur, targetTag, shapeCache)) return cur;
@@ -517,7 +517,7 @@ const __pRowContext = (el, cache, shapeCache) => {
   if (!container) return "";
   const hit = cache ? cache.get(container) : undefined;
   if (hit !== undefined) return hit;
-  const fp = __pFingerprint(__pClean(__pRowText(container, []).join(" "), Number.POSITIVE_INFINITY));
+  const fp = __pFingerprint(__pClean(__pRowTextNodes(container, []).map(__pNodeValue).join(" "), Number.POSITIVE_INFINITY));
   if (cache) cache.set(container, fp);
   return fp;
 };

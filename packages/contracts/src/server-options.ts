@@ -157,7 +157,7 @@ export const STORAGE_OPTIONS = {
     env: "BELLJAR_CONTROL_ENCRYPTION_KEY",
     value: "key",
     isSecret: true,
-    help: "32 bytes, hex or base64, that seal webhook secrets and profiles",
+    help: "32 bytes, hex or base64, that seal webhook secrets",
   },
 } as const satisfies Record<string, ServerOption>;
 

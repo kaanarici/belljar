@@ -7,6 +7,7 @@ import {
   LeaseExpiredError,
   LeaseRefusedError,
   type RetirementReason,
+  WIRE_LIMITS,
 } from "@belljar/contracts";
 import type { LeaseSpec } from "../src/lease.ts";
 import { FakeBrowsers } from "./fake-browsers.ts";
@@ -78,6 +79,47 @@ describe("a lease", () => {
     await expect(starting.ready).rejects.toThrow(LeaseExpiredError);
     expect(used(browsers)).toBe(0);
     expect(() => browsers.acquire(spec({ deadlineMs: Date.now() - 1 }))).toThrow("deadline_already_expired");
+  });
+
+  test("lasts longer for a review, but never longer than an operator allows, and says how long that is", async () => {
+    await using browsers = new FakeBrowsers({ maxConcurrent: 2 });
+    const minute = 60_000;
+    const open = () => {
+      const lease = browsers.acquire(spec({ deadlineMs: Date.now() + minute }));
+      return { lease, at: lease.acquiredAtMs };
+    };
+    const limited = open();
+    const { control, lease: known } = await limited.lease.ready;
+    limited.lease.extendForReview(limited.at + 10 * minute, 10 * minute);
+    for (const { deadlineMs } of [limited.lease.spec, known, control.options])
+      expect(deadlineMs).toBe(limited.at + 10 * minute);
+    // It never gets shorter.
+    limited.lease.extendForReview(limited.at + 2 * minute);
+    expect(limited.lease.spec.deadlineMs).toBe(limited.at + 10 * minute);
+    expect(() => limited.lease.extendForReview(limited.at + 10 * minute + 1, 10 * minute)).toThrow(
+      "at most 10 minutes",
+    );
+    const usual = open();
+    const most = WIRE_LIMITS.MAX_TTL_MS + minute;
+    usual.lease.extendForReview(usual.at + most, WIRE_LIMITS.MAX_TTL_MS);
+    expect(usual.lease.spec.deadlineMs).toBe(usual.at + most);
+    expect(() => usual.lease.extendForReview(usual.at + most + 1, WIRE_LIMITS.MAX_TTL_MS)).toThrow(
+      "at most 24 hours and 1 minute",
+    );
+    for (const ms of [Number.NaN, Number.POSITIVE_INFINITY, 0])
+      expect(() => usual.lease.extendForReview(ms)).toThrow("positive finite");
+    await usual.lease.end("completed");
+    expect(() => usual.lease.extendForReview(Date.now() + 40 * minute)).toThrow(LeaseExpiredError);
+  });
+
+  test("that got more time ends when that is up", async () => {
+    await using browsers = new FakeBrowsers();
+    const lease = browsers.acquire(spec({ deadlineMs: Date.now() + 40 }));
+    await lease.ready;
+    lease.extendForReview(Date.now() + 200);
+    await Bun.sleep(100);
+    expect(lease.retirement).toBeUndefined();
+    expect(await lease.gone).toMatchObject({ reason: "deadline_expired" });
   });
 
   test("whose browser does not start gives its place back", async () => {
