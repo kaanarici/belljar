@@ -8,11 +8,13 @@ import {
   ATTEMPT_HEADER,
   attachSnapshotHelpers,
   BelljarError,
+  clockSays,
   createEmptyResourceByteMap,
   EgressRefusedError,
   HTTP_V1_ROUTES,
   ignored,
   isPlainObject,
+  LeaseExpiredError,
   messageOf,
   streamWatch,
 } from "@belljar/contracts";
@@ -500,7 +502,17 @@ export class RemoteSession implements Backend.SessionBackend {
     throw new UnsupportedRemoteOperationError("exportRecording");
   }
 
+  async isOver(): Promise<boolean> {
+    try {
+      const { state } = await this.#json<Contracts.LeaseStatus>("");
+      return state === "revoked" || state === "reaped";
+    } catch (error) {
+      // Only a server that says so has ended it: one that cannot be reached, or does not know it, may be the wrong one.
+      return error instanceof LeaseExpiredError;
+    }
+  }
+
   end(reason: Contracts.RetirementReason): Promise<Contracts.RetirementReceipt> {
-    return this.#held.close(reason === "deadline_expired" ? "client_ended" : reason);
+    return this.#held.close(clockSays(reason) ? "client_ended" : reason);
   }
 }

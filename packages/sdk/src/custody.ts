@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Lending a session to someone else, a driver or a person, and getting it back.
 import type * as Contracts from "@belljar/contracts";
-import { ActionRefusalError, defined, ignored } from "@belljar/contracts";
+import { ActionRefusalError, clockSays, defined, ignored } from "@belljar/contracts";
 import type { EncryptedProfileStore } from "@belljar/runtime";
 import type * as Backend from "./backend.ts";
 import { SessionClosedError, type SessionClosedReason } from "./errors.ts";
@@ -76,9 +76,13 @@ export class Custody {
     return this.#holder !== undefined;
   }
   assertOpen(): void {
-    const { closedReason: reason } = this;
-    if (reason)
-      throw new SessionClosedError(reason, `session ${this.on.lease.leaseId} is closed (${reason})`);
+    const reason = this.closedReason ?? this.on.endedBy;
+    if (reason) {
+      const why = clockSays(reason);
+      const closed = `session ${this.on.lease.leaseId} is closed (${reason})`;
+      throw new SessionClosedError(reason, why ? `${why}: ${closed}` : closed);
+    }
+    this.on.touch?.();
   }
   assertAvailable(): void {
     this.assertOpen();

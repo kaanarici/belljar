@@ -132,6 +132,9 @@ export class Journal {
 
   async sweep(now = Date.now()): Promise<void> {
     const db = await this.db;
-    await db`DELETE FROM belljar_creates WHERE created_at_ms < ${now - WIRE_LIMITS.DEFAULT_DEDUP_HORIZON_MS}`;
+    // From its end, as a session can last as long as this. One that runs has none, and its boot is ours.
+    await db`DELETE FROM belljar_creates WHERE ${now - WIRE_LIMITS.DEFAULT_DEDUP_HORIZON_MS} > COALESCE(
+      json_extract(entry, '$.retirement.reapedAtMs'),
+      CASE WHEN boot_id = ${this.bootId} AND lease_id IS NOT NULL THEN ${now} END, created_at_ms)`;
   }
 }

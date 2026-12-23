@@ -82,6 +82,13 @@ export class BrowserSession {
     return this.#on;
   }
 
+  /**
+   * Whether it is over, also when its time ran out or nobody used it for 30 minutes. Asking does not count as use.
+   */
+  isOver(): Promise<boolean> {
+    return this.#retirement ? Promise.resolve(true) : this.#on.isOver();
+  }
+
   /** What this session can do, and why it cannot do the rest. */
   capabilities(): Contracts.SessionCapabilities {
     const { isRemote, capability, secrets } = this.#on;
