@@ -72,6 +72,23 @@ describe("memory", () => {
     expect(fill(200).places.length).toBe(7 + 4);
   });
 
+  test("is enough for the first session on a small machine, and on one that is nearly full", () => {
+    const small = machine();
+    // A server with 2 GB, of which its system uses some.
+    small.host.read = () => ({ cores: 2, memoryMiB: 1_960, availableMiB: 1_600, cpuPressure: 1 });
+    expect(small.admission.capacity()).toMatchObject({ maxActiveSlots: 1 });
+    expect(small.admission.capacity().refusing).toBeUndefined();
+    expect(small.fill()).toMatchObject({ places: { length: 1 }, reason: "host_memory_ceiling" });
+
+    const busy = machine();
+    busy.host.availableMiB = 900;
+    expect(busy.fill().places.length).toBe(1);
+    // It would be ended at once.
+    const full = machine();
+    full.host.availableMiB = 700;
+    expect(full.open()).toBe("host_memory_ceiling");
+  });
+
   test("something else that takes it leaves less for sessions", () => {
     const { host, fill } = machine();
     host.availableMiB = 3_500;

@@ -208,7 +208,12 @@ export class HostAdmission {
     }
     if (reading) {
       const { availableMiB, reserveMiB, growthMiB, perSessionMiB } = this.#memory(reading);
-      if (availableMiB - reserveMiB - growthMiB < perSessionMiB) return because("host_memory_ceiling");
+      // The first one only has to fit: a small or busy machine does not wait for proof that it can bear a heavy page.
+      const isFirst = !this.#places.size && !this.options.sessionMemoryMiB;
+      const isShort = isFirst
+        ? availableMiB - reserveMiB / 2 < LIGHT_SESSION_MIB
+        : availableMiB - reserveMiB - growthMiB < perSessionMiB;
+      if (isShort) return because("host_memory_ceiling");
     }
     return undefined;
   }
@@ -337,7 +342,7 @@ export class HostAdmission {
     const more = memory
       ? (memory.availableMiB - memory.reserveMiB - memory.growthMiB) / memory.perSessionMiB
       : maxSessions;
-    const room = reason ? 0 : Math.floor(more);
+    const room = reason ? 0 : Math.max(1, Math.floor(more));
     return {
       activeSlots,
       warmSlots,
