@@ -330,7 +330,7 @@ export class Settlement {
     const { others } = this.#doing ?? {};
     const [own, their] = this.#msFromTurns(request);
     if (!others || own === undefined || their === undefined) return true;
-    if (own <= CLOCK_MS && own < their) return true;
+    if (this.#isInTurn(request)) return true;
     if (their <= CLOCK_MS) return false;
     // Chrome sends for a new document a little later than the page asks.
     const isDocument = request.type === "document";
@@ -343,6 +343,11 @@ export class Settlement {
     if (!spans || !others || at === undefined) return [];
     const msFrom = ([from, to]: readonly [number, number]) => Math.max(0, from - at, at - to);
     return [spans, others.map(({ span }) => span)].map((all) => Math.min(...all.map(msFrom)));
+  }
+  /** Sent while the page dealt with our own input, and not with that of others. */
+  #isInTurn(request: Call["request"]): boolean {
+    const [own = Number.POSITIVE_INFINITY, their = 0] = this.#msFromTurns(request);
+    return own <= CLOCK_MS && own < their;
   }
   /** Before all was over that comes of our input without a trace. */
   #isInTime({ sentAtMs: at = 0 }: Call["request"]): boolean {
@@ -388,10 +393,9 @@ export class Settlement {
       if (!before.targetInSubframe && frameId && !isOurs) continue;
       const isLate = request.startedAtMs > endedAtMs + SAME_TURN_MS;
       const isKnown = before.ambientResourcePaths?.includes(call.origin + call.pathname);
-      // What our input itself sent is no habit, even if the page sends the same by itself.
-      const [own = Number.POSITIVE_INFINITY, their = 0] = this.#msFromTurns(request);
-      const isInTurn = own <= CLOCK_MS && own < their;
-      if (isApi && !isInTurn && (traffic.isHabit(call) || (isKnown && (isRead(method) || isLate)))) continue;
+      // Our click and somebody else's can send the same. Twice in one step then makes it no habit of the page.
+      const isHabit = traffic.isHabit(call) && !(this.#meddling && this.#isInTurn(request));
+      if (isApi && (isHabit || (isKnown && (isRead(method) || isLate)))) continue;
       if (!end) sight.open.push(call);
       else if (end.error === READ_ONLY_EGRESS_BLOCKED) sight.isKept = true;
       else if (end.error && !end.isCanceled) sight.lost ??= call;
