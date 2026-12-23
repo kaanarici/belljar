@@ -15,7 +15,8 @@ const TOTP_GUARDED_WINDOWS = 2;
 const TOTP_CODES_REMEMBERED = 16;
 const EMPTY = Buffer.alloc(0);
 
-interface StoredSecret {
+/** One session's secret, with its value. It never leaves the process that has the session. */
+export interface StoredSecret {
   readonly handle: Contracts.SecretHandle;
   readonly value: string;
   /** What must not leave: of a TOTP seed also what it is without spaces. */
@@ -90,7 +91,6 @@ function httpOrigin(raw: string): string | undefined {
 /**
  * Named secrets and the guard around them: a value resolves only on its own origins, requests carrying it
  * (or a common encoding of it) anywhere else are caught, and text that leaves the browser is redacted.
- * A lease's vault stands on the browser's: the lease wins on names, and both guard and redact.
  */
 export class SecretVault implements Contracts.SecretResolver {
   readonly #secrets = new Map<string, StoredSecret>();
@@ -100,14 +100,10 @@ export class SecretVault implements Contracts.SecretResolver {
   #changes = 0;
   #sealed = false;
 
-  constructor(
-    private readonly parent?: SecretVault,
-    private readonly limit = Number.POSITIVE_INFINITY,
-  ) {}
+  constructor(private readonly limit = Number.POSITIVE_INFINITY) {}
 
-  /** Registered secrets, the parent's included. */
   get size(): number {
-    return this.#secrets.size + (this.parent?.size ?? 0);
+    return this.#secrets.size;
   }
 
   register(name: string, value: string, options: Contracts.SecretScopeOptions): Contracts.SecretHandle {
@@ -143,9 +139,28 @@ export class SecretVault implements Contracts.SecretResolver {
     });
     const guarded = totpKey ? [value, value.replace(/[\s=-]/g, "").toUpperCase()] : [value];
     this.#secrets.set(name, { handle, value, guarded, totpKey, issued: [] });
+    this.#hasMore();
+    return handle;
+  }
+  #hasMore(): void {
     this.#changes += 1;
     for (const listener of this.#listeners) listener();
-    return handle;
+  }
+
+  /** For `copyFrom` of a copy of this session. */
+  contents(): readonly StoredSecret[] {
+    return this.#all();
+  }
+  /**
+   * Guards and fills what the session it is a copy of does, also the codes handed out there. For a session that has
+   * had no page yet.
+   */
+  async copyFrom(secrets: readonly StoredSecret[], arm: () => Promise<unknown>): Promise<void> {
+    if (!secrets.length) return;
+    for (const secret of secrets)
+      this.#secrets.set(secret.handle.name, { ...secret, issued: [...secret.issued] });
+    this.#hasMore();
+    await arm();
   }
 
   /** Registers, then waits for `arm`; if that fails, `name` means again whatever it meant before. */
@@ -170,14 +185,10 @@ export class SecretVault implements Contracts.SecretResolver {
     }
   }
 
-  /** Runs `listener` after every registration here or in the parent; returns how to stop. */
+  /** Runs `listener` after every registration; returns how to stop. */
   onRegister(listener: () => void): () => void {
     this.#listeners.add(listener);
-    const offParent = this.parent?.onRegister(listener);
-    return () => {
-      this.#listeners.delete(listener);
-      offParent?.();
-    };
+    return () => void this.#listeners.delete(listener);
   }
 
   delete(name: string): boolean {
@@ -186,20 +197,16 @@ export class SecretVault implements Contracts.SecretResolver {
   }
 
   list(): Contracts.SecretHandle[] {
-    const inherited = (this.parent?.list() ?? []).filter((handle) => !this.#secrets.has(handle.name));
-    return [...inherited, ...[...this.#secrets.values()].map((secret) => secret.handle)];
+    return this.#all().map((secret) => secret.handle);
   }
 
   /** A secret scoped to another principal looks the same as a missing one. */
   getHandle(name: string, principalId?: string): Contracts.SecretHandle | undefined {
-    return this.#visible(name, principalId)?.handle ?? this.parent?.getHandle(name, principalId);
+    return this.#visible(name, principalId)?.handle;
   }
 
   resolveForOrigin(name: string, currentOrigin: string, principalId?: string): string {
     const secret = this.#sealed ? undefined : this.#visible(name, principalId);
-    if (!secret && this.parent && !this.#sealed) {
-      return this.parent.resolveForOrigin(name, currentOrigin, principalId);
-    }
     if (!secret) throw new SecretVaultError("unknown_secret", `no secret named ${name}`);
     const origin = httpOrigin(currentOrigin);
     if (!origin || !secret.handle.allowedOrigins.includes(origin)) {
@@ -350,7 +357,7 @@ export class SecretVault implements Contracts.SecretResolver {
     return copies.length ? out + bytes.toString(charset, from) : text;
   }
 
-  /** What each secret looks like where somebody shows it, the parent's included. */
+  /** What each secret looks like where somebody shows it. */
   spellings(): readonly string[] {
     const values = ({ value, guarded, issued }: StoredSecret) => [
       asShown(value),
@@ -384,7 +391,7 @@ export class SecretVault implements Contracts.SecretResolver {
   }
 
   #all(): StoredSecret[] {
-    return [...this.#secrets.values(), ...(this.parent ? this.parent.#all() : [])];
+    return [...this.#secrets.values()];
   }
 
   /** The secrets that may not go to `url`. */
@@ -393,13 +400,8 @@ export class SecretVault implements Contracts.SecretResolver {
     return this.#all().filter(({ handle }) => !origin || !handle.allowedOrigins.includes(origin));
   }
 
-  /** Goes up when there is something else to look for, here or in the parent. */
-  get #version(): number {
-    return this.#changes + (this.parent ? this.parent.#version : 0);
-  }
   #once<T>(part: string, make: () => T): T {
-    const version = this.#version;
-    if (this.#made.version !== version) this.#made = { version, parts: new Map() };
+    if (this.#made.version !== this.#changes) this.#made = { version: this.#changes, parts: new Map() };
     const { parts } = this.#made;
     if (!parts.has(part)) parts.set(part, make());
     return parts.get(part) as T;

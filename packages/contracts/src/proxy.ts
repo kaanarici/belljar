@@ -7,7 +7,7 @@ import type {
   ProxyRouteRule,
   UpstreamProxyConfig,
 } from "./egress-policy.ts";
-import { originList } from "./lease-decoder.ts";
+import { originList, profileName } from "./lease-decoder.ts";
 import {
   bool,
   type Check,
@@ -181,7 +181,7 @@ const remoteFetch = object<RemoteFetchRequest>(
     allowLoopbackOrigins: originList,
     allowPublicInternet: bool,
     readOnly: bool,
-    profileId: text(128, /^(?!\.{1,2}$)[A-Za-z0-9._-]+$/),
+    profileId: profileName,
     maxBytes: int(1, 10 * 1024 * 1024),
     maxRedirects: int(0, 5),
     timeoutMs: int(1, 120_000),

@@ -66,14 +66,15 @@ describe("a visitor's state", () => {
   let server: ReturnType<typeof Bun.serve>;
   let provider: LocalLeaseProvider;
   let origin = "";
+  /** Another site to a browser. */
+  let other = "";
   const cookies: (string | null)[] = [];
   const ends: (() => Promise<unknown>)[] = [];
 
   beforeAll(() => {
-    provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 4 });
+    provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 6 });
     server = Bun.serve({
       port: 0,
-      hostname: "127.0.0.1",
       fetch(request) {
         if (new URL(request.url).pathname === "/") cookies.push(request.headers.get("cookie"));
         const headers = new Headers({ "content-type": "text/html" });
@@ -84,6 +85,7 @@ describe("a visitor's state", () => {
       },
     });
     origin = `http://127.0.0.1:${server.port}`;
+    other = `http://localhost:${server.port}`;
   });
   afterAll(async () => {
     for (const end of ends) await end();
@@ -96,7 +98,7 @@ describe("a visitor's state", () => {
     const pending = provider.acquire({
       principalId: "visitor",
       renderProfile: { mode: "headless-new" },
-      egressPolicy: { allowLoopbackOrigins: [origin] },
+      egressPolicy: { allowLoopbackOrigins: [origin, other] },
       deadlineMs,
     });
     const { control } = await pending.ready;
@@ -133,6 +135,33 @@ describe("a visitor's state", () => {
     await second.act({ op: "eval", fn: 'localStorage.setItem("theme", "light")' });
     await second.goto(`${origin}/later`);
     expect((await second.act({ op: "eval", fn: FIND })).value).toEqual({ ...ALL, theme: "light" });
+  }, 40_000);
+
+  test("saving at one site keeps what was saved of another", async () => {
+    const theme = (at: string) => `localStorage.setItem("theme", "${at}")`;
+    const first = await open();
+    await first.goto(origin);
+    await first.act({ op: "eval", fn: theme("first") });
+    await first.captureProfileData([origin]);
+    await first.goto(other);
+    await first.act({ op: "eval", fn: theme("other") });
+    const both = await first.captureProfileData();
+
+    // The next one only goes to the other site.
+    const second = await open();
+    await second.restoreProfileData(both.data, both.allowedOrigins);
+    await second.goto(other);
+    await second.act({ op: "eval", fn: theme("later") });
+    const { data, allowedOrigins } = await second.captureProfileData();
+    expect(allowedOrigins).toEqual([origin, other]);
+    const themes = data.origins.map((one) => [one.origin, one.localStorage.theme]);
+    expect(themes.sort()).toEqual([
+      [origin, "first"],
+      [other, "later"],
+    ]);
+    expect(new Set(data.cookies.map(({ domain }) => domain))).toEqual(new Set(["127.0.0.1", "localhost"]));
+    // Named, it is that one and no other.
+    expect((await second.captureProfileData([other])).data.origins.map((one) => one.origin)).toEqual([other]);
   }, 40_000);
 
   test("goes from one page to another by hand, but not while a person has the browser", async () => {

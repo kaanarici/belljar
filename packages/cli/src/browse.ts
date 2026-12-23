@@ -408,6 +408,27 @@ const PAGE_VERBS: Readonly<Record<string, SessionVerb>> = {
       return { payload: { dialogs }, text: dialogLines(dialogs).join("\n") || "No dialogs" };
     },
   },
+  "save-profile": {
+    usage: "save-profile",
+    async run(session) {
+      const { name, state } = session;
+      if (!state.profile)
+        throw badRequest(
+          `Session "${name}" has no profile to save. Open one with: belljar browse open <url> --profile <name>`,
+        );
+      const body = { profileId: state.profile };
+      const saved = await session
+        .post<Contracts.EncryptedProfileMetadata>("/profile/save", body)
+        .catch((error: unknown) => {
+          throw error instanceof RemoteHttpError ? refusalOf(error) : error;
+        });
+      const { profileId, version, allowedOrigins } = saved;
+      return {
+        payload: { profile: { name: profileId, version, allowedOrigins } },
+        text: `Saved the login of ${allowedOrigins.join(", ")} as "${profileId}". Next time: belljar browse open <url> --profile ${profileId}`,
+      };
+    },
+  },
   handoff: {
     usage: "handoff [--reason manual|auth_required|interactive_challenge|security_block]",
     options: { reason: option("<reason>", "Why, for whoever looks at it") },

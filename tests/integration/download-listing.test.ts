@@ -24,7 +24,7 @@ test("a download is listed only once it is whole and named", async () => {
   const origin = `http://127.0.0.1:${site.port}`;
   const browser = createBrowser({ warmPoolSize: 0, maxConcurrent: 1 });
   try {
-    const session = await browser.open({ allow: [origin], enableDownloads: true });
+    const session = await browser.open({ allow: [origin] });
     const wrong: unknown[] = [];
     for (let wanted = 1; wanted <= DOWNLOADS; wanted++) {
       const navigation = session.goto(`${origin}/${wanted}`, { throwOnRefusal: false });

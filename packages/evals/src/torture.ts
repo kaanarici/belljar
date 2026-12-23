@@ -35,7 +35,7 @@ export async function closeAndFindLeaks(
 export async function runTorture(): Promise<TortureReport> {
   const started = performance.now();
   const sites = await startEvalSites();
-  const browser = createBrowser({ warmPoolSize: 2, maxConcurrent: 4 });
+  const browser = createBrowser({ endpoint: "", warmPoolSize: 2, maxConcurrent: 4 });
   const pids = new Set<number>();
   const scenarios: TortureReport["scenarios"] = [];
   const visit: TortureContext["visit"] = async (path, use, options = {}) => {

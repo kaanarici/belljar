@@ -114,6 +114,7 @@ export const FIELDS_OF_TOOLS: AdviceWords = {
   look: "browser_snapshot shows what is on the page",
   allow: (origin) => `To allow it, call browser_open with ${JSON.stringify(origin)} in "allow"`,
   takeBack: `browser_yield with "action": "resume" works once the person has returned control`,
+  giveFile: "browser_upload gives it one, and returns the path to use",
 };
 
 /** An answer about steps. It is an error when one was refused or failed, and not when nobody can say. */

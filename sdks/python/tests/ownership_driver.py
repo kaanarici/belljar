@@ -32,7 +32,7 @@ for line in sys.stdin:
             session.close()
         elif word == "close":
             browser.close()
-        said = {"ok": True, "profileVersion": getattr(session, "profile_version", None), "receipt": receipt}
+        said = {"ok": True, "profile": session.profile.version if session and session.profile else None, "receipt": receipt}
     except Exception as error:
         said = {
             "error": str(error),

@@ -25,7 +25,7 @@ We won't pursue legal action against good-faith research that stays within this 
 - **Firecracker guest-to-host boundary**: escaping a microVM to the host through Belljar-owned code, including the vsock egress broker and control channel, guest `init.c`, the `netns_tap` network namespace and `nftables` rules, and the host DNS policy proxy.
 - **Token scoping and lifecycle fencing**: using a `control`, `observer`, `live_view` or `handoff` token outside its scope; reusing a stale generation; access after revocation or expiry; timing leaks in token comparison.
 - **Cross-session isolation and CDP bridge containment**: reaching another session's targets, downloads or storage, bypassing CDP method restrictions, or leaking host environment secrets into browser processes or receipts.
-- **Encrypted profiles**: bypassing the `EncryptedProfileStore` AES-256-GCM AAD binding (`principalId`, `profileId`, `version`, `allowedOrigins`), cross-tenant decryption, version-check bypass, or plaintext on disk.
+- **Encrypted profiles**: bypassing the `EncryptedProfileStore` AES-256-GCM AAD binding (`principalId`, `profileId`, `version`, `allowedOrigins`), cross-tenant decryption, version-check bypass, or plaintext on disk. The [key file](#the-key-of-saved-logins) has limits.
 - **Redaction**: auth headers, cookies, tokens, OAuth query parameters or URL fragments appearing unredacted in receipts, snapshots, signed receipts, or handoff pages.
 - **Secret tripwire**: a [copy of a registered secret](#which-copies-of-a-secret-are-blocked) reaching an origin it isn't scoped to without being blocked.
 - **Secrets in pictures**: a registered secret that can be read in a screenshot Belljar gives an agent, outside the limits [below](#secrets-in-pictures).
@@ -80,5 +80,14 @@ What can still be read:
 - A secret that is on screen for only a few frames, shorter than one search of the page. This is likeliest in a recording.
 - A PDF of the page (`session.pdf()`, `belljar browse pdf`), and whatever a raw CDP owner reads from the page with its own code.
 - The live view. It is for people and shows the page as it is, so don't give its link to an agent.
+
+## The key of saved logins
+
+`session.saveProfile()` encrypts cookies and storage before they reach the disk. If nobody gave a key, the first save makes one: `~/.belljar/profiles/master.key`, 32 random bytes, mode `0600`, in a folder only your user can open. It is never sent anywhere, never printed, and never replaced while logins are there. A login that doesn't open with the key is never overwritten either.
+
+- **It protects** a login file that is copied, attached or backed up without the key, and one tenant's login from another's: a file moved to another name, version or tenant doesn't open.
+- **It does not protect** against whoever can read your files: another program of your user, an administrator, a backup of the whole folder, or a stolen laptop without disk encryption. The key lies beside the data.
+- **Whoever starts sessions as you can use your logins by name,** also an agent over MCP. It reaches only the sites its session may reach, so give `belljar mcp` an `--allow` list.
+- **For more than that,** give the key from elsewhere with `BELLJAR_PROFILE_KEY` or a mounted `BELLJAR_PROFILE_KEY_FILE`. Then no key is written.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#threat-model-summary) for the data-lifetime table and the threat model.

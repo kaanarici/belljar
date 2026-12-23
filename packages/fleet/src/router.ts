@@ -252,9 +252,13 @@ export function startRouter(options: RouterOptions): RouterServer {
     const asked = decodeCreateLease(await readJson(req, WIRE_LIMITS.MAX_JSON_INPUT_BYTES));
     if (!asked.ok) throw badRequest(asked.reason, asked.message);
     if (isDraining) throw placement.refused("host_draining");
+    const { secretsOf } = asked.value;
+    const original = secretsOf ? (handles.open(secretsOf) ?? (await sessions.find(secretsOf))) : undefined;
+    if (secretsOf && original?.principalId !== principalId) throw notFound("lease_not_found", caller);
+    const wanted = { ...asked.value, ...(original && { secretsOf: original.leaseId }) };
     const key = { tenantId: principalId, credentialId, idempotencyKey };
     const waitMs = Math.min(WIRE_LIMITS.MAX_CREATE_WAIT_MS, Number(wait));
-    const placed = await placement.create(key, asked.value, waitMs, asCaller(caller));
+    const placed = await placement.create(key, wanted, waitMs, asCaller(caller), original?.nodeId);
     const { node, bootId, reply, status } = placed;
     const { leaseId, acquiredAtMs } = reply.acquired;
     const route = { nodeId: node.nodeId, bootId, leaseId, principalId };

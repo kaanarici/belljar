@@ -10,8 +10,11 @@ import {
   FileProfileStorage,
   generateProfileMasterKey,
   MemoryProfileStorage,
+  ProfileRefusedError,
   type ProfileStorage,
+  ProfileStoreError,
 } from "@belljar/runtime";
+import { profileRefusal } from "../src/profiles.ts";
 
 const root = mkdtempSync(join(tmpdir(), "belljar-profiles-"));
 afterAll(() => rmSync(root, { recursive: true, force: true }));
@@ -112,8 +115,8 @@ describe.each(places)("profiles in %s", (_name, place) => {
       );
       const winners = race.flatMap((result, index) => (result.status === "fulfilled" ? [values[index]] : []));
       expect(winners).toHaveLength(1);
-      const reasons = race.flatMap((result) => (result.status === "rejected" ? [result.reason.code] : []));
-      expect(reasons).toEqual(Array(3).fill("PROFILE_VERSION_CONFLICT"));
+      const reasons = race.flatMap((result) => (result.status === "rejected" ? [result.reason.reason] : []));
+      expect(reasons).toEqual(Array(3).fill("version_conflict"));
       const loaded = await start().loadAsync(alice);
       expect(loaded?.metadata.version).toBe(expectedVersion + 1);
       expect(loaded?.data).toEqual(login(winners[0] ?? ""));
@@ -205,4 +208,14 @@ test("keys are 32 bytes", () => {
     expect(() => new EncryptedProfileStore(options)).toThrow(
       expect.objectContaining({ reason: "invalid_key" }),
     );
+});
+
+test("a caller hears what to do about a login, and never where the server keeps its key", () => {
+  const blank = profileRefusal(new ProfileRefusedError("no_page", "Open the site first"));
+  expect(blank).toMatchObject({ status: 409, reason: "profile_no_page", message: "Open the site first" });
+  const lost = profileRefusal(
+    new ProfileStoreError("key_missing", "There is no key file /srv/keys/master.key"),
+  );
+  expect(lost).toMatchObject({ status: 500, reason: "profile_key_missing" });
+  expect((lost as Error).message).not.toContain("/srv");
 });

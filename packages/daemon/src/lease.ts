@@ -64,8 +64,8 @@ export class Lease {
     readonly asked: Contracts.CreateLease,
     readonly render: SessionRender,
     readonly extensions: readonly StagedExtension[],
-    /** Of the saved profile it was opened with. */
-    readonly profileVersion?: number,
+    /** The version of the saved login `asked.profileId` names; 0 when nothing was saved yet. */
+    readonly profileVersion = 0,
   ) {
     const { leaseId, requestId, generation, acquiredAtMs, spec } = browser;
     const { principalId, deadlineMs } = spec;

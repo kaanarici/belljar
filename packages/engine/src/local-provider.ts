@@ -26,7 +26,6 @@ export interface LocalLeaseProviderOptions extends ChromeMachineOptions {
   defaultSpkiPins?: readonly string[];
   /** Has the machine decide how many there can be (`{}` will do). Without it only `maxConcurrent` counts. */
   admission?: Contracts.HostAdmissionOptions | false;
-  secretVault?: SecretVault;
 }
 
 const DEFAULT_PROFILE: Contracts.RenderProfile = {
@@ -62,7 +61,7 @@ export class LocalLeaseProvider extends LeaseProvider<ChromeKind, ChromeMachine>
     return this.machines.flatMap(({ pid }) => pid ?? []);
   }
 
-  protected override newVault = () => new SecretVault(this.options.secretVault, MAX_SECRETS_PER_LEASE);
+  protected override newVault = () => new SecretVault(MAX_SECRETS_PER_LEASE);
 
   #kind(profile: Contracts.RenderProfile, spkiPins = this.options.defaultSpkiPins): ChromeKind {
     const pins = mergeSpkiPins(spkiPins, this.options.caBundlePem);

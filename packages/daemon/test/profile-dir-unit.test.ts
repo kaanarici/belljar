@@ -14,8 +14,7 @@ import fs, {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { generateProfileMasterKey } from "@belljar/runtime";
-import { isSamePlace, LoginFolder } from "../src/profiles.ts";
+import { generateProfileMasterKey, isSamePlace, LoginFolder } from "@belljar/runtime";
 
 // exFAT and some network folders refuse links.
 let noLinks = false;
@@ -107,6 +106,30 @@ describe("the key", () => {
     expect(await load("acct")).toBe("ada");
   });
 
+  test("in the environment: no file is made of it, and another one opens and replaces nothing", async () => {
+    const own = newKey().trim();
+    process.env.BELLJAR_PROFILE_KEY = own;
+    try {
+      await save("acct", "ada");
+      expect(existsSync(keyFile)).toBe(false);
+      expect(await load("acct")).toBe("ada");
+      const before = contents();
+      process.env.BELLJAR_PROFILE_KEY = Buffer.alloc(32, 5).toString("base64");
+      expect(await reasonOf(load("acct"))).toBe("key_wrong");
+      expect(await reasonOf(save("acct", "eve"))).toBe("key_wrong");
+      delete process.env.BELLJAR_PROFILE_KEY;
+      expect(await reasonOf(save("other", "eve"))).toBe("key_missing");
+      expect(contents()).toEqual(before);
+      process.env.BELLJAR_PROFILE_KEY = "too short";
+      expect(() => new LoginFolder()).toThrow("BELLJAR_PROFILE_KEY is not 32 bytes");
+      // Owners of sessions compare these. It must tell keys apart, and show none.
+      process.env.BELLJAR_PROFILE_KEY = own;
+      expect(new LoginFolder().keyFile).not.toContain(own);
+    } finally {
+      delete process.env.BELLJAR_PROFILE_KEY;
+    }
+  });
+
   test("valid but not the one these logins were saved with: refused for every login, also a new one", async () => {
     await save("acct", "ada");
     const before = contents();
@@ -130,7 +153,7 @@ describe("the key", () => {
   );
 
   test("servers that save their first logins at the same moment all use one key, and none is refused", async () => {
-    const script = `import { LoginFolder } from ${JSON.stringify(join(import.meta.dir, "../src/profiles.ts"))};
+    const script = `import { LoginFolder } from ${JSON.stringify(join(import.meta.dir, "../../runtime/src/login-folder.ts"))};
       await new LoginFolder().store.saveAsync({
         principalId: "me", profileId: "from-" + process.pid, allowedOrigins: [],
         data: { cookies: [{ name: "login", value: "x", domain: "example.com", path: "/" }], origins: [], savedAtMs: 1 },

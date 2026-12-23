@@ -222,9 +222,9 @@ describe.each(["http", "https"])("a page's requests to another allowed site over
       onExfilAttempt: (event) => events.push(event),
     });
     try {
-      for (const [name, value] of Object.entries(secrets))
-        browser.registerSecret(name, value, { allowedOrigins: [home.origin] });
       const session = await browser.open({ allow: [home.origin, other.origin] });
+      for (const [name, value] of Object.entries(secrets))
+        await session.registerSecret(name, value, { allowedOrigins: [home.origin] });
       await session.goto(`${home.origin}/`);
       const run = async (script: string) => {
         const fn = `async () => { const to = ${js(`${other.origin}/other`)}; try { await ${script}; } catch {} return document.title; }`;
@@ -256,8 +256,8 @@ describe.each(["http", "https"])("a page's requests to another allowed site over
       onExfilAttempt: (event) => events.push(event),
     });
     try {
-      browser.registerSecret("slash", secrets.slash, { allowedOrigins: [home.origin] });
       const session = await browser.open({ allow: [home.origin, other.origin] });
+      await session.registerSecret("slash", secrets.slash, { allowedOrigins: [home.origin] });
       for (const event of ["pagehide", "visibilitychange"])
         for (const [script, arrives] of parting) {
           await session.goto(`${home.origin}/`);
@@ -295,10 +295,10 @@ describe.each(["http", "https"])("a page's requests to another allowed site over
       last = performance.now();
     }, 2);
     try {
-      for (let i = 0; i < 10; i++)
-        browser.registerSecret(`k${i}`, `\\\\srv\\share${i}`, { allowedOrigins: [home.origin] });
-      browser.registerSecret("zeros", `${"0".repeat(4_096)}1`, { allowedOrigins: [home.origin] });
       const session = await browser.open({ allow: [home.origin, other.origin] });
+      for (let i = 0; i < 10; i++)
+        await session.registerSecret(`k${i}`, `\\\\srv\\share${i}`, { allowedOrigins: [home.origin] });
+      await session.registerSecret("zeros", `${"0".repeat(4_096)}1`, { allowedOrigins: [home.origin] });
       await session.goto(`${home.origin}/`);
       for (const part of ["\\u005c", "\\u005cx", "\\\\srv\\shar%5c", "0"]) {
         const send = `fetch(${js(`${other.origin}/other`)}, { method: "POST", body: ${js(part)}.repeat(${Math.ceil(6_000_000 / part.length)}) })`;

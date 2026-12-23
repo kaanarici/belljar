@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { SnapshotNode } from "@belljar/contracts";
@@ -8,9 +8,9 @@ import {
   type BelljarBrowser,
   type BrowserSession,
   EncryptedProfileStore,
+  FileProfileStorage,
   generateProfileMasterKey,
   generateReceiptSigningKeyPair,
-  MemoryProfileStorage,
   type OpenSessionOptions,
   verifyReceipt,
 } from "@belljar/sdk";
@@ -146,23 +146,18 @@ const apiExport: Scenario = async ({ visit, sites }) => {
 };
 
 const downloads: Scenario = async ({ visit }) => {
-  const [directory, file] = await visit(
-    "/download",
-    async (session) => {
-      const arriving = session.waitForDownload(8_000);
-      await session.act({
-        op: "click",
-        target: find(await session.snapshot(), (n) => n.role === "link").ref,
-      });
-      const download = await arriving;
-      assert.equal(download.suggestedFilename, "quarterly-report.csv");
-      assert.equal(readFileSync(download.filePath, "utf8"), DOWNLOAD_CSV);
-      assert(session.downloadDirectory);
-      return [session.downloadDirectory, download.filePath];
-    },
-    { enableDownloads: true },
-  );
-  assert(!existsSync(file) && !existsSync(directory), "a download outlived its session");
+  const path = await visit("/download", async (session) => {
+    await session.act({ op: "click", target: find(await session.snapshot(), (n) => n.role === "link").ref });
+    const { filename, suggestedFilename } = await session.waitForDownload(8_000);
+    assert.equal(suggestedFilename, "quarterly-report.csv");
+    const { data = [] } = await session.downloadFile(filename);
+    assert.equal(Buffer.from(data).toString(), DOWNLOAD_CSV);
+    // Only this session's folder has a file of this name; other sessions on the machine have their own.
+    const places = readdirSync(tmpdir()).map((name) => join(tmpdir(), name, filename));
+    return places.find((place) => place.includes("belljar-downloads-") && existsSync(place));
+  });
+  assert(path, "the session's folder is not where this check looks");
+  assert(!existsSync(dirname(path)), "a download outlived its session");
   return "file read, then removed with the session";
 };
 
@@ -266,58 +261,78 @@ const signedReceipts: Scenario = async ({ visit }) => {
 };
 
 const cdpBridge: Scenario = async ({ visit, sites }) => {
-  const owner = await visit(
-    "/bench",
-    async (session) => {
-      const bridge = await session.openCdpEndpoint({ role: "owner" });
-      const version = `${bridge.httpUrl}/json/version`;
-      assert.equal((await fetch(version)).status, 401);
-      assert.equal((await fetch(version, bearer("wrong"))).status, 401);
-      const discovery = JSON.stringify(await (await fetch(version, bearer(bridge.token))).json());
-      assert(discovery.includes(bridge.wsUrl) && !discovery.includes(bridge.token));
-      await assert.rejects(openCdp(bridge.wsUrl), "no token, no socket");
-      const cdp = await openCdp(bridge.wsUrl, bridge.token);
+  const owner = await visit("/bench", async (session) => {
+    const bridge = await session.openCdpEndpoint({ role: "owner" });
+    const version = `${bridge.httpUrl}/json/version`;
+    assert.equal((await fetch(version)).status, 401);
+    assert.equal((await fetch(version, bearer("wrong"))).status, 401);
+    const discovery = JSON.stringify(await (await fetch(version, bearer(bridge.token))).json());
+    assert(discovery.includes(bridge.wsUrl) && !discovery.includes(bridge.token));
+    await assert.rejects(openCdp(bridge.wsUrl), "no token, no socket");
+    const cdp = await openCdp(bridge.wsUrl, bridge.token);
 
-      const heading = { expression: "document.querySelector('h1').textContent", returnByValue: true };
-      const { result } = (await cdp.send("Runtime.evaluate", heading)) as { result: { value: string } };
-      assert.equal(result.value, "Bench Interactive Surface");
-      await assert.rejects(cdp.send("Runtime.enable"), /-32003/);
-      await assert.rejects(cdp.send("Browser.close"), /-32003/);
-      await assert.rejects(cdp.send("Page.navigate", { url: "file:///etc/passwd" }), /-32003/);
+    const heading = { expression: "document.querySelector('h1').textContent", returnByValue: true };
+    const { result } = (await cdp.send("Runtime.evaluate", heading)) as { result: { value: string } };
+    assert.equal(result.value, "Bench Interactive Surface");
+    await assert.rejects(cdp.send("Runtime.enable"), /-32003/);
+    await assert.rejects(cdp.send("Browser.close"), /-32003/);
+    await assert.rejects(cdp.send("Page.navigate", { url: "file:///etc/passwd" }), /-32003/);
 
-      // A download path outside the session is replaced by the session's own directory.
-      await cdp.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: "/etc" });
-      const arriving = session.waitForDownload(8_000);
-      const report = JSON.stringify(`${sites.origin}/files/quarterly-report.csv`);
-      await cdp.send("Runtime.evaluate", { expression: `location.href = ${report}` });
-      assert.equal(dirname((await arriving).filePath), session.downloadDirectory);
+    // A download path outside the session is replaced by the session's own directory.
+    await cdp.send("Browser.setDownloadBehavior", { behavior: "allow", downloadPath: "/etc" });
+    const arriving = session.waitForDownload(8_000);
+    const report = JSON.stringify(`${sites.origin}/files/quarterly-report.csv`);
+    await cdp.send("Runtime.evaluate", { expression: `location.href = ${report}` });
+    const { filename } = await arriving;
+    assert.deepEqual(
+      (await session.listDownloads()).map((file) => file.filename),
+      [filename],
+    );
 
-      const watching = await session.openCdpEndpoint({ role: "observer" });
-      const observer = await openCdp(watching.wsUrl, watching.token);
-      await observer.send("DOM.getDocument");
-      for (const method of [
-        "Page.navigate",
-        "Input.dispatchMouseEvent",
-        "Runtime.evaluate",
-        "Network.setCookie",
-      ]) {
-        await assert.rejects(observer.send(method, { url: sites.origin }), /-32003/, method);
-      }
-      await watching.close();
-      assert.equal(await observer.closed, 4403);
-      return cdp;
-    },
-    { enableDownloads: true },
-  );
+    const watching = await session.openCdpEndpoint({ role: "observer" });
+    const observer = await openCdp(watching.wsUrl, watching.token);
+    await observer.send("DOM.getDocument");
+    for (const method of [
+      "Page.navigate",
+      "Input.dispatchMouseEvent",
+      "Runtime.evaluate",
+      "Network.setCookie",
+    ]) {
+      await assert.rejects(observer.send(method, { url: sites.origin }), /-32003/, method);
+    }
+    await watching.close();
+    assert.equal(await observer.closed, 4403);
+    return cdp;
+  });
   assert.equal(await owner.closed, 4403, "the owner's socket must end with its session");
   return "quiet CDP only, observer read-only, sockets end with their endpoint";
 };
 
+/** Saved logins go here instead of this user's own folder. */
+function temporaryLogins() {
+  const dir = mkdtempSync(join(tmpdir(), "belljar-eval-logins-"));
+  const before = process.env.BELLJAR_PROFILE_DIR;
+  process.env.BELLJAR_PROFILE_DIR = dir;
+  const files = () => readdirSync(dir, { recursive: true, encoding: "utf8" }).map((name) => join(dir, name));
+  return {
+    dir,
+    contents: () =>
+      files()
+        .filter((path) => path.endsWith(".json"))
+        .map((path) => readFileSync(path, "utf8"))
+        .join(),
+    [Symbol.dispose]() {
+      if (before === undefined) delete process.env.BELLJAR_PROFILE_DIR;
+      else process.env.BELLJAR_PROFILE_DIR = before;
+      rmSync(dir, { recursive: true, force: true });
+    },
+  };
+}
+
 const encryptedProfiles: Scenario = async ({ browser, visit, sites }) => {
-  const storage = new MemoryProfileStorage();
-  const store = new EncryptedProfileStore({ keyId: "eval", masterKey: generateProfileMasterKey(), storage });
+  using home = temporaryLogins();
   const principalId = "tenant-profile-alpha";
-  const profile = { store, profileId: "crm", allowedOrigins: [sites.origin] };
+  const profile = "crm";
   await visit(
     "/tenant",
     async (session) => {
@@ -325,24 +340,21 @@ const encryptedProfiles: Scenario = async ({ browser, visit, sites }) => {
         session,
         `() => { document.cookie = "session_auth=human_verified; path=/"; localStorage.setItem("vault", "secret_42"); }`,
       );
-      const save = (expectedVersion: number) => session.saveProfile(store, { ...profile, expectedVersion });
+      assert.equal(session.profile?.isNew, true);
+      const save = (expectedVersion: number) => session.saveProfile({ expectedVersion });
       assert.equal((await save(0)).version, 1);
       assert.equal((await save(1)).version, 2);
       await assert.rejects(save(1), { name: "ProfileVersionConflictError" });
     },
-    { principalId },
+    { principalId, profile },
   );
-  const record = store.getEncryptedRecord(principalId, profile.profileId);
-  assert(record);
-  assert.doesNotMatch(JSON.stringify(record), /human_verified|secret_42/);
-  const thief = new EncryptedProfileStore({ keyId: "eval", masterKey: generateProfileMasterKey(), storage });
-  assert.throws(() => thief.load({ principalId, ...profile }), { name: "ProfileAuthError" });
-  const intruder = browser.open({
-    principalId: "tenant-profile-beta",
-    allow: [sites.origin],
-    profile: { ...profile, required: true },
-  });
-  await assert.rejects(intruder, /not found for principal/);
+  assert.doesNotMatch(home.contents(), /human_verified|secret_42/);
+  const storage = new FileProfileStorage(home.dir);
+  const thief = new EncryptedProfileStore({ masterKey: generateProfileMasterKey(), storage });
+  assert.throws(() => thief.load({ principalId, profileId: profile }), { name: "ProfileAuthError" });
+  const intruder = await browser.open({ principalId: "tenant-profile-beta", allow: [sites.origin], profile });
+  assert.equal(intruder.profile?.isNew, true);
+  await intruder.close();
 
   return visit(
     "/tenant",
@@ -370,20 +382,14 @@ const encryptedProfiles: Scenario = async ({ browser, visit, sites }) => {
   );
 };
 
-const visibleHandoff: Scenario = async ({ visit, sites }) => {
-  const store = new EncryptedProfileStore({ keyId: "eval", masterKey: generateProfileMasterKey() });
-  const principalId = "tenant-handoff";
-  const profileId = "vault";
+const visibleHandoff: Scenario = async ({ visit }) => {
+  using home = temporaryLogins();
+  const profile = "vault";
   await visit(
     "/handoff-login?access_token=top_secret_qs#secret-fragment",
     async (session) => {
       assert.equal((await session.detectHandoff()).reason, "auth_required");
-      const review = await session.openHandoffEndpoint({
-        reason: "auth_required",
-        profileStore: store,
-        profileId,
-        allowedOrigins: [sites.origin],
-      });
+      const review = await session.openHandoffEndpoint({ reason: "auth_required" });
       const auth = bearer(review.token);
       const routes = [
         ["GET", review.streamUrl],
@@ -422,14 +428,15 @@ const visibleHandoff: Scenario = async ({ visit, sites }) => {
 
       const { reader } = await firstFrame(review.streamUrl, review.token);
       assert.equal((await post(review.resumeUrl, review.token, {})).status, 200);
-      assert.equal((await review.waitForResolution()).profileSaved, true);
+      assert.equal((await review.waitForResolution()).status, "resumed");
+      await session.saveProfile();
       assert(await streamEnds(reader), "the viewer outlived the review");
       for (const [method, url] of routes)
         assert.equal((await fetch(url, { method, ...auth })).status, 401, url);
-      const saved = JSON.stringify(store.getEncryptedRecord(principalId, profileId));
-      assert(!saved.includes(SESSION_COOKIE) && !saved.includes(WORKSPACE_KEY));
+      const saved = home.contents();
+      assert(saved && !saved.includes(SESSION_COOKIE) && !saved.includes(WORKSPACE_KEY));
     },
-    { principalId },
+    { profile },
   );
   await visit(
     "/handoff-login",
@@ -439,7 +446,7 @@ const visibleHandoff: Scenario = async ({ visit, sites }) => {
         vault: "unlocked",
       });
     },
-    { principalId, profile: { store, profileId, allowedOrigins: [sites.origin] } },
+    { profile },
   );
   return "a person signed in through the view; the next session starts signed in";
 };

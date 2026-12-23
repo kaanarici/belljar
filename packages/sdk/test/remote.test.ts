@@ -7,14 +7,13 @@ import http from "node:http";
 import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { formatGenerationEtag, isProcessAlive } from "@belljar/contracts";
+import { isProcessAlive } from "@belljar/contracts";
 import { Daemon } from "../../daemon/test/harness.ts";
 import {
   type BrowserSession,
   createBrowser,
   EncryptedProfileStore,
   generateReceiptSigningKeyPair,
-  UnsupportedRemoteOperationError,
   verifyReceipt,
 } from "../src/index.ts";
 import { connect } from "./connect.ts";
@@ -226,9 +225,7 @@ describe("RemoteLeaseProvider SDK parity & 1-RTT budget", () => {
 
         // 8. The daemon records real frames, but local download paths remain unavailable.
         await verifyRemoteRecording(session, fixtureOrigin);
-        await expect(session.waitForDownload(10)).rejects.toThrow(UnsupportedRemoteOperationError);
-        // Downloads need no opt-in remotely: the daemon captures them, so there is no local directory.
-        expect(await session.enableDownloads()).toBeNull();
+        await expect(session.waitForDownload(10)).rejects.toThrow("The page started no new download");
       } finally {
         await session.close("completed");
       }
@@ -252,7 +249,8 @@ describe("RemoteLeaseProvider SDK parity & 1-RTT budget", () => {
     await using server = new Daemon({ backend: undefined, local, profiles });
     const { browser } = connect(server);
     try {
-      const session = await browser.open({ allow: [origin] });
+      const session = await browser.open({ allow: [origin], profile: "work" });
+      expect(session.profile).toEqual({ name: "work", version: 0, isNew: true });
       await session.goto(`${origin}/login`);
       const click = { op: "click", target: "button" } as const;
       const clicks = async () => (await session.tabs())[0]?.title;
@@ -260,21 +258,13 @@ describe("RemoteLeaseProvider SDK parity & 1-RTT budget", () => {
       await expect(cancelled).rejects.toMatchObject({ code: "aborted", message: "action_aborted" });
       expect((await session.act(click)).ok).toBe(true);
       expect(await clicks()).toBe("1");
-      const at = `/v1/leases/${session.lease.leaseId}`;
-      const { owner } = (await server.ask(`${at}?include=owner`)).body;
-      const attach = { op: "attach", capability: "full" };
-      const headers = { "if-match": formatGenerationEtag(session.lease.generation) };
-      const { grant } = (
-        await server.ask(`${at}/control`, "POST", { token: owner.token, headers, body: attach })
-      ).body;
-      const body = { profileId: "work" };
-      const saved = await server.ask(`${at}/profile/save`, "POST", { token: grant.token, headers, body });
-      expect(saved.status).toBe(200);
+      expect(await session.saveProfile()).toMatchObject({ profileId: "work", version: 1 });
+      expect(session.profile).toEqual({ name: "work", version: 1, isNew: false });
       await session.close();
-      const next = await browser.open({ allow: [origin], profile: { profileId: "work" } });
+      const next = await browser.open({ allow: [origin], profile: "work" });
       await next.goto(origin);
       expect(cookies.at(-1) ?? cookies.at(-2)).toBe("theme=dark");
-      expect(next.profileVersion).toBe(saved.body.version);
+      expect(next.profile).toEqual({ name: "work", version: 1, isNew: false });
     } finally {
       await browser.close();
       site.close();

@@ -335,20 +335,45 @@ describe("files from a server that misbehaves", () => {
 test("what only a local browser can do says so before anything is sent", async () => {
   const { browser, asked } = client();
   await expect(browser.open({ allow: [], extensions: ["/tmp/x"] })).rejects.toThrow("extensionIds");
-  await expect(browser.open({ allow: [], uploadRoots: ["/tmp"] })).rejects.toMatchObject({
-    code: "unsupported_remote_operation",
-  });
-  expect(() => browser.registerSecret("a", "b", { allowedOrigins: ["https://a.example"] })).toThrow(
-    "session.registerSecret",
-  );
   await expect(browser.fetch("https://a.example", { caBundlePem: "x" })).rejects.toThrow("caBundlePem");
   expect(asked).toEqual([]);
   expect(() => createBrowser({ endpoint: "http://a.example", apiKey: "k" })).toThrow("HTTPS");
-  expect(() => createBrowser({ endpoint: "https://a.example" })).toThrow("requires apiKey");
+  expect(() => createBrowser({ endpoint: "https://a.example" })).toThrow("BELLJAR_API_KEY");
   expect(() => createBrowser({ endpoint: "https://a.example", apiKey: "k", warmPoolSize: 1 })).toThrow(
     "cannot be combined",
   );
   const local = createBrowser();
   await expect(local.listWebhooks()).rejects.toThrow("requires a remote endpoint");
   await local.close();
+});
+
+test("a server named by the environment is used, unless the code says where", async () => {
+  const names = ["BELLJAR_ENDPOINT", "BELLJAR_API_KEY"] as const;
+  const before = names.map((name) => process.env[name]);
+  process.env.BELLJAR_ENDPOINT = "https://belljar.example";
+  delete process.env.BELLJAR_API_KEY;
+  try {
+    expect(() => createBrowser()).toThrow("https://belljar.example needs a key: set BELLJAR_API_KEY");
+    process.env.BELLJAR_API_KEY = "k";
+    expect(() => createBrowser({ warmPoolSize: 1 })).toThrow(
+      "BELLJAR_ENDPOINT is set, so the browser runs on",
+    );
+    const asked: [string, string | null][] = [];
+    const fetch = (async (url: string, init: RequestInit) => {
+      asked.push([new URL(url).origin, new Headers(init.headers).get("authorization")]);
+      return Response.json({ leases: [] });
+    }) as unknown as typeof globalThis.fetch;
+    await createBrowser({ fetch }).listSessions();
+    await createBrowser({ fetch, endpoint: "https://other.example", apiKey: "mine" }).listSessions();
+    expect(asked).toEqual([
+      ["https://belljar.example", "Bearer k"],
+      ["https://other.example", "Bearer mine"],
+    ]);
+    await using here = createBrowser({ endpoint: "", warmPoolSize: 0 });
+    expect(here.engineInfo).not.toBeNull();
+  } finally {
+    for (const [index, name] of names.entries())
+      if (before[index] === undefined) delete process.env[name];
+      else process.env[name] = before[index];
+  }
 });

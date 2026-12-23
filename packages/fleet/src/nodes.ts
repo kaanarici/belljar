@@ -108,10 +108,12 @@ export class Nodes {
 
   /**
    * Where to try next. How full a daemon was only decides the order: it may have room again, and only it can
-   * say no.
+   * say no. `only` is the one daemon that can do it, if there is just one.
    */
-  pick(tried: readonly string[]): Node | undefined {
-    const open = this.all.filter((node) => node.isOpen && !tried.includes(node.nodeId));
+  pick(tried: readonly string[], only?: string): Node | undefined {
+    const open = this.all.filter(
+      ({ isOpen, nodeId }) => isOpen && !tried.includes(nodeId) && (only ?? nodeId) === nodeId,
+    );
     return open.sort(
       (a, b) => b.room - a.room || (b.capacity?.warmSlots ?? 0) - (a.capacity?.warmSlots ?? 0),
     )[0];

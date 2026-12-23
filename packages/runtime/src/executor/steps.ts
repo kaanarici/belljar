@@ -70,7 +70,8 @@ export interface RunContext {
   readonly pointer: Pointer;
   readonly vault?: Contracts.SecretResolver;
   readonly principalId?: string;
-  readonly uploadRoots?: readonly string[];
+  /** The session's own files: the only ones an `upload` step may send. */
+  readonly filesDir: string | null;
   readonly humanize?: boolean | Contracts.HumanizeOptions;
   readonly latestSnapshotId: number;
   /** Takes a snapshot, for refs to name what a step could have meant. */

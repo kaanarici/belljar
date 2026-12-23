@@ -4,7 +4,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { startDaemon } from "@belljar/daemon";
 import { type BrowserSession, createBrowser } from "@belljar/sdk";
 
@@ -105,12 +104,11 @@ describe("enablePdfViewer toggle (real Chrome)", () => {
   test("local default keeps the PDF viewer: the PDF is fetched but nothing is downloaded", async () => {
     const browser = createBrowser({ warmPoolSize: 0, maxConcurrent: 1 });
     try {
-      const session = await browser.open({ allow: [origin], enableDownloads: true });
+      const session = await browser.open({ allow: [origin] });
       const hitsBefore = pdfHits;
       expect(await navigateToPdf(session, `${origin}/report.pdf`)).toBe("ok");
       expect(pdfHits).toBeGreaterThan(hitsBefore);
       await new Promise((r) => setTimeout(r, SETTLE_MS));
-      expect(session.downloads()).toEqual([]);
       expect(await session.listDownloads()).toEqual([]);
       await session.close();
     } finally {
@@ -122,13 +120,12 @@ describe("enablePdfViewer toggle (real Chrome)", () => {
   test("local enablePdfViewer: false downloads the exact PDF bytes", async () => {
     const browser = createBrowser({ warmPoolSize: 0, maxConcurrent: 1 });
     try {
-      const session = await browser.open({ allow: [origin], enableDownloads: true, enablePdfViewer: false });
+      const session = await browser.open({ allow: [origin], enablePdfViewer: false });
       expect(await navigateToPdf(session, `${origin}/report.pdf`)).toBe("source_blocked");
       const receipt = await session.waitForDownload(15_000);
       expect(receipt.sha256).toBe(PDF_SHA);
       expect(receipt.suggestedFilename).toBe("report.pdf");
-      expect(receipt.state).toBe("completed");
-      expect(readFileSync(receipt.filePath)).toEqual(PDF);
+      expect(Buffer.from((await session.downloadFile(receipt.filename)).data ?? [])).toEqual(PDF);
       const listed = await session.listDownloads();
       expect(listed.map((d) => d.sha256)).toEqual([PDF_SHA]);
       await session.close();
@@ -141,7 +138,7 @@ describe("enablePdfViewer toggle (real Chrome)", () => {
   test("remote daemon: default views the PDF, enablePdfViewer: false downloads it byte for byte", async () => {
     const browser = createBrowser({ endpoint: daemon.origin, apiKey: API_KEY });
     try {
-      const viewer = await browser.open({ allow: [origin], enableDownloads: true, ttlMs: 60_000 });
+      const viewer = await browser.open({ allow: [origin], ttlMs: 60_000 });
       const hitsBefore = pdfHits;
       expect(await navigateToPdf(viewer, `${origin}/report.pdf`)).toBe("ok");
       expect(pdfHits).toBeGreaterThan(hitsBefore);
@@ -151,7 +148,6 @@ describe("enablePdfViewer toggle (real Chrome)", () => {
 
       const session = await browser.open({
         allow: [origin],
-        enableDownloads: true,
         enablePdfViewer: false,
         ttlMs: 60_000,
       });

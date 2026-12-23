@@ -24,9 +24,10 @@ import {
   sha256Hex,
   socketRelay,
 } from "@belljar/contracts";
+import { isSamePlace, type LoginPlace } from "@belljar/runtime";
 import type { Server } from "bun";
 import type { Actor } from "./auth.ts";
-import { isSamePlace, type LoginPlace, refusedProfile } from "./profiles.ts";
+import { refusedProfile } from "./profiles.ts";
 import { readBody } from "./routes.ts";
 
 const START_MS = 20_000;
@@ -244,12 +245,10 @@ export class Owners {
     const owner = [...this.#owners.values()].find((candidate) => candidate.leaseId === leaseId);
     if (!owner) return false;
     if (url.pathname.endsWith("/profile/save") && !isSamePlace(owner.logins, this.options.logins))
-      throw refusedProfile(
-        500,
-        "internal_error",
-        "other_server",
-        "This session was opened by a server that kept its logins elsewhere. Open a new session.",
-      );
+      throw refusedProfile({
+        reason: "other_server",
+        message: "This session was opened by a server that kept its logins elsewhere. Open a new session",
+      });
     try {
       const to = { inside: owner.url, leaseId, outside: origin, handle: leaseId };
       const answer = await relayLease(req, url, server, to);

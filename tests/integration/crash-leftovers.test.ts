@@ -21,7 +21,7 @@ const resumes = () =>
   );
 
 async function start(...args: string[]) {
-  const env = { ...process.env, TMPDIR: root, BELLJAR_DAEMON_API_KEY: apiKey };
+  const env = { ...process.env, TMPDIR: root, BELLJAR_API_KEY: apiKey };
   const child = Bun.spawn([process.execPath, cli, "daemon", "--host", "127.0.0.1", "--port", "0", ...args], {
     env,
     stdout: "pipe",

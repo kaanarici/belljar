@@ -227,8 +227,8 @@ describe("N5 SDK", () => {
     const secret = "sk_n5_live_0123456789abcdef";
     const browser = createBrowser({ warmPoolSize: 0 });
     try {
-      browser.registerSecret("api_tok", secret, { allowedOrigins: [site.origin] });
       const s = await browser.open({ allow: [site.origin] });
+      await s.registerSecret("api_tok", secret, { allowedOrigins: [site.origin] });
       await s.goto(`${site.origin}/secret`);
       const nl = semantic(
         s,
@@ -261,8 +261,8 @@ describe("N5 SDK", () => {
     const browser = createBrowser({ warmPoolSize: 0 });
     const savedBefore = saved.length;
     try {
-      browser.registerSecret("api_tok", secret, { allowedOrigins: [site.origin] });
       const s = await browser.open({ allow: [site.origin] });
+      await s.registerSecret("api_tok", secret, { allowedOrigins: [site.origin] });
       await s.goto(`${site.origin}/adversarial`);
       const nl = semantic(
         s,

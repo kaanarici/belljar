@@ -393,7 +393,7 @@ func TestDaemonLaunchSpecOwnersAndProxyStrip(t *testing.T) {
 	journal := filepath.Join(rt, daemonJournalFile)
 
 	t.Setenv(envSessionOwners, "")
-	argsOff := buildDaemonStartArgs(60000, key, locator, journal, true)
+	argsOff := buildDaemonStartArgs(60000, key, locator, journal)
 	if slices.Contains(argsOff, "--owner-dir") {
 		t.Fatalf("expected no --owner-dir when %s is unset: %v", envSessionOwners, argsOff)
 	}
@@ -402,13 +402,10 @@ func TestDaemonLaunchSpecOwnersAndProxyStrip(t *testing.T) {
 	}
 
 	t.Setenv(envSessionOwners, "1")
-	argsOn := buildDaemonStartArgs(60000, key, locator, journal, false)
+	argsOn := buildDaemonStartArgs(60000, key, locator, journal)
 	idx := slices.Index(argsOn, "--owner-dir")
 	if idx < 0 || idx+1 >= len(argsOn) || argsOn[idx+1] != filepath.Join(rt, daemonOwnerDir) {
 		t.Fatalf("expected --owner-dir %q in %v", filepath.Join(rt, daemonOwnerDir), argsOn)
-	}
-	if slices.Contains(argsOn, "--allow-loopback-egress") {
-		t.Fatalf("unexpected --allow-loopback-egress: %v", argsOn)
 	}
 
 	cleaned := cleanLocalDaemonEnv([]string{
