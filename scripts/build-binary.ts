@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { gzipSync } from "node:zlib";
+import { withPageCode } from "./page-code.ts";
 
 export type BinaryTarget = "darwin-arm64" | "linux-arm64" | "linux-x64";
 
@@ -90,6 +91,7 @@ export async function buildBelljarBinary(
     entrypoints: [join(repoRoot, "packages/cli/src/cli.ts")],
     compile: { target: bunTarget as never, outfile },
     minify: true,
+    plugins: [withPageCode],
   });
   if (!result.success) {
     throw new AggregateError(result.logs, `Belljar compile failed for ${target}`);

@@ -5,21 +5,13 @@ import { isAbsolute, sep } from "node:path";
 import type * as Contracts from "@belljar/contracts";
 import { ActionRefusalError, ignored, SecretVaultError } from "@belljar/contracts";
 import { heldKeys, type QuietBrowserControl, readChord } from "@belljar/engine";
-
+import { placeOf } from "@belljar/engine/internal";
+import type { Scrolled } from "../page/scroll.ts";
 import { pause } from "../waiting.ts";
 import { type Box, Hand, type Pace, type Pointer, type Send } from "./hand.ts";
 import { isHeard } from "./listeners.ts";
-import {
-  type Aim,
-  type Before,
-  DEFAULT_TIMEOUT_MS,
-  type Field,
-  makeReady,
-  type Needs,
-  observe,
-  Place,
-  type Ready,
-} from "./place.ts";
+import { ACTIONS } from "./page-actions.ts";
+import { type Aim, DEFAULT_TIMEOUT_MS, makeReady, type Needs, observe, Place, type Ready } from "./place.ts";
 import type { Sent } from "./settlement.ts";
 
 const MAX_UPLOAD_FILES = 20;
@@ -35,7 +27,6 @@ export type InputStep = Extract<
   Contracts.ActionStep,
   { op: "click" | "drag" | "hover" | "upload" | "fill" | "type" | "press" | "select" | "scroll" }
 >;
-type Refusable = { ok: boolean; reason?: Contracts.ActionRefusalReason; detail?: string };
 
 export interface InputContext {
   readonly control: QuietBrowserControl;
@@ -62,7 +53,7 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
   const { control, aim, pace } = on;
   const { place, target, snapshotId } = aim;
   const { timeoutMs = DEFAULT_TIMEOUT_MS } = step;
-  const call = <T>(op: string, args: object = {}) => place.call<T>(op, { target, snapshotId, ...args });
+  const pinned = { target: target ?? "", snapshotId };
   const secret = "secret" in step ? step.secret : undefined;
   const hand = new Hand(
     secret === undefined ? sender(control) : secretSender(on, secret),
@@ -123,7 +114,7 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
       const { box, before, rerenderSurvived } = await ready({ presses: count });
       await hand.point(box);
       // Until Chrome has drawn a frame of another site for the first time, what is meant for it lands on the page around it.
-      const isLate = async () => place.frameIndex !== undefined && !(await call<boolean>("isPointedAt"));
+      const isLate = async () => place.frameIndex !== undefined && !(await place.call("isPointedAt", pinned));
       for (const deadline = Date.now() + FRAME_DRAWN_MS; Date.now() < deadline && (await isLate()); ) {
         await pause(FRAME_RETRY_MS);
         await hand.point(box);
@@ -153,7 +144,7 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
         target === undefined
           ? await watch({ isFocus: true })
           : await ready({ isUncovered: false, also: "focus" });
-      if (target !== undefined && !done) await call("focus");
+      if (target !== undefined && !done) await place.call("focus", pinned);
       if (!done) await on.begin();
       await hand.holding(held, () => hand.press(key, undefined, command));
       return { before, rerenderSurvived, endedAtMs: Date.now() };
@@ -166,7 +157,7 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
           : await reveal(on, secret);
       const isFocus = step.op === "type" && target === undefined;
       const notAField =
-        step.op === "fill" && target !== undefined ? await call<string | undefined>("notAField") : undefined;
+        step.op === "fill" && target !== undefined ? await place.call("notAField", pinned) : undefined;
       if (notAField) throw new ActionRefusalError("not_a_text_field", notAField);
       // Chrome gives keys to whatever has the focus, and the page around a frame can take that away from it. So
       // there a secret is written by our own code in the frame and never travels as keys.
@@ -183,45 +174,45 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
         await click();
       }
       if (step.op === "type") {
-        if (!isFocus) await call("focus", { caretToEnd: true });
+        if (!isFocus) await place.call("focus", { ...pinned, caretToEnd: true });
         if (isTyped) await hand.type(text, step.delayMs);
-        else await call("fill", { phase: "set", append: true, value: text });
+        else await place.call("writeFill", { ...pinned, append: true, value: text });
         return sent;
       }
-      const field = isTyped ? (done ?? (await call<Field>("fill", { phase: "prepare" }))) : undefined;
+      const field = isTyped
+        ? typeof done === "object"
+          ? done
+          : await place.call("prepareFill", pinned)
+        : undefined;
       if (field && !field.ok) throw gone();
       if (field?.isTextControl) {
         // What was there is selected, so the first key replaces it.
         if (!text || (hand.isHumanTyping && field.hasValue)) await pause(await hand.press("Backspace"));
         if (hand.isHumanTyping) await hand.type(text);
         else if (text) await hand.paste(text);
-        const synced = await call<Refusable & Pick<Sent, "after"> & { rerenderSurvived: boolean }>("fill", {
-          phase: "sync",
+        const synced = await place.call("confirmFill", {
+          ...pinned,
           value: text,
           isLooking: secret === undefined,
         });
         const { ok, after } = synced;
         if (ok) return { ...sent, after, rerenderSurvived: rerenderSurvived || synced.rerenderSurvived };
       }
-      const set = await call<Refusable & { rerenderSurvived: boolean }>("fill", {
-        phase: "set",
-        value: text,
-      });
+      const set = await place.call("writeFill", { ...pinned, value: text });
       if (!set.ok) throw new ActionRefusalError(set.reason ?? "node_detached", set.detail ?? "fill failed");
       return { ...sent, rerenderSurvived: rerenderSurvived || set.rerenderSurvived };
     }
     case "select": {
       const { box: _, ...found } = await ready();
       await on.begin();
-      type Selected = { ok: boolean; selected?: string | string[]; text?: string; error?: string };
-      const { ok, error, selected, text } = await call<Selected>("select", { value: step.value });
+      const { ok, error, selected, text } = await place.call("select", { ...pinned, value: step.value });
       if (!ok) throw new ActionRefusalError("not_selected", error ?? `select failed for ${target}`);
       return { ...found, value: selected, text };
     }
     case "scroll":
-      return scroll(step, on, hand, call);
+      return scroll(step, on, hand);
     case "upload":
-      return upload(step, on, call, timeoutMs);
+      return upload(step, on, timeoutMs);
   }
 }
 
@@ -254,32 +245,23 @@ function secretSender(on: InputContext, secret: string): Send {
     const isKeyUp = "type" in params && params.type === "keyUp";
     if (method === "Input.insertText" || (method === "Input.dispatchKeyEvent" && !isKeyUp)) {
       await reveal(on, secret);
-      if (!(await aim.place.call<boolean>("isFocused", { target, snapshotId })))
+      if (!(await aim.place.call("isFocused", { target: target ?? "", snapshotId })))
         throw new ActionRefusalError("secret_origin_refused", `focus left the target while typing ${secret}`);
     }
     return control.send(method, params);
   };
 }
 
-type Call = <T>(op: string, args?: object) => Promise<T>;
-
 async function scroll(
   { y, deltaY, deltaX }: Extract<InputStep, { op: "scroll" }>,
   on: InputContext,
   hand: Hand,
-  call: Call,
 ): Promise<Sent> {
   const { aim, pace } = on;
-  type Position = { scrollTop: number; scrollHeight: number; clientHeight: number; scrollLeft?: number };
-  type Reply = Refusable &
-    Position & {
-      rerenderSurvived: boolean;
-      scrollChanged: boolean;
-      rect?: { cx: number; cy: number } & Partial<Box>;
-    };
   const ask = async (mode: "locate" | "read" | "apply") => {
-    const reply = await call<Reply>("scroll", {
+    const reply = await aim.place.call("scroll", {
       target: aim.target ?? null,
+      snapshotId: aim.snapshotId,
       y: y ?? null,
       deltaY: deltaY ?? null,
       deltaX: deltaX ?? null,
@@ -287,13 +269,16 @@ async function scroll(
       mode,
     });
     if (reply.ok) return reply;
-    throw new ActionRefusalError(
-      reply.reason ?? "target_not_found",
-      reply.detail ?? "scroll target not found",
-    );
+    throw new ActionRefusalError(reply.reason, reply.detail);
   };
   const before = await observe(aim);
-  const answer = ({ rerenderSurvived, scrollChanged, ok: _, rect: __, ...value }: Reply): Sent => ({
+  const answer = ({
+    rerenderSurvived,
+    scrollChanged,
+    ok: _,
+    rect: __,
+    ...value
+  }: Extract<Scrolled, { ok: true }>): Sent => ({
     before,
     rerenderSurvived,
     scrollChanged,
@@ -358,7 +343,7 @@ export async function findDrop(
     });
     return { aim, node };
   }
-  const found = await place.call<{ hit: string; isOpaque: boolean } | null>("dropAt", point);
+  const found = await place.call("dropAt", point);
   if (found) return { aim, ...found };
   const { cssLayoutViewport: window } = await control.send<{
     cssLayoutViewport: { clientWidth: number; clientHeight: number };
@@ -376,9 +361,7 @@ async function drag(on: InputContext, hand: Hand, { before, rerenderSurvived }: 
     if (point) return point;
     const { offset } =
       frameIndex === undefined ? new Place(control) : await Place.inFrame(control, frameIndex);
-    const found = await place?.call<{ cx: number; cy: number; width: number; height: number } | null>(
-      "dropBox",
-    );
+    const found = await place?.call("dropBox");
     if (!found)
       throw new ActionRefusalError("node_detached", "what it was to be dropped on is gone; it was put back");
     return { x: found.cx + offset.x, y: found.cy + offset.y, width: found.width, height: found.height };
@@ -392,7 +375,7 @@ async function drag(on: InputContext, hand: Hand, { before, rerenderSurvived }: 
       const { x, y } = on.pointer.at ?? start;
       const { offset } = aim.place;
       const look = { distance: Math.hypot(to.x - x, to.y - y), at: { x: x - offset.x, y: y - offset.y } };
-      const seen = await aim.place.call<{ isCanvas: boolean } | null>("beforeDrag", look);
+      const seen = await aim.place.call("beforeDrag", look);
       if (seen) return seen.isCanvas;
     }
     throw new ActionRefusalError("target_unstable", `Target moved away from under the mouse: ${aim.target}`);
@@ -414,16 +397,16 @@ async function drag(on: InputContext, hand: Hand, { before, rerenderSurvived }: 
 async function upload(
   { files }: Extract<InputStep, { op: "upload" }>,
   on: InputContext,
-  call: Call,
   timeoutMs: number,
 ): Promise<Sent> {
   const { control, aim, filesDir } = on;
   const { place, target, snapshotId } = aim;
   if (target === undefined)
     throw new ActionRefusalError("target_not_found", "upload step missing valid target");
+  const pinned = { target, snapshotId };
   const paths = confineUploadPaths(files, filesDir);
   for (const deadline = Date.now() + timeoutMs; ; await pause(FILE_CHECK_MS)) {
-    const { ok, retry, reason, detail } = await call<Refusable & { retry?: boolean }>("uploadCheck");
+    const { ok, retry, reason, detail } = await place.call("uploadCheck", pinned);
     if (ok) break;
     if (!retry || Date.now() > deadline)
       throw new ActionRefusalError(
@@ -431,10 +414,10 @@ async function upload(
         detail ?? `upload target not found: ${target}`,
       );
   }
-  const before = await place.call<Before>("observe");
+  const before = await observe({ place });
   await on.guard();
   await on.begin();
-  const input = `globalThis[Symbol.for("belljar.isolated.action")].fileInput(${JSON.stringify({ target, snapshotId })})`;
+  const input = `${placeOf(ACTIONS.name)}.fileInput(${JSON.stringify(pinned)})`;
   if (await control.setFiles(input, paths, place.frameIndex)) return { before };
   throw new ActionRefusalError("target_not_found", `upload target is not an <input type=file>: ${target}`);
 }
