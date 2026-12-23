@@ -4,14 +4,18 @@ import { createHash, randomUUID } from "node:crypto";
 import { copyFileSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import {
+  CatalogOpError,
   defined,
   ignored,
+  type RecordingGap,
   type RecordingManifest,
   type RecordingTabTimeline,
   type RecordingVideoExport,
   type RecordingVideoOptions,
   type ScreencastFrameMetadata,
   type ScreencastRecordingOptions,
+  settlesWithin,
+  takeTurn,
 } from "@belljar/contracts";
 import {
   createSessionDir,
@@ -20,6 +24,12 @@ import {
   TooManyWatchersError,
 } from "@belljar/engine/internal";
 import { encodeRecordingVideo, jpegSize, RecordingExportError } from "./recording-export.ts";
+
+/** For one picture to be checked, and for a stop to wait for the last. After that it is left out. */
+const CHECK_MS = 5_000;
+/** For the screencast to start. */
+const START_MS = 30_000;
+const log = ignored("recorder: picture");
 
 /** `signal` stops the encoding, such as when whoever asked for it is gone. */
 export interface RecordingVideoExportOptions extends RecordingVideoOptions {
@@ -47,6 +57,9 @@ interface Recording {
   /** The newest picture nobody has checked yet, and the checking of it. */
   unchecked?: ScreencastFrame;
   checking?: Promise<void>;
+  /** The oldest picture whose check is not over. */
+  inCheck?: ScreencastFrame;
+  readonly gaps: RecordingGap[];
   /** No secret could be read when the last check ended. */
   wasClean?: boolean;
 }
@@ -55,9 +68,9 @@ interface Recording {
 export interface SecretWatch {
   readonly hasSecrets: boolean;
   /** Whether somebody who sees the tab in front could read a secret now. */
-  showsSecret(): Promise<boolean>;
-  /** A picture of the tab in front, or undefined while a secret can be read there. */
-  cleanFrame(): Promise<ScreencastFrame | undefined>;
+  showsSecret(signal: AbortSignal): Promise<boolean>;
+  /** A picture of the tab in front. Refused as `secret_needs_png` while a secret can be read there. */
+  cleanFrame(signal: AbortSignal): Promise<ScreencastFrame>;
 }
 
 export class Recorder {
@@ -106,11 +119,16 @@ export class Recorder {
       tabs: new Map(),
       totalBytes: 0,
       exports: 0,
+      gaps: [],
     };
     this.#recording = recording;
     try {
-      const stopWatching = await this.screencast().watch({
+      const watching = this.screencast().watch({
         onFrame: (frame) => this.#onFrame(recording, frame),
+      });
+      const stopWatching = await takeTurn(watching, AbortSignal.timeout(START_MS)).catch((error) => {
+        watching.then((leave) => leave(), log);
+        throw error;
       });
       // It may have been stopped while the screencast was starting.
       if (recording.stoppedAtMs || this.#recording !== recording) stopWatching();
@@ -142,13 +160,40 @@ export class Recorder {
   async #check(recording: Recording, secrets: SecretWatch): Promise<void> {
     for (let frame = recording.unchecked; frame; frame = recording.unchecked) {
       recording.unchecked = undefined;
-      const { wasClean } = recording;
-      recording.wasClean = !(await secrets.showsSecret().catch(() => true));
-      if (!recording.wasClean) continue;
-      const clean = wasClean ? frame : await secrets.cleanFrame().catch(ignored("recorder: picture"));
-      if (clean) this.#save(recording, clean);
-      else recording.wasClean = false;
+      recording.inCheck = frame;
+      const clean = await this.#cleaned(frame, recording.wasClean, secrets);
+      recording.wasClean = typeof clean !== "string";
+      recording.inCheck = undefined;
+      if (typeof clean === "string") this.#leaveOut(recording, frame, clean);
+      else this.#save(recording, clean);
     }
+  }
+
+  /** The picture to keep, or why there is none. */
+  async #cleaned(
+    frame: ScreencastFrame,
+    wasClean: boolean | undefined,
+    secrets: SecretWatch,
+  ): Promise<ScreencastFrame | RecordingGap["reason"]> {
+    const signal = AbortSignal.timeout(CHECK_MS);
+    try {
+      if (await takeTurn(secrets.showsSecret(signal), signal)) return "secret_shown";
+      return wasClean ? frame : await takeTurn(secrets.cleanFrame(signal), signal);
+    } catch (error) {
+      if (error instanceof CatalogOpError && error.reason === "secret_needs_png") return "secret_shown";
+      log(error);
+      return "page_unanswered";
+    }
+  }
+
+  /** Until the next picture that is kept, the video holds the last one. The manifest says from when, and why. */
+  #leaveOut(recording: Recording, { capturedAtMs }: ScreencastFrame, reason: RecordingGap["reason"]): void {
+    const { gaps, startedAtMs, stoppedAtMs, cappedBy } = recording;
+    if (stoppedAtMs || cappedBy) return;
+    const gap = gaps.at(-1);
+    if (!gap || gap.endOffsetMs !== undefined)
+      gaps.push({ reason, startOffsetMs: Math.max(0, capturedAtMs - startedAtMs) });
+    else if (reason === "page_unanswered") gap.reason = reason;
   }
 
   #save(recording: Recording, { data, tabId, width, height, ...frame }: ScreencastFrame): void {
@@ -170,6 +215,8 @@ export class Recorder {
       tab.frameCount += 1;
       tabs.set(tabId, tab);
     }
+    const gap = recording.gaps.at(-1);
+    if (gap) gap.endOffsetMs ??= Math.max(offsetMs, gap.startOffsetMs);
     recording.totalBytes += picture.byteLength;
     recording.sizes.push(jpegSize(picture) ?? { width: 0, height: 0 });
     frames.push({
@@ -194,10 +241,14 @@ export class Recorder {
     tab.endOffsetMs = Date.now() - startedAtMs;
   }
 
-  /** Stops once the last pictures are checked. */
+  /** Stops once the last pictures are checked. One whose check does not end is left out. */
   async finish(): Promise<RecordingManifest> {
-    this.#recording?.stopWatching?.();
-    await this.#recording?.checking;
+    const recording = this.#recording;
+    recording?.stopWatching?.();
+    if (recording?.checking) {
+      if (await settlesWithin(recording.checking, CHECK_MS)) await recording.checking;
+      else if (recording.inCheck) this.#leaveOut(recording, recording.inCheck, "page_unanswered");
+    }
     return this.stop();
   }
 
@@ -219,6 +270,9 @@ export class Recorder {
     const { frames = [], recordingId = "" } = recording ?? {};
     const endOffsetMs = recording && this.#endOffsetMs(recording);
     const tabs = [...(recording?.tabs.values() ?? [])].map((tab) => ({ endOffsetMs, ...tab }));
+    const gaps = recording?.gaps.length
+      ? recording.gaps.map((gap): RecordingGap => ({ endOffsetMs, ...gap }))
+      : undefined;
     const { leaseId, generation } = this.lease;
     const seen = {
       recordingId,
@@ -232,6 +286,7 @@ export class Recorder {
         tabId,
       ]),
       tabs,
+      gaps,
     };
     return defined({
       recordingId,
@@ -251,6 +306,7 @@ export class Recorder {
       manifestSha256: createHash("sha256").update(JSON.stringify(seen)).digest("hex"),
       frames: frames.map((frame) => ({ ...frame })),
       tabs,
+      gaps,
     });
   }
 

@@ -2,7 +2,7 @@
 // Pictures of the tab a session is on. All its live views and recordings share one CDP screencast, which runs
 // only while somebody watches.
 import { setTimeout as delay } from "node:timers/promises";
-import { CatalogOpError, ignored, messageOf } from "@belljar/contracts";
+import { ignored, messageOf, takeTurn } from "@belljar/contracts";
 import type { CdpAddress, Targets } from "./targets.ts";
 
 const PICTURE = { format: "jpeg", quality: 65 } as const;
@@ -13,6 +13,8 @@ const MAX_WATCHERS = 16;
 /** What Chrome says while a tab leaves one page for another. */
 const BETWEEN_PAGES = /Not attached to an active page/;
 const BETWEEN_PAGES_MS = 10_000;
+/** Chrome may never answer for a tab that leaves the front. */
+const COMMAND_MS = 10_000;
 const ignore = ignored("screencast");
 
 export interface ScreencastFrame {
@@ -78,7 +80,8 @@ export class Screencast {
   }
 
   #send<T extends object>(method: string, params: object, sessionId: string): Promise<T> {
-    return this.browser.send<T>(method, params, { sessionId, isForPerson: true });
+    const sent = this.browser.send<T>(method, params, { sessionId, isForPerson: true });
+    return takeTurn(sent, AbortSignal.timeout(COMMAND_MS));
   }
 
   #onFilm({ sessionId, data, metadata }: Readonly<Record<string, unknown>>): void {
@@ -144,7 +147,7 @@ export class Screencast {
       if (before) await this.#send("Page.stopScreencast", {}, before).catch(ignore);
       if (!sessionId) return;
       const { targets } = this.browser;
-      await targets.context();
+      await takeTurn(targets.context(), AbortSignal.timeout(COMMAND_MS));
       this.#film = { sessionId, tabId: targets.get(sessionId)?.id };
       try {
         await this.#start(sessionId);
@@ -177,18 +180,24 @@ export class Screencast {
     return leave;
   }
 
-  /** A picture for a recording, which others may see: undefined while a registered secret can be read in it. */
-  async cleanFrame(): Promise<ScreencastFrame | undefined> {
+  /**
+   * A picture for a recording, which others may see. Refused while a registered secret can be read in it, and once
+   * another tab comes to the front: Chrome may never take it then, and there are pictures of that tab.
+   */
+  async cleanFrame(wanted: AbortSignal): Promise<ScreencastFrame> {
     const { sessionId, targets } = this.browser;
-    const { data } = await this.browser
-      .send<{ data?: string }>("Page.captureScreenshot", PICTURE, { sessionId })
-      .catch((error: unknown) => {
-        if (error instanceof CatalogOpError) return { data: undefined };
-        throw error;
-      });
-    if (data === undefined || sessionId !== this.browser.sessionId) return undefined;
-    const about = { index: this.#count, capturedAtMs: Date.now(), ...this.#size };
-    return { ...about, mimeType: "image/jpeg", data, tabId: targets.get(sessionId)?.id };
+    const left = new AbortController();
+    const off = targets.onSwitch(() => left.abort(new Error("another tab came to the front")));
+    try {
+      const signal = AbortSignal.any([wanted, left.signal]);
+      const to = { sessionId, signal };
+      const { data } = await this.browser.send<{ data: string }>("Page.captureScreenshot", PICTURE, to);
+      signal.throwIfAborted();
+      const about = { index: this.#count, capturedAtMs: Date.now(), ...this.#size };
+      return { ...about, mimeType: "image/jpeg", data, tabId: targets.get(sessionId)?.id };
+    } finally {
+      off();
+    }
   }
 
   /** What the page looks like now. */

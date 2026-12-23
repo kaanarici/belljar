@@ -124,7 +124,7 @@ await session.act({ op: "fill", target: { name: "Code" }, secret: "app_totp" });
 
 The value is resolved only on its allowed origins, redacted from receipts, snapshots and traces, and requests carrying it (or common encodings of it) to any other origin are blocked.
 
-In a screenshot a striped box covers every line and field where a registered secret can be read. The box means the value is there, not that the field is empty or broken. While the page holds a secret, its canvases are striped too, because a canvas can't be searched. If covering fails there is no picture and the error gives the reason: `secret_search_failed` and `secret_cover_failed` (try again, or use `snapshot`), or `secret_needs_png` (ask raw CDP for a PNG). Recordings leave out the moments when a secret can be read. A PDF, a live view, and a secret inside an image or video are not covered: don't open those to look for one.
+In a screenshot a striped box covers every line and field where a registered secret can be read. The box means the value is there, not that the field is empty or broken. While the page holds a secret, its canvases are striped too, because a canvas can't be searched. If covering fails there is no picture and the error gives the reason: `secret_search_failed`, `secret_cover_failed` and `picture_timed_out` (try again, or use `snapshot`), or `secret_needs_png` (ask raw CDP for a PNG). Recordings leave out the moments when a secret can be read, or when the page does not say in time whether one can; `gaps` in the manifest lists them. A PDF, a live view, and a secret inside an image or video are not covered: don't open those to look for one.
 
 ## Native dialogs, uploads, cookies
 

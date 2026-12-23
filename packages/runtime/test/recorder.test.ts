@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WIRE_LIMITS } from "@belljar/contracts";
 import { type Screencast, type ScreencastFrame, TooManyWatchersError } from "@belljar/engine/internal";
-import { Recorder } from "../src/recorder.ts";
+import { Recorder, type SecretWatch } from "../src/recorder.ts";
 import { concatList, encodeRecordingVideo, jpegSize, RecordingExportError } from "../src/recording-export.ts";
 
 const hasFfmpeg = (() => {
@@ -95,7 +95,7 @@ function sized(filePath: string, capturedAtMs: number) {
 }
 
 /** A recorder of whatever frames the test pushes. Each `watch` starts when the test says, or at once. */
-function fakeRecorder({ isSlow = false } = {}) {
+function fakeRecorder({ isSlow = false, secrets }: { isSlow?: boolean; secrets?: SecretWatch } = {}) {
   const watchers = new Set<(frame: ScreencastFrame) => void>();
   const starts: { ok: () => void; fail: (error: Error) => void }[] = [];
   const screencast = {
@@ -112,9 +112,64 @@ function fakeRecorder({ isSlow = false } = {}) {
     const whole = { index: 0, capturedAtMs: Date.now(), width: 1, height: 1, data: "AA==", ...frame };
     for (const watcher of [...watchers]) watcher(whole as ScreencastFrame);
   };
-  const recorder = new Recorder(() => screencast, { leaseId: "lease-1", generation: 1 });
+  const recorder = new Recorder(() => screencast, { leaseId: "lease-1", generation: 1 }, secrets);
   return { recorder, push, watchers, starts };
 }
+
+describe("a recording of a session with secrets", () => {
+  const picture = { capturedAtMs: 0, width: 1, height: 1, data: "AA==" } as ScreencastFrame;
+  const never = () => new Promise<never>(() => {});
+
+  // Nothing here ends when it is told to, so only the recorder's own limits can.
+  for (const [what, secrets] of [
+    ["the page never says what is on it", { showsSecret: never, cleanFrame: never }],
+    ["Chrome never takes the picture", { showsSecret: async () => false, cleanFrame: never }],
+  ] as const)
+    test.concurrent(`a stop ends and says what is missing when ${what}`, async () => {
+      const { recorder, push } = fakeRecorder({ secrets: { hasSecrets: true, ...secrets } });
+      await recorder.start();
+      push();
+      await Bun.sleep(20);
+      push();
+      const asked = Date.now();
+      const { frames, gaps, stoppedAtMs = 0, startedAtMs } = await recorder.finish();
+      expect(Date.now() - asked).toBeLessThan(6_000);
+      expect(frames).toEqual([]);
+      expect(gaps).toEqual([
+        {
+          reason: "page_unanswered",
+          startOffsetMs: expect.any(Number),
+          endOffsetMs: stoppedAtMs - startedAtMs,
+        },
+      ]);
+      recorder.close();
+    }, 15_000);
+
+  test("the manifest says from when to when a secret kept pictures out, and its hash covers that", async () => {
+    let isShown = false;
+    const secrets = { hasSecrets: true, showsSecret: async () => isShown, cleanFrame: async () => picture };
+    const { recorder, push } = fakeRecorder({ secrets });
+    const { startedAtMs } = await recorder.start();
+    const at = async (offsetMs: number, shows: boolean) => {
+      isShown = shows;
+      Object.assign(picture, { capturedAtMs: startedAtMs + offsetMs });
+      push({ capturedAtMs: startedAtMs + offsetMs });
+      await Bun.sleep(5);
+    };
+    await at(10, false);
+    expect(recorder.manifest().gaps).toBeUndefined();
+    await at(20, true);
+    const open = recorder.manifest();
+    expect(open.gaps).toEqual([{ reason: "secret_shown", startOffsetMs: 20 }]);
+    await at(30, true);
+    await at(40, false);
+    const { gaps, frameCount, manifestSha256 } = await recorder.finish();
+    expect(gaps).toEqual([{ reason: "secret_shown", startOffsetMs: 20, endOffsetMs: 40 }]);
+    expect(frameCount).toBe(2);
+    expect(manifestSha256).not.toBe(open.manifestSha256);
+    recorder.close();
+  });
+});
 
 describe("recording MP4 export", () => {
   let dir = "";
