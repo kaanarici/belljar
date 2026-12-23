@@ -1,0 +1,51 @@
+# The numbers of docs/BENCHMARKS.md, measured again on GitHub's own machines: by hand, weekly, or when they change.
+# Not part of default CI. Each part has a machine to itself; within a part everybody takes turns on the same one.
+name: Benchmarks
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * 1"
+  pull_request:
+    paths:
+      - "bench/**"
+      - ".github/workflows/bench.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    name: Compare ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [speed, memory, sessions, reading]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: bun install --frozen-lockfile
+
+      - name: Measure
+        run: |
+          # Bound only on this throwaway machine, so nothing leaves it.
+          sudo ip addr add 1.2.3.4/32 dev lo
+          bun run bench ${{ matrix.part }}
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bench-${{ matrix.part }}
+          path: bench/results/
+          if-no-files-found: error

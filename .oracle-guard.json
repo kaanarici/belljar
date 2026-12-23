@@ -1,7 +1,7 @@
 {
   "oracle": [
-    "packages/evals/src/bench.ts",
-    "packages/evals/test/bench-honesty.test.ts",
+    "bench/report.ts",
+    "tests/bench-honesty.test.ts",
     "packages/oracle/test/oracle-self-check.test.ts",
     "scripts/check-boundaries.ts",
     "scripts/ast-checks.ts"
