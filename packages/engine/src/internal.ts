@@ -27,7 +27,7 @@ export {
   type ScreencastWatcher,
   TooManyWatchersError,
 } from "./screencast.ts";
-export { createSessionDir, sweepOrphanedSessionDirsOnce } from "./session-dirs.ts";
+export { createSessionDir, sessionDirOwner, sweepOrphanedSessionDirsOnce } from "./session-dirs.ts";
 export type { PageControl, PageLine } from "./snapshot-lines.ts";
 export { DOM, type PageModule } from "./worlds.ts";
 export {

@@ -17,7 +17,7 @@ import {
   shutRules,
 } from "./firewall.ts";
 import type { Running, run, start } from "./host.ts";
-import type { Slot, Slots } from "./slots.ts";
+import { type Slot, type Slots, slotAt } from "./slots.ts";
 import { MTU, planTunnel, type Tunnel, type UpstreamExit } from "./tunnel.ts";
 
 const DNS_TIMEOUT_MS = 3_000;
@@ -107,6 +107,51 @@ const isAbsent = ({ code, message }: { code?: unknown; message?: string }) =>
   typeof code === "number" &&
   /cannot find device|does not exist|no such file or directory/i.test(message ?? "");
 
+/** Takes everything of a slot off the host. What is gone already is no failure. */
+async function takeDown(
+  { run }: Pick<Host, "run">,
+  slot: Slot,
+  before: Readonly<Record<string, () => unknown>>,
+): Promise<void> {
+  const { netns, hostTable, outer } = slot;
+  const failures: { step: string; error: unknown }[] = [];
+  const steps = {
+    ...before,
+    filter_rules: async () => {
+      const filter = await run(["nft", "-a", "list", "table", "ip", "filter"]);
+      for (const rule of markedRules(filter, slot))
+        await run(["nft", "delete", "rule", "ip", "filter", ...rule.split(" ")]);
+    },
+    host_table: () => run(["nft", "delete", "table", "inet", hostTable]),
+    link: () => run(["ip", "link", "del", outer]),
+    // As long as anything is left, so is the name: a later daemon finds the rest by it.
+    namespace: () => failures.length || run(["ip", "netns", "del", netns]),
+  };
+  for (const [step, work] of Object.entries(steps))
+    try {
+      await work();
+    } catch (error) {
+      if (!isAbsent(error as Error)) failures.push({ step, error });
+    }
+  if (failures.length) throw new NetnsTeardownError(netns, failures);
+}
+
+/** What a killed daemon left of a slot, with whatever still runs in it. */
+const takeDownLeft = (host: Pick<Host, "run">, slot: Slot): Promise<void> =>
+  takeDown(host, slot, {
+    processes: async () => {
+      const pids = await host.run(["ip", "netns", "pids", slot.netns]);
+      for (const pid of pids.split("\n").filter(Boolean)) process.kill(Number(pid), "SIGKILL");
+    },
+  });
+
+/** Takes down all networks on this host. Only for who holds its lock: then no living daemon has any. */
+export async function clearLeftNetworks(host: Pick<Host, "run">): Promise<void> {
+  const names = await host.run(["ip", "netns", "list"]);
+  for (const [, slot] of names.matchAll(/^belljar-vm-(\d+)\b/gm))
+    await takeDownLeft(host, slotAt(Number(slot))).catch(ignored("network: leftovers"));
+}
+
 export class TapNetwork {
   readonly #names: DnsPolicyProxy;
   #resolver: DnsResolver = dns;
@@ -171,7 +216,7 @@ export class TapNetwork {
     const add = () => this.#run("ip", "netns", "add", netns);
     await add().catch(async () => {
       // A daemon that was killed left it behind, as no other may use these names at the same time.
-      await this.#remove(true).catch(ignored("network: leftovers"));
+      await takeDownLeft(this.host, slot).catch(ignored("network: leftovers"));
       await add();
     });
     this.#isThere = true;
@@ -256,34 +301,13 @@ export class TapNetwork {
     this.slots.give(this.slot);
   }
 
-  async #remove(isAbandoned = false): Promise<void> {
-    const { slot } = this;
-    const { netns, hostTable, outer } = slot;
-    const failures: { step: string; error: unknown }[] = [];
-    const step = async (step: string, work: () => unknown) => {
-      try {
-        await work();
-      } catch (error) {
-        if (!isAbsent(error as Error)) failures.push({ step, error });
-      }
-    };
-    await step("processes", async () => {
-      const pids = isAbandoned ? await this.#run("ip", "netns", "pids", netns) : "";
-      for (const pid of pids.split("\n").filter(Boolean)) process.kill(Number(pid), "SIGKILL");
+  #remove(): Promise<void> {
+    return takeDown(this.host, this.slot, {
+      tunnel: async () => {
+        const { pid } = this.#tunnel ?? {};
+        if ((await this.#tunnel?.kill()) === false) throw new Error(`its process ${pid} does not end`);
+      },
+      tunnel_keys: () => this.#forgetKeys(),
     });
-    await step("tunnel", async () => {
-      const { pid } = this.#tunnel ?? {};
-      if ((await this.#tunnel?.kill()) === false) throw new Error(`its process ${pid} does not end`);
-    });
-    await step("tunnel_keys", () => this.#forgetKeys());
-    await step("filter_rules", async () => {
-      const filter = await this.#run("nft", "-a", "list", "table", "ip", "filter");
-      for (const rule of markedRules(filter, slot))
-        await this.#run("nft", "delete", "rule", "ip", "filter", ...rule.split(" "));
-    });
-    await step("host_table", () => this.#run("nft", "delete", "table", "inet", hostTable));
-    await step("link", () => this.#run("ip", "link", "del", outer));
-    await step("namespace", () => this.#run("ip", "netns", "del", netns));
-    if (failures.length) throw new NetnsTeardownError(netns, failures);
   }
 }
