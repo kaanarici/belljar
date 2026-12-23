@@ -83,7 +83,7 @@ export type {
   OpenHandoffEndpointOptions,
   SaveSessionProfileOptions,
 } from "./custody.ts";
-export { SessionClosedError, type SessionClosedReason } from "./errors.ts";
+export { SessionClosedError, type SessionClosedReason, SessionsLeftOpenError } from "./errors.ts";
 export type { ExecuteGraduatedReadCallOptions } from "./graduated-reads.ts";
 export {
   agentDriver,
@@ -93,7 +93,12 @@ export {
   semantic,
 } from "./model.ts";
 export type * from "./network-inspection.ts";
-export type { CreateBrowserOptions, OpenSessionOptions, OpenSessionProfileOptions } from "./open-options.ts";
+export type {
+  CreateBrowserOptions,
+  OpenSessionOptions,
+  OpenSessionProfileOptions,
+  ServerProfileOptions,
+} from "./open-options.ts";
 export {
   type AuditEventsQuery,
   ExtensionsClient,

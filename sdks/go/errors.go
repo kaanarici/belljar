@@ -12,6 +12,14 @@ type HTTPError struct {
 	RetryAfterMs *int
 	RequestID    string
 	Message      string
+	// Cause is why nothing came back, such as context.Canceled.
+	Cause error
+	// Not a byte of it was written, on any connection.
+	isUnsent bool
+}
+
+func (e *HTTPError) Unwrap() error {
+	return e.Cause
 }
 
 func (e *HTTPError) Error() string {

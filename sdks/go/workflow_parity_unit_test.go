@@ -41,7 +41,7 @@ func makeTestSession(t *testing.T, origin, handle string, gen int, token string)
 	tr := NewHTTPSessionTransport(hc, handle, gen, token, "remote")
 	return &BrowserSession{
 		http:       hc,
-		apiKey:     "api_key_1",
+		held:       (&holder{}).hold(hc, "api_key_1", nil),
 		LeaseID:    handle,
 		Handle:     handle,
 		Generation: gen,

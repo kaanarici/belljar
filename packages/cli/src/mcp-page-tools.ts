@@ -332,7 +332,8 @@ export const pageTools = (
   actTool(sessions, allowEval),
   sessions.tool({
     name: "browser_screenshot",
-    description: "Capture a PNG screenshot of the current viewport.",
+    description:
+      "Capture a PNG screenshot of the current viewport. A striped box covers each place where a registered secret can be read.",
     hints: looking("Screenshot"),
     async run({ session }) {
       const data = Buffer.from(await session.screenshot()).toString("base64");

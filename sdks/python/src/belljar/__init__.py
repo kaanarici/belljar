@@ -9,7 +9,7 @@ from ._generated import (
     CatalogTransport,
 )
 from .client import Belljar, BrowserSession, create_browser
-from .errors import BelljarHttpError, CatalogOpError, EgressRefusedError
+from .errors import BelljarHttpError, CatalogOpError, EgressRefusedError, SessionsLeftOpenError
 from .transport import stop_local_daemon
 from .types import (
     CdpCompatibility,
@@ -61,6 +61,7 @@ __all__ = [
     "ProfileMetadata",
     "ProfileOptions",
     "ScreenshotResult",
+    "SessionsLeftOpenError",
     "TabInfo",
     "UploadReceipt",
     "create_browser",

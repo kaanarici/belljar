@@ -8,6 +8,8 @@ import os
 import secrets
 import shutil
 import signal
+import socket
+import ssl
 import subprocess
 import threading
 import time
@@ -15,6 +17,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO, Literal
@@ -60,10 +64,13 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         )
 
 
-def _connection_lost(exc: Exception) -> BelljarHttpError:
-    return BelljarHttpError(
-        status=0, code="network_error", retryable=True, reason=f"connection lost: {exc or type(exc).__name__}"
-    )
+@contextmanager
+def _network_errors() -> Iterator[None]:
+    try:
+        yield
+    except (OSError, http.client.HTTPException) as exc:
+        reason = str(getattr(exc, "reason", None) or exc) or type(exc).__name__
+        raise BelljarHttpError(status=0, code="network_error", retryable=True, reason=reason) from exc
 
 
 class _EarlyReply:
@@ -214,7 +221,7 @@ class HttpClient:
             data = json.dumps(body, separators=(",", ":")).encode("utf-8")
         if headers:
             req_headers.update(headers)
-        with self._open(method, path, data, req_headers, timeout) as res:
+        with self._open(method, path, data, req_headers, timeout) as res, _network_errors():
             return res.status, _read_bounded(res, max_bytes=max_bytes), res.headers
 
     def _open(
@@ -222,36 +229,26 @@ class HttpClient:
     ) -> Any:
         """The open response; any failure or non-2xx reply is raised as ``BelljarHttpError``."""
         req = urllib.request.Request(f"{self.origin}{path}", data=data, headers=headers, method=method)
-        try:
-            return self._opener.open(req, timeout=timeout)
-        except urllib.error.HTTPError as exc:
+        with _network_errors():
             try:
-                raw = _read_bounded(exc)
-                retry_after = exc.headers.get("retry-after") if exc.headers else None
-                status_code = exc.code
-            finally:
-                exc.close()
-            _raise_http_error(status_code, raw, retry_after)
-            raise  # unreachable
-        except urllib.error.URLError as exc:
-            raise BelljarHttpError(
-                status=0,
-                code="network_error",
-                retryable=True,
-                reason=str(exc.reason),
-            ) from None
-        except (ConnectionError, http.client.HTTPException) as exc:
-            raise _connection_lost(exc) from None
+                return self._opener.open(req, timeout=timeout)
+            except urllib.error.HTTPError as exc:
+                try:
+                    raw = _read_bounded(exc)
+                    retry_after = exc.headers.get("retry-after") if exc.headers else None
+                    status_code = exc.code
+                finally:
+                    exc.close()
+                _raise_http_error(status_code, raw, retry_after)
+                raise  # unreachable
 
     def download(self, path: str, out: BinaryIO, *, bearer: str) -> None:
         with self._open("GET", path, None, {"authorization": f"Bearer {bearer}"}, 60.0) as res:
             expected = res.headers.get("content-length")
             received = 0
             while True:
-                try:
+                with _network_errors():
                     chunk = res.read(1024 * 1024)
-                except (ConnectionError, http.client.HTTPException) as exc:
-                    raise _connection_lost(exc) from None
                 if not chunk:
                     break
                 out.write(chunk)
@@ -270,7 +267,7 @@ class HttpClient:
             "content-type": "application/octet-stream",
             "content-length": str(size),
         }
-        with self._open("POST", path, source, headers, 60.0) as res:
+        with self._open("POST", path, source, headers, 60.0) as res, _network_errors():
             return json.loads(_read_bounded(res).decode("utf-8"))
 
     def request_json(
@@ -294,7 +291,17 @@ class HttpClient:
         )
         if status == 204 or not raw:
             return status, None, resp_headers
-        return status, json.loads(raw.decode("utf-8")), resp_headers
+        try:
+            return status, json.loads(raw.decode("utf-8")), resp_headers
+        except ValueError as exc:
+            # Cut off on the way.
+            raise BelljarHttpError(status=0, code="network_error", retryable=True, reason=str(exc)) from exc
+
+
+def is_unanswered(error: BelljarHttpError) -> bool:
+    """Whether the server may have done what it was asked: it was sent, and nothing came back."""
+    unsent = (ConnectionRefusedError, socket.gaierror, ssl.SSLError)
+    return error.status == 0 and not isinstance(getattr(error.__cause__, "reason", None), unsent)
 
 
 def _write_private_file(path: Path, content: str) -> None:
@@ -561,14 +568,22 @@ class HttpSessionTransport:
         }
         if idempotency_key is not None:
             headers["idempotency-key"] = idempotency_key
-        _, data, _ = self._http.request_json(
-            "POST",
-            self._lease_path("/ops"),
-            bearer=self._grant_token,
-            headers=headers,
-            body={"op": op, "args": args},
-            timeout=timeout,
-        )
+        try:
+            _, data, _ = self._http.request_json(
+                "POST",
+                self._lease_path("/ops"),
+                bearer=self._grant_token,
+                headers=headers,
+                body={"op": op, "args": args},
+                timeout=timeout,
+            )
+        except BelljarHttpError as exc:
+            # A look at the page can be repeated. Everything else that has a key may have happened.
+            if idempotency_key is None or op == "snapshot" or not is_unanswered(exc):
+                raise
+            raise BelljarHttpError(
+                status=0, code="action_unknown_after_dispatch", retryable=False, reason=exc.reason
+            ) from exc
         meta = data.get("meta") if isinstance(data, dict) and isinstance(data.get("meta"), dict) else {}
         value = data["value"] if isinstance(data, dict) else None
         return value, meta

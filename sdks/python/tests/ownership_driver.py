@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0
+# Does what it is told on stdin, one word a line, and says how that went. packages/sdk/test/ownership.test.ts
+# runs the same commands through every client.
+from __future__ import annotations
+
+import json
+import sys
+
+from belljar import create_browser
+
+browser = create_browser(endpoint=sys.argv[1], api_key=sys.argv[2])
+session = None
+for line in sys.stdin:
+    word = line.strip()
+    try:
+        if word == "open":
+            session = browser.open()
+        elif word == "act":
+            session.act({"op": "press", "key": "Enter"})
+        elif word == "end":
+            session.close()
+        elif word == "close":
+            browser.close()
+        said = {"ok": True}
+    except Exception as error:
+        said = {
+            "error": str(error),
+            "code": getattr(error, "code", type(error).__name__),
+            "retryable": getattr(error, "retryable", False),
+        }
+    print(json.dumps(said), flush=True)

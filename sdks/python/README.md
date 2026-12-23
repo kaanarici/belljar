@@ -74,3 +74,7 @@ with create_browser(endpoint="http://127.0.0.1:8790", api_key="dev-secret") as b
 ```
 
 `goto()` raises `EgressRefusedError` when the session may not reach the site, and waits up to 30 s for a page. A session lasts 5 minutes unless you pass `ttl_ms` (at most 30 minutes). An interactive live view link keeps the session alive for its own `ttl_ms`.
+
+## When the connection breaks
+
+A session is yours until the server says it is gone. `open()` and `close()` ask again, under the same key, when an answer is lost. `browser.close()` ends every session it opened and raises `SessionsLeftOpenError` if one may still be open; call it again to try again. An action that was sent and not answered raises `BelljarHttpError` with code `action_unknown_after_dispatch`: it may have happened, so look at the page before you repeat it.
