@@ -113,7 +113,7 @@ export class CdpGateway {
   }
   async #askPage<T extends Record<string, unknown>>(sessionId: string, method: string, params?: Params) {
     const { allowRawRuntimeEnable } = this.options;
-    return this.#control.send<T>(method, params, { sessionId, allowRawRuntimeEnable });
+    return this.#control.send<T>(method, params, { sessionId, allowRawRuntimeEnable, isRaw: true });
   }
 
   #adopt(info: TargetInfo, sessionId?: string): Page {

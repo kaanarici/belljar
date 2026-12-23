@@ -51,14 +51,15 @@
     "doctor": "bun packages/cli/src/cli.ts doctor",
     "oracle": "bun packages/cli/src/cli.ts oracle",
     "eval": "bun packages/cli/src/cli.ts eval",
-    "bench": "bun packages/cli/src/cli.ts bench",
-    "bench:live": "bun packages/cli/src/cli.ts bench-live",
+    "bench": "bun scripts/build-sdk.ts && node bench/compare.ts",
     "mcp": "bun packages/cli/src/cli.ts mcp"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.4",
     "@types/bun": "1.4.4",
     "@types/node": "^26.6.6",
+    "playwright-core": "1.66.1",
+    "puppeteer-core": "26.3.0",
     "typescript": "^6.0.3"
   }
 }

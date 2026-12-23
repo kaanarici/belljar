@@ -13,6 +13,7 @@ import {
   ignored,
   isDnsFailure,
   LeaseExpiredError,
+  REFUSAL_WORDS,
   SecretVaultError,
   StaleGenerationError,
   sha256Hex,
@@ -62,10 +63,12 @@ export function toHttpError(error: unknown): HttpError {
       ? new HttpError(429, "operation_busy", error.code, undefined, { retryable: false })
       : new HttpError(400, "bad_request", error.code);
   // In whole words, as clients in other languages show what they are told.
-  if (error instanceof ActionRefusalError && isDnsFailure(error.reason))
+  if (error instanceof ActionRefusalError && (isDnsFailure(error.reason) || error.reason === "invalid_url"))
     return new HttpError(409, "bad_request", error.detail);
   if (error instanceof ActionRefusalError)
-    return new HttpError(409, "bad_request", `action_refused:${error.reason}`);
+    return new HttpError(409, "bad_request", `action_refused:${error.reason}`, undefined, {
+      message: REFUSAL_WORDS[error.reason],
+    });
   return new HttpError(500, "internal_error", "operation_failed");
 }
 

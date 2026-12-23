@@ -9,6 +9,7 @@ import {
   isDisabled,
   pristine,
   resolvePinned,
+  roleOf,
   tagOf,
   textOf,
 } from "@belljar/engine/page";
@@ -50,6 +51,24 @@ export function takeFocus({ caretToEnd, ...pinned }: Pinned & { readonly caretTo
   // Not every field has a caret: one for a number does not.
   if (caretToEnd) attempt(() => el.setSelectionRange(length, length));
   return true;
+}
+
+/** Undefined when text can be written into it. Otherwise what it is, and what to do with it instead. */
+export function notAField(pinned: Pinned): string | undefined {
+  const found = resolve(pinned);
+  if (!found.ok) return undefined;
+  const { el } = found.entry;
+  const tag = tagOf(el);
+  const type = (attr(el, "type") || "text").toLowerCase();
+  const role = roleOf(el);
+  const what = /^[a-z]+$/.test(role) ? role : tag.toLowerCase();
+  const one = `${/^[aeiou]/.test(what) ? "an" : "a"} ${what}`;
+  if (tag === "TEXTAREA" || (el as HTMLElement).isContentEditable) return undefined;
+  if (tag === "SELECT") return "That is a list of choices, not a text field; use select";
+  if (tag !== "INPUT") return `That is ${one}, not a text field`;
+  if (/^(checkbox|radio)$/.test(type)) return `That is ${one}, not a text field; use click`;
+  if (type === "file") return "That takes files, not text; use upload";
+  return /^(button|submit|reset|image|hidden)$/.test(type) ? `That is ${one}, not a text field` : undefined;
 }
 
 /** A field that has the focus, with what was in it selected. */

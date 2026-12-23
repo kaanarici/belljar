@@ -294,8 +294,8 @@ with browser.open(allow=["${origin}"]) as session:
       call("browser_open", { url, allow: [origin] }),
       clients.cli("never")("open", url),
     ]);
-    expect(mcp.data).toMatchObject({ ok: false, outcome: "action_unknown_after_dispatch" });
-    expect(mcp.data.detail).toBe("navigation timed out after 30 s");
+    expect(mcp.data).toMatchObject({ ok: false, outcome: "action_failed" });
+    expect(mcp.data.detail).toBe("navigation timed out after 30 s: the server did not answer");
     expect(cli.code).not.toBe(0);
     expect(cli.err).toContain("navigation timed out after 30 s");
     expect(cli.err).not.toContain("broken");

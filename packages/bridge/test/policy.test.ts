@@ -106,7 +106,13 @@ describe("what a driver may send", () => {
       method: "Browser.setDownloadBehavior",
       params: { behavior: "deny" },
     });
-    expect(isAllowed("Browser.setDownloadBehavior", { behavior: "allow" }, { role: "owner" })).toBe(false);
+    const without = { role: "owner" } as const;
+    expect(isAllowed("Browser.setDownloadBehavior", { behavior: "allow" }, without)).toBe(false);
+    // Playwright cannot connect when this is refused, so there it is answered, and nothing is saved.
+    const asked = { behavior: "allowAndName", downloadPath: "/etc", eventsEnabled: true };
+    expect(
+      vetCommand("Browser.setDownloadBehavior", asked, { ...without, allowRawRuntimeEnable: true }).params,
+    ).toEqual({ behavior: "deny", eventsEnabled: true });
   });
 
   test("files come from the session's folder, not through links out of it", () => {

@@ -145,9 +145,10 @@ export function vetCommand(
       // `allow` and the page's own command save under the site's file name: a second download of that name
       // would replace the first, and a half-written file would look finished.
       const named = { behavior: "allowAndName", eventsEnabled: true, downloadPath: allowedDownloadDir };
-      return allowedDownloadDir
-        ? { method: "Browser.setDownloadBehavior", params: { ...rest, ...named } }
-        : refuse(`CDP method "${method}" needs the session's download folder: enable downloads first`);
+      if (allowedDownloadDir) return { method: "Browser.setDownloadBehavior", params: { ...rest, ...named } };
+      // Playwright asks before anything else, and cannot connect when that is refused.
+      if (allowRawRuntimeEnable) return { method, params: { ...rest, behavior: "deny" } };
+      return refuse(`CDP method "${method}" needs the session's download folder: enable downloads first`);
     }
     case "DOM.setFileInputFiles": {
       const { files } = params;

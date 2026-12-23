@@ -65,12 +65,13 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 @contextmanager
-def _network_errors() -> Iterator[None]:
+def _network_errors(server: str = "") -> Iterator[None]:
     try:
         yield
     except (OSError, http.client.HTTPException) as exc:
         reason = str(getattr(exc, "reason", None) or exc) or type(exc).__name__
-        raise BelljarHttpError(status=0, code="network_error", retryable=True, reason=reason) from exc
+        words = f"The Belljar server at {server} does not answer" if server and not _may_be_sent(exc) else None
+        raise BelljarHttpError(status=0, code="network_error", retryable=True, reason=reason, message=words) from exc
 
 
 class _EarlyReply:
@@ -229,7 +230,7 @@ class HttpClient:
     ) -> Any:
         """The open response; any failure or non-2xx reply is raised as ``BelljarHttpError``."""
         req = urllib.request.Request(f"{self.origin}{path}", data=data, headers=headers, method=method)
-        with _network_errors():
+        with _network_errors(self.origin):
             try:
                 return self._opener.open(req, timeout=timeout)
             except urllib.error.HTTPError as exc:
@@ -298,13 +299,16 @@ class HttpClient:
             raise BelljarHttpError(status=0, code="network_error", retryable=True, reason=str(exc)) from exc
 
 
+def _may_be_sent(error: BaseException | None) -> bool:
+    return not isinstance(getattr(error, "reason", None), (ConnectionRefusedError, socket.gaierror, ssl.SSLError))
+
+
 def is_unanswered(error: BelljarHttpError) -> bool:
     """Whether the server may have done what it was asked: it was sent, and nothing came back."""
-    unsent = (ConnectionRefusedError, socket.gaierror, ssl.SSLError)
     if error.status:
         # A router's word for it: its daemon did not answer.
         return error.code == "owner_unreachable"
-    return not isinstance(getattr(error.__cause__, "reason", None), unsent)
+    return _may_be_sent(error.__cause__)
 
 
 def _write_private_file(path: Path, content: str) -> None:

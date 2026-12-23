@@ -9,6 +9,7 @@ import {
   LeaseExpiredError,
   StaleGenerationError,
 } from "@belljar/contracts";
+import { ServerUnreachableError } from "./errors.ts";
 import { type LeaseRef, RemoteHttpError, type RemoteServer } from "./remote-http.ts";
 
 const FIRST_PAUSE_MS = 250;
@@ -98,7 +99,7 @@ export class HeldSession implements Held {
         this.#asking = undefined;
         if (error instanceof Unanswered) throw error.cause;
         this.by.delete(this);
-        throw error;
+        throw isUnsent(error) ? new ServerUnreachableError(this.server.origin, error) : error;
       },
     );
     return this.#asking;

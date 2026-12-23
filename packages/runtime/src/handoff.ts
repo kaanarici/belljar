@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Giving a session to a person and taking it back.
 import type * as Contracts from "@belljar/contracts";
-import { ActionRefusalError, type TabInfo } from "@belljar/contracts";
+import { ActionRefusalError, REFUSAL_WORDS, type TabInfo } from "@belljar/contracts";
 import type { QuietBrowserControl } from "@belljar/engine";
 import { AUTOMATION } from "@belljar/engine/internal";
 import { detectHandoff } from "./handoff-detection.ts";
@@ -53,8 +53,7 @@ export class HandoffController {
     options: { reviewed?: boolean } = {},
   ): Promise<Omit<Contracts.HandoffResumeResult, "snapshot">> {
     const { writers } = this.control;
-    if (!writers.paused)
-      throw new ActionRefusalError("controller_busy", "No paused session available to resume");
+    if (!writers.paused) throw new ActionRefusalError("not_paused", REFUSAL_WORDS.not_paused ?? "not paused");
     const { interval } = writers.takeBack(options);
     if (updatedState)
       try {

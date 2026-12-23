@@ -22,6 +22,7 @@ import { current } from "./watching.ts";
 export {
   fileInput,
   isFocused,
+  notAField,
   prepareField as prepareFill,
   selectOptions as select,
   takeFocus as focus,
