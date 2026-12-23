@@ -142,6 +142,52 @@ const until = async (done: () => boolean) => {
   for (let i = 0; i < 200 && !done(); i++) await Bun.sleep(25);
 };
 
+test("extract() hands over what it read, and only a lone selector that finds nothing is an error", async () => {
+  const wanted = { first: "link 0", items: 3000, none: [], href: "/item/0", missing: null };
+  for (const where of ["local", "server"] as const) {
+    await using session = await clients.sdk(where).open({ allow: [origin] });
+    await session.goto(`${origin}/long`);
+    const items: string[] = await session.extract("a", { all: true });
+    const { href, missing } = await session.extract({
+      href: { selector: "a", attr: "href" },
+      missing: { selector: "#nothing" },
+    });
+    const none = await session.extract("#nothing", { all: true });
+    const first: string = await session.extract("a");
+    expect({ first, items: items.length, none, href, missing }).toEqual(wanted);
+    await expect(session.extract("#nothing")).rejects.toMatchObject({ reason: "target_not_found" });
+  }
+  const python = await clients.python(`
+import json
+with browser.open(allow=["${origin}"]) as session:
+    session.goto("${origin}/long")
+    fields = session.extract({"href": {"selector": "a", "attr": "href"}, "missing": {"selector": "#nothing"}})
+    lists = {"items": len(session.extract("a", all=True)), "none": session.extract("#nothing", all=True)}
+    print(json.dumps({"first": session.extract("a"), **lists, **fields}))
+    try:
+        session.extract("#nothing")
+    except belljar.ActionRefusalError as error:
+        print(error.reason)`);
+  expect(python.err).toBe("");
+  const [answer = "", reason] = python.out.trim().split("\n");
+  expect([JSON.parse(answer), reason]).toEqual([wanted, "target_not_found"]);
+  const go = await clients.go(`
+	session, err := browser.Open(ctx, belljar.OpenOptions{Allow: []string{"${origin}"}})
+	check(err)
+	defer session.Close(ctx, "")
+	_, err = session.Goto(ctx, "${origin}/long", nil)
+	check(err)
+	first, err := session.Extract(ctx, "a")
+	check(err)
+	items, err := session.ExtractAll(ctx, "a")
+	check(err)
+	none, err := session.ExtractAll(ctx, "#nothing")
+	check(err)
+	_, err = session.Extract(ctx, "#nothing")
+	fmt.Println(first, len(items), len(none), err != nil)`);
+  expect(go).toMatchObject({ code: 0, out: "link 0 3000 0 true\n" });
+}, 90_000);
+
 describe("a page longer than one snapshot", () => {
   test("the CLI finds text past the first 500 nodes and says when a view was cut", async () => {
     const browse = clients.cli("long");
