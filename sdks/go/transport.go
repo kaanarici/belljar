@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -160,6 +161,8 @@ type HTTPClient struct {
 	Origin     string
 	IsLoopback bool
 	client     *http.Client
+	// Whether they end when nobody listens there any more: not behind a tunnel, a router or a container.
+	sessionsEndWithIt atomic.Bool
 }
 
 func NewHTTPClient(endpoint string, allowInsecureLoopback bool) (*HTTPClient, error) {
@@ -187,6 +190,14 @@ func NewHTTPClient(endpoint string, allowInsecureLoopback bool) (*HTTPClient, er
 		},
 	}
 	return &HTTPClient{Origin: origin, IsLoopback: loopback, client: client}, nil
+}
+
+// learnPlace takes what the server says of a session: a digest of its machine and port.
+func (c *HTTPClient) learnPlace(endsWith any) {
+	origin, _ := url.Parse(c.Origin)
+	host, err := os.Hostname()
+	sum := sha256.Sum256([]byte(host + ":" + origin.Port()))
+	c.sessionsEndWithIt.Store(err == nil && c.IsLoopback && endsWith == hex.EncodeToString(sum[:]))
 }
 
 func (c *HTTPClient) RequestBytes(ctx context.Context, method, path string, opts RequestOptions) (int, []byte, http.Header, error) {
@@ -247,13 +258,19 @@ func (c *HTTPClient) RequestBytes(ctx context.Context, method, path string, opts
 		}
 		message := ""
 		// Where nobody listens any more the server is gone, whatever became of a first try on a kept connection.
-		if reqCtx.Err() == nil && (!isSent.Load() || errors.Is(err, syscall.ECONNREFUSED)) {
-			message = "The Belljar server at " + c.Origin + " does not answer"
+		isRefused := errors.Is(err, syscall.ECONNREFUSED)
+		code := "network_error"
+		if reqCtx.Err() == nil && (!isSent.Load() || isRefused) {
+			message = "The Belljar server at " + c.Origin + " does not answer. Check that it runs there, then try again"
+			if isRefused && c.sessionsEndWithIt.Load() && strings.HasPrefix(path, "/v1/leases/") {
+				code = "lease_lost"
+				message = "The Belljar server at " + c.Origin + " is gone, so this session ended. Open a new one"
+			}
 		}
 		return 0, nil, nil, &HTTPError{
 			Status:    0,
-			Code:      "network_error",
-			Retryable: true,
+			Code:      code,
+			Retryable: code == "network_error",
 			Reason:    err.Error(),
 			Message:   message,
 			Cause:     err,
@@ -482,8 +499,35 @@ type LocalDaemonOptions struct {
 }
 
 type daemonLocator struct {
-	URL string `json:"url"`
-	PID int    `json:"pid"`
+	URL      string            `json:"url"`
+	PID      int               `json:"pid"`
+	Settings map[string]string `json:"settings"`
+}
+
+// assertFollowed fails if a server with these settings ignores a variable that is set here. The shell and Python do
+// the same.
+func assertFollowed(settings map[string]string) error {
+	for name, digest := range settings {
+		value := strings.TrimSpace(os.Getenv(name))
+		if value == "" {
+			continue
+		}
+		for _, end := range []string{"_DIR", "_FILE", "_PATH", "_BUNDLE"} {
+			if absolute, err := filepath.Abs(value); err == nil && strings.HasSuffix(name, end) {
+				value = absolute
+				if there, err := filepath.EvalSymlinks(absolute); err == nil {
+					value = there
+				}
+				break
+			}
+		}
+		if sum := sha256.Sum256([]byte(value)); hex.EncodeToString(sum[:]) != digest {
+			return fmt.Errorf("your private Belljar server already runs, and was started without this %s, so it would ignore it. "+
+				"\"belljar daemon stop\" ends it and its sessions, and the next one follows it. "+
+				"To keep both, set BELLJAR_RUNTIME_DIR to another folder", name)
+		}
+	}
+	return nil
 }
 
 func killStartupChild(pid int, done <-chan error) {
@@ -527,6 +571,9 @@ func ResolveOrStartLocalDaemon(ctx context.Context, opts LocalDaemonOptions) (*R
 				if json.Unmarshal(locBytes, &loc) == nil {
 					apiKey := strings.TrimSpace(string(keyBytes))
 					if loc.URL != "" && apiKey != "" && IsProcessAlive(loc.PID) && isDaemonHealthy(ctx, loc.URL) {
+						if err := assertFollowed(loc.Settings); err != nil {
+							return err
+						}
 						resolved = &ResolvedEndpoint{
 							Endpoint:    loc.URL,
 							APIKey:      apiKey,

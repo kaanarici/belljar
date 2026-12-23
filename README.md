@@ -34,6 +34,12 @@ page "Hacker News" (https://news.ycombinator.com/)
 
 If it doesn't, `bun run doctor` says what is missing and how to fix it.
 
+**In your own project**, add the SDK from the clone. This builds the package and publishes nothing; run it again after an update:
+
+```bash
+bun run add-to ../my-project
+```
+
 **For a coding agent**, run `claude mcp add belljar -- bun "$PWD/packages/cli/src/cli.ts" mcp` in the clone. [Other agents, and passwords for them](docs/AGENT-TOOLS.md#over-mcp).
 
 ## Ten jobs
@@ -42,7 +48,7 @@ The samples run as they are, on a practice shop that comes with the clone: start
 
 ### 1. Read a page
 
-Save this as `first.ts` in the clone, and run `bun first.ts`:
+Save this as `first.ts`, in the clone or in your project, and run `bun first.ts`:
 
 ```ts
 import { createBrowser } from "@belljar/sdk";
@@ -114,7 +120,7 @@ const resume = await session.uploadFile("resume.txt");
 await session.act({ op: "upload", target: { name: "Resume" }, files: [resume.path] });
 await session.act({ op: "click", target: { name: "Get CSV" } });
 const file = await session.waitForDownload();
-console.log((await session.downloadFile(file.filename, "./report.csv")).bytes); // 17
+console.log(file.filename, (await session.downloadFile(file.filename, "./report.csv")).bytes); // report.csv 17
 ```
 
 A step can send only files your program gave to `uploadFile`, so a model that writes the steps can't send another one.

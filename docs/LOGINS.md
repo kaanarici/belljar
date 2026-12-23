@@ -55,7 +55,7 @@ Saved the login of http://127.0.0.1:4000 as "shell"...
 
 Over MCP, `browser_open` takes `"profile"` and `browser_save_profile` saves it.
 
-**Where they are.** Without a server, encrypted in `~/.belljar/profiles`, with the key beside them in `master.key`, both readable only by your user. That protects a login someone copies, [not a stolen laptop](../SECURITY.md#the-key-of-saved-logins). `BELLJAR_PROFILE_KEY` (32 bytes, hex or base64) keeps the key elsewhere. [A server keeps its own](DEPLOYMENT.md#saved-logins).
+**Where they are.** Without a server, encrypted in `~/.belljar/profiles`, with the key beside them in `master.key`, both readable only by your user. That protects a login someone copies, [not a stolen laptop](../SECURITY.md#the-key-of-saved-logins). `BELLJAR_PROFILE_KEY` (32 bytes, hex or base64) keeps the key elsewhere, and `BELLJAR_PROFILE_DIR` names another folder, which has to exist. The shell, Python and Go share a private server that keeps what it was started with: they refuse to open a session when yours differ, and say how to go on. [A server keeps its own](DEPLOYMENT.md#saved-logins).
 
 ## Let a person sign in once
 

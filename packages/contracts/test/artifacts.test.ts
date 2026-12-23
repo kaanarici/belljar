@@ -344,7 +344,7 @@ describe("routes", () => {
     const archive = artifactKeys.archive("a", "lease", "downloads");
     for (const filename of ["1.pdf", "2.pdf"])
       await store.put(artifactKeys.in(archive, filename), bytes(filename), {
-        about: { filename, suggestedFilename: "report.pdf", bytes: 5 },
+        about: { filename, bytes: 5 },
       });
     const get = (principalId: string, name?: string) =>
       serveLeaseArchive({ store, principalId, requestId: "r", audit }, "lease", "downloads", name);
@@ -353,7 +353,6 @@ describe("routes", () => {
       downloads: [{ filename: "1.pdf" }, {}],
     });
     expect(await (await get("a", "2.pdf")).text()).toBe("2.pdf");
-    expect(get("a", "report.pdf")).rejects.toMatchObject({ status: 409, reason: "download_ambiguous" });
     expect(get("a", "3.pdf")).rejects.toMatchObject({ status: 404, reason: "download_not_found" });
     expect(get("b")).rejects.toMatchObject({ status: 404, reason: "lease_not_found" });
   });

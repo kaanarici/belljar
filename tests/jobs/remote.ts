@@ -93,7 +93,7 @@ job(
     );
     await s.goto(`${origin}/download`);
     await click(s, "Get CSV", "link");
-    eq((await s.waitForDownload()).suggestedFilename, "report.csv", "waited for");
+    eq((await s.waitForDownload()).filename, "report.csv", "waited for");
     eq(Buffer.from((await s.downloadFile("report.csv")).data!).toString(), "a,b\n1,2\n", "live download");
     const { publicKeyPem } = await rec.stop();
     await s.close();

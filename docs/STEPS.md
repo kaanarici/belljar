@@ -37,21 +37,21 @@ In the shell these are `browse snapshot --search`, `--interactive` and `--diff`;
 
 ## The steps
 
-| Step                                | Fields                                                                                                  |
-| ----------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `goto`, `reload`, `back`, `forward` | `url` for `goto`                                                                                        |
-| `click`                             | `target`, `button?` (`"right"`, `"middle"`), `count?` (2 is a double click), `modifiers?` (`["Shift"]`) |
-| `hover`                             | `target`                                                                                                |
-| `drag`                              | `target`, `to`                                                                                          |
-| `fill`                              | `target`, and `value` or `secret`                                                                       |
-| `type`                              | `text` or `secret`, `target?` (without it, what has the focus), `delayMs?`                              |
-| `press`                             | `key`, such as `"Enter"` or `"ControlOrMeta+a"`, and `target?`                                          |
-| `select`                            | `target`, `value`: an option's value or label, or a list of them                                        |
-| `scroll`                            | `deltaY`, `deltaX` or `y`, and `target?`                                                                |
-| `upload`                            | `target`, `files`: paths from `uploadFile()`                                                            |
-| `waitFor`                           | `selector`, `text` or `networkIdle`                                                                     |
-| `extract`                           | `selector?`, `all?`, `schema?`: the text of what matches                                                |
-| `eval`                              | `fn`: JavaScript to run on the page                                                                     |
+| Step                                | Fields                                                                                                                          |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
+| `goto`, `reload`, `back`, `forward` | `url` for `goto`                                                                                                                |
+| `click`                             | `target`, `button?` (`"right"`, `"middle"`), `count?` (2 is a double click), `modifiers?` (`["Shift"]`)                         |
+| `hover`                             | `target`                                                                                                                        |
+| `drag`                              | `target`, `to`                                                                                                                  |
+| `fill`                              | `target`, and `value` or `secret`                                                                                               |
+| `type`                              | `text` or `secret`, `target?` (without it, what has the focus), `delayMs?`                                                      |
+| `press`                             | `key`, such as `"Enter"` or `"ControlOrMeta+a"`, and `target?`                                                                  |
+| `select`                            | `target`, `value`: an option's value or label, or a list of them                                                                |
+| `scroll`                            | `deltaY`, `deltaX` or `y`, and `target?`                                                                                        |
+| `upload`                            | `target`, `files`: paths from `uploadFile()`                                                                                    |
+| `waitFor`                           | `selector`, `text` or `networkIdle`                                                                                             |
+| `extract`                           | `selector?`, `all?`, `schema?`: the text of what matches, and an error when nothing does. With `all` a list, which may be empty |
+| `eval`                              | `fn`: JavaScript to run on the page                                                                                             |
 
 A wrong field is refused by name before anything runs.
 

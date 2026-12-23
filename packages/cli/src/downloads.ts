@@ -17,7 +17,7 @@ export async function arriving<T>(
     } catch (error) {
       if ((error as { reason?: unknown }).reason !== "download_not_found") throw error;
       if (Date.now() < giveUpAtMs) continue;
-      const names = (await list()).map(({ filename, suggestedFilename = filename }) => suggestedFilename);
+      const names = (await list()).map(({ filename }) => filename);
       const others = names.length
         ? `Downloaded so far: ${names.join(", ")}`
         : "Nothing was downloaded so far";

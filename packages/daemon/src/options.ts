@@ -1,5 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-import { OptionError, type OptionValues, readOptions, STORAGE_OPTIONS, usage } from "@belljar/contracts";
+import {
+  OptionError,
+  type OptionValues,
+  readOptions,
+  STORAGE_OPTIONS,
+  settingsOf,
+  usage,
+} from "@belljar/contracts";
 import { assertSafeChromeExtraArgs } from "@belljar/engine";
 
 const MANY = Number.MAX_SAFE_INTEGER;
@@ -148,6 +155,8 @@ const OPTIONS = {
 } as const;
 
 export type DaemonConfig = OptionValues<typeof OPTIONS>;
+/** Of the variables this daemon reads, what its clients may know. */
+export const daemonSettings = (argv: readonly string[]) => settingsOf(OPTIONS, argv, process.env);
 
 export const daemonUsage = (): string =>
   usage(["belljar daemon [options]", "", "Runs browser sessions on this machine."], OPTIONS);

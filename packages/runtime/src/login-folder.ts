@@ -123,7 +123,7 @@ export class LoginFolder implements LoginPlace {
    * not, its disk is probably not mounted, and what is saved in its place would be out of sight as soon as it is.
    * `BELLJAR_PROFILE_KEY` is the key itself, for when there is to be no file of it.
    */
-  constructor(given: Partial<LoginPlace> = {}) {
+  constructor(private readonly given: Partial<LoginPlace> & { readonly isCallers?: boolean } = {}) {
     const from = (name: string) => process.env[name]?.trim() || undefined;
     const dir = given.dir ?? from("BELLJAR_PROFILE_DIR");
     this.dir = resolve(dir ?? join(from("BELLJAR_HOME") ?? join(homedir(), ".belljar"), "profiles"));
@@ -144,7 +144,11 @@ export class LoginFolder implements LoginPlace {
 
   /** Writes nothing before a login is saved. */
   get store(): EncryptedProfileStore {
-    return new EncryptedProfileStore({ masterKey: () => this.#key(), storage: this.#files });
+    return new EncryptedProfileStore({
+      masterKey: () => this.#key(),
+      storage: this.#files,
+      isCallers: this.given.isCallers,
+    });
   }
 
   /** Whether a key opens any login here. Undefined when there is none that it should open. */

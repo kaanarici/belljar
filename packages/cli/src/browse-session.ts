@@ -9,6 +9,7 @@ import {
   HTTP_V1_ROUTES,
   isLoopbackHost,
   isProcessAlive,
+  isRefused,
   messageOf,
   REFUSAL_WORDS,
   sha256Hex,
@@ -24,7 +25,6 @@ import {
   endOf,
   FLAGS,
   type Flags,
-  isRefused,
   type Options,
   refusal,
 } from "./command.ts";

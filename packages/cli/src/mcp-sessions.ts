@@ -8,6 +8,7 @@ import {
   type EgressPolicy,
   type HandoffReason,
   ignored,
+  isRefused,
   LeaseExpiredError,
   type NavigateResult,
   normalizeSessionStealth,
@@ -26,7 +27,7 @@ import {
 } from "@belljar/sdk";
 import type { LiveViewEndpoint, SessionTraceHandle } from "@belljar/sdk/internal";
 import { isOfUse, parseAllow, policyFor } from "./allow.ts";
-import { CliError, isRefused } from "./command.ts";
+import { CliError } from "./command.ts";
 import { SiteTools } from "./mcp-site-tools.ts";
 import {
   answer,
@@ -228,7 +229,7 @@ export class McpSessions {
     if (!found)
       throw new CliError(
         "unknown_session",
-        `Unknown sessionId "${id}". browser_sessions lists those that are open`,
+        `Unknown sessionId "${id}". browser_sessions lists those that are open, and browser_open starts one`,
       );
     return found.expiresInMs ? found : this.#expired(id, clockSays("deadline_expired"));
   }
@@ -282,12 +283,21 @@ export class McpSessions {
       await on.session.tabs();
     } catch (error) {
       await this.#assertOpen(on, error);
-      if (isRefused(error))
+      const { code, retryable } = error as { code?: unknown; retryable?: unknown };
+      const isUnreachable = code === "endpoint_unavailable";
+      if (isUnreachable && !retryable) {
+        await this.close(on.id).catch(ignored("mcp: lost server"));
+        throw new CliError(
+          "session_lost",
+          `The Belljar server is gone, so session "${on.id}" ended. Start a new one with browser_open`,
+        );
+      }
+      if (isUnreachable || isRefused(error))
         throw new CliError(
           "endpoint_unavailable",
           `The Belljar server does not answer, so nobody can say whether session "${on.id}" is still there. Try again, or start a new one with browser_open`,
         );
-      if (!ENDED.includes(String((error as { code?: unknown }).code))) return;
+      if (!ENDED.includes(String(code))) return;
       await this.close(on.id).catch(ignored("mcp: lost session"));
       throw new CliError(
         "session_lost",

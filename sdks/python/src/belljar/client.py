@@ -27,6 +27,7 @@ from .transport import (
     ResolvedEndpoint,
     format_generation_etag,
     is_loopback_host,
+    is_process_alive,
     resolve_or_start_local_daemon,
     stop_local_daemon,
 )
@@ -561,7 +562,7 @@ class BrowserSession:
                 code=error.code,
                 retryable=True,
                 reason=error.reason,
-                message=f"{error}, so session {self._held.lease_id} may still be open on it",
+                message=f"{error}. Session {self._held.lease_id} may still be open on it",
             ) from error
 
 
@@ -596,7 +597,10 @@ class Belljar:
         self.close()
 
     def _ensure_endpoint(self) -> tuple[ResolvedEndpoint, HttpClient]:
-        if self._resolved is not None and self._http is not None:
+        pid = self._resolved.daemon_pid if self._resolved is not None else None
+        # A private server that somebody stopped is started again.
+        is_there = pid is None or is_process_alive(pid)
+        if self._resolved is not None and self._http is not None and is_there:
             return self._resolved, self._http
         if self._endpoint:
             if not self._api_key:

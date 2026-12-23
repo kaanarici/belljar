@@ -36,7 +36,7 @@ if os.environ.get("ENDPOINT"):
             r = session.act({"op": "click", "target": "#go"}); assert "clicked 1" in session.snapshot()["tree"], r
             assert session.upload_file("hello.txt", b"hello").path
             session.goto(o + "/download"); session.act({"op": "click", "target": "a"})
-            assert session.download_file(session.wait_for_download().suggested_filename).data == b"a,b\\n1,2\\n"
+            assert session.download_file(session.wait_for_download().filename).data == b"a,b\\n1,2\\n"
             live = session.create_live_view_grant(mode="watch", ttl_ms=30_000); assert session.fetch_live_frame(live)
             cdp = session.create_cdp_grant(scope="cdp_owner", ttl_ms=30_000); assert cdp.discovery_url and cdp.ws_url
             session.pause_handoff(reason="manual")

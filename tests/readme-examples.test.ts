@@ -22,7 +22,7 @@ const GUIDES = [
 ];
 /** Lines that set a machine up, or start a program that is not ours. */
 const SETUP =
-  /^(?:git clone|bun (?:install|add|run pack)|bunx |ollama |claude |codex |sha256sum|mkdir|pip |go get|\(cd |chmod )/;
+  /^(?:git clone|bun (?:install|add|run pack|run add-to)|bunx |ollama |claude |codex |sha256sum|mkdir|pip |go get|\(cd |chmod )/;
 
 const shop = startShop();
 /** What the first command opens. Its page is written as the real one is. */

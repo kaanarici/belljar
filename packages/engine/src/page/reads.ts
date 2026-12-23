@@ -54,7 +54,12 @@ export function extract({ scope, schema, selector, all }: ExtractRequest): RefPr
     const read = Object.entries(schema).map(([key, spec]) => [key, probe.read(spec)] as const);
     return probe.answer(Object.fromEntries(read));
   }
-  if (selector) return probe.answer(probe.read({ selector, all }));
+  if (selector) {
+    const value = probe.read({ selector, all });
+    if (value !== null) return probe.answer(value);
+    const detail = `Nothing on the page matches the CSS selector ${selector}`;
+    return probe.refusal ?? { ok: false, reason: "target_not_found", detail };
+  }
   const body = bodyOf(document);
   return probe.answer(body ? shownTextOf(body) : "");
 }

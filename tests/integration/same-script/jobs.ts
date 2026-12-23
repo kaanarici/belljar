@@ -47,10 +47,7 @@ async function signIn(session: BrowserSession) {
   for (const name of ["Get CSV", "Get totals"]) {
     await session.act({ op: "click", target: { name } });
     const file = await session.waitForDownload();
-    const { bytes } = await session.downloadFile(
-      file.suggestedFilename,
-      `${process.env.OUT}/${file.suggestedFilename}`,
-    );
-    console.log("downloaded:", file.suggestedFilename, bytes);
+    const { bytes } = await session.downloadFile(file.filename, `${process.env.OUT}/${file.filename}`);
+    console.log("downloaded:", file.filename, bytes);
   }
 }

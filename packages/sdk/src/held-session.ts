@@ -5,8 +5,11 @@ import type * as Contracts from "@belljar/contracts";
 import {
   BelljarError,
   HTTP_V1_ROUTES,
+  isLoopbackHost,
+  isRefused,
   isUnsent,
   LeaseExpiredError,
+  placeOf,
   StaleGenerationError,
 } from "@belljar/contracts";
 import { ServerUnreachableError } from "./errors.ts";
@@ -65,6 +68,7 @@ export interface Held {
 
 export class HeldSession implements Held {
   #at?: LeaseRef & { readonly handle: string };
+  #endsWith?: string;
   #asking?: Promise<Contracts.CreateReply>;
   #ending?: Promise<Contracts.RetirementReceipt>;
 
@@ -93,6 +97,7 @@ export class HeldSession implements Held {
       (reply) => {
         const { leaseId, generation } = reply.status;
         this.#at = { handle: reply.handle, leaseId, generation };
+        this.#endsWith = reply.endsWith;
         return reply;
       },
       (error: unknown) => {
@@ -105,7 +110,13 @@ export class HeldSession implements Held {
     return this.#asking;
   }
 
-  /** Resolves once the server has it back. Fails when it is gone already, and when nobody can say. */
+  /** Whether `error` means that its server is gone, and its browser too. */
+  isLostWith(error: unknown): boolean {
+    const { hostname, port } = new URL(this.server.origin);
+    return isRefused(error) && isLoopbackHost(hostname) && this.#endsWith === placeOf(port);
+  }
+
+  /** Resolves once the server has it back, or is gone with it. Fails when it is gone already, and when nobody can say. */
   close(reason: Contracts.RetirementReason): Promise<Contracts.RetirementReceipt> {
     this.#ending ??= this.#close(reason).then(
       (receipt) => {
@@ -121,6 +132,12 @@ export class HeldSession implements Held {
     return this.#ending;
   }
 
+  #lost(): Contracts.RetirementReceipt {
+    const { leaseId = "", generation = 0 } = this.#at ?? {};
+    const [revokedAtMs, reapedAtMs] = [Date.now(), Date.now()];
+    const how = { reason: "engine_crash", outcome: "lease_expired", idempotentReplay: false } as const;
+    return { leaseId, generation, ...how, revokedAtMs, reapedAtMs };
+  }
   async #close(reason: Contracts.RetirementReason): Promise<Contracts.RetirementReceipt> {
     // Only its key can say which one it is.
     if (!this.#at) await this.open();
@@ -128,6 +145,7 @@ export class HeldSession implements Held {
       try {
         return await this.#end(reason, signal);
       } catch (error) {
+        if (this.isLostWith(error)) return this.#lost();
         if (!(error instanceof StaleGenerationError) || !this.#at) throw error;
         // Its browser came up after we last looked.
         const path = HTTP_V1_ROUTES.lease(this.#at.handle);

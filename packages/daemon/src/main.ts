@@ -15,7 +15,7 @@ import {
 import { LoginFolder, type LoginPlace } from "@belljar/runtime";
 import type { FirecrackerLeaseProviderOptions, SignedCohortManifest } from "@belljar/sandbox";
 import { type DaemonOptions, startDaemon } from "./factory.ts";
-import { type DaemonConfig, daemonUsage, parseDaemonOptions } from "./options.ts";
+import { type DaemonConfig, daemonSettings, daemonUsage, parseDaemonOptions } from "./options.ts";
 import { Owners } from "./owners.ts";
 
 function firecrackerOptions(config: DaemonConfig): FirecrackerLeaseProviderOptions {
@@ -168,7 +168,12 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
   try {
     const config = parseDaemonOptions(argv);
     const { "idle-shutdown-ms": idleShutdownMs, "locator-file": locator } = config;
-    const folder = new LoginFolder({ dir: config["profile-dir"], keyFile: config["profile-key-file"] });
+    const folder = new LoginFolder({
+      dir: config["profile-dir"],
+      keyFile: config["profile-key-file"],
+      // Only a private server ends when nobody uses it. One that others share does not, nor do its sessions' owners.
+      isCallers: !!locator && !!idleShutdownMs && config["owner-dir"] === undefined,
+    });
     const { dir, keyFile } = folder;
     const logins = { dir, keyFile, principalId: config.principal };
     const options = daemonOptions(config, folder);
@@ -181,7 +186,10 @@ export async function runDaemonMain(argv: readonly string[]): Promise<number> {
     const where = { url, pid: process.pid, nodeId, bootId };
     const { backend, "async-reap": asyncReap = false } = config;
     if (locator)
-      writeAtomicPrivateFile(locator, `${JSON.stringify({ ...where, logins, startedAtMs: Date.now() })}\n`);
+      writeAtomicPrivateFile(
+        locator,
+        `${JSON.stringify({ ...where, logins, startedAtMs: Date.now(), settings: daemonSettings(argv) })}\n`,
+      );
     else console.log(JSON.stringify({ event: "daemon_listening", ...where, backend, asyncReap }));
   } catch (error) {
     console.error(error instanceof OptionError ? error.message : `belljar-daemon: ${error}`);

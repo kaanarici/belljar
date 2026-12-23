@@ -25,47 +25,41 @@ import type { Downloads } from "./downloads.ts";
 /** How Chrome names a download until somebody asks for another name. */
 const GUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
-/** The files Chrome has finished, each with what it said about it. Two can have been given the same name. */
+/** The files Chrome has finished, in that order, each with what it said about it. */
 function filesOf({ dir, receipts }: Downloads) {
   if (!dir) return [];
   const known = receipts();
-  return readdirSync(dir)
+  const files = readdirSync(dir)
     .sort()
-    .flatMap((filename) => {
-      const path = join(dir, filename);
-      const receipt = known.findLast(({ filePath, guid }) => filePath === path || guid === filename);
+    .flatMap((onDisk) => {
+      const path = join(dir, onDisk);
+      const at = known.findLastIndex(({ filePath, guid }) => filePath === path || guid === onDisk);
+      const receipt = known[at];
       // The file is there, and empty, before anything of the download is.
-      const isWhole = GUID.test(filename)
-        ? receipt?.state === "completed"
-        : !filename.endsWith(".crdownload");
+      const isWhole = GUID.test(onDisk) ? receipt?.state === "completed" : !onDisk.endsWith(".crdownload");
       const about = lstatSync(path, { throwIfNoEntry: false });
-      return isWhole && about?.isFile() ? [{ filename, path, bytes: about.size, receipt }] : [];
+      const { filename } = receipt ?? { filename: onDisk };
+      return isWhole && about?.isFile() ? [{ at, filename, path, bytes: about.size, receipt }] : [];
     });
+  return files.sort((one, other) => one.at - other.at);
 }
 
 export function listDownloads(downloads: Downloads): Promise<Contracts.LeaseDownloadEntry[]> {
   const files = filesOf(downloads).map(async ({ filename, path, bytes, receipt }) => {
     const isSame = receipt?.sha256 && receipt.receivedBytes === bytes;
     const sha256 = isSame ? receipt.sha256 : await sha256OfFile(path);
-    const { suggestedFilename = filename, url = "" } = receipt ?? {};
-    return { filename, bytes, sha256, suggestedFilename, url };
+    return { filename, bytes, sha256, url: receipt?.url ?? "" };
   });
   return Promise.all(files);
 }
 
 export type ResolvedDownload =
   | { ok: true; path: string; bytes: number; filename: string }
-  | { ok: false; reason: "invalid_filename" | "download_not_found" | "download_ambiguous" };
+  | { ok: false; reason: "invalid_filename" | "download_not_found" };
 
-/** By the name on the disk, or else by the name the page gave it, if only one has that. */
 export function resolveDownload(downloads: Downloads, name: string): ResolvedDownload {
   if (!isSafeBasename(name)) return { ok: false, reason: "invalid_filename" };
-  const files = filesOf(downloads);
-  const exact = files.filter(({ filename }) => filename === name);
-  const [found, other] = exact.length
-    ? exact
-    : files.filter(({ receipt }) => receipt?.suggestedFilename === name);
-  if (other) return { ok: false, reason: "download_ambiguous" };
+  const found = filesOf(downloads).findLast(({ filename }) => filename === name);
   if (!found) return { ok: false, reason: "download_not_found" };
   const { path, bytes, filename } = found;
   return { ok: true, path, bytes, filename };

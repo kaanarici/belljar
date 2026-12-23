@@ -31,7 +31,7 @@ test("a download is listed only once it is whole and named", async () => {
       const deadline = Date.now() + 10_000;
       for (let done = false; !done; ) {
         const listed = await session.listDownloads();
-        const bad = listed.filter((d) => d.sha256 !== SHA || d.suggestedFilename !== "report.bin");
+        const bad = listed.filter((d) => d.sha256 !== SHA || !/^report(?: \(\d+\))?\.bin$/.test(d.filename));
         wrong.push(...bad);
         done = listed.length === wanted && bad.length === 0;
         if (!done && Date.now() > deadline) throw new Error(`download ${wanted} never finished`);

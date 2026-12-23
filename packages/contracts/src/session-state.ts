@@ -212,7 +212,8 @@ export interface HandoffResolution {
 export interface DownloadReceipt {
   guid: string;
   url: string;
-  suggestedFilename: string;
+  /** What the site called it, made different from those before it. */
+  filename: string;
   filePath: string;
   totalBytes: number;
   receivedBytes: number;

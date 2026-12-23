@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Which addresses a lease may reach, and what of a request may be shown to anyone.
+import type { LookupAddress } from "node:dns";
 import dns from "node:dns/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import type { EgressPolicy } from "@belljar/contracts";
 import { ipBytes, isLoopbackIp, isPrivateOrReservedIp } from "@belljar/contracts";
 
@@ -116,6 +118,13 @@ export type CheckedAddress = { readonly allowed: true; readonly ip: string; read
 const whyUnknown = ({ code }: NodeJS.ErrnoException) =>
   /NOTFOUND|NODATA|NONAME/.test(`${code}`) ? "dns_resolution_failed" : "dns_unavailable";
 
+const LOOK_AGAIN_MS = 300;
+/** Asked a second time before anybody is told that a name leads nowhere: a busy machine's DNS says so of good ones. */
+async function lookUp(hostname: string): Promise<LookupAddress[]> {
+  const ask = () => dns.lookup(hostname, { all: true, verbatim: true });
+  return ask().catch(() => delay(LOOK_AGAIN_MS).then(ask));
+}
+
 /** Looks the destination up and checks every address it has; the one returned is the one to dial. */
 export async function resolveAndValidateTarget(
   target: ParsedTarget,
@@ -128,7 +137,7 @@ export async function resolveAndValidateTarget(
   const literal = ipBytes(target.hostname);
   const addresses = literal
     ? [{ address: target.hostname, family: literal.length === 4 ? 4 : 6 }]
-    : await dns.lookup(target.hostname, { all: true, verbatim: true }).catch(whyUnknown);
+    : await lookUp(target.hostname).catch(whyUnknown);
   if (typeof addresses === "string") return refuse(addresses);
   const [first] = addresses;
   if (!first) return refuse("dns_resolution_failed");

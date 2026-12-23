@@ -172,7 +172,11 @@ function check(
     ["blocked", "ssrf_private_ip_blocked", ["not in this session's allow list", say.allow]],
     ["elsewhere", "ssrf_private_ip_blocked", ["not in this session's allow list", say.allow]],
     ["gone", "navigation_failed", [`${gone} did not load`]],
-    ["nowhere", "navigation_failed", ["did not load: no site at examplle.invalid", "Check the spelling"]],
+    [
+      "nowhere",
+      "navigation_failed",
+      ["did not load: DNS found no address for examplle.invalid", "Check the spelling"],
+    ],
     ["field", "invalid_step", ['eval has no field "expression"; it takes "fn"']],
     ["paused", "controller_busy", [say.takeBack]],
   ];
@@ -258,7 +262,7 @@ test("a name that DNS does not know, behind a link, in a new tab and without a b
         (error) => error,
       );
       expect([where, way, error instanceof EgressRefusedError]).toEqual([where, way, false]);
-      expect(`${where} ${way}: ${error.message}`).toContain("no site at examplle.invalid");
+      expect(`${where} ${way}: ${error.message}`).toContain("DNS found no address for examplle.invalid");
       expect(`${where} ${way}: ${error.message}`).not.toContain("refused");
     }
     expect(await session.tabs()).toHaveLength(1);

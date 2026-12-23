@@ -213,9 +213,13 @@ test("keys are 32 bytes", () => {
 test("a caller hears what to do about a login, and never where the server keeps its key", () => {
   const blank = profileRefusal(new ProfileRefusedError("no_page", "Open the site first"));
   expect(blank).toMatchObject({ status: 409, reason: "profile_no_page", message: "Open the site first" });
-  const lost = profileRefusal(
-    new ProfileStoreError("key_missing", "There is no key file /srv/keys/master.key"),
-  );
+  const missing = new ProfileStoreError("key_missing", "There is no key file /srv/keys/master.key");
+  const lost = profileRefusal(missing);
   expect(lost).toMatchObject({ status: 500, reason: "profile_key_missing" });
   expect((lost as Error).message).not.toContain("/srv");
+  // It names the line that does say it, for whoever runs the server.
+  expect((lost as Error).message).toContain("(key_missing)");
+  expect((lost as Error).message).toContain('begins with "belljar-daemon: Saved logins"');
+  const store = new EncryptedProfileStore({ masterKey: new Uint8Array(32), isCallers: true });
+  expect((profileRefusal(missing, store) as Error).message).toBe(missing.message);
 });

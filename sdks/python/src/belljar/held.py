@@ -23,7 +23,7 @@ _WITHIN_S = 30.0
 def _is_unclear(error: BelljarHttpError, asked_again: bool) -> bool:
     """Whether it settles nothing. A gateway's 502 and 504 say that it asked and was not answered."""
     if error.status == 0:
-        return asked_again or is_unanswered(error)
+        return error.code != "lease_lost" and (asked_again or is_unanswered(error))
     return error.code in ("placement_unknown", "owner_unreachable") or (error.status >= 500 if asked_again else error.status in (502, 504))
 
 
@@ -87,13 +87,14 @@ class HeldSession:
             except BelljarHttpError:
                 self._by.discard(self)
                 raise
+            self._http.learn_place(created.get("endsWith"))
             self._path = f"/v1/leases/{urllib.parse.quote(str(created['handle']), safe='')}"
             self._generation = int(created["status"]["generation"])
             self.lease_id = str(created.get("acquired", {}).get("leaseId") or created["handle"])
             return created
 
     def close(self, reason: str) -> None:
-        """Returns once the server has it back or no longer knows it. Raises when nobody can say."""
+        """Returns once the server has it back, no longer knows it, or is gone with it. Raises when nobody can say."""
         with self._lock:
             if self not in self._by:
                 return

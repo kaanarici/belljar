@@ -92,10 +92,6 @@ export function endOf(error: unknown, otherwise: string, say: AdviceWords = FLAG
   return new CliError(name, advice ? `${said}. ${advice}` : said, exitCode);
 }
 
-/** Nothing listens at the address. */
-export const isRefused = (error: unknown): boolean =>
-  /^(?:ECONNREFUSED|ConnectionRefused)$/.test(String((error as { code?: unknown }).code));
-
 export interface Option {
   readonly type: "string" | "boolean";
   readonly multiple?: boolean;

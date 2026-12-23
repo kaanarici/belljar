@@ -25,14 +25,43 @@ test("the empty file Chrome reserves is neither listed nor served", async () => 
     await expect(readDownload(tracker, name)).rejects.toThrow("download_not_found");
 });
 
-test("the finished download is listed with its name and served by either name", async () => {
+test("the finished download is listed and served by the name the site gave it", async () => {
   writeFileSync(join(dir, guid), "whole");
   tracker.onProgress({ guid, state: "completed", totalBytes: 5, receivedBytes: 5 });
-  expect(await listDownloads(tracker)).toMatchObject([
-    { filename: guid, bytes: 5, suggestedFilename: "report.pdf" },
+  expect(await listDownloads(tracker)).toMatchObject([{ filename: "report.pdf", bytes: 5 }]);
+  expect(Buffer.from((await readDownload(tracker, "report.pdf")).data ?? []).toString()).toBe("whole");
+  await expect(readDownload(tracker, guid)).rejects.toThrow("download_not_found");
+});
+
+test("a second file of a name is told apart as a browser does, and one without a usable name keeps its id", async () => {
+  const [second, third, nameless, long] = [2, 3, 4, 5].map((n) => guid.replace(/1$/, `${n}`));
+  const longName = `${"é".repeat(125)}.pdf`;
+  const names = {
+    [guid]: "",
+    [`${second}`]: "report.pdf",
+    [`${third}`]: "report.pdf",
+    [`${nameless}`]: "../x",
+  };
+  for (const [id, suggestedFilename] of [
+    ...Object.entries(names),
+    [long, longName],
+    [`${long}b`, longName],
+  ]) {
+    writeFileSync(join(dir, `${id}`), `${id}`);
+    if (id !== guid) tracker.onBegin({ guid: `${id}`, suggestedFilename });
+    tracker.onProgress({ guid: `${id}`, state: "completed" });
+  }
+  const listed = (await listDownloads(tracker)).map(({ filename }) => filename);
+  expect(listed.slice(0, 5)).toEqual([
+    "report.pdf",
+    "report (1).pdf",
+    "report (2).pdf",
+    `${nameless}`,
+    longName,
   ]);
-  for (const name of [guid, "report.pdf"])
-    expect(Buffer.from((await readDownload(tracker, name)).data ?? []).toString()).toBe("whole");
+  expect(listed[5]).toEndWith("é (1).pdf");
+  expect(Buffer.byteLength(listed[5] ?? "")).toBeLessThanOrEqual(255);
+  expect(Buffer.from((await readDownload(tracker, "report (2).pdf")).data ?? []).toString()).toBe(`${third}`);
 });
 
 test("a guid file is not listed before its start is announced, nor after it is canceled", async () => {

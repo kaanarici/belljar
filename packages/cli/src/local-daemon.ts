@@ -2,12 +2,22 @@
 // The private daemon that `browse` starts for itself. The Python and Go clients start and find it by the same files.
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
   HTTP_V1_ROUTES,
   ignored,
+  ignoredSettings,
   isProcessAlive,
   messageOf,
   readSecretFile,
@@ -55,7 +65,12 @@ interface Locator {
   readonly url: string;
   readonly pid: number;
   readonly startedAtMs: number;
+  readonly settings?: Readonly<Record<string, string>>;
 }
+
+/** Python and Go say the same. */
+const ignoredSetting = (name: string) =>
+  `Your private Belljar server already runs, and was started without this ${name}, so it would ignore it. "belljar daemon stop" ends it and its sessions, and the next one follows it. To keep both, set BELLJAR_RUNTIME_DIR to another folder`;
 
 export class LocalDaemon {
   readonly #dir = runtimeDir();
@@ -92,13 +107,16 @@ export class LocalDaemon {
     return withLock(join(this.#dir, "daemon.lock"), LOCK_LIMIT_MS, work);
   }
 
-  /** The one that runs, or a new one. */
-  connect(): Promise<Server> {
+  /** The one that runs, or a new one. For a new session it has to follow the variables that are set here. */
+  connect({ isForNew = false } = {}): Promise<Server> {
     return this.#alone(async () => {
       // Sessions that outlive a daemon know the next one by the same key.
       if (!existsSync(this.#key))
         writeAtomicPrivateFile(this.#key, `belljar_local_${randomBytes(24).toString("base64url")}\n`);
-      const { url } = (await this.running()) ?? (await this.#start());
+      const running = await this.running();
+      const [ignored] = isForNew ? ignoredSettings(running?.settings, process.env) : [];
+      if (ignored) throw new CliError("setting_ignored", ignoredSetting(ignored), EXIT_REFUSED);
+      const { url } = running ?? (await this.#start());
       return { endpoint: url, apiKey: readSecretFile(this.#key), isLocal: true };
     });
   }
@@ -120,15 +138,26 @@ export class LocalDaemon {
     const [program = "", ...args] = [...selfCommand(), "daemon", "--allow-loopback-egress"];
     for (const [name, value] of Object.entries(flags)) args.push(`--${name}=${value}`);
     rmSync(this.#locator, { force: true });
-    const child = spawn(program, args, { detached: true, stdio: "ignore", env: process.env });
+    const log = join(this.#dir, "daemon.log");
+    const out = openSync(log, "w", 0o600);
+    const child = spawn(program, args, {
+      detached: true,
+      stdio: ["ignore", "ignore", out],
+      env: process.env,
+    });
+    closeSync(out);
     child.unref();
     for (const deadline = Date.now() + START_LIMIT_MS; Date.now() < deadline; ) {
       const started = await this.running();
       if (started) return started;
+      if (child.exitCode !== null)
+        throw new Error(`Your private Belljar server ended at once. ${readFileSync(log, "utf8").trim()}`);
       await new Promise((resolve) => setTimeout(resolve, LOOK_AGAIN_MS));
     }
     child.kill("SIGKILL");
-    throw new Error("Timed out starting private local belljar daemon");
+    throw new Error(
+      `Your private Belljar server did not start in ${START_LIMIT_MS / 1000} s. Its log: ${log}`,
+    );
   }
 
   /** Ends it and its sessions. */
@@ -210,8 +239,9 @@ export function namedServer(flags: Flags): Server | undefined {
 /** That one, or else this user's own daemon. */
 export async function serverFor(flags: Flags): Promise<Server> {
   try {
-    return namedServer(flags) ?? (await new LocalDaemon().connect());
+    return namedServer(flags) ?? (await new LocalDaemon().connect({ isForNew: true }));
   } catch (error) {
+    if (error instanceof CliError) throw error;
     throw new CliError("endpoint_unavailable", messageOf(error), EXIT_REFUSED);
   }
 }
