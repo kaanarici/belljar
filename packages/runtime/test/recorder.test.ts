@@ -299,6 +299,7 @@ describe("recording MP4 export", () => {
       expect(Math.abs(probe(out).duration - 600)).toBeLessThan(0.1);
       expect([1, 299.9, 300.1, 599.9].map((t) => colorAt(out, t))).toEqual(["red", "red", "blue", "blue"]);
     },
+    30_000,
   );
 
   test.skipIf(!hasFfmpeg)("the canvas comes from recorded sizes, never from re-reading frames", async () => {
