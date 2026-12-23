@@ -30,10 +30,12 @@ async function record(session: OpenSession, [action]: readonly string[], flags: 
     recording = await session.post(`${path}/${action}`, { maxFrames: flags.whole("max-frames") });
   else if (action === "status") recording = await session.request(path);
   else throw badRequest(`Usage: belljar browse ${RECORDING}`);
-  const { recordingId, stoppedAtMs, frameCount, cappedBy, tabs = [] } = recording;
+  const { recordingId, stoppedAtMs, frameCount, cappedBy, tabs = [], gaps = [] } = recording;
   const lines = tabs.map(
     (tab) => `\n  ${tab.tabId}  frames=${tab.frameCount}  ${tab.firstOffsetMs}-${tab.endOffsetMs ?? "?"}ms`,
   );
+  for (const { reason, startOffsetMs, endOffsetMs = "?" } of gaps)
+    lines.push(`\n  missing ${startOffsetMs}-${endOffsetMs}ms (${reason})`);
   const state = stoppedAtMs === undefined ? "recording" : "stopped";
   const capped = cappedBy ? ` capped=${cappedBy}` : "";
   const text = `Recording ${recordingId || "(none)"} ${state} frames=${frameCount}${capped}${lines.join("")}`;
