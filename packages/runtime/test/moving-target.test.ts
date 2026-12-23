@@ -427,6 +427,12 @@ test("a row that is reused while the button is held is not clicked, and the resu
   expect(clicked).toEqual([]);
 });
 
+/** What was clicked. The website hears of a person's click a moment after it. */
+async function heardOf(count: number): Promise<string[]> {
+  for (let i = 0; i < 100 && clicked.length < count; i++) await Bun.sleep(20);
+  return clicked.toSorted();
+}
+
 test("a person's click while the agent's mouse travels reaches the page, and the agent's click is still checked", async () => {
   for (const page of ["still", "reuse"]) {
     clicked = [];
@@ -436,10 +442,10 @@ test("a person's click while the agent's mouse travels reaches the page, and the
     if (page === "still") {
       // The person just caused the same request, so the receipt may say it cannot tell whose it was.
       expect(receipt.effect).not.toBe("refused");
-      expect(clicked.sort()).toEqual(["Bob invoice 1043", "Unfollow"]);
+      expect(await heardOf(2)).toEqual(["Bob invoice 1043", "Unfollow"]);
     } else {
       expect(receipt).toMatchObject(WITHHELD);
-      expect(clicked).toEqual(["Unfollow"]);
+      expect(await heardOf(1)).toEqual(["Unfollow"]);
     }
   }
 }, 20_000);
@@ -452,5 +458,5 @@ test("a person's click while the agent fills a field reaches the page", async ()
   await Bun.sleep(130);
   await personClicks(620, 310);
   await fill;
-  expect(clicked).toEqual(["Unfollow"]);
+  expect(await heardOf(1)).toEqual(["Unfollow"]);
 }, 20_000);
