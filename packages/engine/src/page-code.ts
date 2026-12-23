@@ -65,7 +65,7 @@ export async function bundlePageCode({ name, entry, needs }: PageModule): Promis
   return (await code.text()).trim();
 }
 
-const texts = new Map<string, Promise<string>>();
+const texts = new Map<PageModule, Promise<string>>();
 async function findPageCode(module: PageModule): Promise<string> {
   if (!BUILT) return bundlePageCode(module);
   const text = BUILT[module.name];
@@ -74,11 +74,10 @@ async function findPageCode(module: PageModule): Promise<string> {
 }
 /** The same as `bundlePageCode`, but worked out once. */
 export function pageCode(module: PageModule): Promise<string> {
-  const { name } = module;
-  let text = texts.get(name);
+  let text = texts.get(module);
   if (!text) {
     text = findPageCode(module);
-    texts.set(name, text);
+    texts.set(module, text);
   }
   return text;
 }

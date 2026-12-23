@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Belljar's code inside pages: sent once per document, run where the page cannot see it.
 import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import vm from "node:vm";
 import {
   type ArgsOf,
@@ -261,6 +265,44 @@ function fakeDom(bodyHtml: Array<[string, Record<string, string>, string?, Recor
   vm.createContext(sandbox);
   return (code: string) => vm.runInContext(code, sandbox);
 }
+
+describe("bundling", () => {
+  test("a module gets what it needs from the one that is there, and sends none of it again", async () => {
+    const code = await bundlePageCode(PAGE_READS);
+    expect(code).toContain(`=${placeOf("dom")}`);
+    expect(code.length).toBeLessThan(4_000);
+  });
+
+  test("a clone sends what the source says now", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "belljar-page-code-"));
+    const entry = pathToFileURL(join(dir, "one.ts"));
+    const module: PageModule = { name: "one", entry };
+    try {
+      for (const word of ["before", "after"]) {
+        await Bun.write(entry, `export const say = (): string => "${word}";`);
+        expect(await bundlePageCode(module)).toContain(word);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("code that would be sent twice, or that no page can run, is not bundled", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "belljar-page-code-"));
+    const bundle = async (source: string) => {
+      const entry = pathToFileURL(join(dir, `${Bun.hash(source)}.ts`));
+      await Bun.write(entry, source);
+      return bundlePageCode({ name: "one", entry, needs: DOM });
+    };
+    const pristine = join(import.meta.dir, "../src/page/pristine.ts");
+    try {
+      await expect(bundle(`export { tagOf } from ${JSON.stringify(pristine)};`)).rejects.toThrow();
+      await expect(bundle(`export { availableParallelism } from "node:os";`)).rejects.toThrow();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
 
 describe("the snapshot", () => {
   test("shows what can be used and leaves out what a person cannot see", async () => {
