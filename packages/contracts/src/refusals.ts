@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Why something was not done, or why nobody can say whether it was.
 
+import { formatEgressRefusedMessage } from "./egress-policy.ts";
 import { BelljarError } from "./errors.ts";
+import { isLoopbackHost } from "./ip.ts";
 import { messageOf } from "./process.ts";
-import type { ActionRefusalReason } from "./runtime.ts";
+import type { ActionRefusalReason, ActReceipt, BatchActionReceipt, StepReceipt } from "./runtime.ts";
+import type { ActionReceipt } from "./types.ts";
 
 /** The session may only read, or not do this much. */
 export class ControlAuthError extends BelljarError {
@@ -18,15 +21,99 @@ export class ControlAuthError extends BelljarError {
   }
 }
 
+interface RefusalMore {
+  readonly receipt?: ActReceipt | BatchActionReceipt | ActionReceipt;
+  /** What to do next, for the message. */
+  readonly advice?: string;
+}
+
+/** A step that was refused, or that failed. `receipt` is what `act()` or `run()` would have returned. */
 export class ActionRefusalError extends BelljarError {
-  readonly code = "ACTION_REFUSED";
+  readonly code: string = "ACTION_REFUSED";
+  readonly receipt?: RefusalMore["receipt"];
   constructor(
     readonly reason: ActionRefusalReason,
-    detail: string,
+    /** Without the advice, as in the receipt. */
+    readonly detail: string,
+    { receipt, advice }: RefusalMore = {},
   ) {
-    super(detail);
+    super(advice ? `${detail}. ${advice}` : detail);
     this.name = "ActionRefusalError";
+    this.receipt = receipt;
   }
+}
+
+/** The session may not reach this site. `reason` is what the network policy said, such as `origin_not_allowed`. */
+export class EgressRefusedError extends ActionRefusalError {
+  override readonly code = "EGRESS_REFUSED";
+  readonly outcome = "egress_refused";
+  constructor(
+    readonly url: string,
+    reason: string,
+    detail = formatEgressRefusedMessage(url, reason),
+    more?: RefusalMore,
+  ) {
+    super(reason, detail, more);
+    this.name = "EgressRefusedError";
+  }
+}
+
+/** The words of one client for what its user can do. */
+export interface AdviceWords {
+  /** How a control is named in a step. */
+  readonly byName: (name: string) => string;
+  /** How to see what is on the page. */
+  readonly look: string;
+  /** How to let a session reach a site. */
+  readonly allow: (origin: string) => string;
+  /** How to end a pause of one's own. Nobody is told to end somebody else's. */
+  readonly takeBack: string;
+}
+
+/** A target that reads like the words on a button and not like a CSS selector. */
+const WORDS = /^(?:text=)?(\p{L}[\p{L}\p{N} ,'!?&-]*)$/u;
+
+/** A pause, by the caller or for a person. Other reasons why someone else has control say more themselves. */
+export const PAUSED = "Session is paused for handoff";
+
+/** What to do next about a refusal, or undefined when nobody can say. */
+export function adviceFor(
+  { reason, detail, target, url = "" }: { reason?: string; detail?: string; target?: unknown; url?: string },
+  say: AdviceWords,
+): string | undefined {
+  const { origin, hostname = "" } = URL.parse(url) ?? {};
+  const isSelf = isLoopbackHost(hostname) && reason === "ssrf_private_ip_blocked";
+  switch (reason) {
+    case "target_not_found": {
+      const [, name] = WORDS.exec(typeof target === "string" ? target : "") ?? [];
+      return name ? `To find it by its name, use ${say.byName(name)}` : say.look;
+    }
+    case "ambiguous_ref":
+      return `Give its whole name or its role, or a ref. ${say.look}`;
+    case "stale_snapshot":
+    case "node_detached":
+      return `A ref is good until the page changes. ${say.look}`;
+    case "expect_unmet":
+      return `The step was sent, so look before you repeat it. ${say.look}`;
+    case "controller_busy":
+      return detail === PAUSED ? say.takeBack : undefined;
+    case "origin_not_allowed":
+    case "ssrf_private_ip_blocked":
+      return origin && (isSelf || reason === "origin_not_allowed") ? say.allow(origin) : undefined;
+  }
+  return undefined;
+}
+
+/** Whether a step surely did not do what was asked. One that may have is no failure: its receipt says so. */
+export function hasFailed({
+  ok,
+  outcome,
+  effect,
+  steps,
+}: Pick<StepReceipt, "ok" | "outcome" | "effect"> & { readonly steps?: readonly StepReceipt[] }): boolean {
+  // The last ones may be missing, when the caller has called them off.
+  if (steps?.length) return outcome === "action_failed" || steps.some((step) => hasFailed(step));
+  return !ok && (effect === "refused" || outcome !== "action_unknown_after_dispatch");
 }
 
 export class ActionUnknownAfterDispatchError extends BelljarError {

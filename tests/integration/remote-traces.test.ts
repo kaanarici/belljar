@@ -188,10 +188,10 @@ describe("Phase 4A real-Chrome E2E: remote .belljartrace, FleetRouter archival, 
       const rec = session.startTraceRecording({ traceId: "order-flow-1" });
       await session.goto(`${app.origin}/`);
       await session.snapshot();
-      await session.act({ op: "click", target: "#loadBtn" }, { throwOnRefusal: true });
-      await session.act({ op: "fill", target: "#note", value: "first-order" }, { throwOnRefusal: true });
-      await session.fillSecret("#pin", "acct_pin", { throwOnRefusal: true });
-      await session.act({ op: "click", target: "#saveBtn" }, { throwOnRefusal: true });
+      await session.act({ op: "click", target: "#loadBtn" });
+      await session.act({ op: "fill", target: "#note", value: "first-order" });
+      await session.fillSecret("#pin", "acct_pin");
+      await session.act({ op: "click", target: "#saveBtn" });
 
       const signed = await rec.stop();
       expect(signed.traceId).toBe("order-flow-1");
@@ -248,7 +248,7 @@ describe("Phase 4A real-Chrome E2E: remote .belljartrace, FleetRouter archival, 
         const cleanRec = replayTraceRec.startTraceRecording({ traceId: "public-read-1" });
         await replayTraceRec.goto(`${app.origin}/`);
         await replayTraceRec.snapshot();
-        await replayTraceRec.act({ op: "click", target: "#loadBtn" }, { throwOnRefusal: true });
+        await replayTraceRec.act({ op: "click", target: "#loadBtn" });
         const cleanSigned = await cleanRec.stop();
         const cleanCompiled = compileTrace(parseAndVerifyTrace(cleanSigned.ndjson, cleanSigned.publicKeyPem));
         const replayed = await runCompiledWorkflow(cleanCompiled, {

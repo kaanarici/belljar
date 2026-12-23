@@ -1,14 +1,30 @@
 // SPDX-License-Identifier: Apache-2.0
 // The steps of `browser_act`: what each takes, told to the model and checked before any of them runs.
-import { isPlainObject } from "@belljar/contracts";
+import {
+  adviceFor,
+  hasFailed,
+  isPlainObject,
+  type StepReceipt,
+  type StepShape,
+  wrongStep,
+} from "@belljar/contracts";
 import type { ActionStep, BatchActionReceipt } from "@belljar/sdk";
-import { bool, invalid, type JsonSchema, misfit, oneOf, text, texts, whole } from "./mcp-tool.ts";
+import {
+  bool,
+  FIELDS_OF_TOOLS,
+  invalid,
+  type JsonSchema,
+  loose,
+  misfit,
+  oneOf,
+  text,
+  texts,
+  whole,
+} from "./mcp-tool.ts";
 
-interface StepKind {
+interface StepKind extends StepShape {
   /** As the model reads it. */
   readonly doc: string;
-  readonly needs: readonly string[];
-  readonly takes: readonly string[];
 }
 const step = (doc: string, needs: string[], ...takes: string[]): StepKind => ({ doc, needs, takes });
 const onTarget = (doc: string, needs: string[], ...takes: string[]) =>
@@ -47,7 +63,10 @@ const pixels = (what: string, field: string): JsonSchema => ({
   description: `${what} ${usedBy(field)}`,
 });
 const FIELDS: Readonly<Record<string, JsonSchema>> = {
-  target: text(`@eN ref or CSS selector. ${usedBy("target")}`),
+  target: loose(
+    `@eN ref, or { role?, name?, exact? } to find a control on the page as it is now, or a CSS selector. ${usedBy("target")}`,
+    ...["string", "object"],
+  ),
   value: text(`Literal value. ${usedBy("value")}`),
   text: text(`Text to type, or text to wait for. ${usedBy("text")}`),
   key: text(`Key name such as Enter, Tab, ArrowDown. ${usedBy("key")}`),
@@ -74,7 +93,7 @@ export function stepsSchema(allowEval: boolean): JsonSchema {
     type: "array",
     items: {
       type: "object",
-      description: `One action; set op plus only that op's fields. ${guide}. Targets are @eN refs from browser_snapshot (or CSS selectors). snapshotId and timeoutMs are optional on every targeted op.`,
+      description: `One action; set op plus only that op's fields. ${guide}. Targets are @eN refs from browser_snapshot, { "role": "button", "name": "Send" }, or CSS selectors. snapshotId and timeoutMs are optional on every targeted op.`,
       properties: { op: oneOf(kinds.map(([op]) => op)), ...fields, ...(fn && allowEval && { fn }) },
       required: ["op"],
       additionalProperties: false,
@@ -86,22 +105,26 @@ export function parseStep(raw: unknown, index: number, allowEval: boolean): Acti
   const at = `steps[${index}]`;
   if (!isPlainObject(raw)) throw invalid(`${at} must be an object`);
   const { op, ...fields } = raw;
-  const kind: StepKind | undefined = Object.entries<StepKind>(STEPS).find(([name]) => name === op)?.[1];
-  if (!kind) throw invalid(`${at}.op must be one of ${Object.keys(STEPS).join(", ")}`);
   if (op === "eval" && !allowEval)
     throw invalid(`${at}: op "eval" is disabled; start the server with --allow-eval to enable it`);
+  const wrong = wrongStep(raw, STEPS);
+  if (wrong) throw invalid(`${at}: ${wrong.detail}`);
   for (const [name, value] of Object.entries(fields)) {
     const field = FIELDS[name];
-    if (!field || ![...kind.needs, ...kind.takes].includes(name))
-      throw invalid(`${at}: unknown field "${name}" for op "${op}"`);
+    if (!field || value === undefined) continue;
     const isEmpty = value === "" ? `${at}.${name} must be a non-empty string` : undefined;
     const why = isEmpty ?? misfit(`${at}.${name}`, field, value);
     if (why) throw invalid(why);
   }
-  const missing = kind.needs.find((name) => fields[name] === undefined);
-  if (missing) throw invalid(`${at}.${missing} is required for op "${op}"`);
   return raw as unknown as ActionStep;
 }
+
+const hintFor = (
+  { evidence, error: detail, ...done }: Pick<StepReceipt, "ok" | "outcome" | "effect" | "evidence" | "error">,
+  target?: string,
+  url?: string,
+) =>
+  hasFailed(done) ? adviceFor({ reason: evidence?.reason, detail, target, url }, FIELDS_OF_TOOLS) : undefined;
 
 /** A receipt without what a model has no use for. */
 export function compactRun(receipt: BatchActionReceipt): Record<string, unknown> {
@@ -115,7 +138,9 @@ export function compactRun(receipt: BatchActionReceipt): Record<string, unknown>
     title,
     detail: detail || undefined,
     refusalReason: refusalOf({ effect, evidence }),
-    steps: receipt.steps.map(({ index, op, target, value, error, ...rest }) => ({
+    // Its steps say what to do about them.
+    hint: receipt.steps.length ? undefined : hintFor({ ok, outcome, effect, evidence, error: detail }),
+    steps: receipt.steps.map(({ index, op, target, value, error, openedTab, ...rest }) => ({
       index,
       op,
       ok: rest.ok,
@@ -124,6 +149,8 @@ export function compactRun(receipt: BatchActionReceipt): Record<string, unknown>
       outcome: rest.outcome,
       refusalReason: refusalOf(rest),
       error,
+      hint: hintFor({ ...rest, error }, target, op === "goto" ? target : rest.url),
+      openedTab,
       value,
     })),
     extracted,

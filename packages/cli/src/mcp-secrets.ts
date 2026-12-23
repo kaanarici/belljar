@@ -1,11 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 // MCP tools for secrets. A model knows their names. No value ever goes in or out here.
-import { ignored, isValidSecretName } from "@belljar/contracts";
+import { type ActionTarget, hasFailed, ignored, isValidSecretName } from "@belljar/contracts";
 
 import type { ActReceipt } from "@belljar/sdk";
 import { CliError } from "./command.ts";
 import type { McpSessions } from "./mcp-sessions.ts";
-import { answer, bool, changing, invalid, looking, oneOf, type Tool, text, whole } from "./mcp-tool.ts";
+import {
+  answer,
+  answerOf,
+  bool,
+  changing,
+  invalid,
+  looking,
+  loose,
+  oneOf,
+  type Tool,
+  text,
+  whole,
+} from "./mcp-tool.ts";
 
 /** Many forms send themselves after the last digit. Then the field is gone before Enter reaches it. */
 const GONE = ["stale_snapshot", "target_not_found", "element_detached"];
@@ -25,7 +37,10 @@ const fillTool = (sessions: McpSessions, isTotp: boolean): Tool =>
       ? "Generate and fill a fresh 6-digit RFC 6238 TOTP code for a registered TOTP secret handle. The seed and generated code are never returned."
       : "Fill a registered secret into a form input by handle name only (never pass raw passwords or tokens). Refused off allowed origins.",
     fields: {
-      target: text("@eN ref or CSS selector of the target input field"),
+      target: loose<ActionTarget>(
+        "The input field: @eN ref, { role?, name?, exact? }, or CSS selector",
+        ...["string", "object"],
+      ),
       secret: text(
         isTotp
           ? "Registered TOTP secret handle name (type: totp) from browser_list_secrets"
@@ -77,7 +92,7 @@ const fillTool = (sessions: McpSessions, isTotp: boolean): Tool =>
       const submission =
         pressed &&
         (alreadySubmitted ? { ok: true, alreadySubmitted, refusalReason: reason } : resultOf(pressed));
-      return on.show(
+      const shown = await on.show(
         {
           ...resultOf(last),
           handle: secret,
@@ -89,6 +104,7 @@ const fillTool = (sessions: McpSessions, isTotp: boolean): Tool =>
         },
         page,
       );
+      return answerOf(hasFailed(last), shown);
     },
   });
 

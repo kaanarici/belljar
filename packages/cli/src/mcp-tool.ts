@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // An MCP tool: its fields, which are a schema for the model, a type for the code and a check in between.
-import { isPlainObject } from "@belljar/contracts";
+import { type AdviceWords, isPlainObject } from "@belljar/contracts";
 import { CliError, endOf } from "./command.ts";
 
 export interface JsonSchema {
@@ -97,9 +97,21 @@ export interface Tool {
   call(args: unknown, signal: AbortSignal): Promise<ToolResult>;
 }
 
+/** What to do next, as tools and their fields. */
+export const FIELDS_OF_TOOLS: AdviceWords = {
+  byName: (name) => `"target": { "name": ${JSON.stringify(name)} }`,
+  look: "browser_snapshot shows what is on the page",
+  allow: (origin) => `To allow it, call browser_open with ${JSON.stringify(origin)} in "allow"`,
+  takeBack: `browser_yield with "action": "resume" works once the person has returned control`,
+};
+
+/** An answer about steps. It is an error when one was refused or failed, and not when nobody can say. */
+export const answerOf = (hasFailed: boolean, { content }: ToolResult): ToolResult =>
+  hasFailed ? { content, isError: true } : { content };
+
 export const invalid = (message: string) => new CliError("invalid_arguments", message);
 export function failure(error: unknown): ToolResult {
-  const { code, message } = endOf(error, "tool_failed");
+  const { code, message } = endOf(error, "tool_failed", FIELDS_OF_TOOLS);
   const { candidates, limit, remaining, requested, cap } = Object(error) as Record<string, unknown>;
   const refs = (candidates as unknown[] | undefined)?.length ? candidates : undefined;
   const about = { code: code.toLowerCase(), message, candidates: refs, limit, remaining, requested, cap };

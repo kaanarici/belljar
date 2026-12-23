@@ -220,8 +220,10 @@ const __pPinnedRelabel = (rec) => {
   return 'name "' + rec.name + '" became "' + liveName + '"';
 };
 
-const __belljarResolvePinned = (target, expectedSnapshotId, scope) => {
-  const slot = __belljarSnapshotSlot(scope);
+const __belljarResolvePinned = (given, expectedSnapshotId, scope) => {
+  const isNamed = /^@n\\d+$/.test(given);
+  const target = isNamed ? given.replace("@n", "@e") : given;
+  const slot = __belljarSnapshotSlot(isNamed ? "named" : scope);
   if (typeof target === "string" && target.startsWith("@e")) {
     const state = globalThis[slot.key];
     if (!state || !state.refs) {
@@ -239,7 +241,7 @@ const __belljarResolvePinned = (target, expectedSnapshotId, scope) => {
       return {
         ok: false,
         reason: "stale_snapshot",
-        detail: "Ref " + target + " not found in snapshot " + state.snapshotId,
+        detail: "There is no " + target + " in the current snapshot (" + state.snapshotId + ")",
       };
     }
     const chainConnected = rec.frameChain.every((fr) => __pConnected(fr));
@@ -371,6 +373,11 @@ const __belljarResolvePinned = (target, expectedSnapshotId, scope) => {
     }
   }
 
+  try {
+    document.createDocumentFragment().querySelector(target);
+  } catch {
+    return { ok: false, reason: "target_not_found", detail: "Not a CSS selector: " + target, isFinal: true };
+  }
   const searchRoot = (root, frameChain) => {
     if (!root) return null;
     try {
@@ -410,7 +417,7 @@ const __belljarResolvePinned = (target, expectedSnapshotId, scope) => {
   };
   const found = searchRoot(document, []);
   if (!found) {
-    return { ok: false, reason: "target_not_found", detail: "Target not found: " + target };
+    return { ok: false, reason: "target_not_found", detail: "Nothing on the page matches the CSS selector " + target };
   }
   return { ok: true, entry: found, rerenderSurvived: false };
 };

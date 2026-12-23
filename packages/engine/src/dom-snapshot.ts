@@ -8,9 +8,10 @@ import * as SnapshotTraversal from "./snapshot-traversal.ts";
 /**
  * Which `@eN` ref table a snapshot writes and a resolver reads. Owner, observer and handoff share
  * one isolated world, so read-only snapshots keep their own table, counter and element symbol and
- * can never rebind the owner's refs. An owner `snapshotId` stamps a snapshot or pins a resolution.
+ * can never rebind the owner's refs. An owner `snapshotId` stamps a snapshot or pins a resolution. Steps that name
+ * their target look it up in a table of their own, `named`, whose refs are written `@n1`.
  */
-export type RefScope = { refs: "owner"; snapshotId?: number } | { refs: "read_only" };
+export type RefScope = { refs: "owner"; snapshotId?: number } | { refs: "read_only" | "named" };
 
 export type RefRefusalReason = Extract<
   ActionRefusalReason,

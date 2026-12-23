@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Tools a site brings along: the JSON it was seen to load, and its forms. What they are called and what they say
 // comes from the page, so all of it is cleaned, cut short and marked as not to be trusted.
-import { ignored } from "@belljar/contracts";
+import { hasFailed, ignored } from "@belljar/contracts";
 import {
   type ActionStep,
   type BrowserSession,
@@ -14,6 +14,7 @@ import { CliError } from "./command.ts";
 import { compactRun } from "./mcp-steps.ts";
 import {
   answer,
+  answerOf,
   bool,
   changing,
   type Field,
@@ -206,7 +207,7 @@ export class SiteTools {
         steps.push({ op: "click", target: `${scope} [type="submit"], ${scope} button:not([type])` });
         const receipt = await session.run(steps, { returnSnapshot: "diff", throwOnRefusal: false });
         await this.refresh(receipt.snapshot?.webMcpTools);
-        return answer(compactRun(receipt));
+        return answerOf(hasFailed(receipt), answer(compactRun(receipt)));
       },
     });
   }

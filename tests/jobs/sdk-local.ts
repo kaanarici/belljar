@@ -5,7 +5,6 @@ import { join } from "node:path";
 import * as B from "@belljar/sdk";
 import {
   click,
-  doIt,
   eq,
   fakeModel,
   has,
@@ -62,7 +61,7 @@ job("what comes back shows no empty fields when printed", async ({ origin }) => 
   const page = await s.snapshot();
   print("snapshot", page);
   print("fill", await s.act({ op: "fill", target: { name: "Name" }, value: "Ada" }));
-  print("refused", await s.act({ op: "click", target: "#gone", timeoutMs: 200 }));
+  print("refused", await s.act({ op: "click", target: "#gone", timeoutMs: 200 }, { throwOnRefusal: false }));
   print(
     "run",
     await s.run([
@@ -154,22 +153,27 @@ job("refusals say why and do nothing", async ({ origin }) => {
   await s.goto(`${origin}/`);
   const old = await s.snapshot();
   const btn = old.find({ name: "Press me" })!;
-  const d = await s.act({ op: "click", target: { role: "button", name: "Disabled one" } });
+  const d = await s.act(
+    { op: "click", target: { role: "button", name: "Disabled one" } },
+    { throwOnRefusal: false },
+  );
   eq([d.effect, d.evidence.reason], ["refused", "target_disabled"], "disabled");
-  const m = await s.act({ op: "click", target: { role: "button", name: "No such thing" } });
+  const m = await s.act(
+    { op: "click", target: { role: "button", name: "No such thing" } },
+    { throwOnRefusal: false },
+  );
   eq([m.effect, m.evidence.reason], ["refused", "target_not_found"], "missing");
   await s.goto(`${origin}/about`);
-  const st = await s.act({ op: "click", target: btn.ref, snapshotId: old.snapshotId });
+  const st = await s.act(
+    { op: "click", target: btn.ref, snapshotId: old.snapshotId },
+    { throwOnRefusal: false },
+  );
   eq(st.effect, "refused", "stale");
   ok(
     /stale_snapshot|target_not_found/.test(String(st.evidence.reason)),
     `stale reason ${st.evidence.reason}`,
   );
-  await throws(
-    () => s.act({ op: "click", target: { name: "nope" } }, { throwOnRefusal: true }),
-    /ActionRefusal/,
-    "throwOnRefusal",
-  );
+  await throws(() => s.act({ op: "click", target: { name: "nope" } }), /ActionRefusal/, "a refusal throws");
 });
 job("batch run, extract, eval, waitFor, hover, scroll", async ({ origin }) => {
   await using x = await open(origin);
@@ -195,10 +199,13 @@ job("batch run, extract, eval, waitFor, hover, scroll", async ({ origin }) => {
   await s.goto(`${origin}/long`);
   await s.act({ op: "scroll", deltaY: 600 });
   eq(await s.act({ op: "eval", fn: "() => scrollY > 300" }).then((r: Json) => r.value), true, "scrolled");
-  const bad = await s.run([
-    { op: "click", target: "#nope", timeoutMs: 500 },
-    { op: "goto", url: `${origin}/about` },
-  ]);
+  const bad = await s.run(
+    [
+      { op: "click", target: "#nope", timeoutMs: 500 },
+      { op: "goto", url: `${origin}/about` },
+    ],
+    { throwOnRefusal: false },
+  );
   ok(!bad.ok, "batch stops");
   has((await s.snapshot()).url, "/long");
 });
@@ -269,14 +276,17 @@ job("uploads only from allowed roots", async ({ site, origin, tmp }) => {
   const s = x.session;
   site.hits.length = 0;
   await s.goto(`${origin}/upload`);
-  const bad = await s.act({ op: "upload", target: "input[type=file]", files: [join(tmp, "outside.txt")] });
-  eq(bad.evidence.reason, "upload_path_refused", "outside refused");
-  const dots = await s.act({ op: "upload", target: "input[type=file]", files: [`${dir}/../outside.txt`] });
-  eq(dots.effect, "refused", "dots refused");
-  await s.act(
-    { op: "upload", target: "input[type=file]", files: [join(dir, "cv.txt")] },
-    { throwOnRefusal: true },
+  const bad = await s.act(
+    { op: "upload", target: "input[type=file]", files: [join(tmp, "outside.txt")] },
+    { throwOnRefusal: false },
   );
+  eq(bad.evidence.reason, "upload_path_refused", "outside refused");
+  const dots = await s.act(
+    { op: "upload", target: "input[type=file]", files: [`${dir}/../outside.txt`] },
+    { throwOnRefusal: false },
+  );
+  eq(dots.effect, "refused", "dots refused");
+  await s.act({ op: "upload", target: "input[type=file]", files: [join(dir, "cv.txt")] });
   await click(s, "Upload it");
   await until(() => site.posts("/uploaded").length, "upload post");
   has(site.posts("/uploaded")[0]!.body, "my resume");
@@ -322,7 +332,7 @@ job(
       site.hits.length = 0;
       other.hits.length = 0;
       await s.goto(`${origin}/login`);
-      const r = await doIt(s, { op: "fill", target: { name: "Password" }, secret: "pw" });
+      const r = await s.act({ op: "fill", target: { name: "Password" }, secret: "pw" });
       hasNot(r, pw, "receipt");
       hasNot(await s.snapshot(), pw, "snapshot");
       await click(s, "Sign in");
@@ -339,8 +349,7 @@ job(
       eq([seen[0].secretName, seen[0].targetOrigin], ["pw", other.origin], "event");
       hasNot(s.receipts(), pw, "network receipts");
       await s.goto(`${other.origin}/login`);
-      const w = await doIt(
-        s,
+      const w = await s.act(
         { op: "fill", target: { name: "Password" }, secret: "pw" },
         { throwOnRefusal: false },
       );
@@ -361,7 +370,7 @@ job("TOTP: fills the current six digit code", async ({ site, origin }) => {
     const s = await browser.open({ allow: [origin] });
     site.hits.length = 0;
     await s.goto(`${origin}/login`);
-    await doIt(s, { op: "fill", target: { name: "Code" }, secret: "otp" });
+    await s.act({ op: "fill", target: { name: "Code" }, secret: "otp" });
     await click(s, "Sign in");
     await until(() => site.posts("/session").length, "login");
     ok(/^\d{6}$/.test(new URLSearchParams(site.posts("/session")[0]!.body).get("code") ?? ""), "six digits");
@@ -564,7 +573,7 @@ job("hooks: deny, replace, observe requests, exclusive controller", async ({ ori
       return c.step.op === "click" ? c.deny("not today") : c.allow();
     },
   });
-  const r = await s.act({ op: "click", target: "#go" });
+  const r = await s.act({ op: "click", target: "#go" }, { throwOnRefusal: false });
   eq([r.effect, r.evidence.reason], ["refused", "hook_denied"], "denied");
   hasNot(await tree(s), "clicked 1");
   ok(seen.includes("click"), "hook saw it");
@@ -580,7 +589,11 @@ job("hooks: deny, replace, observe requests, exclusive controller", async ({ ori
   has(await tree(s), "Faked");
   un();
   const c = await s.attach({ mode: "exclusive" });
-  eq((await s.act({ op: "click", target: "#go" })).evidence.reason, "controller_busy", "busy");
+  eq(
+    (await s.act({ op: "click", target: "#go" }, { throwOnRefusal: false })).evidence.reason,
+    "controller_busy",
+    "busy",
+  );
   await c.release();
   await s.goto(`${origin}/`);
   eq((await s.act({ op: "click", target: "#go" })).effect, "confirmed", "after release");
@@ -615,7 +628,8 @@ job("human review: a no holds, a yes continues; the reviewer can type", async ({
   });
   eq(no, "cancel", "cancel");
   eq(
-    (await s.act({ op: "click", target: { role: "button", name: "Send" } })).evidence.reason,
+    (await s.act({ op: "click", target: { role: "button", name: "Send" } }, { throwOnRefusal: false }))
+      .evidence.reason,
     "controller_busy",
     "held after no",
   );
@@ -644,7 +658,11 @@ job("human review expires into a held pause", async ({ origin }) => {
   await s.goto(`${origin}/`);
   const d = await s.withHumanControl(() => new Promise<Json>(() => {}), { ttlMs: 1500 });
   eq(d, "cancel", "expired");
-  eq((await s.act({ op: "click", target: "#go" })).evidence.reason, "controller_busy", "held");
+  eq(
+    (await s.act({ op: "click", target: "#go" }, { throwOnRefusal: false })).evidence.reason,
+    "controller_busy",
+    "held",
+  );
 });
 job("live view: watch link streams, input refused, revoke cuts it", async ({ origin }) => {
   await using x = await open(origin);
@@ -687,7 +705,11 @@ job("openHandoffEndpoint: status, resume", async ({ origin }) => {
   const h = await s.openHandoffEndpoint({ includeViewerUrl: true });
   const au = { authorization: `Bearer ${h.token}` };
   eq((await fetch(h.viewerUrl!.split("#")[0]!)).status, 200, "viewer");
-  eq((await s.act({ op: "click", target: "#go" })).evidence.reason, "controller_busy", "paused");
+  eq(
+    (await s.act({ op: "click", target: "#go" }, { throwOnRefusal: false })).evidence.reason,
+    "controller_busy",
+    "paused",
+  );
   const r = await fetch(h.resumeUrl, {
     method: "POST",
     headers: { ...au, "content-type": "application/json" },
@@ -800,9 +822,8 @@ job("read-only egress lets reads out and stops writes", async ({ site, origin })
 job("offsite redirects are refused unless allowed", async ({ other, origin }) => {
   await using x = await open(origin);
   const n = other.hits.length;
-  const r = await x.session.goto(`${origin}/redirect?to=${encodeURIComponent(`${other.origin}/about`)}`);
-  eq(r.status, 403, "blocked");
-  ok(r.receipt.outcome !== "ok", "outcome");
+  const away = `${origin}/redirect?to=${encodeURIComponent(`${other.origin}/about`)}`;
+  await throws(() => x.session.goto(away), /offsite_redirect_blocked/, "blocked");
   eq(other.hits.length, n, "not reached");
   await using y = await open(origin, {
     egressPolicy: { followOffsiteRedirects: true, allowLoopbackOrigins: [other.origin] },

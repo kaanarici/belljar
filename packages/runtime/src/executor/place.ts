@@ -7,10 +7,10 @@ import {
   type ActionStep,
   type ActionTarget,
   attachSnapshotHelpers,
-  type PageSnapshot,
+  type SnapshotNode,
 } from "@belljar/contracts";
 import type { QuietBrowserControl } from "@belljar/engine";
-import { parseFrameRef } from "../snapshot.ts";
+import { lookUpControls, parseFrameRef } from "../snapshot.ts";
 import { pause } from "../waiting.ts";
 import type { Box, Point } from "./hand.ts";
 import { ACTIONS } from "./page-actions.ts";
@@ -18,7 +18,9 @@ import { ACTIONS } from "./page-actions.ts";
 const RETRY_MS = 20;
 const COVERED_RETRY_MS = 40;
 const STILL_MS = 32;
+const LOOK_AGAIN_MS = 50;
 const MAX_NAMED = 5;
+export const DEFAULT_TIMEOUT_MS = 3_000;
 
 /** A document that page code runs in, and where it begins in the tab's window. */
 export class Place {
@@ -45,6 +47,10 @@ export interface Aim {
   readonly place: Place;
   /** A ref or a selector. */
   readonly target?: string;
+  /** What the caller calls it, when they did so by role and name. */
+  readonly name?: string;
+  /** What was found by it. */
+  readonly node?: SnapshotNode;
   readonly point?: Point;
   readonly snapshotId?: number;
 }
@@ -55,55 +61,81 @@ const isPoint = (target: ActionTarget): target is Point =>
 export const refOf = (target: ActionTarget): string | undefined =>
   typeof target === "string" ? target : target.ref;
 
-function describeQuery({ role, name, exact }: ActionQueryTarget): string {
-  const named = name === undefined ? "" : `name${exact ? "==" : "~="}${JSON.stringify(name)}`;
-  return `query(${[role && `role=${role}`, named].filter(Boolean).join(" ")})`;
-}
+/** `button "Send"`. */
+const describeQuery = ({ role, name }: ActionQueryTarget) =>
+  [role, name !== undefined && JSON.stringify(name)].filter(Boolean).join(" ");
 
 /** What receipts call the target of a step. */
 export function describeTarget(step: ActionStep): string | undefined {
-  if ("url" in step) return step.url;
-  if ("selector" in step) return step.selector;
-  const target = "target" in step ? step.target : undefined;
-  if (target === undefined || typeof target === "string") return target;
+  // It may be a step that was refused for making no sense.
+  const { url, selector, target } = Object(step) as {
+    url?: string;
+    selector?: string;
+    target?: ActionTarget;
+  };
+  if (url !== undefined || selector !== undefined) return url ?? selector;
+  if (!target || typeof target !== "object") return target;
   if (isPoint(target)) return `point(${target.x},${target.y})`;
   return target.ref ?? describeQuery(target);
 }
 
-/** Named by role and name, and so looked up in the last snapshot. */
+/** Named by role and name, and so looked up on the page. */
 export const isQuery = (target: ActionTarget): target is ActionQueryTarget =>
   typeof target === "object" && target.ref === undefined && !isPoint(target);
 
-/** The one element of the last snapshot that fits a role and a name. Several, or none, are refused. */
-export function findByName(
+/** What is there instead: controls of the role that was asked for, or any. */
+function others(nodes: readonly SnapshotNode[], role?: string): string {
+  const alike = nodes.filter((node) => node.name && (!role || node.role === role.trim().toLowerCase()));
+  if (!alike.length) return role ? `the page has no ${role}` : "the page has no controls with a name";
+  const names = [...new Set(alike.map(({ role, name }) => `${role} ${JSON.stringify(name)}`))];
+  return `there is ${names.slice(0, MAX_NAMED).join(", ")}${names.length > MAX_NAMED ? ", ..." : ""}`;
+}
+
+/** The one control with this role and name. A page may still be making it, so it gets some time. */
+async function lookUp(
+  control: QuietBrowserControl,
   query: ActionQueryTarget,
-  page: Pick<PageSnapshot, "nodes" | "snapshotId"> | undefined,
-): { ref: string; snapshotId: number } {
-  const { role, name, exact } = query;
-  if (role === undefined && name === undefined)
-    throw new ActionRefusalError("target_not_found", "query target needs a role or a name");
-  if (!page)
-    throw new ActionRefusalError("target_not_found", "query target needs a snapshot; take one first");
-  const { findAll } = attachSnapshotHelpers({ ...page });
-  const fitting = findAll({ role, name, exact });
-  // One that has exactly this name is meant, whatever else contains it.
-  const named = fitting.length > 1 && name !== undefined ? findAll({ role, name, exact: true }) : [];
-  const [found, ...others] = named.length === 1 ? named : fitting;
-  const [where, what] = [`snapshot ${page.snapshotId}`, describeQuery(query)];
-  if (!found) throw new ActionRefusalError("target_not_found", `no node in ${where} matches ${what}`);
-  if (others.length) {
-    const refs = [found, ...others].slice(0, MAX_NAMED).map(({ ref }) => ref);
-    const detail = `${others.length + 1} nodes in ${where} match ${what}: ${refs.join(", ")}`;
-    throw new ActionRefusalError("ambiguous_ref", detail);
+  timeoutMs: number,
+): Promise<SnapshotNode> {
+  for (const deadline = Date.now() + timeoutMs; ; ) {
+    const from = performance.now();
+    const nodes = await lookUpControls(control);
+    let alike: readonly SnapshotNode[] = [];
+    try {
+      const page = attachSnapshotHelpers({ nodes }, (message, fitting) => {
+        alike = fitting;
+        return new Error(message);
+      });
+      const found = page.find(query);
+      if (found) return found;
+    } catch (error) {
+      if (!alike.length) throw error;
+      const listed = alike.slice(0, MAX_NAMED).map(async ({ ref, role, name = "" }) => {
+        const { frameIndex, ref: inner = ref } = parseFrameRef(ref) ?? {};
+        const own = await new Place(control, frameIndex).call<string | null>("ownRef", { ref: inner });
+        const shown = frameIndex === undefined ? own : own?.replace("@e", `@f${frameIndex}e`);
+        return [role, JSON.stringify(name), shown].filter(Boolean).join(" ");
+      });
+      const more = alike.length > MAX_NAMED ? ", ..." : "";
+      throw new ActionRefusalError(
+        "ambiguous_ref",
+        `${alike.length} controls fit ${describeQuery(query)}: ${(await Promise.all(listed)).join(", ")}${more}`,
+      );
+    }
+    if (Date.now() >= deadline)
+      throw new ActionRefusalError(
+        "target_not_found",
+        `There is no ${query.role ? "" : "control named "}${describeQuery(query)} on the page; ${others(Object.values(nodes), query.role)}`,
+      );
+    // A large page takes a while to look through, and has to do its own work too.
+    await pause(Math.min(Math.max(LOOK_AGAIN_MS, 2 * (performance.now() - from)), deadline - Date.now()));
   }
-  return { ref: found.ref, snapshotId: page.snapshotId };
 }
 
 /** Finds out what a step means by its target. The element itself is looked for later, in the page. */
 export async function aimAt(
   control: QuietBrowserControl,
   step: ActionStep,
-  page: PageSnapshot | undefined,
   pinned: number | undefined,
 ): Promise<Aim> {
   const top = new Place(control);
@@ -118,12 +150,15 @@ export async function aimAt(
       );
     return { place: top, point: { x, y } };
   }
-  const found = isQuery(wanted) ? findByName(wanted, page) : undefined;
-  const snapshotId = pinned ?? found?.snapshotId;
-  const target = found?.ref ?? refOf(wanted) ?? "";
-  const inFrame = parseFrameRef(target);
-  if (!inFrame) return { place: top, target, snapshotId };
-  return { place: await Place.inFrame(control, inFrame.frameIndex), target: inFrame.ref, snapshotId };
+  const { timeoutMs = DEFAULT_TIMEOUT_MS } = step as { timeoutMs?: number };
+  const node = isQuery(wanted) ? await lookUp(control, wanted, timeoutMs) : undefined;
+  const found = node?.ref ?? refOf(wanted as ActionTarget) ?? "";
+  const inFrame = parseFrameRef(found);
+  const place = inFrame ? await Place.inFrame(control, inFrame.frameIndex) : top;
+  const target = inFrame?.ref ?? found;
+  // It has just been looked up, in a table that no snapshot of the caller changes.
+  if (node) return { place, target: target.replace("@e", "@n"), name: describeTarget(step), node };
+  return { place, target, snapshotId: pinned };
 }
 
 /** The page and the target before the input, as the page code tells it. */

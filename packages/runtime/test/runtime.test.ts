@@ -697,13 +697,13 @@ describe("packages/runtime pure primitives", () => {
         expect(navElapsedMs).toBeLessThan(500);
         expect(clickReceipt.settledMs ?? 0).toBeLessThan(500);
 
-        // 6. Unknown / missing op is deterministically refused with reason "unsupported_op"
+        // 6. A step that makes no sense is refused, and none of its batch runs
         const missingOpRes = await session.run([{ type: "click", target: "@e1" } as unknown as ActionStep]);
         expect(missingOpRes.ok).toBe(false);
         expect(missingOpRes.outcome).toBe("action_failed");
-        expect(missingOpRes.steps[0]?.ok).toBe(false);
-        expect(missingOpRes.steps[0]?.effect).toBe("refused");
-        expect(missingOpRes.steps[0]?.evidence?.reason).toBe("unsupported_op");
+        expect(missingOpRes.steps).toEqual([]);
+        expect(missingOpRes.effect).toBe("refused");
+        expect(missingOpRes.evidence?.reason).toBe("invalid_step");
 
         const bogusOpRes = await session.act({ op: "teleport" } as unknown as ActionStep);
         expect(bogusOpRes.ok).toBe(false);
@@ -1200,7 +1200,7 @@ describe("packages/runtime pure primitives", () => {
           { op: "fill", target: inputRejectRef!, value: "rejected-val" },
           { snapshotId: rebindSnap.snapshotId },
         );
-        expect(rejectFill.effect).toBe("suspected_noop");
+        expect(rejectFill).toMatchObject({ ok: false, effect: "refused", outcome: "action_failed" });
         expect(rejectFill.evidence.valueReadback).toBe("");
 
         // 4B. Strict same-frame negative control: removing main-doc input MUST NOT bind to iframe's same-name combobox!

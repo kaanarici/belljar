@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, test } from "bun:test";
 import { attachSnapshotHelpers, type SnapshotNode } from "@belljar/contracts";
-import { findByName } from "../src/executor/place.ts";
 import { executeSandboxedScript } from "../src/script.ts";
 
 const ORIGIN = "https://shop.test";
@@ -38,15 +37,12 @@ describe("unified snapshot target matching", () => {
     expect(snap.findAll({ name: stickyRe }).map((n) => n.ref)).toEqual(["@e1", "@e2"]);
     expect(stickyRe.lastIndex).toBe(0);
 
-    // Whitespace normalization is shared by findAll and steps that name their target.
+    // Neither spaces nor case matter, and an exact name wins over one that contains it.
     const spacedSnap = makeSnap([
       { ref: "@e3", role: "button", tag: "button", name: "  Place   order  " },
       { ref: "@e4", role: "button", tag: "button", name: "Place order now" },
     ]);
-    expect(findByName({ role: " BUTTON ", name: "place order" }, spacedSnap)).toEqual({
-      ref: "@e3",
-      snapshotId: 7,
-    });
+    expect(spacedSnap.find({ role: " BUTTON ", name: "place order" })?.ref).toBe("@e3");
 
     // Sandboxed script VM uses the same unified matcher and also matches both Buy nodes for /Buy/g.
     const vmRes = await executeSandboxedScript<string[]>(
@@ -65,30 +61,26 @@ describe("unified snapshot target matching", () => {
       },
       `
         const s = await page.snapshot();
+        try { s.find({ name: "Buy" }); } catch (error) { log(error.reason, error.message); }
         return s.findAll({ name: /Buy/g }).map((n) => n.ref);
       `,
       { timeoutMs: 2_000 },
     );
     expect(vmRes.ok).toBe(true);
     expect(vmRes.value).toEqual(["@e1", "@e2"]);
+    expect(vmRes.logs).toEqual(['ambiguous_ref 2 elements match: button "Buy" @e1, button "Buy" @e2']);
   });
 
   test("a name that fits several is refused with their refs, unless one of them has exactly that name", () => {
     const named = (...names: string[]) =>
       makeSnap(names.map((name, i) => ({ ref: `@e${i + 1}`, role: "button", tag: "button", name })));
-    const reasonOf = (find: () => unknown) => {
-      try {
-        find();
-      } catch (error) {
-        const { reason, message } = error as { reason: string; message: string };
-        return [reason, message.match(/@e\d/g)?.join(" ")];
-      }
-      return undefined;
+    const refused = {
+      reason: "ambiguous_ref",
+      message: '2 elements match: button "Buy" @e1, button "Buy" @e2',
     };
-    const twice = named("Buy", "Buy");
-    expect(reasonOf(() => findByName({ name: "Buy" }, twice))).toEqual(["ambiguous_ref", "@e1 @e2"]);
-    expect(reasonOf(() => findByName({ name: "Sell" }, twice))).toEqual(["target_not_found", undefined]);
-    expect(reasonOf(() => findByName({ name: "Buy" }, undefined))).toEqual(["target_not_found", undefined]);
-    expect(findByName({ name: "Buy" }, named("Buy now", "Buy", "Buy later")).ref).toBe("@e2");
+    for (const query of [{ name: "Buy" }, { role: "button" }, { name: /buy/i }, { name: "buy", exact: true }])
+      expect(() => named("Buy", "Buy").find(query)).toThrow(expect.objectContaining(refused));
+    expect(named("Buy", "Buy").find({ name: "Sell" })).toBeUndefined();
+    expect(named("Buy now", "Buy", "Buy later").find({ name: "Buy" })?.ref).toBe("@e2");
   });
 });

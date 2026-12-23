@@ -301,7 +301,10 @@ describe("SDK: secret handles, outbound exfil tripwire, read-only watch, redacte
         const snap = await session.snapshot({ diff: false });
         const pw = snap.find({ role: "textbox", name: "Password" });
         if (!pw) throw new Error("Password textbox not found");
-        const receipt = await session.act({ op: "fill", target: pw, secret: "a_pw" });
+        const receipt = await session.act(
+          { op: "fill", target: pw, secret: "a_pw" },
+          { throwOnRefusal: false },
+        );
         expect(receipt.effect).toBe(effect);
         if (effect === "refused") expect(receipt.evidence.reason).toBe("secret_origin_refused");
         await session.close();
