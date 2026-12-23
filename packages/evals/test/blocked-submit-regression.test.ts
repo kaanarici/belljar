@@ -8,7 +8,8 @@ import { createBrowser } from "@belljar/sdk";
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-function buildPage(mode: string, nonce: string): string {
+/** `isHeld`: the page sends its order only once it is told to, so no receipt can have seen it. */
+function buildPage(mode: string, nonce: string, isHeld: boolean): string {
   const inlineAttr = mode === "inline_invalid" ? ' oninvalid="window.__delayedOrder()"' : "";
   const prefill = mode === "valid_delayed_submit" ? ' value="ok@example.test"' : "";
   const externalInput =
@@ -35,9 +36,11 @@ function buildPage(mode: string, nonce: string): string {
     <script>
       const MODE = ${JSON.stringify(mode)};
       const NONCE = ${JSON.stringify(nonce)};
-      window.__delayedOrder = () => {
-        setTimeout(() => { fetch("/api/order?nonce=" + encodeURIComponent(NONCE), { method: "POST" }); }, 260);
+      const order = () => {
+        if (${isHeld} && !document.documentElement.dataset.go) return setTimeout(order, 20);
+        fetch("/api/order?nonce=" + encodeURIComponent(NONCE), { method: "POST" });
       };
+      window.__delayedOrder = () => { setTimeout(order, 260); };
       const form = document.getElementById("f");
       const email = document.getElementById("email");
       const save = document.getElementById("save");
@@ -89,7 +92,7 @@ describe("HTML5 validation-blocked submit classification", () => {
       const nonce = u.searchParams.get("nonce") ?? "n0";
       if (u.pathname === "/form") {
         res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-        res.end(buildPage(u.searchParams.get("mode") ?? "blocked", nonce));
+        res.end(buildPage(u.searchParams.get("mode") ?? "blocked", nonce, !u.searchParams.has("late")));
         return;
       }
       if (u.pathname === "/api/order" && req.method === "POST") {
@@ -111,6 +114,9 @@ describe("HTML5 validation-blocked submit classification", () => {
     await new Promise<void>((r) => srv?.close(() => r()));
     expect(browser.liveTrackedPids).toEqual([]);
   });
+
+  const letGo = (session: Awaited<ReturnType<typeof browser.open>>) =>
+    session.act({ op: "eval", fn: `() => { document.documentElement.dataset.go = "1"; }` });
 
   test("blocked submit with only form submit listener is suspected_noop; any active handler stays unverifiable", async () => {
     const session = await browser.open({
@@ -144,13 +150,18 @@ describe("HTML5 validation-blocked submit classification", () => {
         "valid_delayed_submit",
       ] as const) {
         const nonce = `n-${mode}`;
-        const res = await runMode(mode, nonce);
-        expect(res.ok).toBe(false);
-        expect(res.effect).toBe("unverifiable");
-        expect(res.outcome).toBe("action_unknown_after_dispatch");
-        expect(res.evidence.reason).toBe("unconfirmed_handler_activity");
+        const { ok, effect, outcome, evidence } = await runMode(mode, nonce);
+        expect({ mode, ok, effect, outcome, reason: evidence.reason }).toEqual({
+          mode,
+          ok: false,
+          effect: "unverifiable",
+          outcome: "action_unknown_after_dispatch",
+          reason: "unconfirmed_handler_activity",
+        });
+        expect([mode, orders.get(nonce) ?? 0]).toEqual([mode, 0]);
+        await letGo(session);
         await sleep(360);
-        expect(orders.get(nonce)).toBe(1);
+        expect([mode, orders.get(nonce)]).toEqual([mode, 1]);
       }
 
       // > 20 invalid controls without listeners must still classify as unverifiable (truncated set is unknown).
@@ -164,6 +175,44 @@ describe("HTML5 validation-blocked submit classification", () => {
       await session.close("completed");
     }
   }, 90_000);
+
+  test("an order that arrives before a late receipt is in it, and confirms the click", async () => {
+    const session = await browser.open({
+      principalId: "blocked-submit-late",
+      egressPolicy: { allowLoopbackOrigins: [origin] },
+    });
+    const origSend = QuietCdpClient.prototype.send;
+    try {
+      for (const mode of ["invalid_listener", "click_listener", "valid_delayed_submit"]) {
+        const nonce = `late-${mode}`;
+        await session.goto(`${origin}/form?mode=${mode}&nonce=${nonce}&late`, { waitUntil: "load" });
+        // Chrome confirms the click only once the order was sent, as on a machine that has too much to do.
+        QuietCdpClient.prototype.send = async function <T extends object>(
+          method: string,
+          params?: object,
+          to?: Parameters<typeof origSend>[2],
+        ): Promise<T> {
+          const reply = (await origSend.call(this, method, params, to)) as T;
+          const isRelease = params && "type" in params && params.type === "mouseReleased";
+          for (let i = 0; isRelease && i < 200 && !orders.has(nonce); i++) await sleep(10);
+          return reply;
+        };
+        const target = { role: "button", name: "Save Profile" };
+        const { ok, effect, evidence } = await session.act({ op: "click", target });
+        QuietCdpClient.prototype.send = origSend;
+        expect({
+          mode,
+          ok,
+          effect,
+          status: evidence.requestMatched?.status,
+          orders: orders.get(nonce),
+        }).toEqual({ mode, ok: true, effect: "confirmed", status: 200, orders: 1 });
+      }
+    } finally {
+      QuietCdpClient.prototype.send = origSend;
+      await session.close("completed");
+    }
+  }, 60_000);
 
   test("rejected CDP listener-probe calls propagate as unknown and never classify blocked submit as suspected_noop", async () => {
     const session = await browser.open({
@@ -211,6 +260,7 @@ describe("HTML5 validation-blocked submit classification", () => {
         expect(res.outcome).toBe("action_unknown_after_dispatch");
         expect(res.evidence.reason).toBe("unconfirmed_handler_activity");
         if (fault.mode === "invalid_listener") {
+          await letGo(session);
           await sleep(360);
           expect(orders.get(nonce)).toBe(1);
         }
