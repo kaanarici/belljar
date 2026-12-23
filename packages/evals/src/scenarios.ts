@@ -146,22 +146,18 @@ const apiExport: Scenario = async ({ visit, sites }) => {
 };
 
 const downloads: Scenario = async ({ visit }) => {
-  const folders = () => readdirSync(tmpdir()).filter((name) => name.startsWith("belljar-downloads-"));
-  const before = new Set(folders());
-  const own = await visit("/download", async (session) => {
+  const path = await visit("/download", async (session) => {
     await session.act({ op: "click", target: find(await session.snapshot(), (n) => n.role === "link").ref });
     const { filename, suggestedFilename } = await session.waitForDownload(8_000);
     assert.equal(suggestedFilename, "quarterly-report.csv");
     const { data = [] } = await session.downloadFile(filename);
     assert.equal(Buffer.from(data).toString(), DOWNLOAD_CSV);
-    return folders().filter((name) => !before.has(name));
+    // Only this session's folder has a file of this name; other sessions on the machine have their own.
+    const places = readdirSync(tmpdir()).map((name) => join(tmpdir(), name, filename));
+    return places.find((place) => place.includes("belljar-downloads-") && existsSync(place));
   });
-  assert(own.length, "the session's folder is not where this check looks");
-  assert.deepEqual(
-    folders().filter((name) => own.includes(name)),
-    [],
-    "a download outlived its session",
-  );
+  assert(path, "the session's folder is not where this check looks");
+  assert(!existsSync(dirname(path)), "a download outlived its session");
   return "file read, then removed with the session";
 };
 
