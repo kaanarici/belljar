@@ -102,14 +102,14 @@ A daemon keeps the last 4,096 creates of each tenant until 24 hours after the se
 
 ## How many sessions a daemon takes
 
-A daemon asks the machine, not a fixed count. A session gets in when all of this holds:
+A daemon asks the machine, not a fixed count, and so does `createBrowser()` in your own program: there `maxConcurrent` is the most there can be, `admission: false` leaves the machine out of it (then 8, or `maxConcurrent`), and `open({ waitMs })` waits for room. Under Node on a Mac the machine cannot be asked, and it is always so. A session gets in when all of this holds:
 
 - **Memory:** what is free, less a reserve (a tenth of the memory, at least 512 MiB) and less what the sessions here are still expected to grow by, is enough for one more. A session that has run for 5 seconds is expected to need what it needed at most so far. A new one is expected to need what nine out of ten sessions here stay below; as long as more are new than have shown their size, it counts with 1,200 MiB. The first session only has to fit: 256 MiB besides half of the reserve.
 - **Processors:** work waited for a processor in less than half of the last two seconds. The first eight, or one for each core where that is more, are always let in. Beyond that, only half as many as there are cores (at least two) may come every two seconds, so that how busy they are shows before more follow.
 
 Browsers start a few at a time (half as many as there are cores, at least two). A session whose browser has to wait for its turn says so in its status (`startsInMs`), and in its readiness receipt afterwards (`phases.queueMs`).
 
-While sessions keep coming (two came within a minute), the daemon keeps one browser started for the next one, and two when three came within 10 seconds, but never more than two in all. It is used once, by one session, like any other. Such a browser takes about 130 MiB, and there is none while a session waits for its turn, while the processors are more than a fifth under pressure, or without memory to spare. It ends a minute after the last session came, and at once when a session needs its memory. `--warm-pool` sets a fixed number instead, which is kept whatever the machine is doing.
+While sessions keep coming (two came within a minute), the daemon keeps one browser started for the next one, and two when three came within 10 seconds, but never more than two in all. Outside of such a rush it starts that one when the session that has just come is over or a second old, so as not to slow it down. It is used once, by one session, like any other. Such a browser takes about 130 MiB, and there is none while a session waits for its turn, while the processors are more than a fifth under pressure, or without memory to spare. It ends a minute after the last session came, and at once when a session needs its memory. `--warm-pool` sets a fixed number instead, which is kept whatever the machine is doing.
 
 Everybody else gets `429 capacity_refused` with `Retry-After`. The reason is also what `/v1/capacity` (`refusing`) and `/metrics` (`belljar_daemon_refusing`) show:
 
@@ -120,7 +120,7 @@ Everybody else gets `429 capacity_refused` with `Retry-After`. The reason is als
 | `too_many_starting`        | Many have just come                                       | Waiting: up to two seconds     |
 | `max_active_slots_reached` | `--max-concurrent` sessions are running                   | A higher limit                 |
 
-A page can still grow to any size after its session was let in. When less than half of the reserve is left, or one that has grown beyond 1,200 MiB would leave nothing within a second, the daemon ends the session that uses the most, and the next one if that was not enough. Its caller gets `410 lease_expired` with `host_memory_exhausted`, webhooks get `lease.lost`, and `belljar_daemon_evictions_total` counts it. Pages that take gigabytes within a second or two can be faster than that. Then the kernel ends one of their processes.
+A page can still grow to any size after its session was let in. When less than half of the reserve is left, or one that has grown beyond 1,200 MiB would leave nothing within a second, the daemon ends the session that uses the most, and the next one if that was not enough. Its caller gets `410 lease_expired` with `host_memory_exhausted` (in your own program a `SessionClosedError` with that `reason`), webhooks get `lease.lost`, and `belljar_daemon_evictions_total` counts it. Pages that take gigabytes within a second or two can be faster than that. Then the kernel ends one of their processes.
 
 Free memory is `MemAvailable` on Linux, or what is left of the tightest cgroup v2 limit around the daemon: `docker run --memory` and systemd's `MemoryMax=` and `MemoryHigh=` count, cgroup v1 limits do not. Processor pressure comes from the kernel's pressure figures (PSI), and where there are none, from how busy the processors are. On macOS memory is what the kernel's own low-memory handling goes by, and processors count by how busy they are. Firecracker machines count with all of `--fc-mem-mib`, as they never give memory back.
 
