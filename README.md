@@ -399,7 +399,7 @@ Runnable OpenAI, Anthropic and local-model examples live in [examples/llm/](exam
 
 ## Scope and limits
 
-- **The secret tripwire is defense in depth.** It catches known secret values, and common encodings of them, leaving for the wrong origin. It does not replace the egress allow-list or least-privilege credentials.
+- **The secret tripwire is defense in depth.** It catches known secret values, and [common encodings of them](SECURITY.md#which-copies-of-a-secret-are-blocked), leaving for the wrong origin. It does not replace the egress allow-list or least-privilege credentials.
 - **Forks are same-principal only.** A fork copies cookies and storage, so clones stay with the tenant that owns the source. Read-only branches block writes, but side-effecting GETs still go out.
 - **Platform verification.** Linux x86_64 with official Google Chrome is the primary platform, verified on every push and pull request by [GitHub Actions CI](.github/workflows/ci.yml) and locally via `bun run check:ci`. macOS with local Chrome works for developer-local use. Firecracker/KVM stays experimental with no automated KVM CI.
 - **Firecracker needs Linux x86_64 with `/dev/kvm`.** macOS and plain Linux run the local Chrome backend, which is not a multi-tenant boundary. The microVM paths are experimental and have no automated CI on real KVM.

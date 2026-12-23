@@ -67,7 +67,7 @@ export interface Exchange {
   readonly method: string;
   readonly resourceType: Contracts.ResourceType;
   /** As the receipt shows them. */
-  readonly shown: { readonly url: string; readonly requestHeaders: Record<string, string> };
+  readonly shown: Pick<Contracts.NetworkReceipt, "method" | "url" | "origin" | "host" | "requestHeaders">;
   readonly requestId: string;
   readonly startedAtMs: number;
   bytesSent: number;
@@ -229,8 +229,7 @@ export class Egress {
       throw binding ? new EgressStop("invalid_url", 400) : new EgressStop("no_active_lease");
     }
     const { vault } = binding;
-    const shown = redactUrl(url);
-    const requestHeaders = this.#headersShown(headers, vault);
+    const shown = (text: string) => vault?.redact(text) ?? text;
     return {
       binding,
       target,
@@ -238,7 +237,13 @@ export class Egress {
       resourceType,
       requestId: randomUUID(),
       startedAtMs: Date.now(),
-      shown: { url: vault?.redact(shown) ?? shown, requestHeaders },
+      shown: {
+        method: shown(method),
+        url: shown(redactUrl(url)),
+        origin: shown(target.origin),
+        host: shown(target.hostname),
+        requestHeaders: this.#headersShown(headers, vault),
+      },
       bytesSent: 0,
       bytesReceived: 0,
     };
@@ -374,7 +379,7 @@ export class Egress {
 
   /** Writes the exchange's one receipt. */
   protected record(exchange: Exchange, status: number, outcome: Outcome = {}): void {
-    const { binding, target, method, resourceType, requestId, startedAtMs, shown } = exchange;
+    const { binding, resourceType, requestId, startedAtMs, shown } = exchange;
     if (exchange.isRecorded || this.#binding !== binding) return;
     exchange.isRecorded = true;
     const { blockedReason } = outcome;
@@ -385,10 +390,7 @@ export class Egress {
       requestId,
       leaseId: binding.leaseId,
       generation: binding.generation,
-      method,
       resourceType,
-      origin: target.origin,
-      host: target.hostname,
       ...shown,
       startedAtMs,
       durationMs: Date.now() - startedAtMs,

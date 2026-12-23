@@ -94,7 +94,7 @@ export class QuietBrowserControl {
   static async attach(options: ControlOptions): Promise<QuietBrowserControl> {
     const control = new QuietBrowserControl(options);
     const { targets, log } = control;
-    const cleanups = [...targets.follow(), ...log.follow(), control.#gate.follow()];
+    const cleanups = [...targets.follow(), ...log.follow(), ...control.#gate.follow()];
     if (options.capability !== "read") cleanups.push(control.dialogs.follow());
     const offVault = options.secretVault?.onRegister(() => {
       control.#wanted += 1;

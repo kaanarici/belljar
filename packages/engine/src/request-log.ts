@@ -211,23 +211,31 @@ export class RequestLog {
     },
   ): void {
     const { leaseId, generation, secretVault: vault } = this.options;
-    const shown = redactUrl(url);
-    const { origin = "", hostname: host = "" } = parseTargetUrl(url) ?? {};
+    const shown = (text = "") => vault?.redact(text) ?? text;
+    /** Chrome leaves bytes out of some headers, so one may hold a part of a secret that is no copy of it. */
+    const cleaned = (all?: Headers) =>
+      Object.fromEntries(
+        Object.entries(this.#clean(all)).map(([name, value]) => [
+          name,
+          vault?.showsPart(name, value) ? "[REDACTED]" : value,
+        ]),
+      );
+    const { origin, hostname: host } = parseTargetUrl(url) ?? {};
     const receipt = {
       requestId,
       leaseId,
       generation,
-      method,
-      url: vault?.redact(shown) ?? shown,
-      origin,
-      host,
+      method: shown(method),
+      url: shown(redactUrl(url)),
+      origin: shown(origin),
+      host: shown(host),
       bytesSent: 0,
       bytesReceived: 0,
       durationMs: Math.max(0, Date.now() - more.startedAtMs),
       ...more,
       resourceType: resourceTypeOf(more.resourceType),
-      requestHeaders: this.#clean(headers),
-      responseHeaders: this.#clean(more.responseHeaders),
+      requestHeaders: cleaned(headers),
+      responseHeaders: cleaned(more.responseHeaders),
     };
     this.receipts.push(defined(receipt));
   }

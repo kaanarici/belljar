@@ -3,9 +3,10 @@
 // read-only session, things nobody wants loaded, and whatever the session's own hook decides.
 import type * as Contracts from "@belljar/contracts";
 import { ignored, READ_ONLY_EGRESS_BLOCKED, READ_ONLY_EGRESS_METHODS } from "@belljar/contracts";
-import type { QuietCdpClient } from "./cdp.ts";
+import type { Params, QuietCdpClient } from "./cdp.ts";
 import { leavesSite, parseTargetUrl, resolveAndValidateTarget } from "./egress.ts";
 import { type RequestLog, resourceTypeOf, type SentRequest } from "./request-log.ts";
+import { SentHeaders } from "./sent-headers.ts";
 import type { ControlOptions, Rules, Target, Targets } from "./targets.ts";
 
 export const EVERY_REQUEST = ["http://*", "https://*"].map((urlPattern) => ({
@@ -52,6 +53,7 @@ const allowed = (headers: Record<string, string> = {}): HeaderEntry[] =>
 
 export class RequestGate {
   hook: Contracts.RequestHookHandler | null = null;
+  readonly #sent = new SentHeaders();
 
   constructor(
     private readonly cdp: QuietCdpClient,
@@ -91,11 +93,29 @@ export class RequestGate {
     };
   }
 
-  follow(): () => void {
-    return this.cdp.on("Fetch.requestPaused", (params, sessionId) => {
-      const target = this.targets.get(sessionId);
-      if (target) this.#handle(params as unknown as Paused, target).catch(ignored("gate"));
-    });
+  follow(): (() => void)[] {
+    const { secretVault } = this.options;
+    const on = (method: string, handler: (params: Params, target: Target) => void) =>
+      this.cdp.on(method, (params, sessionId) => {
+        const target = this.targets.get(sessionId);
+        if (target) handler(params, target);
+      });
+    const drop = ({ requestId }: Params) => this.#sent.drop(String(requestId));
+    return [
+      on("Fetch.requestPaused", (params, target) => {
+        this.#handle(params as unknown as Paused, target).catch(ignored("gate"));
+      }),
+      on("Network.requestWillBeSent", (params, { sessionId }) => {
+        const { url } = params.request as SentRequest;
+        if (url.startsWith("https:") && secretVault?.guards(url)) this.#sent.add(sessionId, params);
+      }),
+      on("Network.loadingFinished", drop),
+      on("Network.loadingFailed", drop),
+      on("Page.frameNavigated", ({ frame }, { sessionId }) => {
+        if (!(frame as { parentId?: string }).parentId) this.#sent.leave(sessionId);
+      }),
+      this.cdp.on("Target.detachedFromTarget", ({ sessionId }) => this.#sent.leave(String(sessionId))),
+    ];
   }
 
   async #handle(paused: Paused, target: Target): Promise<void> {
@@ -123,10 +143,8 @@ export class RequestGate {
     const exfil = await this.#findSecret(paused, target);
     if (exfil) {
       const isUnread = exfil.encoding === "unscannable";
-      const refused = refuse(
-        isUnread ? "exfiltration_unscannable_body" : "exfiltration_blocked",
-        "AccessDenied",
-      );
+      const reason = isUnread ? `exfiltration_unscannable_${exfil.location}` : "exfiltration_blocked";
+      const refused = refuse(reason, "AccessDenied");
       this.options.onExfilAttempt?.(exfil);
       return refused;
     }
@@ -183,14 +201,23 @@ export class RequestGate {
     }
   }
 
-  /** The secret a request would carry to a place it is not for. A body that cannot be read in full counts as one. */
+  /** The secret a request would carry to a place it is not for. What cannot be read in full counts as one. */
   async #findSecret(
     { request, networkId }: Paused,
     target: Target,
   ): Promise<Contracts.ExfilAttemptEvent | null> {
     const { secretVault: vault } = this.options;
-    if (!vault?.size) return null;
-    const { url, headers, postDataEntries: entries = [], postData, hasPostData } = request;
+    const { url, postDataEntries: entries = [], postData, hasPostData } = request;
+    if (!vault?.guards(url)) return null;
+    let { headers = {} } = request;
+    if (url.startsWith("https:")) {
+      // Chrome leaves bytes out of the headers it reports here.
+      let exact = this.#sent.take(networkId ?? "", url);
+      const hidden = exact ? null : vault.hiddenCopy(url, headers);
+      if (hidden && networkId) exact = await this.#sent.wait(networkId, url);
+      if (hidden && !exact) return hidden;
+      headers = { ...headers, ...exact };
+    }
     // An entry without its bytes is a file or a blob.
     const isUnread = entries.some(({ bytes }) => typeof bytes !== "string");
     let body: string | Uint8Array | undefined = entries.length
@@ -207,7 +234,7 @@ export class RequestGate {
       const text = read?.postData;
       body = text !== undefined && read?.base64Encoded ? Buffer.from(text, "base64") : text;
     }
-    const found = vault.inspectOutbound({ url, headers, body: isUnread ? undefined : body });
+    const found = await vault.inspectInTurns({ url, headers, body: isUnread ? undefined : body });
     const hasUnreadBody = isUnread || (hasPostData && body === undefined);
     return found ?? (hasUnreadBody ? vault.unscannableBody(url) : null);
   }

@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { formatGenerationEtag } from "@belljar/contracts";
 import { startDaemon } from "@belljar/daemon";
 import { startRouter } from "@belljar/fleet";
+import { EncryptedProfileStore } from "@belljar/runtime";
 import { ask, KEY, until } from "../../packages/daemon/test/harness.ts";
 import { buildGo, CLIENTS } from "../../packages/sdk/test/clients.ts";
 import { LossyNetwork } from "../../packages/sdk/test/lossy-network.ts";
@@ -22,7 +23,7 @@ const site = Bun.serve({
     if (pathname === "/clicked") clicks += 1;
     if (pathname !== "/") return new Response("ok");
     const page = `<button id="go" onclick="fetch('/clicked')">Go</button>`;
-    return new Response(page, { headers: { "content-type": "text/html" } });
+    return new Response(page, { headers: { "content-type": "text/html", "set-cookie": "theme=dark" } });
   },
 });
 const { origin } = site.url;
@@ -31,7 +32,7 @@ const daemon = startDaemon({
   apiKeys: [{ keyId: "a", key: KEY, principalId: "tenant-a", allowAnyLoopback: true }],
   routerServiceTokens: [{ token: SERVICE, allowAnyLoopback: true }],
   capacityReaderKeys: [SERVICE],
-  encryptionKey: new Uint8Array(32).fill(7),
+  profiles: new EncryptedProfileStore({ masterKey: new Uint8Array(32).fill(7) }),
   local: { warmPoolSize: 0, maxConcurrent: 2 },
 });
 const router = startRouter({

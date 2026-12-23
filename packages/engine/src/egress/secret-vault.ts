@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
+import { setImmediate as nextLoop } from "node:timers/promises";
 import type * as Contracts from "@belljar/contracts";
 import { isValidSecretName, SecretVaultError } from "@belljar/contracts";
+import { CopyFinder, copiesOf, remainsOf, STEP, written } from "./secret-copies.ts";
 import { decodeBase32, generateTotp, TOTP_PERIOD_MS } from "./totp.ts";
 
 export const SECRET_SCAN_BODY_LIMIT = 256 * 1024;
@@ -13,21 +15,21 @@ const TOTP_GUARDED_WINDOWS = 2;
 const TOTP_CODES_REMEMBERED = 16;
 const EMPTY = Buffer.alloc(0);
 
-/** One written form of a secret, as text and as bytes. */
-interface Needle {
-  readonly text: string;
-  readonly bytes: Buffer;
-  readonly encoding: Contracts.ExfilEncoding;
-}
-
 interface StoredSecret {
   readonly handle: Contracts.SecretHandle;
   readonly value: string;
-  readonly needles: readonly Needle[];
+  /** What must not leave: of a TOTP seed also what it is without spaces. */
+  readonly guarded: readonly string[];
   /** Set for TOTP, whose `value` is the seed. */
   readonly totpKey?: Buffer;
   /** Codes handed out, newest last. */
-  readonly issued: Array<{ code: string; needles: readonly Needle[]; guardedUntilMs: number }>;
+  readonly issued: Array<{ code: string; guardedUntilMs: number }>;
+}
+
+/** Whose copy something is. A code may leave once it no longer works. */
+interface Guarded {
+  readonly secret: StoredSecret;
+  readonly untilMs: number;
 }
 
 export interface OutboundRequest {
@@ -43,6 +45,43 @@ export interface BodyScanner {
   end(): Buffer;
 }
 
+/** Headers a page cannot write, or only as text that Chrome reports whole. */
+const WRITTEN_BY_CHROME = /^(?:sec-.*|user-agent|origin|referer|cookie|host|date)$/i;
+
+let lastTurn: Promise<unknown> = Promise.resolve();
+/** Resolves once everything else has had a turn. Scans queue here together, so many at once delay it no more than one. */
+function turn(): Promise<unknown> {
+  lastTurn = lastTurn.then(() => nextLoop());
+  return lastTurn;
+}
+
+/** `scanner.push` for a chunk of any size, with a turn for everything else before each step. */
+export async function pushInTurns(
+  scanner: BodyScanner,
+  chunk: Uint8Array,
+): Promise<ReturnType<BodyScanner["push"]>> {
+  const forward: Buffer[] = [];
+  for (let from = 0; from < chunk.length; from += STEP) {
+    await turn();
+    const scanned = scanner.push(chunk.subarray(from, from + STEP));
+    if (scanned.exfil) return scanned;
+    forward.push(scanned.forward);
+  }
+  return { forward: Buffer.concat(forward), exfil: null };
+}
+
+/**
+ * The bytes a text from Chrome or Node may stand for. Node gives a header one character per byte; Chrome has
+ * decoded it as UTF-8 already. The text does not say which, so both count.
+ */
+const charsetsOf = (text: string): ("utf8" | "latin1")[] =>
+  /[\x80-\xff]/.test(text) && !/[^\0-\xff]/.test(text) ? ["utf8", "latin1"] : ["utf8"];
+
+function counted(exposed: readonly StoredSecret[]): (whose: Guarded) => boolean {
+  const now = Date.now();
+  return ({ secret, untilMs }) => untilMs > now && exposed.includes(secret);
+}
+
 function httpOrigin(raw: string): string | undefined {
   const url = raw.includes("*") ? null : URL.parse(raw);
   return url && /^https?:$/.test(url.protocol) ? url.origin : undefined;
@@ -56,7 +95,9 @@ function httpOrigin(raw: string): string | undefined {
 export class SecretVault implements Contracts.SecretResolver {
   readonly #secrets = new Map<string, StoredSecret>();
   readonly #listeners = new Set<() => void>();
-  #redactions: ReadonlyArray<readonly [needle: string, replacement: string]> = [];
+  /** What was made for the secrets there were at this version, each part when it was first needed. */
+  #made = { version: 0, parts: new Map<string, unknown>() };
+  #changes = 0;
   #sealed = false;
 
   constructor(
@@ -100,9 +141,9 @@ export class SecretVault implements Contracts.SecretResolver {
       ...(principalId ? { principalId } : {}),
       ...(totpKey ? { type: "totp" as const } : {}),
     });
-    const spellings = totpKey ? [value, value.replace(/[\s=-]/g, "").toUpperCase()] : [value];
-    this.#secrets.set(name, { handle, value, needles: spellings.flatMap(buildNeedles), totpKey, issued: [] });
-    this.#rebuildRedactions();
+    const guarded = totpKey ? [value, value.replace(/[\s=-]/g, "").toUpperCase()] : [value];
+    this.#secrets.set(name, { handle, value, guarded, totpKey, issued: [] });
+    this.#changes += 1;
     for (const listener of this.#listeners) listener();
     return handle;
   }
@@ -123,7 +164,7 @@ export class SecretVault implements Contracts.SecretResolver {
       if (this.#secrets.get(name)?.handle === handle) {
         if (before) this.#secrets.set(name, before);
         else this.#secrets.delete(name);
-        this.#rebuildRedactions();
+        this.#changes += 1;
       }
       throw error;
     }
@@ -140,9 +181,8 @@ export class SecretVault implements Contracts.SecretResolver {
   }
 
   delete(name: string): boolean {
-    const deleted = this.#secrets.delete(name);
-    this.#rebuildRedactions();
-    return deleted;
+    this.#changes += 1;
+    return this.#secrets.delete(name);
   }
 
   list(): Contracts.SecretHandle[] {
@@ -179,53 +219,108 @@ export class SecretVault implements Contracts.SecretResolver {
     const code = generateTotp(key, now);
     const guardedUntilMs = (Math.floor(now / TOTP_PERIOD_MS) + TOTP_GUARDED_WINDOWS) * TOTP_PERIOD_MS;
     if (!issued.some((earlier) => earlier.code === code && earlier.guardedUntilMs === guardedUntilMs)) {
-      issued.push({ code, needles: buildNeedles(code), guardedUntilMs });
+      issued.push({ code, guardedUntilMs });
       if (issued.length > TOTP_CODES_REMEMBERED) issued.shift();
-      this.#rebuildRedactions();
+      this.#changes += 1;
     }
     return code;
   }
 
   /** The first secret found leaving for an origin outside its scope: in the URL, a header, or the body. */
-  inspectOutbound({ url, headers = {}, body = EMPTY }: OutboundRequest): Contracts.ExfilAttemptEvent | null {
-    const exposed = this.#exposedTo(httpOrigin(url));
-    if (exposed.length === 0) return null;
-    const headerText = Object.entries(headers).map(([name, value]) => `${name}: ${value}`);
-    return (
-      this.#scan(exposed, url, "url", Buffer.from(url)) ??
-      this.#scan(exposed, url, "header", Buffer.from(headerText.join("\n"))) ??
-      this.#scan(exposed, url, "body", asBuffer(body))
-    );
+  inspectOutbound(request: OutboundRequest): Contracts.ExfilAttemptEvent | null {
+    const steps = this.#inspect(request);
+    let step = steps.next();
+    while (!step.done) step = steps.next();
+    return step.value;
+  }
+
+  /** The same for a body that may be long: everything else goes on while it is scanned. */
+  async inspectInTurns(request: OutboundRequest): Promise<Contracts.ExfilAttemptEvent | null> {
+    const steps = this.#inspect(request);
+    let step = steps.next();
+    for (; !step.done; step = steps.next()) await turn();
+    return step.value;
+  }
+
+  *#inspect({
+    url,
+    headers = {},
+    body = "",
+  }: OutboundRequest): Generator<void, Contracts.ExfilAttemptEvent | null> {
+    if (!this.guards(url)) return null;
+    const parts: [Contracts.ExfilAttemptEvent["location"], string | Uint8Array][] = [
+      ["url", url],
+      ...Object.entries(headers).map(([name, value]): ["header", string] => ["header", `${name}: ${value}`]),
+      ["body", body],
+    ];
+    for (const [location, part] of parts)
+      for (const bytes of typeof part === "string"
+        ? charsetsOf(part).map((c) => Buffer.from(part, c))
+        : [part]) {
+        const scanner = this.#scanner(url, location);
+        for (let from = 0; scanner && from < bytes.length; from += STEP) {
+          if (from > 0) yield;
+          const { exfil } = scanner.push(bytes.subarray(from, from + STEP));
+          if (exfil) return exfil;
+        }
+      }
+    return null;
+  }
+
+  /** Whether any secret must not go to `url`. */
+  guards(url: string): boolean {
+    return this.#exposedTo(url).length > 0;
   }
 
   /** The refusal for a body nobody could read; null when no secret is exposed to that origin anyway. */
   unscannableBody(url: string): Contracts.ExfilAttemptEvent | null {
-    const [first] = this.#exposedTo(httpOrigin(url));
+    const [first] = this.#exposedTo(url);
     return first ? this.#event(first, url, "body", "unscannable") : null;
+  }
+
+  /**
+   * The refusal for a request whose `headers`, as Chrome reports them when it pauses one, may leave a copy out: null
+   * when nothing in them is what would be left of one.
+   */
+  hiddenCopy(url: string, headers: Readonly<Record<string, string>>): Contracts.ExfilAttemptEvent | null {
+    const counts = counted(this.#exposedTo(url));
+    for (const [name, value] of Object.entries(headers)) {
+      const secret = this.#partIn(name, value, counts);
+      if (secret) return this.#event(secret, url, "header", "unscannable");
+    }
+    return null;
+  }
+  /** Whether a header, as Chrome reports it, holds what may be left of any secret. */
+  showsPart(name: string, value: string): boolean {
+    return this.#partIn(name, value, () => true) !== undefined;
+  }
+  #partIn(name: string, value: string, counts: (whose: Guarded) => boolean): StoredSecret | undefined {
+    if (!this.size || WRITTEN_BY_CHROME.test(name)) return undefined;
+    return this.#remains.find(Buffer.from(value), counts)[0]?.owner.secret;
   }
 
   /** Null when no secret is exposed to the origin of `url`. */
   bodyScanner(url: string): BodyScanner | null {
-    const exposed = this.#exposedTo(httpOrigin(url));
-    if (exposed.length === 0) return null;
-    const longest = Math.max(...exposed.flatMap(guardedNeedles).map((needle) => needle.bytes.length));
-    let tail: Buffer = EMPTY;
+    return this.#scanner(url, "body");
+  }
+  #scanner(url: string, location: Contracts.ExfilAttemptEvent["location"]): BodyScanner | null {
+    const exposed = this.#exposedTo(url);
+    if (!exposed.length) return null;
+    const search = this.#copies.search(counted(exposed));
     return {
       push: (chunk) => {
-        const window = Buffer.concat([tail, chunk]);
-        const exfil = this.#scan(exposed, url, "body", window);
-        const cut = exfil ? window.length : Math.max(0, window.length - longest + 1);
-        tail = window.subarray(cut);
-        return { forward: exfil ? EMPTY : window.subarray(0, cut), exfil };
+        const { copies, clear } = search.push(chunk);
+        const [copy] = copies;
+        if (!copy) return { forward: clear, exfil: null };
+        return { forward: EMPTY, exfil: this.#event(copy.owner.secret, url, location, copy.encoding) };
       },
-      end: () => tail,
+      end: search.end,
     };
   }
 
   /** Socket frames cannot be scanned, so a WebSocket may only go where every secret may go. */
   allowsWebSocket(url: string): boolean {
-    const origin = httpOrigin(url.replace(/^ws/i, "http"));
-    return origin !== undefined && this.#exposedTo(origin).length === 0;
+    return !this.guards(url.replace(/^ws/i, "http"));
   }
 
   /** The origins every secret allows. */
@@ -235,22 +330,38 @@ export class SecretVault implements Contracts.SecretResolver {
   }
 
   redact(text: string): string {
+    if (!this.size) return text;
     let out = text;
-    for (const [needle, replacement] of this.#redactions) out = out.replaceAll(needle, () => replacement);
+    for (const charset of charsetsOf(text)) out = this.#redactCopies(out, charset);
     const beforeEllipses = out.split("…");
     const rest = beforeEllipses.pop() ?? "";
-    out = beforeEllipses.map((part) => this.#redactCut(part)).join("") + rest;
-    return this.parent?.redact(out) ?? out;
+    return beforeEllipses.map((part) => this.#redactCut(part)).join("") + rest;
+  }
+  #redactCopies(text: string, charset: "utf8" | "latin1"): string {
+    const bytes = Buffer.from(text, charset);
+    const copies = this.#copies.find(bytes, () => true);
+    copies.sort((a, b) => a.start - b.start || b.end - a.end);
+    let [out, from] = ["", 0];
+    for (const { start, end, owner } of copies) {
+      if (start >= from)
+        out += `${bytes.toString(charset, from, start)}[REDACTED:${owner.secret.handle.name}]`;
+      from = Math.max(from, end);
+    }
+    return copies.length ? out + bytes.toString(charset, from) : text;
   }
 
-  /** Every form of every secret that `redact` takes out, the parent's included. */
-  spellings(): string[] {
-    return [...this.#redactions.map(([needle]) => needle), ...(this.parent?.spellings() ?? [])];
+  /** What each secret looks like where somebody shows it, the parent's included. */
+  spellings(): readonly string[] {
+    const values = ({ value, guarded, issued }: StoredSecret) => [
+      asShown(value),
+      ...written([...guarded, ...issued.map(({ code }) => code)]).map(({ bytes }) => bytes.toString()),
+    ];
+    return this.#once("spellings", () => [...new Set(this.#all().flatMap(values))]);
   }
 
   /** A snapshot shows a long value as `<start of value>…`, which no whole needle matches. */
   #redactCut(beforeEllipsis: string): string {
-    for (const { value, handle } of this.#secrets.values()) {
+    for (const { value, handle } of this.#all()) {
       const shown = asShown(value);
       for (let length = Math.min(shown.length, beforeEllipsis.length); length >= MIN_CUT_LENGTH; length--) {
         if (beforeEllipsis.endsWith(shown.slice(0, length))) {
@@ -269,28 +380,42 @@ export class SecretVault implements Contracts.SecretResolver {
   clear(): void {
     this.seal();
     this.#secrets.clear();
-    this.#redactions = [];
+    this.#changes += 1;
   }
 
   #all(): StoredSecret[] {
     return [...this.#secrets.values(), ...(this.parent ? this.parent.#all() : [])];
   }
 
-  #exposedTo(origin: string | undefined): StoredSecret[] {
-    return this.#all().filter((secret) => !origin || !secret.handle.allowedOrigins.includes(origin));
+  /** The secrets that may not go to `url`. */
+  #exposedTo(url: string): StoredSecret[] {
+    const origin = httpOrigin(url);
+    return this.#all().filter(({ handle }) => !origin || !handle.allowedOrigins.includes(origin));
   }
 
-  #scan(
-    exposed: readonly StoredSecret[],
-    url: string,
-    location: Contracts.ExfilAttemptEvent["location"],
-    bytes: Buffer,
-  ): Contracts.ExfilAttemptEvent | null {
-    for (const secret of exposed) {
-      const found = guardedNeedles(secret).find((needle) => bytes.includes(needle.bytes));
-      if (found) return this.#event(secret, url, location, found.encoding);
+  /** Goes up when there is something else to look for, here or in the parent. */
+  get #version(): number {
+    return this.#changes + (this.parent ? this.parent.#version : 0);
+  }
+  #once<T>(part: string, make: () => T): T {
+    const version = this.#version;
+    if (this.#made.version !== version) this.#made = { version, parts: new Map() };
+    const { parts } = this.#made;
+    if (!parts.has(part)) parts.set(part, make());
+    return parts.get(part) as T;
+  }
+  get #copies(): CopyFinder<Guarded> {
+    return this.#once("copies", () => new CopyFinder(this.#guarded(copiesOf)));
+  }
+  get #remains(): CopyFinder<Guarded> {
+    return this.#once("remains", () => new CopyFinder(this.#guarded(remainsOf)));
+  }
+  *#guarded(sought: typeof copiesOf<Guarded>): ReturnType<typeof copiesOf<Guarded>> {
+    for (const secret of this.#all()) {
+      yield* sought({ secret, untilMs: Number.POSITIVE_INFINITY }, secret.guarded);
+      for (const { code, guardedUntilMs } of secret.issued)
+        yield* sought({ secret, untilMs: guardedUntilMs }, [code]);
     }
-    return null;
   }
 
   #event(
@@ -301,39 +426,17 @@ export class SecretVault implements Contracts.SecretResolver {
   ): Contracts.ExfilAttemptEvent {
     return {
       secretName: secret.handle.name,
-      targetOrigin: httpOrigin(url) ?? "",
+      targetOrigin: this.redact(httpOrigin(url) ?? ""),
       url: this.redact(url),
       location,
       encoding,
       timestampMs: Date.now(),
     };
   }
-
-  /** Longest first, so a secret that contains another is replaced whole. */
-  #rebuildRedactions(): void {
-    this.#redactions = [...this.#secrets.values()]
-      .flatMap(({ handle, value, needles, issued }) =>
-        [
-          asShown(value),
-          ...[...needles, ...issued.flatMap((code) => code.needles)].map((needle) => needle.text),
-        ].map((text) => [text, `[REDACTED:${handle.name}]`] as const),
-      )
-      .filter(([text]) => text !== "")
-      .sort(([a], [b]) => b.length - a.length);
-  }
 }
 
 /** How a snapshot renders the value. */
 const asShown = (value: string) => value.replace(/\s+/g, " ").trim();
-
-const asBuffer = (body: string | Uint8Array): Buffer =>
-  typeof body === "string" ? Buffer.from(body) : Buffer.from(body.buffer, body.byteOffset, body.byteLength);
-
-/** Every form of the secret, plus its TOTP codes that still work. */
-function guardedNeedles({ needles, issued }: StoredSecret): readonly Needle[] {
-  const now = Date.now();
-  return [...needles, ...issued.filter((code) => code.guardedUntilMs > now).flatMap((code) => code.needles)];
-}
 
 /** Header values with every secret redacted. */
 export function scrubHeaderValues(
@@ -342,59 +445,4 @@ export function scrubHeaderValues(
 ): Record<string, string> {
   if (!vault?.size) return headers;
   return Object.fromEntries(Object.entries(headers).map(([name, value]) => [name, vault.redact(value)]));
-}
-
-const lowerHex = (text: string) => text.replace(/%[0-9A-F]{2}/g, (hex) => hex.toLowerCase());
-
-/** Percent-encodes as a browser does: everything outside printable ASCII, and `reserved`. */
-function percentEncode(value: string, reserved: string): string {
-  return [...Buffer.from(value)]
-    .map((byte) => {
-      const char = String.fromCharCode(byte);
-      const plain = byte > 0x20 && byte < 0x7f && !reserved.includes(char);
-      return plain ? char : `%${byte.toString(16).toUpperCase().padStart(2, "0")}`;
-    })
-    .join("");
-}
-
-/**
- * Base64 of the secret at each of the three offsets it can have inside a larger encoded text, such as
- * `Basic base64(user:secret)`: only the characters that depend on the secret alone.
- */
-function base64Forms(bytes: Buffer, encoding: "base64" | "base64url"): string[] {
-  return [0, 1, 2].map((offset) =>
-    Buffer.concat([Buffer.alloc(offset), bytes])
-      .toString(encoding)
-      .slice(Math.ceil((offset * 8) / 6), Math.floor(((offset + bytes.length) * 8) / 6)),
-  );
-}
-
-function buildNeedles(value: string): Needle[] {
-  const bytes = Buffer.from(value);
-  const once = encodeURIComponent(value);
-  const twice = encodeURIComponent(once);
-  const forms: Array<[Contracts.ExfilEncoding, string[]]> = [
-    ["raw", [value]],
-    [
-      "url_encoded",
-      [
-        once,
-        lowerHex(once),
-        new URLSearchParams({ v: value }).toString().slice(2),
-        // What Chrome itself writes into a URL's path and query.
-        percentEncode(value, '"#<>?`{}'),
-        percentEncode(value, `"#<>'`),
-      ],
-    ],
-    ["double_url_encoded", [twice, lowerHex(twice)]],
-    ["base64", base64Forms(bytes, "base64")],
-    ["base64url", base64Forms(bytes, "base64url")],
-  ];
-  const needles = new Map<string, Needle>();
-  for (const [encoding, texts] of forms) {
-    for (const text of texts) {
-      if (text && !needles.has(text)) needles.set(text, { text, bytes: Buffer.from(text), encoding });
-    }
-  }
-  return [...needles.values()];
 }
