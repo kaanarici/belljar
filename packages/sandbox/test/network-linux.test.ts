@@ -1,16 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
 // The network card of a machine on a real kernel. A second namespace stands in for the machine, and a third for
-// the internet. Needs root: `sudo env "PATH=$PATH" bun test packages/sandbox/test/network-linux.test.ts`.
+// the internet. All of it is inside a network of its own, so nothing on this machine changes. Needs root: `sudo env "PATH=$PATH" bun test packages/sandbox/test/network-linux.test.ts`.
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Running, run, start } from "../src/host.ts";
 import { Slots, slotAt } from "../src/slots.ts";
-import { type NetnsTapConfig, TapNetwork } from "../src/tap-network.ts";
+import { clearLeftNetworks, type NetnsTapConfig, TapNetwork } from "../src/tap-network.ts";
+import { isApart, isRoot, runApart } from "./apart.ts";
 import { inSite, SITE, sh, startInternet, TUNNEL_SERVER } from "./fake-internet.ts";
 
-const isRoot = process.platform === "linux" && process.getuid?.() === 0;
+test.if(isRoot && !isApart)(
+  "all of these pass in a network of their own, and this machine's stays as it was",
+  async () => {
+    const rules = () =>
+      sh(
+        "nft list ruleset | sed 's/counter packets [0-9]* bytes [0-9]*//'; ip -o link; ip netns; ls -ld /run/belljar || true",
+      );
+    const before = await rules();
+    const { code, out } = await runApart(import.meta.path);
+    if (code) console.error(out);
+    expect(code).toBe(0);
+    expect(out).toContain(" 0 fail");
+    expect(await rules()).toBe(before);
+  },
+  240_000,
+);
+
 const slot = slotAt(3);
 const slotsFrom3 = () => {
   const slots = new Slots();
@@ -21,7 +38,7 @@ let dir = "";
 let internet: Awaited<ReturnType<typeof startInternet>>;
 
 beforeAll(async () => {
-  if (!isRoot) return;
+  if (!isApart) return;
   dir = mkdtempSync(join(tmpdir(), "belljar-net-"));
   internet = await startInternet(dir);
 }, 30_000);
@@ -35,7 +52,7 @@ const guests: Running[] = [];
 afterEach(async () => {
   for (const guest of guests.splice(0)) await guest.kill();
   for (const card of cards.splice(0)) await card.close();
-  if (isRoot) await sh("ip netns del bj-guest 2>/dev/null || true; rm -rf /etc/netns/bj-guest");
+  if (isApart) await sh("ip netns del bj-guest 2>/dev/null || true; rm -rf /etc/netns/bj-guest");
 });
 
 /** The card, and a machine that uses it. */
@@ -72,7 +89,7 @@ const left = () =>
     (text) => text.split("\n").filter((line) => /belljar|pvh|pvn/.test(line)),
   );
 
-test.if(isRoot)(
+test.if(isApart)(
   "lets a machine reach what its lease allows, by name, on the ports of the web",
   async () => {
     const { card, guest, get } = await machine();
@@ -101,7 +118,7 @@ s.sendto(b'ping', ('%s', %s)); print(s.recv(9).decode())"`;
   60_000,
 );
 
-test.if(isRoot)(
+test.if(isApart)(
   "names nobody allowed lead nowhere",
   async () => {
     const { card, get } = await machine({ allowIpOnlyDomainPolicy: true });
@@ -112,7 +129,7 @@ test.if(isRoot)(
   60_000,
 );
 
-test.if(isRoot)(
+test.if(isApart)(
   "cuts what is under way when the lease ends, and leaves nothing on the host",
   async () => {
     const before = await left();
@@ -132,9 +149,10 @@ test.if(isRoot)(
   60_000,
 );
 
-test.if(isRoot)(
-  "takes over what a killed daemon left behind",
+test.if(isApart)(
+  "clears what a killed daemon left behind",
   async () => {
+    const before = await left();
     const at = (file: string) => JSON.stringify(join(import.meta.dir, "../src", file));
     const script = `const { TapNetwork } = await import(${at("tap-network.ts")});
     const { Slots } = await import(${at("slots.ts")});
@@ -143,23 +161,32 @@ test.if(isRoot)(
     for (let i = 0; i < ${slot.slot}; i++) slots.take();
     await new TapNetwork(slots, {}, { run, start }, ${JSON.stringify(dir)}).start();
     start(["ip", "netns", "exec", "${slot.netns}", "sleep", "61"]);
+    await run(["sh", "-c", "ip netns exec ${slot.netns} sleep 61 > /dev/null 2>&1 &"]);
+    await Bun.sleep(300);
     console.log("up");
     setInterval(() => {}, 1000);`;
     const daemon = Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "inherit" });
     await daemon.stdout.getReader().read();
     daemon.kill("SIGKILL");
     await daemon.exited;
-    const machinesLeft = () => sh("pgrep -xfc 'sleep 61' || true").then(Number);
-    expect(await machinesLeft()).toBeGreaterThan(0);
-    const { card, get } = await machine();
-    expect(await machinesLeft()).toBe(0);
-    await card.open({ allowPublicInternet: true });
-    expect(await get("http://site.test/")).toStartWith("site for");
+    const running = async () => Number(await sh("pgrep -xfc 'sleep 61' || true"));
+    for (let i = 0; i < 40 && (await running()) > 1; i++) await Bun.sleep(50);
+    // One went with the daemon. The kernel had not been told of the other yet.
+    expect(await running()).toBe(1);
+    // Its network does not, and what others have is none of our business.
+    await sh("ip netns add somebody; nft add table inet somebody");
+    expect((await left()).length).toBeGreaterThan(before.length);
+    await clearLeftNetworks({ run });
+    expect(await left()).toEqual(before);
+    expect(await running()).toBe(0);
+    expect(await sh("ip netns list")).toContain("somebody");
+    expect(await sh("nft list tables")).toContain("table inet somebody");
+    await sh("ip netns del somebody; nft delete table inet somebody");
   },
   60_000,
 );
 
-test.if(isRoot)(
+test.if(isApart)(
   "works on a host whose own firewall drops what it does not know",
   async () => {
     const rules = `table ip filter {
@@ -186,7 +213,7 @@ test.if(isRoot)(
   60_000,
 );
 
-test.if(isRoot)(
+test.if(isApart)(
   "sends everything through a WireGuard tunnel when told to",
   async () => {
     const key = async () => {

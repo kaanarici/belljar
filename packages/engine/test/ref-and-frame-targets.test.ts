@@ -107,8 +107,8 @@ describe("real-Chrome ref resolution and same-site cross-origin frames", () => {
       };
       const act = (ref: string, action: string) =>
         control.evaluateIsolated<{ ok: boolean; reason?: string; detail?: string; value?: string }>(`(() => {
-          const { __belljarResolvePinned } = globalThis[Symbol.for("belljar.isolated.dom")];
-          const r = __belljarResolvePinned(${JSON.stringify(ref)}, 1);
+          const { resolvePinned } = globalThis[Symbol.for("belljar.isolated.dom")];
+          const r = resolvePinned(${JSON.stringify(ref)}, 1);
           if (!r.ok) return { ok: false, reason: r.reason, detail: r.detail };
           const el = r.entry.el;
           ${action}
@@ -172,8 +172,8 @@ describe("real-Chrome ref resolution and same-site cross-origin frames", () => {
     const ref = renew[0]?.ref ?? "";
     const click = () =>
       control.evaluateIsolated<{ ok: boolean; reason?: string }>(`(() => {
-        const { __belljarResolvePinned } = globalThis[Symbol.for("belljar.isolated.dom")];
-        const r = __belljarResolvePinned(${JSON.stringify(ref)}, 1);
+        const { resolvePinned } = globalThis[Symbol.for("belljar.isolated.dom")];
+        const r = resolvePinned(${JSON.stringify(ref)}, 1);
         if (!r.ok) return { ok: false, reason: r.reason };
         r.entry.el.click();
         return { ok: true };

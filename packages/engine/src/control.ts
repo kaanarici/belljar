@@ -9,22 +9,24 @@ import {
   ignored,
   isDnsFailure,
   PageNotRespondingError,
+  SNAPSHOT_NODES,
 } from "@belljar/contracts";
 import type { Params, QuietCdpClient } from "./cdp.ts";
 import { Dialogs } from "./dialogs.ts";
-import type { RawSnapshotResult, RefScope } from "./dom-snapshot.ts";
 import { MAX_RECEIPTS_PER_LEASE } from "./egress/lease-egress.ts";
 import { Ring } from "./egress/ring.ts";
 import { redactUrl } from "./egress.ts";
 import { hasPlainScreen } from "./identity.ts";
 import { navigate } from "./navigation.ts";
+import type { AnswerOf, ArgsOf, OpOf, PageModule } from "./page-code.ts";
 import { printPdf } from "./pdf.ts";
 import { RequestGate } from "./request-gate.ts";
 import { type PageRequest, RequestLog } from "./request-log.ts";
 import { Screencast, type ScreencastFrame } from "./screencast.ts";
 import { SecretCover } from "./secret-cover.ts";
+import type { RawSnapshotResult, RefScope } from "./snapshot-result.ts";
 import { type CdpAddress, type ControlOptions, Targets } from "./targets.ts";
-import { DOM, type PageModule, Worlds } from "./worlds.ts";
+import { DOM, Worlds } from "./worlds.ts";
 import { WriterGate } from "./writer-gate.ts";
 
 const SELECTOR_POLL_MS = 25;
@@ -266,22 +268,25 @@ export class QuietBrowserControl {
   }
 
   /** Calls a function of Belljar's page code. */
-  async call<T>(module: PageModule, op: string, args?: unknown, frameIndex?: number): Promise<T> {
+  async call<F, K extends OpOf<F>>(
+    module: PageModule<F>,
+    op: K,
+    args?: ArgsOf<F, K>,
+    frameIndex?: number,
+  ): Promise<AnswerOf<F, K>> {
     this.assertOpen(module.isReadOnly ? undefined : op);
-    return this.#inPage(frameIndex, (target, frameId) =>
-      this.worlds.call<T>(target, module, op, args, frameId),
-    );
+    return this.#inPage(frameIndex, (target, frameId) => this.worlds.call(target, module, op, args, frameId));
   }
 
   /** Walks the page. A read-only walk numbers its own refs and leaves those of the session alone. */
   async walk(
-    options: Contracts.SnapshotOptions,
+    { maxNodes = SNAPSHOT_NODES, ...options }: Contracts.SnapshotOptions,
     scope: RefScope,
     frameIndex?: number,
   ): Promise<RawSnapshotResult> {
     this.assertOpen(scope.refs === "owner" ? "snapshot" : undefined);
     return this.#inPage(frameIndex, (target, frameId) =>
-      this.worlds.call(target, DOM, "snapshot", { options, scope }, frameId),
+      this.worlds.call(target, DOM, "snapshot", { options: { ...options, maxNodes }, scope }, frameId),
     );
   }
 

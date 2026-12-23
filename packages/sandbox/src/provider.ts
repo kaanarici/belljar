@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // Lends out Chrome in Firecracker machines, which stay apart even where a page breaks out of its browser.
 import { rmSync } from "node:fs";
-import { ExtensionValidationError, type HostAdmissionOptions } from "@belljar/contracts";
+import { ExtensionValidationError, type HostAdmissionOptions, ignored } from "@belljar/contracts";
 import type { LeaseSpec } from "@belljar/engine";
 import { createSessionDir, LeaseProvider } from "@belljar/engine/internal";
 import type { Frozen } from "./firecracker.ts";
 import { GUEST_INIT_PROTOCOL } from "./guest.ts";
-import { lockHost } from "./host.ts";
+import { endLeftMachines, lockHost, run } from "./host.ts";
 import { type SignedCohortManifest, verifyCohortManifest } from "./manifest.ts";
 import { MicroVm, type MicroVmOptions, type VmKind } from "./microvm.ts";
 import { type PrewarmedFile, prewarmSandboxAssets } from "./prewarm.ts";
 import { Slots } from "./slots.ts";
-import { assertEnforceable } from "./tap-network.ts";
+import { assertEnforceable, clearLeftNetworks } from "./tap-network.ts";
 
 /** With 512 MiB the guest's kernel kills Chrome. */
 export const MIN_FIRECRACKER_MEM_SIZE_MIB = 768;
@@ -39,6 +39,8 @@ export class FirecrackerLeaseProvider extends LeaseProvider<VmKind, MicroVm> {
   readonly #dir: string;
   readonly #slots = new Slots();
   readonly #unlock?: () => void;
+  /** Settles when nothing of an earlier daemon is in the way of new networks. */
+  readonly #cleared?: Promise<void>;
   #base?: Promise<Frozen>;
   #prewarmed?: Promise<PrewarmedFile[]>;
 
@@ -77,6 +79,9 @@ export class FirecrackerLeaseProvider extends LeaseProvider<VmKind, MicroVm> {
       renderModes: [displayMode === "xvfb" ? "xvfb" : "headless-new"],
     };
     if (egressTransport === "netns_tap") this.#unlock = lockHost();
+    endLeftMachines();
+    if (this.#unlock)
+      this.#cleared = clearLeftNetworks(options.host ?? { run }).catch(ignored("microvm: leftovers"));
     this.#dir = createSessionDir("vm");
   }
 
@@ -106,6 +111,7 @@ export class FirecrackerLeaseProvider extends LeaseProvider<VmKind, MicroVm> {
       slots: this.#slots,
       verify: () => this.#verify(),
       base: () => this.#frozen(),
+      cleared: this.#cleared,
     };
     return new MicroVm(blueprint, ...how);
   }

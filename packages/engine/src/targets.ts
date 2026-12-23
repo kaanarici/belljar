@@ -238,6 +238,11 @@ export class Targets {
   #tabWith(targetId = ""): Target | undefined {
     return [...this.#all.values()].find(({ id, parent }) => id === targetId && !parent);
   }
+  /** A frame with a session of its own, whose requests Chrome reports there. */
+  frameTarget(sessionId = ""): Target | undefined {
+    const target = this.#all.get(sessionId);
+    return target?.parent && target.type === "iframe" ? target : undefined;
+  }
   /** Calls back when another tab comes to the front. */
   onSwitch(listener: () => void): () => void {
     this.#tabListeners.add(listener);
@@ -690,6 +695,9 @@ export class Targets {
       if (target === root && owner === root && !seen.has(id)) this.#frames.delete(id);
   }
 
+  hasFrame(id: string): boolean {
+    return this.#frames.has(id);
+  }
   frame(index: number): Frame {
     for (const frame of this.#frames.values()) if (frame.index === index) return frame;
     throw new Error(`unknown cross-origin frame index ${index}`);

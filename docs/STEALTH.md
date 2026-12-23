@@ -41,7 +41,7 @@ await deSession.act({ op: "click", target: "@e4" }, { humanize: false });
   belljar browse click @e4 --no-humanize
   ```
 - **MCP (`belljar mcp`):** Pass server defaults (`belljar mcp --stealth --geo DE --allow "*"`) or per-session arguments on `browser_open` (`stealth`, `persona`, `humanize`) and per-call `humanize` overrides on `browser_act`.
-- **Firecracker microVM guest (`@belljar/sandbox` + `guest/init.c`, compiled and unit-tested, not yet booted on a live KVM microVM):** `BIND` forwards the persona's `userAgent`, `chromeScreenInfo`, `chromeWindowSize`, `chromeWindowPosition`, `chromeLocale`, `chromeAcceptLanguages`, and `chromeTimeZone` into the guest PID 1 launcher (with `--disable-infobars`, startup `Default/Preferences` `intl.accept_languages`, `TZ`/`LANG`, and prewarmed-Chrome compatibility checks) alongside full CDP `applyCoherentIdentity` and paused child-target auto-attach.
+- **Firecracker microVM guest (`@belljar/sandbox` + `guest/init.c`, compiled, unit-tested, and booted on real KVM by [its workflow](../.github/workflows/sandbox-kvm.yml), which checks the language and time zone):** `BIND` forwards the persona's `userAgent`, `chromeScreenInfo`, `chromeWindowSize`, `chromeWindowPosition`, `chromeLocale`, `chromeAcceptLanguages`, and `chromeTimeZone` into the guest PID 1 launcher (with `--disable-infobars`, startup `Default/Preferences` `intl.accept_languages`, `TZ`/`LANG`, and prewarmed-Chrome compatibility checks) alongside full CDP `applyCoherentIdentity` and paused child-target auto-attach.
 
 ## Coherent Geo-Matched Personas
 
