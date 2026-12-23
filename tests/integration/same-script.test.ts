@@ -125,9 +125,11 @@ describe.each(CLIENTS)("%s", (name, command, more) => {
         new Response(run.stderr).text(),
       ]);
       expect([said, wrong]).toEqual([EXPECTED, ""]);
-      expect(readdirSync(out).map((file) => [file, readFileSync(join(out, file), "utf8")])).toEqual(
-        Object.entries(FILES),
-      );
+      expect(
+        readdirSync(out)
+          .sort()
+          .map((file) => [file, readFileSync(join(out, file), "utf8")]),
+      ).toEqual(Object.entries(FILES));
       // The login stays where the browser ran.
       expect(existsSync(join(home, "profiles", "master.key"))).toBe(where === "on this machine");
     }, 90_000);
