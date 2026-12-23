@@ -38,6 +38,8 @@ export interface RelayOptions {
   readonly secrets: StandIns;
   /** Where to listen instead of at a port. */
   readonly socketFile?: string;
+  /** A person takes the browser, or hands it back. */
+  readonly onPerson: (what: "took over" | "handed back") => void;
   /** Copies a file as a program in the room would, to where such programs cannot change it. */
   readonly stage: (path: string) => Promise<string>;
 }
@@ -121,11 +123,25 @@ export interface Relay {
 
 export function openRelay(options: RelayOptions, onLeft: () => void): Relay {
   const path = `/${randomBytes(24).toString("base64url")}`;
-  const server = Bun.serve<{ client?: Client }>({
+  /** The people who have the browser. Programs wait for them. */
+  const people = new Set<object>();
+  let handedBack = Promise.withResolvers<void>();
+  const hold = (person: object, isHeld: boolean) => {
+    if (people.has(person) === isHeld) return;
+    if (isHeld) people.add(person);
+    else people.delete(person);
+    if (people.size) return void (isHeld && people.size === 1 && options.onPerson("took over"));
+    options.onPerson("handed back");
+    handedBack.resolve();
+    handedBack = Promise.withResolvers();
+  };
+  const server = Bun.serve<{ client?: Client; readonly isPerson: boolean }>({
     ...(options.socketFile ? { unix: options.socketFile } : { hostname: "127.0.0.1", port: 0 }),
     fetch(request, server) {
-      if (new URL(request.url).pathname !== path) return new Response("Not found", { status: 404 });
-      return server.upgrade(request, { data: {} })
+      const { pathname } = new URL(request.url);
+      const isPerson = pathname === `${path}/person`;
+      if (!isPerson && pathname !== path) return new Response("Not found", { status: 404 });
+      return server.upgrade(request, { data: { isPerson } })
         ? undefined
         : new Response("WebSocket only", { status: 426 });
     },
@@ -158,11 +174,13 @@ export function openRelay(options: RelayOptions, onLeft: () => void): Relay {
         chrome.onclose = () => socket.close(1001, "the room is closed");
       },
       message(socket, message) {
-        const { client } = socket.data;
+        const { client, isPerson } = socket.data;
         if (!client) return;
         client.turn = client.turn.then(
           async () => {
-            const { id, method, params = {}, sessionId } = JSON.parse(String(message));
+            const { id, method, params = {}, sessionId, hold: isHeld } = JSON.parse(String(message));
+            if (isPerson && isHeld !== undefined) return hold(client, isHeld);
+            while (!isPerson && people.size) await handedBack.promise;
             const answer = (reply: object) => void socket.send(JSON.stringify({ id, sessionId, ...reply }));
             try {
               const vetted = await vet(String(method), params, client.whole.has(sessionId), options);
@@ -179,7 +197,9 @@ export function openRelay(options: RelayOptions, onLeft: () => void): Relay {
         );
       },
       close(socket) {
-        socket.data.client?.chrome.close();
+        const { client } = socket.data;
+        client?.chrome.close();
+        if (client) hold(client, false);
         onLeft();
       },
     },

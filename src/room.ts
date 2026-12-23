@@ -26,15 +26,23 @@ export interface RoomOptions {
   readonly login?: string;
   readonly minutes?: number;
   readonly requests?: number;
+  /** A proxy to reach the sites through: http://user:password@host:port. */
+  readonly proxy?: string;
   /** Whether a site may be this computer or in its network. A name that leads there never is by itself. */
   readonly mayBePrivate?: boolean;
 }
 
-const PAGE_FILE = `// The room's page, as you left it. Playwright. End a script with process.exit().
-import { chromium } from "playwright-core";
+const PAGE_FILE = `// The room's browser, as you left it. Playwright. End a script with process.exit().
+import { chromium, type Page } from "playwright-core";
 export const browser = await chromium.connectOverCDP(process.env.BROWSER!);
 export const context = browser.contexts()[0]!;
-export const page = context.pages()[0] ?? (await context.newPage());
+/** When a page last went somewhere. One that does not answer, perhaps for an open dialog, comes last. */
+const since = (one: Page) =>
+  Promise.race([one.evaluate(() => performance.timeOrigin).catch(() => 0), new Promise<number>((done) => setTimeout(done, 500, 0))]);
+const pages = context.pages();
+const times = pages.length > 1 ? await Promise.all(pages.map(since)) : [0];
+/** With several open, the one that went somewhere last. The others are in context.pages(), in no order. */
+export const page = pages[times.indexOf(Math.max(...times))] ?? (await context.newPage());
 `;
 
 const MAX_MINUTES = 30_000;
@@ -88,8 +96,9 @@ export async function openRoom(options: RoomOptions) {
   /** Linux has no ports between room and computer, only files. */
   const socketFile = (name: string) =>
     process.platform === "linux" ? join(home, `${name}.sock`) : undefined;
-  const wall = await buildWall(socketFile("wall"), sites, spent, (what, why) => {
-    if (!CHROMES_OWN.test(what)) record.held("CONNECT", what, why);
+  const wall = await buildWall({
+    ...{ sites, spent, proxy: options.proxy, socketFile: socketFile("wall") },
+    onRefused: (what, why) => void (CHROMES_OWN.test(what) || record.held("CONNECT", what, why)),
   });
   const profile = join(home, "profile");
   const login = options.login === undefined ? undefined : new Login(options.login);
@@ -134,7 +143,11 @@ export async function openRoom(options: RoomOptions) {
       .catch(() => {});
   await saveDownloads();
   const relay = openRelay(
-    { chrome: chrome.address, folder, downloads, secrets, stage, socketFile: socketFile("browser") },
+    {
+      ...{ chrome: chrome.address, folder, downloads, secrets, stage },
+      socketFile: socketFile("browser"),
+      onPerson: (what) => record.person(what),
+    },
     saveDownloads,
   );
   writeFileSync(join(folder, "page.ts"), PAGE_FILE);

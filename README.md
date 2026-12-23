@@ -35,16 +35,22 @@ belljar run bun top.ts
 
 The browser stays as the script left it, so the next command goes on from there. `belljar close` ends the room; the folder is yours and stays.
 
-## A site with a login
+## Signing in
 
 ```bash
 export SHOP_PASSWORD=...   # in your shell, not the agent's
-belljar open https://shop.example --secret SHOP_PASSWORD@https://shop.example/login --minutes 20
+belljar open https://shop.example --secret SHOP_PASSWORD@https://shop.example/login --login shop
 ```
 
-In the room, `$SHOP_PASSWORD` is something like `SHOP_PASSWORD_hTr4kWzNx7`. A script types it into the form as if it were real. Name the sign-in address rather than the whole site, as above: then the value goes nowhere else on it either.
+- **A password** is `$SHOP_PASSWORD` in the room, something like `SHOP_PASSWORD_hTr4kWzNx7`. A script types it into the form as if it were real. Name the sign-in address rather than the whole site, as above: then the value goes nowhere else on it either.
+- **A one-time code** works the same way. Give the variable the `otpauth://` address from the site's QR code: the room has a number, and the code of that moment is put in as it leaves.
+- **`--login shop`** starts from the saved login of that name, if there is one, and saves it when the room ends. Whoever can read `~/.belljar/logins` is signed in, so keep it as you keep a browser's profile.
+- **Session cookies** stay in the browser. The ones a site marks HttpOnly are sent as always, but no program in the room can read their value.
+- **What only a person can do**, such as a passkey or a CAPTCHA: `belljar show` prints an address where they see the browser live, take it over while programs wait, and hand it back.
 
-A page that checks or hashes the password itself, before it sends it, gets the stand-in and fails.
+A page that checks or hashes the password itself, before it sends it, gets the stand-in and fails. There a person signs in once with `belljar show`, and `--login` keeps it.
+
+What a person types while they have the browser is typed into the page like anything else: a program that was already listening there could read it.
 
 ## On a server
 
@@ -61,7 +67,8 @@ curl -X POST localhost:8790/rooms -H "Authorization: Bearer $BELLJAR_KEY" \
 ```
 
 - **`browser`** goes into `connectOverCDP` of Playwright, or `connect` of Puppeteer, in any language and from anywhere. There is no SDK to install.
-- **`link`** is the room: `POST …/run?command=…` runs a command in it, `…/files/…` reads and writes its files, `DELETE` ends it. Whoever has the link has that room and nothing else.
+- **`link`** is the room: `POST …/run?command=…` runs a command in it, `…/files/…` reads and writes its files, `…/show` is the live view for a person, and `DELETE` ends it. Whoever has the link has that room and nothing else.
+- **More in the call that opens it:** `sites`, `secrets` (`[{"name", "site", "value"}]`), `login`, `requests`, and `proxy` (`http://user:password@host:port`).
 - `BELLJAR_ROOM=<link> belljar run …` is the same command line as at home.
 
 Rooms are processes of their own: the server can stop, be updated and start again while they go on. Put a proxy with TLS in front of it before you open it to a network.

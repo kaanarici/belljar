@@ -9,6 +9,7 @@ import { sinceThen } from "./record.ts";
 import type { RoomOptions } from "./room.ts";
 import { endRoom, findRoom, homeOf, type RoomState, startRoom } from "./rooms.ts";
 import { inRoom } from "./shell.ts";
+import { type Pipe, pipes, showPage } from "./show.ts";
 
 export interface ServerOptions {
   readonly key: string;
@@ -19,17 +20,10 @@ export interface ServerOptions {
   readonly mayBePrivate: boolean;
 }
 
-const MAX_FRAME = 512 * 1024 * 1024;
 const digest = (text: string) => createHash("sha256").update(text).digest("base64url");
 /** A room's name on this computer. The link cannot be told from it. */
 const idOf = (token: string) => digest(token).slice(0, 16);
 const say = (status: number, error: string) => Response.json({ error }, { status });
-interface Pipe {
-  readonly address: string;
-  room?: WebSocket;
-  readonly early: string[];
-}
-
 /** Starts a program in the room with what is sent as its input. It ends with the request, or with the room. */
 function start(state: RoomState, command: readonly string[], request: Request, withBrowser: boolean) {
   const { command: whole, env } = inRoom(
@@ -127,7 +121,7 @@ export function serveRooms({ key, host, port, rooms, mayBePrivate }: ServerOptio
     if (!asked?.start || !URL.canParse(asked.start))
       return say(
         400,
-        'Send {"start": "https://…"}, and "sites", "secrets", "login", "minutes", "requests" as you need them',
+        'Send {"start": "https://…"}, and "sites", "secrets", "login", "proxy", "minutes", "requests" as you need them',
       );
     if (new Set([...all().map(({ id }) => id), ...opening]).size >= rooms)
       return say(503, `All ${rooms} rooms are taken`);
@@ -137,8 +131,8 @@ export function serveRooms({ key, host, port, rooms, mayBePrivate }: ServerOptio
     try {
       const folder = join(HOME, "folders", id);
       mkdirSync(folder, { recursive: true, mode: 0o700 });
-      const { start, sites = [], secrets, login, minutes, requests } = asked;
-      const wanted = { start, sites, secrets, login, minutes, requests, mayBePrivate };
+      const { start, sites = [], secrets, login, proxy, minutes, requests } = asked;
+      const wanted = { start, sites, secrets, login, proxy, minutes, requests, mayBePrivate };
       const { until, page } = await startRoom({ folder, home: homeOf(id), ...wanted });
       // A proxy in front of this one may have taken the TLS off.
       const scheme = request.headers.get("x-forwarded-proto") ?? "http";
@@ -179,8 +173,10 @@ export function serveRooms({ key, host, port, rooms, mayBePrivate }: ServerOptio
       }
       const state = area === "r" ? findRoom(homeOf(idOf(name))) : undefined;
       if (!state) return say(404, area === "r" ? "This room is closed, or never was" : "Not found");
-      if (what === "browser") {
-        const data: Pipe = { address: state.browser, early: [] };
+      if (what === "show") return showPage();
+      if (what === "browser" || what === "person") {
+        const address = what === "person" ? `${state.browser}/person` : state.browser;
+        const data: Pipe = { address, early: [] };
         return server.upgrade(request, { data })
           ? undefined
           : say(426, "Connect to this with Playwright or Puppeteer, over CDP");
@@ -193,24 +189,6 @@ export function serveRooms({ key, host, port, rooms, mayBePrivate }: ServerOptio
       await endRoom(state);
       return new Response(null, { status: 204 });
     },
-    websocket: {
-      maxPayloadLength: MAX_FRAME,
-      backpressureLimit: MAX_FRAME,
-      idleTimeout: 0,
-      open(socket) {
-        const room = new WebSocket(socket.data.address);
-        socket.data.room = room;
-        room.onopen = () => {
-          for (const message of socket.data.early.splice(0)) room.send(message);
-        };
-        room.onmessage = ({ data }) => void socket.send(data);
-        room.onclose = () => socket.close(1001, "the room is closed");
-      },
-      message({ data }, message) {
-        if (data.room?.readyState === WebSocket.OPEN) data.room.send(message);
-        else data.early.push(String(message));
-      },
-      close: ({ data }) => data.room?.close(),
-    },
+    websocket: pipes(),
   });
 }

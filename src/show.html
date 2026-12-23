@@ -73,7 +73,7 @@
       min-height: 0;
       padding: 0 12px 12px;
       display: grid;
-      place-items: center;
+      place-items: start center;
       position: relative;
     }
     #view {
@@ -82,7 +82,7 @@
       display: block;
       border: 2px solid var(--line);
       border-radius: 6px;
-      touch-action: none;
+      touch-action: pinch-zoom;
     }
     .mine #view {
       border-color: var(--mine);
@@ -97,8 +97,13 @@
       font-size: 16px;
     }
     @media (max-width: 600px) {
+      header {
+        flex-wrap: wrap;
+      }
       #tabs {
-        display: none;
+        order: 1;
+        flex: 1 0 100%;
+        max-width: none;
       }
     }
   </style>
@@ -132,8 +137,21 @@
       });
     socket.onopen = async () => {
       said.textContent = WATCHING;
+      const { targetInfos } = await call("Target.getTargets", {}, null);
+      const found = targetInfos.filter(({ type }) => type === "page");
+      for (const { targetId, url, title } of found) pages.set(targetId, { url, title });
+      const times = await Promise.all(found.map(({ targetId }) => since(targetId)));
+      await show(found[times.indexOf(Math.max(...times))]?.targetId);
       await call("Target.setDiscoverTargets", { discover: true, filter: [{ type: "page" }] }, null);
     };
+    /** When a page last went somewhere: that is where the work is. */
+    async function since(targetId) {
+      const { sessionId } = await call("Target.attachToTarget", { targetId, flatten: true }, null);
+      const answer = call("Runtime.evaluate", { expression: "performance.timeOrigin" }, sessionId);
+      const time = await Promise.race([answer, new Promise((done) => setTimeout(done, 500))]);
+      void call("Target.detachFromTarget", { sessionId }, null);
+      return time?.result?.value ?? 0;
+    }
     socket.onclose = () => {
       setMine(false);
       take.hidden = true;

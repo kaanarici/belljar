@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 // SPDX-License-Identifier: Apache-2.0
-// belljar open | run | close | serve
+// belljar open | run | show | close | serve
 import { createHash } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { cpus, totalmem } from "node:os";
@@ -10,15 +10,19 @@ import { sinceThen } from "./record.ts";
 import { endRoom, findRoom, homeOf, startRoom } from "./rooms.ts";
 import { serveRooms } from "./server.ts";
 import { inRoom } from "./shell.ts";
+import { showHere } from "./show.ts";
 
 const USAGE = `belljar open <url> [--allow <site>]... [--secret NAME@<site>]... [--login <name>] [--minutes 60] [--requests <n>]
   A browser at <url> and this folder, with a wall around both. It reaches the url's site and those of --allow, for
   example https://cdn.example or "*.example.com"; "*" is every public site. The value of a secret is taken from the
   variable NAME; it goes to addresses that begin with <site> only, so https://shop.example/login is safer than
   https://shop.example. An otpauth:// address there gives one-time codes. --login starts from a saved login, if there
-  is one, and saves it when the room ends.
+  is one, and saves it when the room ends. BELLJAR_PROXY=http://user:password@host:port is a proxy to go through.
 belljar run <command>
   Runs a command in the room: bun, node, python3, a shell line. With BELLJAR_ROOM=<link>, in that room of a server.
+belljar show
+  Prints an address where a person sees the browser live, and can take it over to sign in or to decide something.
+  Programs in the room wait meanwhile. It ends when they hand the browser back.
 belljar close
 belljar serve [--port 8790] [--host 127.0.0.1] [--rooms <n>] [--private]
   Rooms for others over HTTP. The variable BELLJAR_KEY is the key that opens them. With --private they may name this
@@ -67,6 +71,7 @@ async function open(args: string[]): Promise<void> {
     sites: values.allow,
     secrets,
     login: values.login,
+    proxy: process.env.BELLJAR_PROXY,
     minutes,
     requests,
     mayBePrivate: true,
@@ -127,6 +132,15 @@ async function run(args: string[]): Promise<void> {
   process.exit(code);
 }
 
+async function show(): Promise<void> {
+  const state = findRoom(home) ?? fail("No room is open in this folder.");
+  const { url, done } = showHere(state.browser);
+  console.log(url);
+  await done;
+  console.log("They have handed the browser back.");
+  process.exit(0);
+}
+
 const close = () => endRoom(findRoom(home) ?? fail("No room is open in this folder."));
 
 async function serve(args: string[]): Promise<void> {
@@ -155,7 +169,7 @@ async function serve(args: string[]): Promise<void> {
 }
 
 const [verb = "", ...rest] = process.argv.slice(2);
-const verbs: Record<string, (args: string[]) => Promise<void>> = { open, run, close, serve };
+const verbs: Record<string, (args: string[]) => Promise<void>> = { open, run, show, close, serve };
 try {
   await (verbs[verb] ?? (async () => fail(USAGE)))(rest);
 } catch (error) {

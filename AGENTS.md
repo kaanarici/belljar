@@ -16,13 +16,15 @@ A room is one Chrome and one folder with a wall around both. The room keeps the 
 
 ## Where things are
 
-| File                                          | What it keeps                                                                      |
-| --------------------------------------------- | ---------------------------------------------------------------------------------- |
-| `src/room.ts`                                 | puts a room together                                                               |
-| `src/door.ts`                                 | every HTTP request of the browser: refused or written down, and its secrets put in |
-| `src/wall.ts`                                 | the only way from Chrome to a network, by site                                     |
-| `src/relay.ts`                                | the browser as programs in the room get it                                         |
-| `src/shell.ts`, `src/box.ts`, `src/inside.ts` | the shell: a sandbox profile on macOS, a box of namespaces on Linux                |
-| `src/secrets.ts`                              | stand-ins and real values                                                          |
-| `src/record.ts`, `src/sockets.ts`             | what left                                                                          |
-| `src/rooms.ts`, `src/server.ts`, `src/cli.ts` | rooms as processes, over HTTP, from a shell                                        |
+| File                                             | What it keeps                                                                      |
+| ------------------------------------------------ | ---------------------------------------------------------------------------------- |
+| `src/room.ts`                                    | puts a room together                                                               |
+| `src/door.ts`                                    | every HTTP request of the browser: refused or written down, and its secrets put in |
+| `src/wall.ts`                                    | the only way from Chrome to a network, by site                                     |
+| `src/relay.ts`                                   | the browser as programs in the room get it                                         |
+| `src/shell.ts`, `src/box.ts`, `src/inside.ts`    | the shell: a sandbox profile on macOS, a box of namespaces on Linux                |
+| `src/secrets.ts`                                 | stand-ins and real values                                                          |
+| `src/codes.ts`, `src/cookies.ts`, `src/login.ts` | one-time codes, HttpOnly cookies, saved logins                                     |
+| `src/show.ts`, `src/show.html`                   | the live view, and a person taking over                                            |
+| `src/record.ts`, `src/sockets.ts`                | what left                                                                          |
+| `src/rooms.ts`, `src/server.ts`, `src/cli.ts`    | rooms as processes, over HTTP, from a shell                                        |

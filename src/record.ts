@@ -25,6 +25,9 @@ export class RoomRecord {
   answered(n: number, status: number | string, text?: string): void {
     this.#write({ n, at: new Date().toISOString(), answer: status, text: short(text) });
   }
+  person(what: string): void {
+    this.#write({ at: new Date().toISOString(), person: what });
+  }
   held(method: string, url: string, why: string): void {
     this.#write({ at: new Date().toISOString(), refused: `${method} ${url}`.trim(), why });
   }
