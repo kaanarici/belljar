@@ -2,6 +2,7 @@
 // A daemon or a router: its sessions, and what it keeps between them.
 import type * as Contracts from "@belljar/contracts";
 import {
+  ControlAuthError,
   checkExtension,
   decodeLabels,
   HTTP_V1_ROUTES,
@@ -10,8 +11,8 @@ import {
   MAX_EXTENSIONS_PER_LEASE,
 } from "@belljar/contracts";
 import { readExtension } from "@belljar/engine";
-import { settleCreate } from "./create-retry.ts";
 import { GraduatedReadsClient } from "./graduated-reads.ts";
+import { type Held, HeldSession } from "./held-session.ts";
 import type { SessionSpec } from "./open-options.ts";
 import { idSegment, RemoteFiles, WorkspaceHandle } from "./remote-files.ts";
 import { exists, RemoteHttpError, RemoteServer, type RemoteServerOptions } from "./remote-http.ts";
@@ -133,7 +134,8 @@ export class RemoteBrowsers {
     return new WorkspaceHandle(this.server, id);
   }
 
-  async open(spec: SessionSpec, requestId: string): Promise<RemoteSession> {
+  /** `held` has it until this returns it, and keeps it if it could not be ended either. */
+  async open(spec: SessionSpec, requestId: string, held = new Set<Held>()): Promise<RemoteSession> {
     if ((spec.extensionIds?.length ?? 0) > MAX_EXTENSIONS_PER_LEASE)
       throw new RemoteHttpError({ status: 400, code: "bad_request", reason: "too_many_extensions" });
     const { allowedOrigins, allowLoopbackOrigins, allowPublicInternet, followOffsiteRedirects } =
@@ -147,6 +149,8 @@ export class RemoteBrowsers {
       extensionIds: extensionIds?.length ? extensionIds : undefined,
       renderProfile,
       enablePdfViewer,
+      profileId: spec.serverProfile?.profileId,
+      profileAllowedOrigins: spec.serverProfile?.allowedOrigins && [...spec.serverProfile.allowedOrigins],
       persona: spec.persona,
       stealth: spec.stealth,
       humanize: spec.humanize,
@@ -160,7 +164,7 @@ export class RemoteBrowsers {
         readOnly,
       },
     } satisfies Contracts.CreateLease;
-    const { handle, status } = await settleCreate((signal) =>
+    const mine = new HeldSession(this.server, held, (signal) =>
       this.server.json<Contracts.CreateReply>(`${HTTP_V1_ROUTES.leases}?waitMs=1000`, {
         method: "POST",
         headers: { "idempotency-key": requestId },
@@ -168,13 +172,14 @@ export class RemoteBrowsers {
         signal,
       }),
     );
+    const { handle, status } = await mine.open();
     this.#remember(status.leaseId, handle);
     try {
-      return await this.#attach(handle, status, spec.capability ?? "full", renderProfile);
+      const session = await this.#attach(handle, status, spec.capability ?? "full", mine, renderProfile);
+      held.delete(mine);
+      return session;
     } catch (error) {
-      const lease = { leaseId: status.leaseId, generation: status.generation };
-      const path = `${HTTP_V1_ROUTES.lease(handle)}?reason=engine_crash`;
-      await this.server.send(path, { method: "DELETE", lease }).catch(log);
+      await mine.close("engine_crash").catch(log);
       throw error;
     }
   }
@@ -183,6 +188,7 @@ export class RemoteBrowsers {
     handle: string,
     known: Contracts.LeaseStatus,
     capability: Contracts.ControlCapability | undefined,
+    held?: HeldSession,
     renderProfile?: Contracts.RenderProfile,
   ): Promise<RemoteSession> {
     const { leaseId, deadlineMs } = known;
@@ -190,7 +196,14 @@ export class RemoteBrowsers {
     while (!status.ready || !status.owner) {
       if (status.failureCode) throw new Error(`Remote lease readiness failed: ${status.failureCode}`);
       const leftMs = deadlineMs - Date.now();
-      if (status.state === "reaped" || leftMs <= 0) throw new LeaseExpiredError(leaseId, deadlineMs);
+      if (status.state === "reaped" || status.state === "revoked" || leftMs <= 0)
+        throw new LeaseExpiredError(leaseId, deadlineMs);
+      if (status.ready)
+        throw new ControlAuthError(
+          "capability_exceeded",
+          leaseId,
+          "only the API key that opened it may attach",
+        );
       const path = `${HTTP_V1_ROUTES.lease(handle)}?waitMs=${Math.min(2_000, leftMs)}&include=owner`;
       status = await this.server.json<Contracts.LeaseStatus>(path, {
         lease: { leaseId, generation: status.generation },
@@ -206,7 +219,9 @@ export class RemoteBrowsers {
         json: { op: "attach", capability: capability ?? status.attachedCapability ?? owner.capability },
       },
     );
-    return new RemoteSession(this.server, { handle, ready, attached, renderProfile });
+    const lease = { leaseId, generation: ready.lease.generation };
+    held ??= HeldSession.at(this.server, handle, lease);
+    return new RemoteSession(this.server, { handle, ready, attached, held, renderProfile });
   }
 
   async list({
@@ -228,14 +243,12 @@ export class RemoteBrowsers {
 
   /** A session someone else opened with the same API key. */
   async attach(leaseIdOrHandle: string): Promise<RemoteSession> {
-    const [found, another] = (await this.list()).filter(
-      ({ handle, leaseId }) => handle === leaseIdOrHandle || leaseId === leaseIdOrHandle,
-    );
-    if (!found || another)
-      throw new RemoteHttpError({ status: 404, code: "not_found", reason: "lease_not_found" });
-    const { leaseId, handle, generation, expiresAtMs: deadlineMs } = found;
-    this.#remember(leaseId, handle);
-    return this.#attach(handle, { leaseId, generation, deadlineMs, state: "allocated" }, undefined);
+    const handle = this.#handles.get(leaseIdOrHandle) ?? leaseIdOrHandle;
+    // Asked of the server that has it, so it does not matter which others are up.
+    const path = `${HTTP_V1_ROUTES.lease(handle)}?include=owner`;
+    const status = await this.server.json<Contracts.LeaseStatus>(path);
+    this.#remember(status.leaseId, handle);
+    return this.#attach(handle, status, undefined);
   }
 
   fetch(request: Contracts.RemoteFetchRequest, signal?: AbortSignal): Promise<Contracts.RemoteFetchReply> {

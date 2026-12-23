@@ -19,7 +19,7 @@ BELLJAR_DAEMON_API_KEY=dev-secret bun packages/cli/src/cli.ts daemon --host 127.
 # SDK: createBrowser({ endpoint: "http://127.0.0.1:8790", apiKey: "dev-secret" })
 ```
 
-Saving a login as an encrypted profile needs `--control-encryption-key-file <file>` on the daemon: 32 random bytes, hex or base64. Add an artifact store to keep profiles after a restart.
+Saving a login as an encrypted profile needs `--control-encryption-key-file <file>` on the daemon: 32 random bytes, hex or base64. Add an artifact store to keep profiles after a restart. Every SDK opens a session with one by its id: `browser.open({ profile: { profileId: "work" } })` in TypeScript, `profile=` in Python, `Profile` in Go. A profile the server does not have opens nothing. A TypeScript `profile` with a `store` is a local one, and a server refuses it.
 
 ### Single router (SQLite, WireGuard, Caddy TLS)
 

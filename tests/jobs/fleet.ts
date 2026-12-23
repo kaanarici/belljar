@@ -106,7 +106,7 @@ job("fleet: intent quotas and ready states", async ({ tmp }) => {
 });
 job("fleet: a dead node's sessions are lost, the other node keeps serving", async ({ tmp }) => {
   await using f = await fleet(tmp, 2, [], ["--max-concurrent", "1"]);
-  await using b = connect(f.url);
+  const b = connect(f.url);
   const [s1, s2] = await Promise.all([
     b.open({ allow: [site], waitMs: 5000 }),
     b.open({ allow: [site], waitMs: 5000 }),
@@ -117,6 +117,14 @@ job("fleet: a dead node's sessions are lost, the other node keeps serving", asyn
     r.filter((x) => x.status === "fulfilled").length,
     1,
     `one survives ${JSON.stringify(r.map((x: Json) => String(x.reason ?? "ok")))}`,
+  );
+  // Nobody can say what became of the browser over there, so closing must not claim that it is gone.
+  const left: Json = await b.close().catch((error: Json) => error);
+  const dead = r[0]?.status === "rejected" ? s1 : s2;
+  eq(
+    [left?.code, left?.leaseIds],
+    ["sessions_left_open", [dead.lease.leaseId]],
+    "only the dead node's is left",
   );
 });
 job("fleet: fetch goes through a daemon", async ({ tmp }) => {

@@ -3,10 +3,12 @@ import type * as Contracts from "@belljar/contracts";
 import { isLoopbackHost } from "@belljar/contracts";
 import { type LocalLeaseProviderOptions, parseTargetUrl } from "@belljar/engine";
 import type { EncryptedProfileStore, LoadedProfile, SessionRender } from "@belljar/runtime";
+import { UnsupportedRemoteOperationError } from "./remote-http.ts";
 
 /** Default session lease TTL: 5 minutes (300,000 ms). */
 export const DEFAULT_SESSION_TTL_MS = 5 * 60_000;
 
+/** A login in a store of yours. Local sessions only: its version is the session's `profileVersion`. */
 export interface OpenSessionProfileOptions {
   store: EncryptedProfileStore;
   profileId: string;
@@ -14,8 +16,16 @@ export interface OpenSessionProfileOptions {
   required?: boolean;
 }
 
+/** A login the server keeps for your API key's tenant. Remote sessions only: without it, nothing opens. */
+export interface ServerProfileOptions {
+  store?: undefined;
+  profileId: string;
+  /** Must be the origins it was saved for. */
+  allowedOrigins?: readonly string[];
+}
+
 export interface OpenSessionOptions extends Contracts.SessionStealthOptions {
-  /** Tenant or caller identifier. Required whenever `profile` is provided. */
+  /** Tenant or caller identifier. Required with a `profile` from a store. A server goes by the API key instead. */
   principalId?: string;
   capability?: Contracts.ControlCapability;
   renderProfile?: Contracts.RenderProfile;
@@ -52,7 +62,7 @@ export interface OpenSessionOptions extends Contracts.SessionStealthOptions {
    * enabled, is always allowed; with neither, every upload is refused. Local sessions only; forks inherit it.
    */
   uploadRoots?: readonly string[];
-  profile?: OpenSessionProfileOptions;
+  profile?: OpenSessionProfileOptions | ServerProfileOptions;
   /** Remote only: stage this persistent workspace's files in the lease's uploads dir before it is ready. */
   workspaceId?: string;
   /** Searchable metadata for remote sessions. */
@@ -74,6 +84,7 @@ export interface SessionSpec extends Omit<OpenSessionOptions, "profile" | "allow
   /** The caller named the moment, so waiting for a browser uses up the session's own time. */
   isDeadlineFixed?: boolean;
   profile?: LoadedProfile;
+  serverProfile?: ServerProfileOptions;
   /** How the parent's browser looked. */
   render?: SessionRender;
 }
@@ -108,6 +119,22 @@ export function assertRemoteOptions(options: CreateBrowserOptions): void {
     if (options[option] !== undefined)
       throw new Error(`createBrowser({ endpoint }) cannot be combined with local engine option "${option}"`);
   if (!options.apiKey?.trim()) throw new Error("createBrowser({ endpoint }) requires apiKey");
+}
+
+/** Throws on what would be left out of the request, so that no session claims to have it. */
+export function assertRemoteSession({
+  uploadRoots,
+  upstreamProxy,
+  profile,
+  egressPolicy = {},
+}: OpenSessionOptions) {
+  const { allowedHosts, allowPrivateIps, spkiPins } = egressPolicy;
+  const local = { uploadRoots, upstreamProxy, "profile.store": profile?.store };
+  const policy = { allowedHosts, allowPrivateIps, spkiPins };
+  for (const [name, value] of Object.entries(local))
+    if (value) throw new UnsupportedRemoteOperationError(`open({ ${name} })`);
+  for (const [name, value] of Object.entries(policy))
+    if (value) throw new UnsupportedRemoteOperationError(`open({ egressPolicy: { ${name} } })`);
 }
 
 /** `allow` entries as egress policy: `"*"` is the public internet, and this machine has to be named. */

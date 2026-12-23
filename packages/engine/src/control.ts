@@ -10,7 +10,8 @@ import { navigate } from "./navigation.ts";
 import { printPdf } from "./pdf.ts";
 import { RequestGate } from "./request-gate.ts";
 import { type PageRequest, RequestLog } from "./request-log.ts";
-import { Screencast } from "./screencast.ts";
+import { Screencast, type ScreencastFrame } from "./screencast.ts";
+import { SecretCover } from "./secret-cover.ts";
 import { type CdpAddress, type ControlOptions, Targets } from "./targets.ts";
 import { DOM, type PageModule, Worlds } from "./worlds.ts";
 import { WriterGate } from "./writer-gate.ts";
@@ -63,6 +64,7 @@ export class QuietBrowserControl {
   readonly #actions: Contracts.ActionReceipt[] = [];
   readonly #cleanups = new Set<() => void>();
   #screencast?: Screencast;
+  readonly #cover?: SecretCover;
   #isClosed = false;
   /** Rules the pages should know, and those they do. */
   #wanted = 0;
@@ -85,6 +87,8 @@ export class QuietBrowserControl {
     this.log = new RequestLog(cdp, this.targets, options);
     this.#gate = new RequestGate(cdp, this.targets, this.log, options);
     this.dialogs = new Dialogs(cdp, this.targets);
+    const { secretVault } = options;
+    if (secretVault) this.#cover = new SecretCover(cdp, this.targets, this.worlds, secretVault);
   }
 
   static async attach(options: ControlOptions): Promise<QuietBrowserControl> {
@@ -159,7 +163,7 @@ export class QuietBrowserControl {
   async send<T extends object = Params>(method: string, params?: object, to: CdpAddress = {}): Promise<T> {
     this.assertOpen(READS.has(method) ? undefined : method);
     if (this.#told < this.#wanted) await this.guarded();
-    const { isForBrowser, sessionId = this.sessionId, allowRawRuntimeEnable } = to;
+    const { isForBrowser, sessionId = this.sessionId, allowRawRuntimeEnable, isForPerson } = to;
     if (isForBrowser) {
       // Without its context Chrome changes its default one, and the lease never sees a download.
       const isOfContext = method === "Browser.setDownloadBehavior";
@@ -171,6 +175,10 @@ export class QuietBrowserControl {
       await this.targets.unwatch(target);
       if (!target.network) this.log.forget(target);
       return {} as T;
+    }
+    if (method === "Page.captureScreenshot" && this.#cover && this.hasSecrets && !isForPerson) {
+      const shoot = () => this.cdp.send<T & { data: string }>(method, params, { sessionId });
+      return this.#cover.take(target ?? { sessionId, type: "page" }, { ...params }, shoot);
     }
     const reply = await this.cdp.send<T>(method, params, { sessionId, allowRawRuntimeEnable });
     if (target && method === "Network.enable") target.network ??= Promise.resolve();
@@ -348,6 +356,18 @@ export class QuietBrowserControl {
 
   // What it looks like
 
+  get hasSecrets(): boolean {
+    return Boolean(this.options.secretVault?.size);
+  }
+  /** Whether somebody who sees the tab in front could read a secret now. */
+  async showsSecret(): Promise<boolean> {
+    this.assertOpen();
+    return Boolean(this.hasSecrets && (await this.#cover?.isShown(this.targets.active)));
+  }
+  cleanFrame(): Promise<ScreencastFrame | undefined> {
+    return this.screencast.cleanFrame();
+  }
+  /** A picture for whoever drives the session: registered secrets are covered. */
   async screenshot(): Promise<Uint8Array> {
     const { data } = await this.send<{ data: string }>("Page.captureScreenshot", { format: "png" });
     return Buffer.from(data, "base64");

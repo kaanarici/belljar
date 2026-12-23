@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WIRE_LIMITS, WS_CLOSE_CODES } from "@belljar/contracts";
+import { SecretVault } from "@belljar/engine";
 import { type Answer, connect, withLease } from "./driver.ts";
 
 const REFUSED = -32003;
@@ -177,6 +178,48 @@ describe("raw CDP", () => {
         expect((await driver.ask("Runtime.enable")).error).toBeUndefined();
       },
       [origin()],
+    );
+  }, 40_000);
+
+  test("a driver's pictures have no registered secret in them, of a page in the background either", async () => {
+    const vault = new SecretVault();
+    vault.register("greeting", "Hello driver", { allowedOrigins: [origin()] });
+    await withLease(
+      async ({ control, endpoint }) => {
+        const owner = await endpoint("owner");
+        const driver = await connect(owner.wsUrl, owner.token);
+        await driver.ask("Target.setAutoAttach", { autoAttach: true, flatten: true });
+        const url = `${origin()}/behind`;
+        const { result } = await driver.ask("Target.createTarget", { url, background: true });
+        const { params } = await driver.event(
+          "Target.attachedToTarget",
+          ({ params }) => (params?.targetInfo as { targetId?: string })?.targetId === result?.targetId,
+        );
+        const behind = String(params?.sessionId);
+        await control.navigate(url);
+        for (const sessionId of [undefined, behind]) {
+          const title = { expression: "document.title", returnByValue: true };
+          while (!JSON.stringify(await driver.ask("Runtime.evaluate", title, sessionId)).includes("/behind"))
+            await Bun.sleep(20);
+          const covered = await driver.ask("Page.captureScreenshot", {}, sessionId);
+          const to = { sessionId: sessionId ?? control.sessionId, isForPerson: true };
+          const { data } = await control.send<{ data: string }>("Page.captureScreenshot", {}, to);
+          expect(covered.result?.data).toStartWith("iVBOR");
+          expect(covered.result?.data).not.toBe(data);
+          const jpeg = await driver.ask("Page.captureScreenshot", { format: "jpeg" }, sessionId);
+          expect(jpeg.error).toMatchObject({ code: REFUSED, message: expect.stringMatching(/only a PNG/) });
+        }
+        const film = await driver.ask("Page.startScreencast", { format: "jpeg" });
+        expect(film.error).toMatchObject({ code: REFUSED, message: expect.stringMatching(/PNG/) });
+        // A person watching must not send the driver their pictures.
+        const leave = await control.screencast.watch({ onFrame() {} });
+        await control.navigate(`${origin()}/again`);
+        await Bun.sleep(200);
+        leave();
+        expect(driver.messages.filter(({ method }) => method === "Page.screencastFrame")).toEqual([]);
+      },
+      [origin()],
+      vault,
     );
   }, 40_000);
 });
