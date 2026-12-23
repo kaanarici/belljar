@@ -67,7 +67,8 @@ export interface SessionSecrets {
 export type SessionHandoff = Pick<
   HandoffController,
   "state" | "events" | "detect" | "exportState" | "importState" | "pause" | "resume" | "cancel"
->;
+> &
+  Partial<Pick<HandoffController, "words">>;
 
 export interface SessionBackend
   extends Pick<

@@ -13,12 +13,14 @@ import {
   ignored,
   isDnsFailure,
   LeaseExpiredError,
+  PAUSED,
   REFUSAL_WORDS,
   SecretVaultError,
   StaleGenerationError,
   sha256Hex,
   TabError,
   TraceRefusedError,
+  UNREVIEWED,
   WIRE_LIMITS,
 } from "@belljar/contracts";
 import { CdpConnectionClosedError } from "@belljar/engine";
@@ -67,7 +69,7 @@ export function toHttpError(error: unknown): HttpError {
     return new HttpError(409, "bad_request", error.detail);
   if (error instanceof ActionRefusalError)
     return new HttpError(409, "bad_request", `action_refused:${error.reason}`, undefined, {
-      message: REFUSAL_WORDS[error.reason],
+      message: REFUSAL_WORDS[error.reason] ?? [PAUSED, UNREVIEWED].find((words) => words === error.detail),
     });
   return new HttpError(500, "internal_error", "operation_failed");
 }

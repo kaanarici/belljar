@@ -15,7 +15,19 @@ const SAY: AdviceWords = {
   allow: (origin) => `To allow it, open the session with allow: [${JSON.stringify(origin)}, ...]`,
   takeBack:
     "If this pause is yours, end it with session.handoff().resume(); if a person is reviewing the page, wait for them",
+  review:
+    "Look at it with session.snapshot(), then take control back with session.handoff().resume(undefined, { reviewed: true })",
 };
+
+/** The same error, and what to do about it. */
+export function advised(error: unknown): unknown {
+  if (!(error instanceof ActionRefusalError) || error instanceof EgressRefusedError) return error;
+  const { reason, detail, receipt } = error;
+  const advice = adviceFor({ reason, detail }, SAY);
+  return advice && error.message === detail
+    ? new ActionRefusalError(reason, detail, { receipt, advice })
+    : error;
+}
 
 type Options = { readonly throwOnRefusal?: boolean };
 

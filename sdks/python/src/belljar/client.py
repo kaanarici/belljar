@@ -16,7 +16,7 @@ from typing import Any, BinaryIO, Literal
 from ._generated import CatalogClient
 from .errors import BelljarHttpError, SessionsLeftOpenError
 from .held import HeldSession
-from .refusals import ActionRefusalError, assert_arrived, assert_done
+from .refusals import UNREVIEWED, ActionRefusalError, assert_arrived, assert_done
 from .transport import (
     MAX_UPLOAD_BYTES,
     HttpClient,
@@ -195,7 +195,8 @@ class BrowserSession:
             kind, _, reason = (exc.reason or "").partition(":")
             if kind != "action_refused":
                 raise
-            raise ActionRefusalError(reason, f"{url} was not opened ({reason})", {}) from exc
+            detail = UNREVIEWED if exc.said == UNREVIEWED else f"{url} was not opened ({reason})"
+            raise ActionRefusalError(reason, detail, {}) from exc
         return assert_arrived(result, url) if _throws(options) else result
 
     def act(

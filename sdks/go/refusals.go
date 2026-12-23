@@ -41,6 +41,9 @@ const look = "Snapshot shows what is on the page"
 
 var words = regexp.MustCompile(`^(?:text=)?(\p{L}[\p{L}\p{N} ,'!?&-]*)$`)
 
+// A driver, such as Playwright, acted on the page and is gone.
+const unreviewed = "A driver holds control (held): it acted on this page and is gone, and nobody has looked at the page since"
+
 // adviceFor says in Go what to do next about a refusal.
 func adviceFor(reason, detail string, target any, rawURL string) string {
 	switch reason {
@@ -60,6 +63,9 @@ func adviceFor(reason, detail string, target any, rawURL string) string {
 	case "expect_unmet":
 		return "The step was sent, so look before you repeat it. " + look
 	case "controller_busy":
+		if detail == unreviewed {
+			return "Look at it with Snapshot, then take control back with ResumeHandoff and Reviewed: true"
+		}
 		if detail != "Session is paused for handoff" {
 			return ""
 		}

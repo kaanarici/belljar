@@ -17,6 +17,7 @@ from collections.abc import Callable
 from typing import Any
 
 from belljar import (
+    ActionRefusalError,
     BelljarHttpError,
     BrowserSession,
     CdpGrant,
@@ -33,6 +34,7 @@ from belljar import (
     UploadReceipt,
     create_browser,
 )
+from belljar.refusals import UNREVIEWED
 from belljar.held import HeldSession
 from belljar.transport import HttpClient, HttpSessionTransport, MAX_RESPONSE_BYTES
 
@@ -271,6 +273,9 @@ class WorkflowParityUnitTest(unittest.TestCase):
                         "meta": {"seq": 1},
                     },
                 )
+            elif op == "goto":
+                error = {"code": "bad_request", "reason": "action_refused:controller_busy", "message": UNREVIEWED}
+                _send_json(req, 409, {"error": error})
             elif op == "handoffPause":
                 _send_json(req, 200, {"value": {"state": "paused_for_human"}, "meta": {"seq": 2}})
             elif op == "handoffResume":
@@ -297,6 +302,8 @@ class WorkflowParityUnitTest(unittest.TestCase):
         srv = _StubServer(handle)
         try:
             sess = _make_session(srv.origin)
+            with self.assertRaisesRegex(ActionRefusalError, r"session\.resume_handoff\(reviewed=True\)"):
+                sess.goto("http://127.0.0.1/")
             det = sess.detect_handoff()
             self.assertIsInstance(det, HandoffDetection)
             self.assertTrue(det.needed)
