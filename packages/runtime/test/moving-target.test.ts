@@ -172,14 +172,18 @@ beforeEach(() => {
 });
 
 const open = (page: string) => session.goto(`${site.url.origin}/${page}`);
-async function refFor(after: string, node: RegExp): Promise<string> {
-  const { tree } = await session.snapshot({ diff: false });
-  const ref = tree.slice(tree.indexOf(after)).match(node)?.[1];
-  if (!ref) throw new Error(`no ${node} after "${after}" in:\n${tree}`);
+/** The first such control after that text. */
+async function refFor(after: string, role: string, name: string, at = 0): Promise<string> {
+  const { tree, nodes } = await session.snapshot({ diff: false });
+  const refs = tree.slice(tree.indexOf(after)).match(/@e\d+/g) ?? [];
+  const isIt = (ref: string) =>
+    nodes[ref]?.role === role && [nodes[ref]?.name, nodes[ref]?.label].includes(name);
+  const ref = refs.filter(isIt)[at];
+  if (!ref) throw new Error(`no ${role} "${name}" after "${after}" in:\n${tree}`);
   return ref;
 }
 async function deleteBob(humanize: boolean | HumanizeOptions) {
-  const target = await refFor("Bob invoice 1043", /button (@e\d+) "Delete"/);
+  const target = await refFor("Bob invoice 1043", "button", "Delete");
   const receipt = await session.act({ op: "click", target }, { humanize });
   await Bun.sleep(50);
   return receipt;
@@ -224,7 +228,7 @@ for (const humanize of [false, true]) {
     ] as const) {
       test(`goes through once when ${what}`, async () => {
         await open(page);
-        const target = await refFor("Bob invoice 1043", /button (@e\d+) "Delete"/).catch(() => "");
+        const target = await refFor("Bob invoice 1043", "button", "Delete").catch(() => "");
         expect(target).not.toBe("");
         // A row with a clock never matches its snapshot exactly, so name the button by its place there.
         const step = { op: "click", target: page === "ticking" ? "li:nth-child(2) button" : target } as const;
@@ -250,24 +254,24 @@ for (const humanize of [false, true]) {
       });
     }
 
-    for (const [page, node, logged] of [
-      ["css-swap", /link (@e\d+) "Shoe \$40"/, "shoe"],
-      ["stretched", /link (@e\d+) "Trip to Rome"/, "Rome"],
-      ["sliding", /link (@e\d+) "Trip to Rome"/, "Rome"],
-      ["stacked", /link (@e\d+) "Trip to Rome"/, "Rome"],
-      ["menu", /link (@e\d+) "Trip to Rome"/, "Rome"],
-      ["tooltip", /button (@e\d+) "Trip to Rome"/, "Rome"],
-      ["deck", /link (@e\d+) "Trip to Rome"/, "Rome"],
-      ["preview", /link (@e\d+) "Trip to Rome"/, "Rome"],
-      ["highlight", /link (@e\d+) "Trip to Rome"/, "Rome"],
-      ["photos", /link (@e\d+) "Trip to Rome"/, "Rome"],
-      ["panels", /link (@e\d+) "Trip to Rome"/, "Rome"],
-      ["lines", /link (@e\d+) "Trip to Rome"/, "Rome"],
-      ["details", /link (@e\d+) "Trip to Rome"/, "Rome"],
+    for (const [page, role, name, logged] of [
+      ["css-swap", "link", "Shoe $40", "shoe"],
+      ["stretched", "link", "Trip to Rome", "Rome"],
+      ["sliding", "link", "Trip to Rome", "Rome"],
+      ["stacked", "link", "Trip to Rome", "Rome"],
+      ["menu", "link", "Trip to Rome", "Rome"],
+      ["tooltip", "button", "Trip to Rome", "Rome"],
+      ["deck", "link", "Trip to Rome", "Rome"],
+      ["preview", "link", "Trip to Rome", "Rome"],
+      ["highlight", "link", "Trip to Rome", "Rome"],
+      ["photos", "link", "Trip to Rome", "Rome"],
+      ["panels", "link", "Trip to Rome", "Rome"],
+      ["lines", "link", "Trip to Rome", "Rome"],
+      ["details", "link", "Trip to Rome", "Rome"],
     ] as const) {
       test(`goes through on a card that changes on hover (${page})`, async () => {
         await open(page);
-        await session.act({ op: "click", target: await refFor("", node) }, { humanize });
+        await session.act({ op: "click", target: await refFor("", role, name) }, { humanize });
         await Bun.sleep(50);
         expect(clicked).toEqual([logged]);
       });
@@ -282,8 +286,7 @@ for (const humanize of [false, true]) {
     ] as const) {
       test(`goes through when ${what}`, async () => {
         await open(page);
-        const { tree } = await session.snapshot({ diff: false });
-        const target = [...tree.matchAll(/button (@e\d+) "Go"/g)][1]?.[1] ?? "";
+        const target = await refFor("", "button", "Go", 1);
         expect((await session.act({ op: "click", target }, { humanize })).effect).toBe("confirmed");
         await Bun.sleep(50);
         expect(clicked).toEqual(["go 1"]);
@@ -293,7 +296,7 @@ for (const humanize of [false, true]) {
     for (const op of ["fill", "type"] as const) {
       test(`${op} lands once in its own field when a new row pushes it down`, async () => {
         await open("field");
-        const target = await refFor("", /textbox (@e\d+) "Note for Bob invoice 1043"/);
+        const target = await refFor("", "textbox", "Note for Bob invoice 1043");
         const step = op === "fill" ? { op, target, value: "hey" } : { op, target, text: "hey" };
         expect((await session.act(step, { humanize })).effect).not.toBe("refused");
         await Bun.sleep(50);
@@ -304,7 +307,7 @@ for (const humanize of [false, true]) {
 
     test("filling a field presses no button that took its place", async () => {
       await open("trash");
-      const target = await refFor("", /textbox (@e\d+) "Note for Bob"/);
+      const target = await refFor("", "textbox", "Note for Bob");
       await session.act({ op: "fill", target, value: "hey" }, { humanize });
       await Bun.sleep(50);
       expect(clicked.at(-1)).toBe("Bob=hey");
@@ -319,8 +322,7 @@ for (const humanize of [false, true]) {
     ] as const) {
       test(`goes through on a button that keeps its place (${page})`, async () => {
         await open(page);
-        const target =
-          page === "countdown" ? "#follow" : await refFor("", new RegExp(`button (@e\\d+) "${name}"`));
+        const target = page === "countdown" ? "#follow" : await refFor("", "button", name);
         expect((await session.act({ op: "click", target }, { humanize })).effect).toBe("confirmed");
         await Bun.sleep(50);
         expect(clicked).toHaveLength(1);
@@ -329,7 +331,7 @@ for (const humanize of [false, true]) {
 
     test("goes through when hovering renames the button", async () => {
       await open("still");
-      const target = await refFor("", /button (@e\d+) "Following"/);
+      const target = await refFor("", "button", "Following");
       expect(await session.act({ op: "click", target }, { humanize })).toMatchObject({ effect: "confirmed" });
       expect(clicked).toEqual(["Unfollow"]);
     });
@@ -366,7 +368,7 @@ test("a person's click while the agent's mouse travels reaches the page, and the
 test("a person's click while the agent fills a field reaches the page", async () => {
   await startFarAway();
   await open("still");
-  const target = await refFor("", /textbox (@e\d+) "Note"/);
+  const target = await refFor("", "textbox", "Note");
   const fill = session.act({ op: "fill", target, value: "hello there" }, { humanize: SLOW });
   await Bun.sleep(130);
   await personClicks(620, 310);
