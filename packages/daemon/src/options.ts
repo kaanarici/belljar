@@ -75,8 +75,7 @@ const OPTIONS = {
     env: "BELLJAR_DAEMON_WARM_POOL",
     value: "n",
     range: [0, MANY],
-    default: 0,
-    help: "Browsers kept started for the next session",
+    help: "Browsers kept started for the next session (default: one or two while sessions keep coming and the machine has room to spare)",
   },
   "idle-shutdown-ms": { value: "ms", range: [1, MANY], help: "Exit after this long without a session" },
   "allow-loopback-egress": {

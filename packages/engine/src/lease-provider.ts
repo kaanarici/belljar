@@ -21,6 +21,12 @@ export interface Kind {
   readonly key?: string;
 }
 
+/** Sessions keep coming when the last one came this soon after the one before it, and until this long after it. */
+const KEEP_COMING_MS = 60_000;
+/** Three sessions within this time are a rush. */
+const RUSH_MS = 10_000;
+const LOOK_MS = 1_000;
+
 interface Running<M> extends Kind {
   readonly machine: M;
   readonly place: Place;
@@ -33,12 +39,20 @@ export interface LeaseProviderOptions {
   readonly admission?: HostAdmissionOptions | false;
   /** Leases at the same time (default: 8, or with `admission` as many as there is room for). */
   readonly maxConcurrent?: number;
-  /** Browsers of each kind to have ready. */
-  readonly warmPoolSize: number;
+  /**
+   * Browsers of each kind to have ready. With `demand` that is one while sessions of the kind keep coming, two in a
+   * rush, and none that `admission` has no room to spare for.
+   */
+  readonly warmPoolSize: number | "demand";
 }
 
 export abstract class LeaseProvider<K extends Kind, M extends Machine> {
   readonly #warmPoolSize: number;
+  /** The kinds that were asked for, and when their last three sessions came, where that decides how many are ready. */
+  readonly #demand?: Map<string, { readonly kind: K; readonly came: readonly number[] }>;
+  #look?: ReturnType<typeof setInterval>;
+  /** Not lent out any more. */
+  readonly #leaving = new Set<Running<M>>();
   readonly #admission: HostAdmission;
   readonly #leases = new Set<BrowserLease<M>>();
   readonly #running = new Set<Running<M>>();
@@ -50,7 +64,8 @@ export abstract class LeaseProvider<K extends Kind, M extends Machine> {
   #closing?: Promise<void>;
 
   protected constructor({ admission = false, maxConcurrent, warmPoolSize }: LeaseProviderOptions) {
-    this.#warmPoolSize = Math.max(0, warmPoolSize);
+    if (warmPoolSize === "demand") this.#demand = new Map();
+    this.#warmPoolSize = warmPoolSize === "demand" ? 0 : Math.max(0, warmPoolSize);
     this.#admission = new HostAdmission(
       admission,
       maxConcurrent === undefined ? undefined : Math.max(1, maxConcurrent),
@@ -88,22 +103,37 @@ export abstract class LeaseProvider<K extends Kind, M extends Machine> {
     const [warm] = this.#ready(kind);
     const refusal = warm?.place.lend();
     if (refusal) throw refused(refusal);
-    const { machine, place } = warm ?? this.launch(kind, "active");
+    const { machine, place } = warm ?? this.#launchFor(kind);
+    this.#noteDemand(kind);
     const lease = new BrowserLease(spec, requestId, machine, place, this.newVault?.(), this.onExfilAttempt);
     this.#leases.add(lease);
-    const refill = () => this.#refillLater(kind);
+    const refill = () => (this.#demand ? this.#tend() : this.#refillLater(kind));
     lease.ready.then(refill, refill);
     void lease.gone.then(() => this.#leases.delete(lease)).then(refill);
     return lease;
   }
 
+  /** Whoever comes needs the memory more than those that only wait. */
+  #launchFor(kind: K): Running<M> {
+    try {
+      return this.launch(kind, "active");
+    } catch (error) {
+      const isShort = error instanceof LeaseRefusedError && error.reason === "host_memory_ceiling";
+      const spare = isShort && this.#demand ? this.#waiting() : [];
+      for (const running of spare) this.#giveUp(running);
+      throw spare.length ? new LeaseRefusedError("host_memory_ceiling", LOOK_MS) : error;
+    }
+  }
+
   /** Starts a browser. Throws `LeaseRefusedError` when the host has no room for one. */
   protected launch(kind: K, use: "active" | "starting", isNeededToStart?: boolean): Running<M> {
     if (this.#isClosing) throw new LeaseRefusedError("provider_closed");
-    const place = this.#admission.enter(use, isNeededToStart);
+    const isSpare = use === "starting" && this.#demand !== undefined;
+    const place = isSpare ? this.#admission.enterSpare() : this.#admission.enter(use, isNeededToStart);
     if ("reason" in place) throw refused(place);
     const onGone = () => {
       this.#running.delete(running);
+      this.#leaving.delete(running);
       place.release();
     };
     const machine = this.start(kind, use !== "active", onGone, place.turn);
@@ -120,12 +150,43 @@ export abstract class LeaseProvider<K extends Kind, M extends Machine> {
 
   // Ahead of demand
 
+  #waiting(): Running<M>[] {
+    return [...this.#running].filter(
+      (running) => running.place.use === "warm" && !this.#leaving.has(running),
+    );
+  }
+  #giveUp(running: Running<M>): void {
+    this.#leaving.add(running);
+    running.machine.destroy().catch(ignored("provider: browser that waited"));
+  }
   /** Those of a kind that wait for a lease. */
   #ready({ key }: Kind): Running<M>[] {
-    const waiting = [...this.#running].filter(({ place }) => place.use === "warm");
-    for (const { machine } of waiting)
-      if (!machine.isAlive) machine.destroy().catch(ignored("provider: dead browser"));
+    const waiting = this.#waiting();
+    for (const running of waiting) if (!running.machine.isAlive) this.#giveUp(running);
     return waiting.filter((running) => key !== undefined && running.key === key && running.machine.isAlive);
+  }
+
+  #noteDemand(kind: K): void {
+    if (!this.#demand || kind.key === undefined) return;
+    const { came = [] } = this.#demand.get(kind.key) ?? {};
+    this.#demand.set(kind.key, { kind, came: [...came, Date.now()].slice(-3) });
+    this.#look ??= setInterval(() => this.#tend(), LOOK_MS).unref();
+  }
+  /** Starts what is worth having ready, and gives up what is not any more. */
+  #tend(): void {
+    if (this.#isStopped) return;
+    for (const [key, { kind, came }] of this.#demand ?? []) {
+      const [last = 0, before = 0, first = 0] = came.toReversed();
+      const isOver = Date.now() - last > KEEP_COMING_MS;
+      const isRush = Date.now() - first < RUSH_MS;
+      const count = isOver || last - before > KEEP_COMING_MS ? 0 : isRush ? 2 : 1;
+      if (count) void this.fill(kind, count).catch(ignored("provider: ahead of demand"));
+      for (const running of this.#ready(kind).slice(count)) this.#giveUp(running);
+      if (isOver) this.#demand?.delete(key);
+    }
+    if (this.#demand?.size) return;
+    clearInterval(this.#look);
+    this.#look = undefined;
   }
 
   /** Has `count` browsers of a kind ready, as far as the host has room. Throws what keeps one from starting. */
@@ -175,11 +236,13 @@ export abstract class LeaseProvider<K extends Kind, M extends Machine> {
   stopRefill(): void {
     this.#isStopped = true;
     clearTimeout(this.#refill);
+    clearInterval(this.#look);
   }
 
   /** Ends every lease and takes every browser down. Throws if one did not go. Then it can be called again. */
   close(): Promise<void> {
     this.#isClosing = true;
+    this.stopRefill();
     this.#closing ??= this.#close().catch((error) => {
       this.#closing = undefined;
       throw error;

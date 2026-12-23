@@ -177,6 +177,25 @@ describe("memory", () => {
     expect(ended).toEqual(["large", "middle"]);
   });
 
+  test("that runs out ends a browser that waits before any session", async () => {
+    const { host, admission, open } = machine({ sessionMemoryMiB: 1 });
+    const ended: string[] = [];
+    const session = open(3_000);
+    const spare = admission.enterSpare();
+    if (typeof session === "string" || "reason" in spare) throw new Error("no room");
+    session.evict = async () => ended.push("session");
+    spare.evict = async () => ended.push("spare");
+    spare.pid = () => 99;
+    host.used.set(99, 100);
+    spare.started();
+    spare.wait();
+    host.availableMiB = 100;
+    await Bun.sleep(600);
+    expect(ended).toEqual(["spare"]);
+    spare.release();
+    session.release();
+  });
+
   test("that one session takes so fast that nothing will be left does not wait for that", async () => {
     const { host, open } = machine();
     const place = open(900);
@@ -255,6 +274,51 @@ describe("starts", () => {
     later(2_000);
     for (let i = 0; i < AT_ONCE; i++) expect(typeof open(0, false)).toBe("object");
     expect(open(0, false)).toBe("too_many_starting");
+  });
+
+  test("of browsers that nobody asked for need time, memory and room that nobody else needs", () => {
+    const { host, admission, open } = machine({}, 3);
+    const spare = () => {
+      const place = admission.enterSpare();
+      if ("reason" in place) return place.reason;
+      place.release();
+      return "ok";
+    };
+    expect(spare()).toBe("ok");
+    host.cpuPressure = 0.3;
+    later();
+    expect(spare()).toBe("host_cpu_ceiling");
+    host.cpuPressure = 0;
+    later();
+    const starting = open(200, false);
+    expect(spare()).toBe("host_cpu_ceiling");
+    if (typeof starting !== "string") starting.started();
+    expect(spare()).toBe("ok");
+    host.availableMiB = 2_000;
+    later();
+    expect(spare()).toBe("host_memory_ceiling");
+    host.availableMiB = 10_000;
+    later();
+    open(200);
+    open(200);
+    expect(spare()).toBe("max_active_slots_reached");
+    // Where nobody looks at the machine, nobody knows of any to spare.
+    expect(new HostAdmission(false, 8).enterSpare()).toMatchObject({ reason: "host_cpu_ceiling" });
+  });
+
+  test("one lent out counts as one that has just come", () => {
+    const { host, admission, open } = machine({ sessionMemoryMiB: 1 });
+    host.cores = 4;
+    for (let i = 0; i < 8; i++) open(0);
+    const waiting = Array.from({ length: AT_ONCE }, () => admission.enter("starting"));
+    later(5_000);
+    for (const place of waiting) {
+      if ("reason" in place) throw new Error(place.reason);
+      place.started();
+      place.wait();
+      expect(place.lend()).toBeUndefined();
+    }
+    expect(open(0)).toBe("too_many_starting");
   });
 
   test("all wait for their turn where only a number was set", () => {
