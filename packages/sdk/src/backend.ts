@@ -27,8 +27,13 @@ export interface CdpBridgeEndpoint {
   readonly token: string;
   readonly expiresAtMs: number;
   readonly isClosed: boolean;
+  /** Ends it. Control is back then, whatever the driver did: look at the page before you act. */
   close(): Promise<void>;
 }
+/** How the session itself ends one: control comes back only when it is asked for. */
+export type LentCdpEndpoint = Omit<CdpBridgeEndpoint, "close"> & {
+  close(how?: { readonly takeBack?: boolean }): Promise<void>;
+};
 
 export interface OpenLiveViewOptions {
   /** `watch` (default) shows the page. `interactive` also passes on clicks, scrolling and keys. */

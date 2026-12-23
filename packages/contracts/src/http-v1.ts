@@ -46,7 +46,10 @@ const CONTROL_REQUESTS: Record<string, Check<ControlRequest>> = {
     { op: oneOf("attach"), capability: controlCapability },
     { required: ["capability"] },
   ),
-  revoke: object<ControlOp<"revoke">>({ op: oneOf("revoke"), grantId: text(256) }, { required: ["grantId"] }),
+  revoke: object<ControlOp<"revoke">>(
+    { op: oneOf("revoke"), grantId: text(256), takeBack: bool },
+    { required: ["grantId"] },
+  ),
   cdp_owner: object<Control<"cdp_owner">>({
     ...op,
     scope: oneOf("cdp_owner"),

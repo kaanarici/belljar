@@ -427,6 +427,12 @@ test("a row that is reused while the button is held is not clicked, and the resu
   expect(clicked).toEqual([]);
 });
 
+/** What was clicked. The website hears of a person's click a moment after it. */
+async function heardOf(count: number): Promise<string[]> {
+  for (let i = 0; i < 100 && clicked.length < count; i++) await Bun.sleep(20);
+  return clicked.toSorted();
+}
+
 test("a person's click while the agent's mouse travels reaches the page, and the agent's click is still checked", async () => {
   for (const page of ["still", "reuse"]) {
     clicked = [];
@@ -438,10 +444,11 @@ test("a person's click while the agent's mouse travels reaches the page, and the
       expect(receipt.effect).not.toBe("refused");
       // A press of theirs while our button is down takes our click away, and then the receipt says so.
       const isLost = receipt.evidence.reason === "click_cut_short";
-      expect(clicked.sort()).toEqual(isLost ? ["Unfollow"] : ["Bob invoice 1043", "Unfollow"]);
+      const heard = await heardOf(isLost ? 1 : 2);
+      expect(heard).toEqual(isLost ? ["Unfollow"] : ["Bob invoice 1043", "Unfollow"]);
     } else {
       expect(receipt).toMatchObject(WITHHELD);
-      expect(clicked).toEqual(["Unfollow"]);
+      expect(await heardOf(1)).toEqual(["Unfollow"]);
     }
   }
 }, 20_000);
@@ -454,5 +461,5 @@ test("a person's click while the agent fills a field reaches the page", async ()
   await Bun.sleep(130);
   await personClicks(620, 310);
   await fill;
-  expect(clicked).toEqual(["Unfollow"]);
+  expect(await heardOf(1)).toEqual(["Unfollow"]);
 }, 20_000);
