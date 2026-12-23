@@ -16,6 +16,8 @@ export interface Target {
   readonly parent?: Target;
   url?: string;
   mainFrameId?: string;
+  /** Where a tab's last document is, also after it changed its own address. */
+  address?: string;
   /** Set while Chrome reports its requests. */
   network?: Promise<unknown>;
   /** What it was last told to pause and which sockets to refuse. */
@@ -123,6 +125,8 @@ export const HOLD_EXTENSIONS = holdNew(...SHARED_WORKERS, "background_page", "pa
 const INSIDE_A_PAGE = holdNew("iframe", "worker", ...SHARED_WORKERS);
 const CLOSE_CHECKS = 100;
 const MAX_FRAME_DEPTH = 8;
+/** Chrome's own extensions start with the first page, which gets this much of a head start. */
+const HEAD_START_MS = 400;
 
 /** The upright box around a quad, as CDP gives them: four corners in a row. */
 export const boxOf = (quad: readonly number[] = []): Box | undefined => {
@@ -167,8 +171,23 @@ export class Targets {
       this.cdp.on("Target.detachedFromTarget", ({ sessionId }) => this.#forget(String(sessionId))),
       this.cdp.on("Page.frameNavigated", ({ frame }, sessionId = "") => {
         const target = this.#all.get(sessionId);
-        const { id, parentId } = frame as { id: string; parentId?: string };
-        if (target && !parentId) target.mainFrameId = id;
+        const {
+          id,
+          parentId,
+          url,
+          urlFragment = "",
+        } = frame as {
+          id: string;
+          parentId?: string;
+          url: string;
+          urlFragment?: string;
+        };
+        if (target && !parentId) Object.assign(target, { mainFrameId: id, address: url + urlFragment });
+      }),
+      this.cdp.on("Page.navigatedWithinDocument", ({ frameId, url }, sessionId = "") => {
+        const target = this.#all.get(sessionId);
+        // Without the document's own address this may still be about the one before it.
+        if (target?.address !== undefined && frameId === target.mainFrameId) target.address = String(url);
       }),
     ];
   }
@@ -201,6 +220,21 @@ export class Targets {
     this.#all.delete(sessionId);
     for (const { id, target } of this.#frames.values())
       if (target.sessionId === sessionId) this.#frames.delete(id);
+  }
+
+  /**
+   * Code outside the page itself may answer it: a frame in a process of its own, a worker or an extension. Chrome's
+   * own extensions do not count.
+   */
+  get hasCompany(): boolean {
+    return [...this.#all.values()].some((target) =>
+      target.type === "page" ? target.parent : !this.#isChromes(target),
+    );
+  }
+  /** A worker of an extension that came with Chrome. */
+  #isChromes({ type, url }: Target): boolean {
+    const isExtension = type === "service_worker" && url?.startsWith("chrome-extension://") === true;
+    return isExtension && !this.options.hasExtensions;
   }
 
   // Rules
@@ -343,7 +377,8 @@ export class Targets {
       ignored("targets: rules")(error);
       if (this.rules().areVital) return;
     }
-    await this.#resume(target);
+    if (this.#isChromes(target)) setTimeout(() => void this.#resume(target), HEAD_START_MS).unref();
+    else await this.#resume(target);
   }
 
   /** Makes a tab ready: its page is blank until this is done. */

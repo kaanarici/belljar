@@ -8,7 +8,7 @@ import { RuntimeSession } from "../src/session.ts";
 
 // Locks the CDP command count of the hot act() paths on a real headless Chrome. A regression here adds a
 // serial round trip to every agent action (and over vsock to the microVM), so it fails CI instead.
-const BUDGET = { click: 7, clickDiff: 7, fill: 7 } as const;
+const BUDGET = { click: 7, clickDiff: 7, fill: 5 } as const;
 const RUNS = Number(process.env.BELLJAR_ACT_BUDGET_RUNS ?? 5);
 
 const PAGE = `<!doctype html><html><head><title>Budget</title></head><body>
