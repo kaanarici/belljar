@@ -51,6 +51,7 @@ export async function startChrome({ profile, wall, reads, writes }: ChromeOption
   writeFileSync(join(profile, "Default", "Preferences"), JSON.stringify(PREFERENCES));
   const { PATH, HOME, USER, LANG, TZ } = process.env;
   const [, major] = /(\d+)\./.exec(execFileSync(program, ["--version"], { encoding: "utf8" })) ?? [];
+  if (!major) throw new Error(`${program} is not a Chrome`);
   const system = process.platform === "darwin" ? "Macintosh; Intel Mac OS X 10_15_7" : "X11; Linux x86_64";
   const controlFile = join(profile, CONTROL);
   const isBoxed = typeof wall === "string";
@@ -93,6 +94,7 @@ export async function startChrome({ profile, wall, reads, writes }: ChromeOption
   const ended = new Promise((resolve) => child.once("exit", resolve).once("error", resolve));
   if (!pid) throw new Error(`Chrome did not start: ${program}`);
   const kill = () => killChrome(pid, profile);
+  process.once("exit", kill);
   for (const until = Date.now() + START_MS; Date.now() < until; await Bun.sleep(10)) {
     const address = isBoxed ? await askBoxed(controlFile) : readAddress(profile);
     if (address) return { address, pid, ended, kill };
