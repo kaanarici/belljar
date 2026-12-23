@@ -31,6 +31,8 @@ export interface Watched extends ChangeLog, Pending {
   readonly inputSpans: [from: number, to: number][];
   /** Its text is to be replaced as a whole, so that is what gets looked at. */
   isEditor?: boolean;
+  /** When all was over that came of our last input without a trace, as a time of day. */
+  turnOverAt?: number;
   /** What canvases showed before. */
   paint?: ReadonlyMap<HTMLCanvasElement, number | null>;
   drag?: Drag;
@@ -49,8 +51,8 @@ const TURN_EVENTS = [
   ...["pointerdown", "mousedown", "pointerup", "mouseup", "click", "dblclick", "auxclick", "contextmenu"],
   ...["dragstart", "drop", "keydown", "keyup", "input", "change", "submit", "invalid"],
 ];
-/** What an input sets in motion by a message to itself has begun by then. */
-const STIR_MS = 25;
+/** One message can bring about the next. */
+const ECHOES = 3;
 const EVERYTHING = {
   childList: true,
   subtree: true,
@@ -69,7 +71,6 @@ function timeOfDay(): number {
 /** Follows the input through the page, until what this returns is called. */
 function followInput(state: Watched, observer: MutationObserver, docs: ReadonlySet<Document>) {
   let turnTimer: ReturnType<typeof setTimeout> | undefined;
-  let stirTimer: ReturnType<typeof setTimeout> | undefined;
   let urlBefore = location.href;
   /** Whose turn it is. Undefined while the page is on its own. */
   const turn: { isOwn?: boolean } = {};
@@ -93,13 +94,24 @@ function followInput(state: Watched, observer: MutationObserver, docs: ReadonlyS
     const records = observer.takeRecords();
     if (records.length) takeDown(state, records, turn.isOwn);
     if (turn.isOwn && location.href !== urlBefore) state.urlChangedInInputTurn = true;
+    if (turn.isOwn) waitForEcho();
     turn.isOwn = undefined;
   };
-  /** What our own input sets in motion, right away or by a message to itself. */
-  const noteStir = () => {
-    state.stirFrom ??= pageIds();
-    clearTimeout(stirTimer);
-    stirTimer = ownTimeout(() => endStir(state), STIR_MS);
+  let echoes = 0;
+  /** A page may go on by a message to itself, which nothing shows. One of ours gets there after it. */
+  const waitForEcho = () => {
+    const own = ++echoes;
+    let left = ECHOES;
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => {
+      if (own !== echoes) return port1.close();
+      left -= 1;
+      if (left) return port2.postMessage(0);
+      port1.close();
+      endStir(state);
+      state.turnOverAt = timeOfDay();
+    };
+    port2.postMessage(0);
   };
   const onInput = (event: Event) => {
     const { type, isTrusted } = event;
@@ -111,7 +123,9 @@ function followInput(state: Watched, observer: MutationObserver, docs: ReadonlyS
     const span = spanOf(event);
     if (isOwn) {
       state.inputSpans.push(span);
-      noteStir();
+      state.stirFrom ??= pageIds();
+      state.turnOverAt = undefined;
+      echoes += 1;
     } else {
       const isOnTarget = state.targetEl !== null && event.composedPath().includes(state.targetEl);
       const isPress = type === "pointerdown";
@@ -133,10 +147,10 @@ function followInput(state: Watched, observer: MutationObserver, docs: ReadonlyS
   };
   listen("addEventListener");
   const stop = () => {
+    echoes += 1;
     for (const forget of endMarks.splice(0)) forget();
     listen("removeEventListener");
     clearTimeout(turnTimer);
-    clearTimeout(stirTimer);
   };
   return { turn, stop };
 }

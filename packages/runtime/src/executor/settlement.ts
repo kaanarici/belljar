@@ -334,7 +334,7 @@ export class Settlement {
     if (their <= CLOCK_MS) return false;
     // Chrome sends for a new document a little later than the page asks.
     const isDocument = request.type === "document";
-    if (own <= (isDocument ? LATE_DOCUMENT_MS : SAME_TURN_MS) && own < their) return true;
+    if (own < their && (isDocument ? own <= LATE_DOCUMENT_MS : this.#isInTime(request))) return true;
     return !others.length && (isDocument || this.#canFollow);
   }
   /** How far a request is from what our own input ran in the page, and from what that of others ran. */
@@ -344,11 +344,16 @@ export class Settlement {
     const msFrom = ([from, to]: readonly [number, number]) => Math.max(0, from - at, at - to);
     return [spans, others.map(({ span }) => span)].map((all) => Math.min(...all.map(msFrom)));
   }
+  /** Before all was over that comes of our input without a trace. */
+  #isInTime({ sentAtMs: at = 0 }: Call["request"]): boolean {
+    const { spans = [], overAt = Number.POSITIVE_INFINITY } = this.#doing ?? {};
+    const [first] = spans[0] ?? [];
+    return first !== undefined && at >= first - CLOCK_MS && at <= overAt + CLOCK_MS;
+  }
   /** Our input has set something in motion, so that what comes later can be of it. */
   get #canFollow(): boolean {
     const { control, traffic } = this.on;
-    const isAsking = ({ request }: Call) =>
-      (this.#msFromTurns(request)[0] ?? Number.POSITIVE_INFINITY) <= SAME_TURN_MS;
+    const isAsking = ({ request }: Call) => this.#isInTime(request);
     return (
       this.#isStirred || control.targets.hasCompany || traffic.hasTalked || traffic.caused.some(isAsking)
     );

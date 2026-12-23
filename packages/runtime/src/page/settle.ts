@@ -62,6 +62,8 @@ export interface Settled {
 export interface Doing {
   /** When the page's handlers of our own input ran, as times of day. */
   readonly spans: readonly (readonly [from: number, to: number])[];
+  /** When everything was over that can come of our input without a trace. Undefined if it is not yet. */
+  readonly overAt?: number;
   /** What anybody else did meanwhile. */
   readonly others: readonly Other[];
   /** Our press came, but no click of it, and somebody else pressed too: Chrome has only one mouse. */
@@ -71,6 +73,7 @@ export interface Doing {
 }
 const doingOf = (watched: Watched): Doing => ({
   spans: watched.inputSpans,
+  overAt: watched.turnOverAt,
   others: watched.others,
   isCutShort:
     watched.owner?.isPressed === true &&
