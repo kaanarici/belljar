@@ -69,9 +69,10 @@ func splitEgress(allow []string, egress map[string]any) map[string]any {
 }
 
 type BrowserSession struct {
-	http       *HTTPClient
-	held       *heldSession
-	LeaseID    string
+	http *HTTPClient
+	held *heldSession
+	// ID names this session to the shell and the audit log.
+	ID         string
 	Handle     string
 	Generation int
 	// Profile is the saved login of OpenOptions.Profile, or nil.
@@ -394,7 +395,7 @@ func attach(ctx context.Context, resolved *ResolvedEndpoint, httpClient *HTTPCli
 	return &BrowserSession{
 		http:       httpClient,
 		held:       held,
-		LeaseID:    held.leaseID,
+		ID:         held.leaseID,
 		Handle:     handle,
 		Generation: grantGen,
 		Profile:    profile,

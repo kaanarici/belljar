@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // What a model may cost, in whole micro-USD so that nothing is lost to rounding. The most a call can cost is held
 // before it is made and settled after it, so that calls at the same time cannot spend more than the cap together.
-import { defined } from "@belljar/contracts";
+import { BelljarError, defined } from "@belljar/contracts";
 
-export class BudgetExceededError extends Error {
+export class BudgetExceededError extends BelljarError {
   override readonly name = "BudgetExceededError";
   readonly code = "budget_exceeded";
   constructor(
@@ -15,7 +15,7 @@ export class BudgetExceededError extends Error {
     super(`budget exceeded (${limit}): requested ${requested}, remaining ${remaining}, cap ${cap}`);
   }
 }
-export class BudgetLedgerError extends Error {
+export class BudgetLedgerError extends BelljarError {
   override readonly name = "BudgetLedgerError";
   constructor(
     readonly code: "budget_invalid_amount" | "budget_reservation_not_found" | "budget_key_conflict",

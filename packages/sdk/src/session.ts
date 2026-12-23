@@ -27,6 +27,7 @@ import {
 import { allOrNothing, type CapturedState, capture, hydrate } from "./fork-state.ts";
 import { isGone } from "./held-session.ts";
 import { HookBus, refusalHookReason, withTarget } from "./hooks.ts";
+import { assertKnown, SECRET_OPTIONS } from "./known-options.ts";
 import * as NetworkInspection from "./network-inspection.ts";
 import { assertArrived, assertDone } from "./refusal.ts";
 import type { DownloadedLeaseTrace, DownloadTraceOptions } from "./remote-files.ts";
@@ -97,6 +98,11 @@ export class BrowserSession {
       humanize: this.humanize,
       renderProfile: this.renderProfile,
     } = on);
+  }
+
+  /** Names this session to `browser.attachSession()`, `belljar view` and the audit log. */
+  get id(): string {
+    return this.lease.leaseId;
   }
 
   get #open(): Backend.SessionBackend {
@@ -436,6 +442,7 @@ export class BrowserSession {
     value: string | undefined,
     options: Contracts.RegisterSecretOptions,
   ): Promise<Contracts.SecretHandle> {
+    assertKnown(`registerSecret(${JSON.stringify(name)})`, options, SECRET_OPTIONS);
     if (!value)
       throw new SecretVaultError("invalid_secret", `${name} is empty. Is its environment variable set?`);
     return this.#secrets.register(name, value, options);

@@ -8,14 +8,8 @@ import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type * as Contracts from "@belljar/contracts";
-import { describeSessionCapabilities } from "@belljar/contracts";
-import {
-  type BelljarBrowser,
-  type BrowserSession,
-  createBrowser,
-  SESSION_FEATURES,
-  type SessionFeature,
-} from "../src/index.ts";
+import { describeSessionCapabilities, SESSION_FEATURES, type SessionFeature } from "@belljar/contracts";
+import { type BelljarBrowser, type BrowserSession, createBrowser } from "../src/index.ts";
 import { type SpawnedDaemon, spawnTestDaemon } from "./test-daemon.ts";
 
 const PAGES: Record<string, string> = {

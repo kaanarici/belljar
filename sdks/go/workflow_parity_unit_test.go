@@ -44,7 +44,7 @@ func makeTestSession(t *testing.T, origin, handle string, gen int, token string)
 	return &BrowserSession{
 		http:       hc,
 		held:       (&holder{}).hold(hc, "api_key_1", nil),
-		LeaseID:    handle,
+		ID:         handle,
 		Handle:     handle,
 		Generation: gen,
 		Transport:  tr,

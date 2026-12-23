@@ -2,7 +2,8 @@
 // `belljar mcp`: browsers as tools for a model, over the Model Context Protocol.
 import { resolve } from "node:path";
 import { type RegisterLeaseSecretRequest, readSecretFile, selfCommand } from "@belljar/contracts";
-import { createBrowser, loadSecretManifest, modelFromEnv } from "@belljar/sdk";
+import { createBrowser } from "@belljar/sdk";
+import { loadSecretManifest, modelFromEnv } from "@belljar/sdk/internal";
 import { isLoopbackName, parseAllow } from "./allow.ts";
 import { badRequest, type Command, type Flags, flag, option, repeated } from "./command.ts";
 import { namedServer } from "./local-daemon.ts";

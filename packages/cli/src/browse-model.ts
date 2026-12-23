@@ -3,19 +3,16 @@
 import { appendFileSync, readFileSync } from "node:fs";
 import type * as Contracts from "@belljar/contracts";
 import { isValidSecretName, messageOf } from "@belljar/contracts";
+import { ActionCache, createModelJudge, type ModelPort } from "@belljar/sdk";
 import {
-  ActionCache,
   type AgentDriver,
+  type AgentOnDriver,
   checkExtractSchema,
-  createAgentRunner,
-  createModelJudge,
-  createSemanticSession,
+  createAgentOn,
   modelFromEnv,
-  replaySteps,
   type SecretAuthorization,
-  type SemanticSession,
   type SemanticTranscriptEntry,
-} from "@belljar/sdk";
+} from "@belljar/sdk/internal";
 import type { OpenSession, SessionVerb } from "./browse-session.ts";
 import {
   type Answer,
@@ -48,6 +45,11 @@ const driverOf = (session: OpenSession): AgentDriver => ({
   act: (step) => session.act(step),
   detectHandoff: async () => (await session.call("handoffDetect", {})).value,
 });
+
+const NO_MODEL: ModelPort = {
+  id: "none",
+  complete: () => Promise.reject(new Error("a replay asks no model")),
+};
 
 function modelFrom(flags: Flags) {
   const model = modelFromEnv(process.env, { url: flags.text("model-url"), model: flags.text("model") });
@@ -92,19 +94,19 @@ function appendTranscript(flags: Flags, entries: readonly object[]): void {
 const asking = (
   usage: string,
   options: SessionVerb["options"],
-  ask: (nl: SemanticSession, instruction: string, session: OpenSession, flags: Flags) => Promise<Answer>,
+  ask: (agent: AgentOnDriver, instruction: string, session: OpenSession, flags: Flags) => Promise<Answer>,
 ): SessionVerb => ({
   usage,
   takes: [1, 1],
   options: { ...MODEL_OPTIONS, ...options },
   async run(session, [instruction = ""], flags) {
     const { model, limits } = modelFrom(flags);
-    const nl = createSemanticSession(driverOf(session), model, limits);
+    const agent = createAgentOn(driverOf(session), model, limits);
     try {
-      const { payload, text } = await ask(nl, instruction, session, flags);
-      return { payload: { ...(payload as object), metrics: nl.metrics() }, text };
+      const { payload, text } = await ask(agent, instruction, session, flags);
+      return { payload: { ...(payload as object), metrics: agent.metrics() }, text };
     } finally {
-      appendTranscript(flags, nl.transcript);
+      appendTranscript(flags, agent.transcript);
     }
   },
 });
@@ -132,19 +134,21 @@ async function runTask(session: OpenSession, goal: string, flags: Flags): Promis
   const filePath = flags.text("cache");
   // What was typed gets into that file only if the user says so.
   const allowLiteralValues = process.env.BELLJAR_CACHE_LITERAL_VALUES === "1";
-  const task = createAgentRunner(driverOf(session), model, {
+  const agent = createAgentOn(driverOf(session), model, {
     ...limits,
     maxSteps: flags.whole("max-steps"),
     cache: filePath ? new ActionCache({ filePath, onDrift, allowLiteralValues }) : undefined,
     onDrift,
     judge: flags.on("judge") ? createModelJudge(model) : undefined,
     authorizeSecrets: await authorized(session, flags),
-  }).start(goal, { schema: schemaFrom(flags) });
-  const interrupt = () => task.stop("interrupted");
+  });
+  const stopping = new AbortController();
+  const interrupt = () => stopping.abort("interrupted");
+  const asked = { schema: schemaFrom(flags), signal: stopping.signal };
   process.once("SIGINT", interrupt).once("SIGTERM", interrupt);
-  const { transcript, ...payload } = await task.result.finally(() =>
-    process.off("SIGINT", interrupt).off("SIGTERM", interrupt),
-  );
+  const { transcript, ...payload } = await agent
+    .run(goal, asked)
+    .finally(() => process.off("SIGINT", interrupt).off("SIGTERM", interrupt));
   appendTranscript(flags, transcript);
   const { status, output, summary, steps, metrics, cacheHits, error } = payload;
   if (status !== "completed") {
@@ -157,15 +161,15 @@ async function runTask(session: OpenSession, goal: string, flags: Flags): Promis
 }
 
 export const MODEL_VERBS: Readonly<Record<string, SessionVerb>> = {
-  do: asking('do "<instruction>"', SECRET_OPTIONS, async (nl, instruction, session, flags) => {
+  do: asking('do "<instruction>"', SECRET_OPTIONS, async (agent, instruction, session, flags) => {
     const authorizeSecrets = await authorized(session, flags);
-    const { ref, step, receipt } = await nl.act(instruction, { authorizeSecrets });
+    const { ref, step, receipt } = await agent.act(instruction, { authorizeSecrets });
     const { ok, effect, evidence, url } = receipt;
     if (!ok) throw new CliError(evidence.reason ?? "action_failed", `${step.op} ${ref} failed (${effect})`);
     return { payload: { ref, step, receipt }, text: `${step.op} ${ref} (effect=${effect}, url=${url})` };
   }),
-  observe: asking('observe "<instruction>"', {}, async (nl, instruction) => {
-    const candidates = await nl.observe(instruction);
+  observe: asking('observe "<instruction>"', {}, async (agent, instruction) => {
+    const candidates = await agent.observe(instruction);
     const lines = candidates.map(
       ({ ref, step, description = "" }) => `${ref || "(page)"} ${JSON.stringify(step)} ${description}`,
     );
@@ -174,10 +178,10 @@ export const MODEL_VERBS: Readonly<Record<string, SessionVerb>> = {
   extract: asking(
     'extract "<instruction>" --schema <file>',
     { schema: option("<file>", "The JSON schema") },
-    async (nl, instruction, _session, flags) => {
+    async (agent, instruction, _session, flags) => {
       const schema = schemaFrom(flags);
       if (!schema) throw badRequest('Usage: belljar browse extract "<instruction>" --schema <file>');
-      const data = await nl.extract(instruction, schema);
+      const data = await agent.extract(instruction, schema);
       return { payload: { data }, text: JSON.stringify(data, null, 2) };
     },
   ),
@@ -189,7 +193,7 @@ export const MODEL_VERBS: Readonly<Record<string, SessionVerb>> = {
     async run(session, [path = ""], flags) {
       const steps = recordedSteps(path);
       const authorizeSecrets = await authorized(session, flags);
-      const receipts = await replaySteps(driverOf(session), steps, { authorizeSecrets });
+      const receipts = await createAgentOn(driverOf(session), NO_MODEL).replay(steps, { authorizeSecrets });
       if (receipts.length < steps.length || !receipts.every(({ ok }) => ok))
         throw new CliError("replay_failed", `Replay stopped at step ${receipts.length} of ${steps.length}`);
       return {

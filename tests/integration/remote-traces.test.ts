@@ -18,9 +18,9 @@ import {
   createBrowser,
   parseAndVerifyTrace,
   RemoteHttpError,
-  runCompiledWorkflow,
   TraceRefusedError,
 } from "@belljar/sdk";
+import { runCompiledWorkflow } from "@belljar/sdk/internal";
 
 interface AppFixture {
   readonly server: http.Server;

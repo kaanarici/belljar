@@ -1,20 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // MCP tools that ask the operator's own model. They are only there if the operator has named one.
 import { hasFailed } from "@belljar/contracts";
+import { ActionCache, type BrowserSession, createModelJudge, type ModelPort } from "@belljar/sdk";
 import {
-  ActionCache,
+  type AgentOnDriver,
   type AgentTurnResult,
-  type BrowserSession,
-  createAgent,
-  createModelJudge,
+  agentOn,
   DEFAULT_AGENT_MAX_STEPS,
   MAX_AGENT_MAX_STEPS,
-  type ModelPort,
   redactActReceipt,
-  replaySemanticSteps,
-  type SemanticSession,
-  semantic,
-} from "@belljar/sdk";
+} from "@belljar/sdk/internal";
 import { CliError } from "./command.ts";
 import type { McpSessions } from "./mcp-sessions.ts";
 import {
@@ -33,13 +28,13 @@ import {
 import { costLimits, type Env, PRICES } from "./model-costs.ts";
 
 export function modelTools(sessions: McpSessions, model: ModelPort, env: Env): Tool[] {
-  /** What the sessions have asked it so far. */
-  const asked = new WeakMap<BrowserSession, SemanticSession>();
+  /** One for each session, which knows what it has asked so far. */
+  const agents = new WeakMap<BrowserSession, AgentOnDriver>();
   const caches = new WeakMap<BrowserSession, ActionCache>();
-  const nlOf = (session: BrowserSession) => {
-    const nl = asked.get(session) ?? semantic(session, model, costLimits({}, env));
-    asked.set(session, nl);
-    return nl;
+  const agentOf = (session: BrowserSession) => {
+    const agent = agents.get(session) ?? agentOn(session, model, costLimits({}, env));
+    agents.set(session, agent);
+    return agent;
   };
   const instruction = text();
   const shown = ({ steps }: Pick<AgentTurnResult, "steps">) =>
@@ -53,11 +48,11 @@ export function modelTools(sessions: McpSessions, model: ModelPort, env: Env): T
       needs: ["instruction"],
       hints: CHANGING,
       async run({ session }, { instruction }) {
-        const nl = nlOf(session);
-        const { ref, step, receipt } = await nl.act(instruction);
+        const agent = agentOf(session);
+        const { ref, step, receipt } = await agent.act(instruction);
         return answerOf(
           hasFailed(receipt),
-          answer({ ok: receipt.ok, ref, step, receipt, metrics: nl.metrics() }),
+          answer({ ok: receipt.ok, ref, step, receipt, metrics: agent.metrics() }),
         );
       },
     }),
@@ -68,8 +63,8 @@ export function modelTools(sessions: McpSessions, model: ModelPort, env: Env): T
       needs: ["instruction"],
       hints: LOOKING,
       async run({ session }, { instruction }) {
-        const nl = nlOf(session);
-        return answer({ candidates: await nl.observe(instruction), metrics: nl.metrics() });
+        const agent = agentOf(session);
+        return answer({ candidates: await agent.observe(instruction), metrics: agent.metrics() });
       },
     }),
     sessions.tool({
@@ -80,8 +75,8 @@ export function modelTools(sessions: McpSessions, model: ModelPort, env: Env): T
       needs: ["instruction", "schema"],
       hints: LOOKING,
       async run({ session }, { instruction, schema }) {
-        const nl = nlOf(session);
-        return answer({ data: await nl.extract(instruction, schema), metrics: nl.metrics() });
+        const agent = agentOf(session);
+        return answer({ data: await agent.extract(instruction, schema), metrics: agent.metrics() });
       },
     }),
     sessions.tool({
@@ -89,10 +84,11 @@ export function modelTools(sessions: McpSessions, model: ModelPort, env: Env): T
       description: "Repeat the browser_nl_act steps of this session that worked, without a model.",
       hints: CHANGING,
       async run({ session }) {
-        const steps = nlOf(session).recordedSteps();
+        const agent = agentOf(session);
+        const steps = agent.recordedSteps();
         if (!steps.length) throw new CliError("nothing_recorded", "No successful browser_nl_act steps yet");
         // No secret is authorized, so a step that fills one is refused.
-        const receipts = await replaySemanticSteps(session, steps);
+        const receipts = await agent.replay(steps);
         const ok = receipts.length === steps.length && receipts.every((receipt) => receipt.ok);
         return answerOf(receipts.some(hasFailed), answer({ ok, steps, receipts }));
       },
@@ -117,15 +113,14 @@ export function modelTools(sessions: McpSessions, model: ModelPort, env: Env): T
         const { maxSteps, maxTokens, maxCostUsd, judge, useCache } = wish;
         const cache = useCache ? (caches.get(session) ?? new ActionCache({ onDrift })) : undefined;
         if (cache) caches.set(session, cache);
-        const task = createAgent(session, model, {
+        const task = agentOn(session, model, {
           ...costLimits({ maxTokens, maxCostUsd }, env),
           maxSteps,
           cache,
           onDrift,
           judge: judge ? createModelJudge(model) : undefined,
-        }).start(goal, { schema, signal });
-        for (const next of followUps) task.enqueueFollowUp(next);
-        const { transcript: _, ...result } = await task.result;
+        });
+        const { transcript: _, ...result } = await task.run(goal, { schema, signal, followUps });
         const turns = result.turns.map((turn) => ({ ...turn, steps: shown(turn) }));
         return answer({ ...result, steps: shown(result), turns });
       },

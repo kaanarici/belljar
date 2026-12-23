@@ -16,7 +16,7 @@ import {
 } from "@belljar/contracts";
 import { isProcessGroupAlive, signalProcessGroup } from "@belljar/engine";
 
-import { validateRemoteEndpointUrl } from "@belljar/sdk";
+import { validateRemoteEndpointUrl } from "@belljar/sdk/internal";
 import {
   CliError,
   type Command,
