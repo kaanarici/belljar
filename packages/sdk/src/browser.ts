@@ -18,16 +18,18 @@ import {
 } from "@belljar/engine";
 import { type FetchPageOptions, fetchPage, type LoadedProfile, resolveSessionRender } from "@belljar/runtime";
 import type { SessionBackend } from "./backend.ts";
-import { SessionClosedError } from "./errors.ts";
+import { SessionClosedError, SessionsLeftOpenError } from "./errors.ts";
 import { allOrNothing, capture, hydrate } from "./fork-state.ts";
 import {
   type ExecuteGraduatedReadCallOptions,
   type GraduatedReadsClient,
   localGraduatedReads,
 } from "./graduated-reads.ts";
+import type { Held } from "./held-session.ts";
 import { LocalSession } from "./local-session.ts";
 import {
   assertRemoteOptions,
+  assertRemoteSession,
   type CreateBrowserOptions,
   DEFAULT_SESSION_TTL_MS,
   mergeEgressPolicy,
@@ -42,7 +44,7 @@ import {
   type WebhookDlqQuery,
 } from "./remote.ts";
 import type { DownloadTraceOptions, WorkspaceHandle } from "./remote-files.ts";
-import { RemoteHttpError, UnsupportedRemoteOperationError } from "./remote-http.ts";
+import { RemoteHttpError } from "./remote-http.ts";
 import { BrowserSession } from "./session.ts";
 
 const DEFAULT_RENDER: Contracts.RenderProfile = {
@@ -71,8 +73,10 @@ export class BelljarBrowser {
   readonly #local?: LocalLeaseProvider;
   readonly #remote?: RemoteBrowsers;
   readonly #vault: SecretVault;
-  readonly #sessions = new Set<BrowserSession>();
+  /** Every session that is not known to be gone, also while it is being asked for. */
+  readonly #held = new Set<Held>();
   #localReads?: GraduatedReadsClient;
+  #isClosed = false;
   #closing?: Promise<void>;
   #hasWarned = false;
 
@@ -90,7 +94,7 @@ export class BelljarBrowser {
   }
 
   #assertOpen(): void {
-    if (this.#closing) throw new SessionClosedError("pool_shutdown", "BelljarBrowser instance is closed");
+    if (this.#isClosed) throw new SessionClosedError("pool_shutdown", "BelljarBrowser instance is closed");
   }
   get #server(): RemoteBrowsers {
     this.#assertOpen();
@@ -127,13 +131,13 @@ export class BelljarBrowser {
   async open(options: OpenSessionOptions = {}): Promise<BrowserSession> {
     this.#assertOpen();
     const { profile, allow, egressPolicy, ttlMs = DEFAULT_SESSION_TTL_MS, ...rest } = options;
-    if (profile && !options.principalId?.trim())
+    if (this.#remote) assertRemoteSession(options);
+    else if (profile && !profile.store)
+      throw new Error("open({ profile }) on a local browser needs the store that has it");
+    if (profile?.store && !options.principalId?.trim())
       throw new Error(
         "open({ profile }) requires an explicit principalId so encrypted profiles can be reloaded across sessions",
       );
-    if (options.uploadRoots && this.#remote)
-      throw new UnsupportedRemoteOperationError("open({ uploadRoots })");
-    if (profile && this.#remote) throw new UnsupportedRemoteOperationError("open({ profile })");
     if (options.extensions?.length && this.#remote)
       throw new ExtensionValidationError(
         "local_extensions_unsupported_remote: upload with browser.extensions.upload(id, source), then open({ extensionIds })",
@@ -148,7 +152,7 @@ export class BelljarBrowser {
     }
     const principalId = options.principalId?.trim() || `principal-${randomUUID().slice(0, 8)}`;
     let loaded: LoadedProfile | undefined;
-    if (profile) {
+    if (profile?.store) {
       const { store, profileId, allowedOrigins, required } = profile;
       loaded = store.load({ principalId, profileId, allowedOrigins }) ?? undefined;
       if (required && !loaded)
@@ -165,6 +169,7 @@ export class BelljarBrowser {
         options.renderProfile ??
         (options.persona === undefined && !options.stealth ? this.#options.defaultRenderProfile : undefined),
       profile: loaded,
+      serverProfile: profile?.store ? undefined : profile,
     });
   }
 
@@ -181,15 +186,18 @@ export class BelljarBrowser {
       try {
         // A refusal is remembered under its id, so each attempt needs its own.
         const id = attempt ? `${requestId}-${attempt}` : requestId;
-        const on = await (this.#remote ?? { open: this.#openLocal }).open({ ...spec, deadlineMs }, id);
+        const from = this.#remote ?? { open: this.#openLocal };
+        const on = await from.open({ ...spec, deadlineMs }, id, this.#held);
         return this.#adopt(on, spec, forkMetadata);
       } catch (error) {
+        // Closing ends one that is still on its way, which then fails for that reason only.
+        this.#assertOpen();
         const refusal =
           error instanceof RemoteHttpError && error.code === "capacity_refused"
             ? new LeaseRefusedError(error.reason ?? error.code, error.retryAfterMs)
             : error;
         const leftMs = giveUpAtMs - Date.now();
-        if (!(refusal instanceof LeaseRefusedError) || leftMs <= 0 || this.#closing) throw refusal;
+        if (!(refusal instanceof LeaseRefusedError) || leftMs <= 0) throw refusal;
         // Spread out, or everyone who waits comes back at the same moment for the one free browser.
         const pauseMs = (refusal.retryAfterMs ?? DEFAULT_RETRY_MS) * (0.5 + Math.random());
         await new Promise((resolve) => setTimeout(resolve, Math.min(leftMs, pauseMs)));
@@ -238,7 +246,7 @@ export class BelljarBrowser {
       if (profile) await session.restoreProfileData(profile.data, profile.metadata.allowedOrigins);
       return session;
     } catch (error) {
-      if (browser) await browser.end(this.#closing ? "pool_shutdown" : "engine_crash").catch(() => {});
+      if (browser) await browser.end(this.#isClosed ? "pool_shutdown" : "engine_crash").catch(() => {});
       else cleanup();
       throw error;
     }
@@ -254,18 +262,18 @@ export class BelljarBrowser {
       forkMetadata,
       profileVersion: spec.profile?.metadata.version,
       fork: (parent, count, options) => this.#fork(parent, spec, count, options),
-      onClosed: (closed) => void this.#sessions.delete(closed),
+      onClosed: (closed) => void this.#held.delete(closed),
     });
-    this.#sessions.add(session);
+    this.#held.add(session);
     // Closed while it was opening: end it instead of handing it out.
-    if (this.#closing) await session.close("pool_shutdown");
+    if (this.#isClosed) await session.close("pool_shutdown");
     this.#assertOpen();
     return session;
   }
 
   async #fork(
     parent: BrowserSession,
-    { profile: _, requestId: _once, waitMs: _wait, ...spec }: SessionSpec,
+    { profile: _, serverProfile: _theirs, requestId: _once, waitMs: _wait, ...spec }: SessionSpec,
     count: number,
     { egressPolicy, ttlMs = DEFAULT_SESSION_TTL_MS }: Contracts.ForkSessionOptions,
   ): Promise<BrowserSession[]> {
@@ -391,12 +399,33 @@ export class BelljarBrowser {
     return listAuditEvents(this.#server.server, query);
   }
 
+  /** Ends every session. Fails if one may still be open; call it again to try again. */
   close(): Promise<void> {
-    this.#closing ??= (async () => {
-      await Promise.allSettled([...this.#sessions].map((session) => session.close("pool_shutdown")));
-      await this.#local?.close();
-    })();
+    this.#isClosed = true;
+    this.#closing ??= this.#close().catch((error: unknown) => {
+      this.#closing = undefined;
+      throw error;
+    });
     return this.#closing;
+  }
+  async #close(): Promise<void> {
+    const ends = new Map<Held, unknown>();
+    const end = (held: Held) =>
+      held.close("pool_shutdown").then(
+        () => ends.set(held, undefined),
+        (error: unknown) => ends.set(held, error),
+      );
+    // One that was still opening is handed over meanwhile, so look again until there is nothing new.
+    for (let next = [...this.#held]; next.length; next = [...this.#held].filter((held) => !ends.has(held)))
+      await Promise.all(next.map(end));
+    // Takes down whatever is left on this machine, or says that it could not.
+    if (this.#local) return this.#local.close();
+    const left = [...this.#held];
+    if (left.length)
+      throw new SessionsLeftOpenError(
+        left.map(({ lease }) => lease?.leaseId),
+        left.map((held) => ends.get(held)),
+      );
   }
   async [Symbol.asyncDispose](): Promise<void> {
     await this.close();

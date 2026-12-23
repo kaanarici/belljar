@@ -195,11 +195,7 @@ test("TypeScript, with a browser of its own", async () => {
 }, 60_000);
 
 test("TypeScript, on a server", async () => {
-  const browser = createBrowser({ endpoint: daemon.origin, apiKey: KEY });
-  // It would open logged out, and nobody would know.
-  const profile = { store: {} as never, profileId: "acct" };
-  await expect(browser.open({ principalId: "p", profile })).rejects.toThrow("open({ profile })");
-  const told = await inTypeScript(browser);
+  const told = await inTypeScript(createBrowser({ endpoint: daemon.origin, apiKey: KEY }));
   check(told, TYPESCRIPT);
   expect(told.tolerated).toEqual({ effect: "refused" });
 }, 60_000);

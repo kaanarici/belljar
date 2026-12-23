@@ -115,7 +115,7 @@ export class RuntimeSession {
     this.#uploadRoots = uploadRoots;
     this.#traffic = new Traffic(control, secretVault);
     this.tracer = new SessionTracer(this.#traffic);
-    this.#recorder = new Recorder(() => control.screencast, control);
+    this.#recorder = new Recorder(() => control.screencast, control, control);
     this.#handoff = new HandoffController(control);
     this.#absence = new Absence(control);
     this.#watches = new SessionWatchJournal({
@@ -552,7 +552,7 @@ export class RuntimeSession {
     return this.#recorder.start(options);
   }
   async stopRecording(): Promise<Contracts.RecordingManifest> {
-    return this.#recorder.stop();
+    return this.#recorder.finish();
   }
   async recordingStatus(): Promise<Contracts.RecordingManifest> {
     return this.#recorder.manifest();

@@ -83,6 +83,8 @@ export interface ControlOptions {
 /** Where a command goes: to the tab in front, unless it names another session or the browser. */
 export interface CdpAddress extends Pick<CdpSendOptions, "sessionId" | "allowRawRuntimeEnable"> {
   readonly isForBrowser?: boolean;
+  /** A picture for a person who watches: secrets stay in it. */
+  readonly isForPerson?: boolean;
 }
 
 /** A frame from another origin than the page around it. */
@@ -120,7 +122,8 @@ const INSIDE_A_PAGE = holdNew("iframe", "worker", ...SHARED_WORKERS);
 const CLOSE_CHECKS = 100;
 const MAX_FRAME_DEPTH = 8;
 
-const boxOf = (quad: readonly number[] = []): Box | undefined => {
+/** The upright box around a quad, as CDP gives them: four corners in a row. */
+export const boxOf = (quad: readonly number[] = []): Box | undefined => {
   if (quad.length < 8 || !quad.every(Number.isFinite)) return undefined;
   const xs = quad.filter((_, i) => i % 2 === 0);
   const ys = quad.filter((_, i) => i % 2 === 1);
@@ -466,10 +469,17 @@ export class Targets {
     return target.type === "iframe" ? this.#frames.get(target.id ?? "") : undefined;
   }
 
-  #isInFront({ owner }: Frame): boolean {
+  #isIn(tab: Target, { owner }: Frame): boolean {
     let target: Target | undefined = owner;
     while (target?.parent) target = target.parent;
-    return target === this.active;
+    return target === tab;
+  }
+
+  /** The frames in a tab that answer on a session of their own, and the session that holds each one's element. */
+  apart(tab: Target): readonly Pick<Frame, "id" | "target" | "owner">[] {
+    return [...this.#frames.values()].filter(
+      (frame) => frame.target !== frame.owner && this.#isIn(tab, frame),
+    );
   }
 
   /**
@@ -522,15 +532,14 @@ export class Targets {
 
   /** The frames of other origins in the tab in front. */
   async listFrames(): Promise<Contracts.FrameTargetInfo[]> {
-    const apart = [...this.#frames.values()].filter(
-      (frame) => frame.target !== frame.owner && this.#isInFront(frame),
-    );
     await Promise.all(
-      [this.active, ...apart.map(({ target }) => target)].map((root) => this.#findInside(root)),
+      [this.active, ...this.apart(this.active).map(({ target }) => target)].map((root) =>
+        this.#findInside(root),
+      ),
     );
     return Promise.all(
       [...this.#frames.values()]
-        .filter((frame) => this.#isInFront(frame))
+        .filter((frame) => this.#isIn(this.active, frame))
         .map(async (frame) => {
           const { index: frameIndex, url, around, owner } = frame;
           const parent = around ? this.#frames.get(around) : this.#frameOf(owner);

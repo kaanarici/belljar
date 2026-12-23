@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // A real browser, a gateway to it, and a client that talks CDP the way Playwright does.
 import type { ControlRole } from "@belljar/contracts";
-import { LocalLeaseProvider, type QuietBrowserControl } from "@belljar/engine";
+import { LocalLeaseProvider, type QuietBrowserControl, type SecretVault } from "@belljar/engine";
 import { CdpGateway, serveCdp } from "../src/index.ts";
 
 export interface Answer {
@@ -75,8 +75,9 @@ export async function withLease<T>(
     readonly end: () => Promise<unknown>;
   }) => Promise<T>,
   origins: readonly string[] = [],
+  secretVault?: SecretVault,
 ): Promise<T> {
-  const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1 });
+  const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 1, secretVault });
   const stops: (() => void)[] = [];
   try {
     const deadlineMs = Date.now() + 60_000;

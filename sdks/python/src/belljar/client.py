@@ -8,10 +8,12 @@ import time
 import urllib.parse
 import uuid
 from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Literal
 
 from ._generated import CatalogClient
-from .errors import BelljarHttpError
+from .errors import BelljarHttpError, SessionsLeftOpenError
+from .held import HeldSession
 from .refusals import ActionRefusalError, assert_arrived, assert_done
 from .transport import (
     DEFAULT_MAX_DOWNLOAD_BYTES,
@@ -127,14 +129,14 @@ class BrowserSession:
         self,
         *,
         http: HttpClient,
-        api_key: str,
+        held: HeldSession,
         lease_id: str,
         handle: str,
         generation: int,
         transport: HttpSessionTransport,
     ) -> None:
         self._http = http
-        self._api_key = api_key
+        self._held = held
         self.lease_id = lease_id
         self.handle = handle
         self.generation = generation
@@ -447,33 +449,10 @@ class BrowserSession:
         self.transport.control({"op": "revoke", "grantId": grant_id})
 
     def close(self, *, reason: str = "client_ended") -> None:
-        if self._closed:
-            return
+        """Ends the session. Raises if it may still be open; call it again to try again."""
         self._closed = True
         self.transport.closed = True
-        encoded = urllib.parse.quote(self.handle, safe="")
-        path = f"/v1/leases/{encoded}?reason={urllib.parse.quote(reason, safe='')}"
-        for _ in range(20):
-            try:
-                status, _, headers = self._http.request_json(
-                    "DELETE",
-                    path,
-                    bearer=self._api_key,
-                    headers={"if-match": format_generation_etag(self.generation)},
-                    timeout=15.0,
-                )
-            except BelljarHttpError as exc:
-                if exc.status in (404, 410):
-                    return
-                raise
-            if status in (200, 204):
-                return
-            retry_after = headers.get("retry-after") if headers else None
-            try:
-                delay = min(0.5, max(0.025, float(retry_after))) if retry_after else 0.1
-            except ValueError:
-                delay = 0.1
-            time.sleep(delay)
+        self._held.close(reason)
 
 
 class Belljar:
@@ -497,6 +476,8 @@ class Belljar:
         self._stop_daemon_on_close = stop_daemon_on_close
         self._resolved: ResolvedEndpoint | None = None
         self._http: HttpClient | None = None
+        # Every session that is not known to be gone, also while it is being asked for.
+        self._held: set[HeldSession] = set()
 
     def __enter__(self) -> Belljar:
         return self
@@ -545,17 +526,28 @@ class Belljar:
         if merged_egress is not None:
             payload["egress"] = merged_egress
         payload.update(_resolve_profile_fields(profile, profile_allowed_origins))
-        _, created, _ = http.request_json(
-            "POST",
-            "/v1/leases?waitMs=2000",
-            bearer=resolved.api_key,
-            headers={"idempotency-key": str(uuid.uuid4())},
-            body=payload,
-            timeout=30.0,
-        )
+        held = HeldSession(http, resolved.api_key, payload, self._held)
+        created = held.open()
+        try:
+            return self._attach(resolved, http, created, held, capability, ready_timeout_s)
+        except BaseException:
+            try:
+                held.close("engine_crash")
+            except BelljarHttpError:
+                pass  # Still held, so close() tries again and says so.
+            raise
+
+    @staticmethod
+    def _attach(
+        resolved: ResolvedEndpoint,
+        http: HttpClient,
+        created: dict[str, Any],
+        held: HeldSession,
+        capability: str,
+        ready_timeout_s: float,
+    ) -> BrowserSession:
         handle = str(created["handle"])
         status_obj = created["status"]
-        lease_id = str(created.get("acquired", {}).get("leaseId") or handle)
         encoded = urllib.parse.quote(handle, safe="")
         deadline = time.monotonic() + ready_timeout_s
         while (not status_obj.get("ready") or not status_obj.get("owner")) and time.monotonic() < deadline:
@@ -590,14 +582,25 @@ class Belljar:
         )
         return BrowserSession(
             http=http,
-            api_key=resolved.api_key,
-            lease_id=lease_id,
+            held=held,
+            lease_id=held.lease_id or handle,
             handle=handle,
             generation=grant_gen,
             transport=transport,
         )
 
     def close(self) -> None:
+        """Ends every session it opened. Raises if one may still be open; call it again to try again."""
+
+        def end(held: HeldSession) -> BelljarHttpError | None:
+            try:
+                held.close("pool_shutdown")
+                return None
+            except BelljarHttpError as error:
+                return error
+
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            errors = [error for error in pool.map(end, list(self._held)) if error is not None]
         if self._resolved is not None:
             if self._stop_daemon_on_close and self._resolved.is_local:
                 stop_local_daemon(
@@ -607,6 +610,8 @@ class Belljar:
                 )
             self._resolved = None
             self._http = None
+        if errors:
+            raise SessionsLeftOpenError([held.lease_id for held in self._held], errors) from errors[0]
 
 
 def create_browser(
