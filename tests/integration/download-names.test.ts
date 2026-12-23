@@ -157,7 +157,7 @@ writeFileSync(join(programs, "a.py"), PYTHON);
 writeFileSync(join(programs, "main.go"), GO);
 writeFileSync(
   join(programs, "go.mod"),
-  `module names\n\ngo 1.25\n\nrequire github.com/kaanarici/belljar/sdks/go v0.0.0\n\nreplace github.com/kaanarici/belljar/sdks/go => ${join(repo, "sdks/go")}\n`,
+  `module names\n\ngo 1.22\n\nrequire github.com/kaanarici/belljar/sdks/go v0.0.0\n\nreplace github.com/kaanarici/belljar/sdks/go => ${join(repo, "sdks/go")}\n`,
 );
 const server = { BELLJAR_ENDPOINT: daemon.origin, BELLJAR_API_KEY: KEY };
 
