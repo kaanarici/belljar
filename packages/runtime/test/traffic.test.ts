@@ -215,6 +215,14 @@ test("Chrome stops reporting requests between actions, except while the page sti
   expect(stateOf("sess-A")).toBe("Network.enable");
 });
 
+test("the reports that stop after an action are those of the tab it was in", async () => {
+  const { chrome, control, traffic } = await watching();
+  traffic.rest();
+  control.targets.active = { sessionId: "sess-B", type: "page" };
+  await Bun.sleep(5);
+  expect(chrome.of("Network.disable").map(({ sessionId }) => sessionId)).toEqual(["sess-A"]);
+});
+
 test("a batch hands out what its own steps saw, and says so when some of it is gone", async () => {
   const chrome = chromeWith();
   let during = () => {};

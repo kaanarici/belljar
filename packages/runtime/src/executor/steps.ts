@@ -361,7 +361,7 @@ export async function runSteps(
   const { control, traffic } = run;
   const startedAtMs = Date.now();
   const start = performance.now();
-  const isWatching = traffic.watch();
+  const watched = { ...run, isWatching: traffic.watch() };
   const [receiptsFrom, exchangesFrom] = [control.log.receipts.total, traffic.cursor];
   const done: Contracts.StepReceipt[] = [];
   const extracted: Record<string, unknown> = {};
@@ -375,10 +375,7 @@ export async function runSteps(
       detail = "action_aborted";
       break;
     }
-    const { receipt, page: seen } = await runStep(step, index, index === steps.length - 1, options, {
-      ...run,
-      isWatching,
-    });
+    const { receipt, page: seen } = await runStep(step, index, index === steps.length - 1, options, watched);
     page = seen;
     if (!receipt.url && (steps.length > 1 || run.onStep)) {
       page ??= await control.location().catch(ignored("steps: location"));

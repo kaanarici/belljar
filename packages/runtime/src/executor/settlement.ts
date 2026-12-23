@@ -433,9 +433,8 @@ export class Settlement {
     const { sent, step, departure } = this.on;
     const { targetIsCheckboxLike, targetEditable } = sent.before;
     if (sent.isUnheard || !this.#isPatient) return this.#conclude();
-    const noticedBy = Date.now() + Math.min(this.#maxMs, NOTICE_MS);
-    this.#noticedBy = noticedBy;
-    let isAsked = false;
+    this.#noticedBy = Date.now() + Math.min(this.#maxMs, NOTICE_MS);
+    let isAsked = this.#maxMs <= CALM_MS;
     const showsItself = targetIsCheckboxLike || targetEditable || step.op === "press";
     let seen = 0;
     for (;;) {
@@ -458,7 +457,7 @@ export class Settlement {
         if (await this.#isOver()) break;
         continue;
       }
-      const deadline = isBusy ? this.#deadline : noticedBy;
+      const deadline = isBusy ? this.#deadline : this.#noticedBy;
       if (Date.now() >= deadline) break;
       await this.#next(deadline);
     }

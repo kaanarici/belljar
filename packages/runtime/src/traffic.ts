@@ -349,12 +349,14 @@ export class Traffic {
   /** Nobody acts any more. */
   rest(): void {
     clearTimeout(this.#lingering);
+    // Another tab may be in front by then.
+    const tab = this.control.targets.active;
     const stop = () => {
-      this.#resting = this.#stopReports();
+      this.#resting = this.#stopReports(tab);
     };
     if (!this.#isClosed) this.#lingering = setTimeout(stop, this.limits.lingerMs).unref();
   }
-  async #stopReports(): Promise<void> {
+  async #stopReports(tab: PageRequest["tab"]): Promise<void> {
     const isBusy = [...this.#open.values()].some(({ isQuiet }) => !isQuiet);
     if (
       this.control.capability === "read" ||
@@ -365,9 +367,11 @@ export class Traffic {
       this.downloads.isBusy
     )
       return;
-    await this.control.send("Network.disable").catch(ignored("traffic: rest"));
+    const { sessionId } = tab;
+    await this.control.send("Network.disable", undefined, { sessionId }).catch(ignored("traffic: rest"));
     // Nobody will hear the end of the quiet ones.
-    if (!this.control.targets.active.network) this.#open.clear();
+    if (!tab.network)
+      for (const request of this.#open.keys()) if (request.tab === tab) this.#open.delete(request);
   }
 
   close(): void {
