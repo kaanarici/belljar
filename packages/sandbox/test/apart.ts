@@ -7,9 +7,18 @@ const networkOf = (pid: number | "self") => readlinkSync(`/proc/${pid}/ns/net`);
 /** Whether this process has a network that is not the machine's. */
 export const isApart = isRoot && networkOf("self") !== networkOf(1);
 
-/** Runs a test file again, in a new network with nothing in it. Names of networks there are not seen here either. */
+/**
+ * Runs a test file again, in a new network with nothing in it. Names of networks and locks are kept in `/run`, so it
+ * gets one of its own before anything is written there.
+ */
 export async function runApart(file: string): Promise<{ code: number; out: string }> {
-  const line = `for dir in /run/netns /run/belljar /etc/netns; do mkdir -p $dir; mount -t tmpfs none $dir; done
+  // The list of name servers is often a link into `/run`, and each guest puts its own in that place.
+  const line = `mount -t tmpfs none /run
+    names=$(readlink -m /etc/resolv.conf)
+    mkdir -p "$(dirname "$names")"
+    [ -e "$names" ] || : > "$names"
+    mkdir -p /etc/netns
+    mount -t tmpfs none /etc/netns
     ip link set lo up
     exec "$0" test "$1"`;
   const inside = ["sh", "-ec", line, process.execPath, file];

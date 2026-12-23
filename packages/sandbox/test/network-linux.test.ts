@@ -15,7 +15,9 @@ test.if(isRoot && !isApart)(
   "all of these pass in a network of their own, and this machine's stays as it was",
   async () => {
     const rules = () =>
-      sh("nft list ruleset | sed 's/counter packets [0-9]* bytes [0-9]*//'; ip -o link; ip netns");
+      sh(
+        "nft list ruleset | sed 's/counter packets [0-9]* bytes [0-9]*//'; ip -o link; ip netns; ls -ld /run/belljar || true",
+      );
     const before = await rules();
     const { code, out } = await runApart(import.meta.path);
     if (code) console.error(out);
