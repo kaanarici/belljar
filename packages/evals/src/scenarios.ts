@@ -413,7 +413,7 @@ const visibleHandoff: Scenario = async ({ visit, sites }) => {
       await press((n) => n.placeholder === "Password");
       await post(review.inputUrl, review.token, { type: "type", text: LOGIN.password });
       await press((n) => n.name === "Sign In");
-      const during = await session.run([{ op: "waitFor", text: "Authenticated Vault" }]);
+      const during = await session.run([{ op: "waitFor", text: "Authenticated Vault" }], quietly);
       assert.equal(during.evidence?.reason, "controller_busy");
       const deadline = Date.now() + 4_000;
       while (!(await session.snapshot({ readOnly: true, diff: false })).tree.includes("authenticated:")) {
