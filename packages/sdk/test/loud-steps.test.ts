@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Steps name their target on the page as it is, and one that did not happen cannot be overlooked.
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
+import { deadAddress } from "../../contracts/test/dead-address.ts";
 import {
   ActionRefusalError,
   type ActionStep,
@@ -175,9 +176,7 @@ test("what surely did not happen throws, and what may have is told", async () =>
   expect(await read()).toBe("nothing");
   // A page that says 404 is a page, and so is a file to download. A server that is not there is neither.
   expect((await go("/nowhere")).status).toBe(404);
-  const gone = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
-  const { origin } = gone.url;
-  await gone.stop(true);
+  const origin = await deadAddress();
   await session.close();
   session = await browser.open({ allow: [site.url.origin, origin], ttlMs: 60_000 });
   await go("/file");

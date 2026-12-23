@@ -9,6 +9,7 @@ on:
   pull_request:
     paths:
       - "bench/**"
+      - "docs/BENCHMARKS.md"
       - ".github/workflows/bench.yml"
 
 permissions:

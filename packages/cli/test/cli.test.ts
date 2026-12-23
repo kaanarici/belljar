@@ -5,6 +5,7 @@ import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { isProcessAlive, SESSION_FEATURES } from "@belljar/contracts";
 import { parseDaemonOptions } from "@belljar/daemon";
+import { deadAddress } from "../../contracts/test/dead-address.ts";
 import { until } from "../src/lock.ts";
 import { run, scratch, spawned } from "./cli-harness.ts";
 
@@ -134,9 +135,7 @@ afterAll(() => site.stop(true));
 
 describe("a page in one go", () => {
   test("says when nobody is there", async () => {
-    const closed = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
-    const url = `http://127.0.0.1:${closed.port}/`;
-    await closed.stop(true);
+    const url = `${await deadAddress()}/`;
     const { code, out } = await run(["open", url, "--allow", url, "--json"]);
     expect([code, JSON.parse(out)]).toMatchObject([1, { ok: false, error: expect.any(String) }]);
   }, 30_000);

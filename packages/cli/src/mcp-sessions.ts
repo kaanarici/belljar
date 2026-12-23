@@ -11,6 +11,7 @@ import {
   LeaseExpiredError,
   type NavigateResult,
   normalizeSessionStealth,
+  overBecause,
   type RegisterLeaseSecretRequest,
   type RetirementReceipt,
   type SessionStealthOptions,
@@ -269,10 +270,10 @@ export class McpSessions {
       },
     });
   }
-  /** Throws if the clock has ended the session. */
+  /** Throws if the clock or the machine has ended the session. */
   async #assertOpen({ id }: McpSession, error: unknown): Promise<void> {
     const isOver = error instanceof LeaseExpiredError || error instanceof SessionClosedError;
-    const why = isOver ? clockSays(error.reason) : undefined;
+    const why = isOver ? overBecause(error.reason) : undefined;
     if (why) await this.#expired(id, why);
   }
   /** After a failure: what else it says does not matter when the browser is gone. */

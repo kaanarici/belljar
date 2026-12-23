@@ -70,14 +70,12 @@ let site: ReturnType<typeof Bun.serve>;
 let other: ReturnType<typeof Bun.serve>;
 let daemon: ReturnType<typeof startDaemon>;
 let tmp: string;
-/** Where no server is any more. */
+/** Where no server is. */
 let gone: string;
 const sent: string[] = [];
 
 beforeAll(async () => {
-  const stopped = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
-  gone = stopped.url.origin;
-  await stopped.stop(true);
+  gone = await deadAddress();
   tmp = mkdtempSync(join(tmpdir(), "bj-mistakes-"));
   const html = (body: string) => new Response(body, { headers: { "content-type": "text/html" } });
   other = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => html("<h1>other</h1>") });
@@ -291,6 +289,9 @@ with create_browser() as browser, browser.open(allow=[os.environ[one] for one in
     tell("tolerated", lambda: session.act(json.loads(os.environ["STEPS"])["missing"], options={"throwOnRefusal": False}))
 print(json.dumps(told))
 `;
+
+import { deadAddress } from "../../packages/contracts/test/dead-address.ts";
+
 test("Python", async () => {
   writeFileSync(
     join(tmp, "mistakes.py"),

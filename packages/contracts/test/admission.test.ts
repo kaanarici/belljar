@@ -371,6 +371,18 @@ describe("starts", () => {
     expect(open(0)).toBe("too_many_starting");
   });
 
+  test("counted as light ones get in at once where they fit, until they show that they are not", () => {
+    const small = machine({ lightSessions: 8 });
+    small.host.availableMiB = 3_072;
+    for (let i = 0; i < 8; i++) expect(typeof small.open(0, false)).toBe("object");
+    expect(small.open(0, false)).toBe("host_memory_ceiling");
+    const full = machine({ lightSessions: 8 });
+    full.host.availableMiB = 1_700;
+    expect(typeof full.open(0, false)).toBe("object");
+    expect(typeof full.open(0, false)).toBe("object");
+    expect(full.open(0, false)).toBe("host_memory_ceiling");
+  });
+
   test("all wait for their turn where only a number was set", () => {
     const admission = new HostAdmission(false, 100);
     for (let i = 0; i < 100; i++) expect(admission.enter("active")).toHaveProperty("turn");

@@ -161,6 +161,16 @@ export class ActionUnknownAfterDispatchError extends BelljarError {
   }
 }
 
+const REFUSED_BECAUSE: Readonly<Record<string, string>> = {
+  host_memory_ceiling:
+    "The machine has too little free memory for one more session. Close one, or wait for room with `waitMs`",
+  host_cpu_ceiling:
+    "The sessions here already wait for a processor. Close one, or wait until they are less busy with `waitMs`",
+  too_many_starting: "Many sessions have just started. Wait a moment for them with `waitMs`",
+  max_active_slots_reached:
+    "As many sessions are open as `maxConcurrent` allows. Close one, or wait for one to end with `waitMs`",
+};
+
 /** Every browser is busy. `retryAfterMs` says when to ask again. */
 export class LeaseRefusedError extends BelljarError {
   readonly code = "lease_refused";
@@ -169,7 +179,10 @@ export class LeaseRefusedError extends BelljarError {
     readonly reason: string,
     readonly retryAfterMs?: number,
   ) {
-    super(`Browser lease refused (capacity_refused): ${reason}`, { retryable: true });
+    const what = REFUSED_BECAUSE[reason];
+    super(`Browser lease refused (capacity_refused): ${reason}${what ? `. ${what}` : ""}`, {
+      retryable: true,
+    });
     this.name = "LeaseRefusedError";
   }
 }
@@ -200,6 +213,13 @@ export function clockSays(reason: string | undefined): string | undefined {
   return undefined;
 }
 
+/** The same, and also why the machine ended it. */
+export function overBecause(reason: string | undefined): string | undefined {
+  if (reason === "host_memory_exhausted")
+    return "The machine ran out of memory and this session used the most, so its browser was ended. Have fewer open at once";
+  return clockSays(reason);
+}
+
 /** The lease is over: its time is up, or somebody ended it. */
 export class LeaseExpiredError extends BelljarError {
   readonly code = "LEASE_EXPIRED";
@@ -209,7 +229,7 @@ export class LeaseExpiredError extends BelljarError {
     readonly reason?: string,
   ) {
     const how = Date.now() < deadlineMs ? "has ended" : `expired at ${deadlineMs}`;
-    super(clockSays(reason) ?? `Lease ${leaseId} ${reason ? `was lost: ${reason}` : how}`);
+    super(overBecause(reason) ?? `Lease ${leaseId} ${reason ? `was lost: ${reason}` : how}`);
     this.name = "LeaseExpiredError";
   }
 }
