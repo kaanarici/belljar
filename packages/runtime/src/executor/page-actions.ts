@@ -1348,6 +1348,10 @@ export const ACTIONS: PageModule = {
     return { ok: true };
   },
   // The point must land on a frame, through frames of the same origin, and not on something above it.
+  isPointedAt: ({ target, snapshotId }) => {
+    const found = __belljarResolvePinned(target, snapshotId ?? null);
+    return !found.ok || found.entry.el.matches(":hover");
+  },
   frameHit: (a) => {
     let doc = document;
     let px = a.x;
