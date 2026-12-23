@@ -111,7 +111,7 @@ class CatalogUnitTest(unittest.TestCase):
         session = BrowserSession(
             http=http_client,
             held=HeldSession(http_client, "k", {}, set()),
-            lease_id="l",
+            id="l",
             handle="h",
             generation=1,
             transport=transport,  # type: ignore[arg-type]

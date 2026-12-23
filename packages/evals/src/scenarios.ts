@@ -7,13 +7,11 @@ import type { SnapshotNode } from "@belljar/contracts";
 import {
   type BelljarBrowser,
   type BrowserSession,
-  EncryptedProfileStore,
-  FileProfileStorage,
-  generateProfileMasterKey,
   generateReceiptSigningKeyPair,
   type OpenSessionOptions,
   verifyReceipt,
 } from "@belljar/sdk";
+import { EncryptedProfileStore, FileProfileStorage, generateProfileMasterKey } from "@belljar/sdk/internal";
 import {
   CATALOG,
   DOWNLOAD_CSV,

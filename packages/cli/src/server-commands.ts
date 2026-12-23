@@ -2,7 +2,12 @@
 // `belljar workspace`, `belljar extension` and `belljar audit`: what a daemon or router keeps between sessions.
 import { basename } from "node:path";
 import { readSecretFile } from "@belljar/contracts";
-import { type AuditEventsQuery, type ExtensionRecord, listAuditEvents, RemoteBrowsers } from "@belljar/sdk";
+import {
+  type AuditEventsQuery,
+  type ExtensionRecord,
+  listAuditEvents,
+  RemoteBrowsers,
+} from "@belljar/sdk/internal";
 import {
   type Answer,
   badRequest,

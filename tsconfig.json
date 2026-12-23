@@ -25,6 +25,7 @@
       "@belljar/daemon": ["./packages/daemon/src/index.ts"],
       "@belljar/fleet": ["./packages/fleet/src/index.ts"],
       "@belljar/sdk": ["./packages/sdk/src/index.ts"],
+      "@belljar/sdk/internal": ["./packages/sdk/src/internal.ts"],
       "@belljar/evals": ["./packages/evals/src/index.ts"],
       "@belljar/cli": ["./packages/cli/src/index.ts"]
     }

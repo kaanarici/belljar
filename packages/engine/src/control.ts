@@ -195,6 +195,10 @@ export class QuietBrowserControl {
       if (!target.network) this.log.forget(target);
       return {} as T;
     }
+    if (target && /^Network\.emulateNetworkConditions(ByRule)?$/.test(method)) {
+      await this.targets.emulate(target, params as Params);
+      return {} as T;
+    }
     if (method === "Page.captureScreenshot" && this.#cover && this.hasSecrets && !isForPerson) {
       const shoot = () => this.cdp.send<T & { data: string }>(method, params, { sessionId });
       return this.#cover.take(target ?? { sessionId, type: "page" }, { ...params }, shoot);

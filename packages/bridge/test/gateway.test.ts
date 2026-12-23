@@ -25,7 +25,8 @@ afterAll(() => {
 const origin = () => `http://127.0.0.1:${site.port}`;
 const codeOf = async (answer: Promise<Answer>) => (await answer).error?.code;
 const evaluate = async (driver: Awaited<ReturnType<typeof connect>>, expression: string) => {
-  const { result } = await driver.ask("Runtime.evaluate", { expression, returnByValue: true });
+  const asked = { expression, returnByValue: true, awaitPromise: true };
+  const { result } = await driver.ask("Runtime.evaluate", asked);
   return (result as { result: { value: unknown } } | undefined)?.result.value;
 };
 
@@ -179,6 +180,41 @@ describe("raw CDP", () => {
       [origin()],
     );
   }, 40_000);
+
+  test("a driver may cut the network off and restore it, beside a secret too", async () => {
+    await withLease(
+      async ({ control, endpoint }) => {
+        const owner = await endpoint("owner");
+        const driver = await connect(owner.wsUrl, owner.token);
+        await control.navigate(origin());
+        const all = { latency: 0, downloadThroughput: -1, uploadThroughput: -1 };
+        const offline = { ...all, offline: true };
+        const state = `fetch("/").then(() => "sent", () => "failed").then((how) => how + " " + navigator.onLine)`;
+        for (const hasSecret of [false, true]) {
+          if (hasSecret) {
+            // What Chrome refuses must not be asked again together with the rules of a secret.
+            const refused = await driver.ask("Network.emulateNetworkConditions", { latency: "much" });
+            expect(refused.error).toBeDefined();
+            control.options.secretVault?.register("pw", "hunter2-secret", { allowedOrigins: [origin()] });
+          }
+          for (const [method, params] of [
+            ["Network.emulateNetworkConditions", { ...all, offline: false }],
+            ["Network.disable", {}],
+          ] as const) {
+            await driver.ask("Network.emulateNetworkConditions", offline);
+            expect(await evaluate(driver, state)).toBe("failed false");
+            await driver.ask(method, params);
+            expect(await evaluate(driver, state), method).toBe("sent true");
+          }
+        }
+        const matchedNetworkConditions = [{ ...offline, urlPattern: `${origin()}/no` }];
+        await driver.ask("Network.emulateNetworkConditionsByRule", { matchedNetworkConditions });
+        expect(await evaluate(driver, `fetch("/no").then(() => "sent", () => "failed")`)).toBe("failed");
+        expect(await evaluate(driver, state)).toBe("sent true");
+      },
+      [origin()],
+    );
+  }, 30_000);
 
   test("a driver's pictures have no registered secret in them, of a page in the background either", async () => {
     await withLease(

@@ -21,18 +21,18 @@ import {
   planStep,
   readReply,
   refuseReply,
-  type SecretAuthorization,
   type SemanticPage,
   showPage,
 } from "./page.ts";
+import { AgentError, type ModelMessage, type ModelPort, type ModelUsage, type ReplySchema } from "./port.ts";
 import {
-  type ModelMessage,
-  type ModelPort,
-  type ModelUsage,
-  type ReplySchema,
-  SemanticError,
-} from "./port.ts";
-import { errorOf, type SemanticDriver, take } from "./semantic.ts";
+  errorOf,
+  type PlainWords,
+  plainWords,
+  type SemanticActOptions,
+  type SemanticDriver,
+  take,
+} from "./semantic.ts";
 
 export const DEFAULT_AGENT_MAX_STEPS = 10;
 export const MAX_AGENT_MAX_STEPS = 100;
@@ -103,29 +103,31 @@ export interface AgentRunResult extends Outcome {
   readonly metrics: SemanticMetrics;
 }
 
-export interface AgentRunnerOptions {
+export interface AgentOptions extends SemanticActOptions {
+  /** The most steps one task may take (default 10). */
   readonly maxSteps?: number;
+  /** Shared by everything this agent asks. */
   readonly budget?: SemanticBudgetOptions;
+  /** To know what was spent where there is no budget. */
   readonly pricing?: ModelPricing;
   readonly cache?: ActionCache;
   readonly onDrift?: ActionCacheDriftPolicy;
+  /** Has the last word on whether the goal was reached. */
   readonly judge?: JudgeFn;
-  readonly authorizeSecrets?: Readonly<Record<string, SecretAuthorization>>;
 }
 export interface AgentRunOptions
-  extends Pick<AgentRunnerOptions, "maxSteps" | "cache" | "onDrift" | "judge" | "authorizeSecrets"> {
+  extends Pick<AgentOptions, "maxSteps" | "cache" | "onDrift" | "judge" | "authorizeSecrets"> {
   /** JSON schema of the output. Without it the task has none to show. */
   readonly schema?: unknown;
+  /** Stops it before its next step. */
   readonly signal?: AbortSignal;
+  /** Goals for after this one, each on the page as it is then. */
+  readonly followUps?: readonly (string | { readonly goal: string; readonly schema?: unknown })[];
 }
-export interface AgentRunHandle {
-  readonly result: Promise<AgentRunResult>;
-  stop(reason?: string): void;
-  /** For after this goal, on the page as it is then. */
-  enqueueFollowUp(instruction: string, options?: { readonly schema?: unknown }): void;
-}
-export interface AgentRunner {
-  start(goal: string, options?: AgentRunOptions): AgentRunHandle;
+/** Everything a model can be asked for on one session. */
+export interface AgentOnDriver extends PlainWords {
+  /** Works towards a goal, one step at a time. The result says how that ended. */
+  run(goal: string, options?: AgentRunOptions): Promise<AgentRunResult>;
   metrics(): SemanticMetrics;
 }
 
@@ -153,14 +155,14 @@ interface Goal {
   readonly goal: string;
   readonly schema?: ExtractSchema;
 }
-function goalOf(goal: string, schema: unknown): Goal {
-  if (!goal.trim()) throw new SemanticError("invalid_instruction", "agent goal is empty");
+function goalOf({ goal, schema }: { readonly goal: string; readonly schema?: unknown }): Goal {
+  if (!goal.trim()) throw new AgentError("invalid_instruction", "agent goal is empty");
   return { goal, schema: schema === undefined ? undefined : checkExtractSchema(schema) };
 }
 function stepLimit(maxSteps = DEFAULT_AGENT_MAX_STEPS): number {
   if (Number.isSafeInteger(maxSteps) && maxSteps >= 1 && maxSteps <= MAX_AGENT_MAX_STEPS) return maxSteps;
   const why = `maxSteps must be an integer between 1 and ${MAX_AGENT_MAX_STEPS}`;
-  throw new SemanticError("invalid_instruction", why);
+  throw new AgentError("invalid_instruction", why);
 }
 
 /** Ends a turn in another way than an error. */
@@ -192,27 +194,26 @@ function doneIn(reply: Record<string, unknown>): Pick<Outcome, "output" | "summa
   throw refuseReply("summary must be a string");
 }
 
-export function createAgentRunner(
+export function createAgentOn(
   driver: AgentDriver,
   model: ModelPort,
-  defaults: AgentRunnerOptions = {},
-): AgentRunner {
+  defaults: AgentOptions = {},
+): AgentOnDriver {
   const meter = new ModelMeter(defaults.budget, defaults.pricing);
   stepLimit(defaults.maxSteps);
 
-  function start(firstGoal: string, given: AgentRunOptions = {}): AgentRunHandle {
-    const goals = [goalOf(firstGoal, given.schema)];
+  async function run(firstGoal: string, given: AgentRunOptions = {}): Promise<AgentRunResult> {
+    const next = given.followUps?.map((one) => (typeof one === "string" ? { goal: one } : one)) ?? [];
+    const goals = [{ goal: firstGoal, schema: given.schema }, ...next].map(goalOf);
     const maxSteps = stepLimit(given.maxSteps ?? defaults.maxSteps);
     const cache = given.cache ?? defaults.cache;
     const onDrift = given.onDrift ?? defaults.onDrift ?? cache?.onDrift;
     const judge = given.judge ?? defaults.judge;
     const authorizeSecrets = given.authorizeSecrets ?? defaults.authorizeSecrets;
-    const stopping = new AbortController();
-    const signal = AbortSignal.any([stopping.signal, ...(given.signal ? [given.signal] : [])]);
+    const { signal = new AbortController().signal } = given;
     const totals = zeroTotals();
     const transcript: AgentTranscriptEntry[] = [];
     const turns: AgentTurnResult[] = [];
-    let hasEnded = false;
 
     const ask = (to: ModelPort, request: readonly ModelMessage[], replySchema?: ReplySchema) =>
       meter.ask(to, request, { signal, replySchema, also: [totals] });
@@ -374,39 +375,27 @@ export function createAgentRunner(
       }
     }
 
-    async function run(): Promise<AgentRunResult> {
-      for (let next = goals.shift(); next; next = goals.shift()) {
-        const turn = await work(next);
-        turns.push(turn);
-        if (turn.status !== "completed") break;
-      }
-      hasEnded = true;
-      const { status = "stopped", output, summary, judge, error } = turns.at(-1) ?? {};
-      const steps = turns.flatMap((turn) => turn.steps);
-      const cacheHits = turns.reduce((sum, turn) => sum + turn.cacheHits, 0);
-      const metrics = meter.metrics(totals);
-      return defined({
-        status,
-        output,
-        summary,
-        judge,
-        steps,
-        turns,
-        transcript,
-        metrics,
-        cacheHits,
-        error,
-      });
+    for (const goal of goals) {
+      const turn = await work(goal);
+      turns.push(turn);
+      if (turn.status !== "completed") break;
     }
-    return {
-      result: run(),
-      stop: (reason = "") => stopping.abort(reason.trim() || "stopped_by_caller"),
-      enqueueFollowUp(instruction, { schema } = {}) {
-        if (hasEnded)
-          throw new SemanticError("invalid_instruction", "cannot enqueue follow-up after run finished");
-        goals.push(goalOf(instruction, schema));
-      },
-    };
+    const { status = "stopped", output, summary, judge: verdict, error } = turns.at(-1) ?? {};
+    const steps = turns.flatMap((turn) => turn.steps);
+    const cacheHits = turns.reduce((sum, turn) => sum + turn.cacheHits, 0);
+    const metrics = meter.metrics(totals);
+    return defined({
+      status,
+      output,
+      summary,
+      judge: verdict,
+      steps,
+      turns,
+      transcript,
+      metrics,
+      cacheHits,
+      error,
+    });
   }
-  return { start, metrics: () => meter.metrics() };
+  return { ...plainWords(driver, model, meter, defaults), run, metrics: () => meter.metrics() };
 }

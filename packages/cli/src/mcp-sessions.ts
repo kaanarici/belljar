@@ -20,11 +20,10 @@ import {
   type BelljarBrowser,
   type BrowserSession,
   createBrowser,
-  type LiveViewEndpoint,
   type PageSnapshot,
   SessionClosedError,
-  type SessionTraceHandle,
 } from "@belljar/sdk";
+import type { LiveViewEndpoint, SessionTraceHandle } from "@belljar/sdk/internal";
 import { isOfUse, parseAllow, policyFor } from "./allow.ts";
 import { CliError, isRefused } from "./command.ts";
 import { SiteTools } from "./mcp-site-tools.ts";

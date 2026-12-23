@@ -17,6 +17,7 @@ const WORKSPACE_SPECIFIER_TARGETS: Record<string, string> = {
   "@belljar/bridge": "bridge/src/index.js",
   "@belljar/runtime": "runtime/src/index.js",
   "@belljar/sdk": "sdk/src/index.js",
+  "@belljar/sdk/internal": "sdk/src/internal.js",
 };
 
 function collectDtsFiles(dir: string): string[] {

@@ -8,11 +8,11 @@ import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isProcessAlive } from "@belljar/contracts";
+import { EncryptedProfileStore } from "@belljar/runtime";
 import { Daemon } from "../../daemon/test/harness.ts";
 import {
   type BrowserSession,
   createBrowser,
-  EncryptedProfileStore,
   generateReceiptSigningKeyPair,
   verifyReceipt,
 } from "../src/index.ts";
