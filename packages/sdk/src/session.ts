@@ -259,7 +259,7 @@ export class BrowserSession {
         reason,
         receipt,
         screenshot: () => this.screenshot(),
-        snapshot: () => this.snapshot(),
+        snapshot: () => this.snapshot({ diff: false, resetDiff: true }),
       };
       const target = await this.#hooks.onRefusal(refusal, audit);
       const elsewhere = target && withTarget(step, target);

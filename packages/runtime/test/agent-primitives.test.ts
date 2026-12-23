@@ -363,7 +363,7 @@ describe("agent primitives on real Chrome", () => {
     const fill = await session.act({ op: "fill", target: card?.ref ?? "", value: "4242 4242" });
     expect(fill).toMatchObject({ ok: true, effect: "confirmed", evidence: { valueReadback: "4242 4242" } });
     const click = await session.act({ op: "click", target: { role: "button", name: "Pay" } });
-    expect(click.ok).toBe(true);
+    expect(click).toMatchObject({ ok: true });
     const after = await session.snapshot();
     expect(after.findAll({ role: "button", name: "Paid" })).toHaveLength(1);
 

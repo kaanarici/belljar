@@ -22,6 +22,8 @@ const __belljarP = (() => {
   const SRP = typeof ShadowRoot !== "undefined" ? ShadowRoot.prototype : null;
 
   const p = {
+    // This world ends with its document.
+    documentId: Math.random(),
     refSymbol: Symbol("belljar.snapshot.ref"),
     readOnlyRefSymbol: Symbol("belljar.snapshot.read_only.ref"),
     namedRefSymbol: Symbol("belljar.snapshot.named.ref"),
@@ -41,6 +43,8 @@ const __belljarP = (() => {
     getAttribute: EP.getAttribute,
     hasAttribute: EP.hasAttribute,
     getBoundingClientRect: EP.getBoundingClientRect,
+    checkVisibility: EP.checkVisibility,
+    hasAttributes: EP.hasAttributes,
     querySelector: EP.querySelector,
     querySelectorAll: EP.querySelectorAll,
     scrollIntoView: EP.scrollIntoView,
@@ -87,7 +91,7 @@ const __belljarSnapshotSlot = (scope) =>
 const __pTag = (el) => {
   try {
     const raw = __belljarP.tagName ? __belljarP.tagName.call(el) : el.tagName;
-    return raw ? String(raw).toUpperCase() : "";
+    return raw ? raw.toUpperCase() : "";
   } catch { return ""; }
 };
 const __pId = (el) => { try { return __belljarP.id ? __belljarP.id.call(el) : (el.id || ""); } catch { return ""; } };
@@ -148,6 +152,8 @@ const __pDisabled = (el) => {
     if (tag === "SELECT" && __belljarP.selectDisabled && __belljarP.selectDisabled.call(el)) return true;
     if (tag === "BUTTON" && __belljarP.buttonDisabled && __belljarP.buttonDisabled.call(el)) return true;
     if (__pAttr(el, "aria-disabled") === "true") return true;
+    // A disabled fieldset does nothing to the links in it.
+    if (tag === "A") return false;
     let cur = __belljarP.parentNode ? __belljarP.parentNode.call(el) : el.parentNode;
     while (cur) {
       if (cur instanceof Element && __pTag(cur) === "FIELDSET") {
@@ -166,18 +172,19 @@ const __pDisabled = (el) => {
 };
 const __pClean = (str, maxLen = 120) => {
   if (!str) return "";
-  const s = String(str).replace(/\\s+/g, " ").trim();
+  const s = /^\\s|\\s$|\\s\\s|[^\\S ]/.test(str) ? String(str).replace(/\\s+/g, " ").trim() : String(str);
   return s.length > maxLen ? s.slice(0, maxLen - 1) + "…" : s;
 };
 const __pStyle = (el) => {
   try {
-    const win = __pOwnerDoc(el)?.defaultView || window;
-    const fn = win.getComputedStyle || __belljarP.getComputedStyle;
-    return fn ? fn.call(win, el) : null;
+    return __belljarP.getComputedStyle.call(window, el);
   } catch { return null; }
 };
-const __pShown = (st) =>
-  !st || !(st.display === "none" || st.visibility === "hidden" || st.visibility === "collapse");
+const __pShown = (st) => {
+  if (!st) return true;
+  const { display, visibility } = st;
+  return display !== "none" && visibility !== "hidden" && visibility !== "collapse";
+};
 const __pVisible = (el) => __pShown(__pStyle(el));
 /** The element's own strict-hidden state from its attributes and an already computed style. */
 const __pSelfHidden = (el, st) => {
@@ -213,10 +220,11 @@ const __BELLJAR_INTERACTIVE_ROLES = new Set([
 ]);
 const __BELLJAR_HEADING_TAGS = new Set(["H1", "H2", "H3", "H4", "H5", "H6"]);
 
-const __pInferRole = (el) => {
-  const explicit = __pAttr(el, "role");
+const __pInferRole = (el, tag = __pTag(el)) => {
+  // The first of several, and never text that could pass for something else.
+  const given = __pAttr(el, "role");
+  const [, explicit] = (given && /^\\s*([a-z-]+)(?:\\s|$)/i.exec(given)) || [];
   if (explicit) return explicit.toLowerCase();
-  const tag = __pTag(el);
   if (tag === "A" && __pHasAttr(el, "href")) return "link";
   if (tag === "BUTTON") return "button";
   if (tag === "TEXTAREA") return "textbox";
@@ -241,9 +249,8 @@ const __pInferRole = (el) => {
   return tag.toLowerCase();
 };
 
-const __pIsInteractive = (el, role) => {
+const __pIsInteractive = (el, role, tag = __pTag(el)) => {
   if (__BELLJAR_INTERACTIVE_ROLES.has(role)) return true;
-  const tag = __pTag(el);
   if (__BELLJAR_INTERACTIVE_TAGS.has(tag)) {
     if (tag === "A") return __pHasAttr(el, "href");
     if (tag === "INPUT" && (__pAttr(el, "type") || "").toLowerCase() === "hidden") return false;
@@ -285,7 +292,8 @@ const __pWrappingLabel = (el) => {
   return null;
 };
 
-const __pLabelFor = (el, maxLen = 120) => {
+/** The name the page gives an element apart from what is written on it. */
+const __pGivenName = (el, maxLen = 120) => {
   const aria = __pAttr(el, "aria-label");
   if (aria) return __pClean(aria, maxLen);
   const labelledBy = __pAttr(el, "aria-labelledby");
@@ -306,7 +314,8 @@ const __pLabelFor = (el, maxLen = 120) => {
       if (t) return __pClean(t, maxLen);
     }
   }
-  const elId = __pId(el);
+  // No label is for a link, and looking for one goes through the whole document.
+  const elId = __pTag(el) === "A" ? "" : __pId(el);
   if (elId) {
     const root = __pRootNode(el);
     const sel = 'label[for="' + elId.replace(/"/g, '\\\\"') + '"]';
@@ -326,19 +335,32 @@ const __pLabelFor = (el, maxLen = 120) => {
     const t = __pClean(__pLabelText(wrapping), maxLen);
     if (t) return t;
   }
-  const placeholder = __pAttr(el, "placeholder");
-  if (placeholder) return __pClean(placeholder, maxLen);
-  const title = __pAttr(el, "title");
-  if (title) return __pClean(title, maxLen);
-  const alt = __pAttr(el, "alt");
-  if (alt) return __pClean(alt, maxLen);
-  if (__pTag(el) === "INPUT") {
+  return "";
+};
+/** What an element is called: the name it is given, else what is written on it, and its tooltip only then. */
+const __pLabelFor = (el, maxLen = 120, given = __pGivenName(el, maxLen), tag = __pTag(el)) => {
+  if (given) return given;
+  const text = __P_LABEL_CONTROLS.has(tag) ? "" : __pText(el);
+  if (/[\\p{L}\\p{N}]/u.test(text)) return __pClean(text, maxLen);
+  const told = __pAttr(el, "placeholder") || __pAttr(el, "title") || __pAttr(el, "alt");
+  if (told) return __pClean(told, maxLen);
+  if (!__P_LABEL_CONTROLS.has(tag)) {
+    const image = __belljarP.querySelector.call(el, "img[alt]:not([alt=''])");
+    return __pClean((image && __pAttr(image, "alt")) || text, maxLen);
+  }
+  if (tag === "INPUT") {
     const t = (__pAttr(el, "type") || "text").toLowerCase();
     const val = __pVal(el);
     if ((t === "submit" || t === "button") && val) return __pClean(val, maxLen);
     return __pClean(__pAttr(el, "name") || "", maxLen);
   }
   return __pClean(__pText(el), maxLen);
+};
+/** How many shadow trees an element is inside of. */
+const __pShadowDepth = (el) => {
+  let depth = 0;
+  for (let root = __pRootNode(el); typeof ShadowRoot !== "undefined" && root instanceof ShadowRoot; root = __pRootNode(root.host)) depth++;
+  return depth;
 };
 
 const __P_ROW_TAGS = new Set(["TR", "LI", "ARTICLE"]);
@@ -381,6 +403,7 @@ const __pFingerprint = (s) => {
   return s.length + ":" + (fnv >>> 0).toString(16) + ":" + (djb >>> 0).toString(16);
 };
 const __pHasTag = (node, tag) => {
+  if (__pIsElement(node) && __belljarP.querySelector.call(node, tag)) return true;
   const sr = __pIsElement(node) ? __pShadow(node) : null;
   if (sr && __pHasTag(sr, tag)) return true;
   const kids = __pChildren(node);

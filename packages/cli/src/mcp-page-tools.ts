@@ -72,7 +72,7 @@ function openTool(sessions: McpSessions, ceiling: readonly string[]): Tool {
     : 'allow must list origins (or "*" for public internet)';
   return tool({
     name: "browser_open",
-    description: `Open a fresh, isolated Chrome session, navigate to url, and return metadata JSON followed by the raw accessibility tree as a second text block. Egress is deny-by-default: ${how}; private, loopback, and metadata IPs stay blocked.`,
+    description: `Open a fresh, isolated Chrome session, navigate to url, and return metadata JSON followed by the page as text, in reading order with @eN refs, as a second text block. Egress is deny-by-default: ${how}; private, loopback, and metadata IPs stay blocked.`,
     fields: {
       url: text("Absolute http(s) URL"),
       interactive: bool("Only show controls and their ancestors. Omit to read status text."),
