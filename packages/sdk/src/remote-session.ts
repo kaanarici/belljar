@@ -4,18 +4,23 @@ import { randomUUID } from "node:crypto";
 import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import {
+  ActionUnknownAfterDispatchError,
   attachSnapshotHelpers,
+  BelljarError,
   createEmptyResourceByteMap,
   EgressRefusedError,
   HTTP_V1_ROUTES,
   isPlainObject,
+  messageOf,
   streamWatch,
 } from "@belljar/contracts";
 import type * as Runtime from "@belljar/runtime";
 import { signedTrace, signPreparedReceiptEvidence } from "@belljar/runtime";
 import type * as Backend from "./backend.ts";
+import type { HeldSession } from "./held-session.ts";
 import { type DownloadTraceOptions, RemoteFiles } from "./remote-files.ts";
 import {
+  isUnsent,
   RemoteHttpError,
   type RemoteRequest,
   type RemoteServer,
@@ -40,6 +45,12 @@ const ONCE: ReadonlySet<Contracts.OpName> = new Set([
   "handoffImport",
 ]);
 
+/** What a local session says of one that was cancelled before it began. */
+const CANCELLED: Partial<Record<Contracts.OpName, string>> = {
+  goto: "navigation_aborted",
+  snapshot: "snapshot_aborted",
+};
+
 const refused = (operation: string) => async (): Promise<never> => {
   throw new UnsupportedRemoteOperationError(operation);
 };
@@ -56,6 +67,7 @@ export interface RemoteSessionState {
   readonly handle: string;
   readonly ready: NonNullable<Contracts.LeaseStatus["ready"]>;
   readonly attached: Contracts.ControlAttachReply;
+  readonly held: HeldSession;
   /** The caller's own, when the daemon did not choose one. */
   readonly renderProfile?: Contracts.RenderProfile;
 }
@@ -85,13 +97,15 @@ export class RemoteSession implements Backend.SessionBackend {
   /** A trace recording being started: what runs before it is on would be missing from it. */
   #starting?: Promise<unknown>;
   #hasOneShotDialog = false;
+  readonly #held: HeldSession;
 
   constructor(
     private readonly server: RemoteServer,
-    { handle, ready, attached, renderProfile }: RemoteSessionState,
+    { handle, ready, attached, held, renderProfile }: RemoteSessionState,
   ) {
     const { grant, meta, secretsSupported } = attached;
     this.handle = handle;
+    this.#held = held;
     this.lease = ready.lease;
     this.readiness = ready.receipt;
     this.persona = ready.persona;
@@ -117,7 +131,10 @@ export class RemoteSession implements Backend.SessionBackend {
   async #call<K extends Contracts.OpName>(
     op: K,
     args: Contracts.OpMap[K]["args"],
-    idempotencyKey: string | undefined = ONCE.has(op) ? randomUUID() : undefined,
+    {
+      signal,
+      idempotencyKey = ONCE.has(op) ? randomUUID() : undefined,
+    }: { signal?: AbortSignal; idempotencyKey?: string } = {},
   ): Promise<Contracts.OpMap[K]["result"]> {
     const starting = this.#starting;
     try {
@@ -125,10 +142,25 @@ export class RemoteSession implements Backend.SessionBackend {
     } finally {
       if (this.#starting === starting) this.#starting = undefined;
     }
-    const { value, meta, evidence } = await this.#json<Contracts.OpReply<K>>("/ops", {
+    const assertWanted = () => {
+      if (signal?.aborted)
+        throw Object.assign(new Error(CANCELLED[op] ?? "action_aborted"), { code: "aborted" });
+    };
+    assertWanted();
+    if (op === "act" || op === "run") this.#hasOneShotDialog = false;
+    const request = this.#json<Contracts.OpReply<K>>("/ops", {
       method: "POST",
       headers: idempotencyKey ? { "idempotency-key": idempotencyKey } : {},
       json: { op, args, since: this.#evidence.next },
+      signal,
+    });
+    const { value, meta, evidence } = await request.catch((error: unknown) => {
+      if (error instanceof BelljarError || isUnsent(error)) throw error;
+      // It was sent, so it may have happened, also when the caller no longer wants it.
+      if (idempotencyKey && op !== "snapshot")
+        throw new ActionUnknownAfterDispatchError(op, idempotencyKey, messageOf(error));
+      assertWanted();
+      throw error;
     });
     if (meta.seq >= this.#meta.seq) this.#meta = meta;
     if (evidence) this.#learn(evidence);
@@ -159,19 +191,20 @@ export class RemoteSession implements Backend.SessionBackend {
   // The page
 
   goto = (url: string, options?: Contracts.NavigateOptions): Promise<Contracts.NavigateResult> =>
-    this.#call("goto", { url, options: wireOptions(options) });
+    this.#call("goto", { url, options: wireOptions(options) }, { signal: options?.signal });
   async snapshot(
     options: Contracts.SnapshotOptions & Contracts.SnapshotCatalogInput = {},
   ): Promise<Contracts.PageSnapshot> {
-    return attachSnapshotHelpers(await this.#call("snapshot", wireOptions(options) ?? {}));
+    return attachSnapshotHelpers(
+      await this.#call("snapshot", wireOptions(options) ?? {}, { signal: options.signal }),
+    );
   }
   watchPoll = (options: Contracts.WatchCatalogInput = {}): Promise<Contracts.WatchCatalogResult> =>
     this.#call("watch", options);
   watch = (options?: Contracts.WatchOptions): AsyncGenerator<Contracts.WatchEvent, void, void> =>
     streamWatch(this.watchPoll, options);
   async act(step: Contracts.ActionStep, options?: Contracts.ActOptions): Promise<Contracts.ActReceipt> {
-    this.#hasOneShotDialog = false;
-    const receipt = await this.#call("act", { step, options: wireOptions(options) }, options?.idempotencyKey);
+    const receipt = await this.#call("act", { step, options: wireOptions(options) }, options);
     if (receipt.snapshot) receipt.snapshot = attachSnapshotHelpers(receipt.snapshot);
     return receipt;
   }
@@ -179,12 +212,7 @@ export class RemoteSession implements Backend.SessionBackend {
     steps: readonly Contracts.ActionStep[],
     options?: Contracts.BatchRunOptions,
   ): Promise<Contracts.BatchActionReceipt> {
-    this.#hasOneShotDialog = false;
-    const receipt = await this.#call(
-      "run",
-      { steps, options: wireOptions(options) },
-      options?.idempotencyKey,
-    );
+    const receipt = await this.#call("run", { steps, options: wireOptions(options) }, options);
     if (receipt.snapshot) receipt.snapshot = attachSnapshotHelpers(receipt.snapshot);
     return receipt;
   }
@@ -428,9 +456,7 @@ export class RemoteSession implements Backend.SessionBackend {
     throw new UnsupportedRemoteOperationError("exportRecording");
   }
 
-  /** By the API key: a session's own grant may not end it. */
   end(reason: Contracts.RetirementReason): Promise<Contracts.RetirementReceipt> {
-    const query = `?reason=${reason === "deadline_expired" ? "client_ended" : reason}`;
-    return this.#json(query, { method: "DELETE", token: undefined });
+    return this.#held.close(reason === "deadline_expired" ? "client_ended" : reason);
   }
 }

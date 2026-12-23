@@ -97,3 +97,9 @@ fmt.Println(cdp.DiscoveryURL, cdp.WSURL)
 _, _ = session.PauseHandoff(ctx, "manual")
 _, _ = session.ResumeHandoff(ctx, belljar.HandoffResumeOptions{Reviewed: true})
 ```
+
+## When the connection breaks
+
+A session is yours until the server says it is gone. `Open` and `Close` ask again, under the same key, when an answer is lost. `browser.Close()` ends every session it opened and returns `*SessionsLeftOpenError` if one may still be open; call it again to try again. A session is ended even if its context is over.
+
+An action whose context is over before it is sent is not sent. One that was sent and not answered returns an `*HTTPError` with code `action_unknown_after_dispatch`: it may have happened, so look at the page before you repeat it.

@@ -10,7 +10,6 @@ import (
 	"net/url"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -70,7 +69,7 @@ func splitEgress(allow []string, egress map[string]any) map[string]any {
 
 type BrowserSession struct {
 	http       *HTTPClient
-	apiKey     string
+	held       *heldSession
 	LeaseID    string
 	Handle     string
 	Generation int
@@ -135,47 +134,14 @@ func (s *BrowserSession) Watch(ctx context.Context, in WatchCatalogInput, onEven
 	return nil
 }
 
+// Close ends the session, also when ctx is over. An error means it may still be open: call it again to try again.
 func (s *BrowserSession) Close(ctx context.Context, reason string) error {
-	if s.closed.Swap(true) {
-		return nil
-	}
+	s.closed.Store(true)
 	s.Transport.MarkClosed()
 	if reason == "" {
 		reason = "client_ended"
 	}
-	path := fmt.Sprintf("/v1/leases/%s?reason=%s", url.PathEscape(s.Handle), url.QueryEscape(reason))
-	for range 20 {
-		status, _, headers, err := s.http.RequestJSON(ctx, http.MethodDelete, path, RequestOptions{
-			Bearer:  s.apiKey,
-			Headers: map[string]string{"If-Match": FormatGenerationETag(s.Generation)},
-			Timeout: 15 * time.Second,
-		})
-		if err != nil {
-			var httpErr *HTTPError
-			if errors.As(err, &httpErr) && (httpErr.Status == http.StatusNotFound || httpErr.Status == http.StatusGone) {
-				return nil
-			}
-			return err
-		}
-		if status == http.StatusOK || status == http.StatusNoContent {
-			return nil
-		}
-		delay := 100 * time.Millisecond
-		if ra := strings.TrimSpace(headers.Get("Retry-After")); ra != "" {
-			if secs, err := strconv.ParseFloat(ra, 64); err == nil {
-				d := time.Duration(secs * float64(time.Second))
-				if d < 25*time.Millisecond {
-					d = 25 * time.Millisecond
-				}
-				if d > 500*time.Millisecond {
-					d = 500 * time.Millisecond
-				}
-				delay = d
-			}
-		}
-		time.Sleep(delay)
-	}
-	return nil
+	return s.held.close(ctx, reason)
 }
 
 type Options struct {
@@ -207,6 +173,7 @@ type Belljar struct {
 	stopDaemonOnClose   *bool
 	resolved            *ResolvedEndpoint
 	http                *HTTPClient
+	sessions            holder
 }
 
 func CreateBrowser(opts Options) *Belljar {
@@ -324,24 +291,27 @@ func (b *Belljar) Open(ctx context.Context, opts OpenOptions) (*BrowserSession, 
 			payload["profileAllowedOrigins"] = opts.Profile.AllowedOrigins
 		}
 	}
-	_, createdRaw, _, err := httpClient.RequestJSON(ctx, http.MethodPost, "/v1/leases?waitMs=2000", RequestOptions{
-		Bearer:  resolved.APIKey,
-		Headers: map[string]string{"Idempotency-Key": newUUID()},
-		Body:    payload,
-		Timeout: 30 * time.Second,
-	})
-	if err != nil {
-		return nil, err
-	}
-	created, _ := createdRaw.(map[string]any)
-	handle, _ := created["handle"].(string)
-	statusObj, _ := created["status"].(map[string]any)
-	leaseID := handle
-	if acquired, ok := created["acquired"].(map[string]any); ok {
-		if id, ok := acquired["leaseId"].(string); ok && id != "" {
-			leaseID = id
+	held := b.sessions.hold(httpClient, resolved.APIKey, payload)
+	created, err := held.open(ctx)
+	var session *BrowserSession
+	if err == nil {
+		if session, err = attach(ctx, resolved, httpClient, created, held, capability, readyTimeout); err == nil {
+			return session, nil
+		}
+		if ctx.Err() == nil {
+			_ = held.close(ctx, "engine_crash")
 		}
 	}
+	if ctx.Err() != nil {
+		// The caller does not wait for this. Close does.
+		go func() { _ = held.close(ctx, "client_ended") }()
+	}
+	return nil, err
+}
+
+func attach(ctx context.Context, resolved *ResolvedEndpoint, httpClient *HTTPClient, created map[string]any, held *heldSession, capability string, readyTimeout time.Duration) (*BrowserSession, error) {
+	handle, _ := created["handle"].(string)
+	statusObj, _ := created["status"].(map[string]any)
 	encoded := url.PathEscape(handle)
 	deadline := time.Now().Add(readyTimeout)
 	for time.Now().Before(deadline) {
@@ -389,8 +359,8 @@ func (b *Belljar) Open(ctx context.Context, opts OpenOptions) (*BrowserSession, 
 	transport := NewHTTPSessionTransport(httpClient, handle, grantGen, grantToken, kind)
 	return &BrowserSession{
 		http:       httpClient,
-		apiKey:     resolved.APIKey,
-		LeaseID:    leaseID,
+		held:       held,
+		LeaseID:    held.leaseID,
 		Handle:     handle,
 		Generation: grantGen,
 		Transport:  transport,
@@ -398,7 +368,9 @@ func (b *Belljar) Open(ctx context.Context, opts OpenOptions) (*BrowserSession, 
 	}, nil
 }
 
-func (b *Belljar) Close() {
+// Close ends every session it opened. An error means one may still be open: call it again to try again.
+func (b *Belljar) Close() error {
+	err := b.sessions.closeAll(context.Background())
 	if b.resolved != nil {
 		shouldStop := false
 		if b.stopDaemonOnClose != nil {
@@ -419,4 +391,5 @@ func (b *Belljar) Close() {
 		b.resolved = nil
 		b.http = nil
 	}
+	return err
 }

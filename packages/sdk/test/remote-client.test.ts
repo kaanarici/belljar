@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WIRE_LIMITS } from "@belljar/contracts";
 import { Daemon, until } from "../../daemon/test/harness.ts";
-import { settleCreate } from "../src/create-retry.ts";
+import { untilAnswered } from "../src/held-session.ts";
 import {
   createBrowser,
   generateReceiptSigningKeyPair,
@@ -70,8 +70,8 @@ describe("opening a session", () => {
     for (const next of [hangs, () => Promise.reject(refusal)]) {
       const startedAtMs = performance.now();
       let calls = 0;
-      const pending = settleCreate((signal) => (calls++ ? next(signal) : Promise.reject(refusal)), 500);
-      await expect(pending).rejects.toBe(refusal);
+      const pending = untilAnswered((signal) => (calls++ ? next(signal) : Promise.reject(refusal)), 500);
+      await expect(pending).rejects.toMatchObject({ cause: refusal });
       expect(calls).toBeGreaterThan(1);
       expect(performance.now() - startedAtMs).toBeLessThan(1_500);
     }
