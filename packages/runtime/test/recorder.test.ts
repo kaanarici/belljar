@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { WIRE_LIMITS } from "@belljar/contracts";
 import { type Screencast, type ScreencastFrame, TooManyWatchersError } from "@belljar/engine/internal";
 import { Recorder } from "../src/recorder.ts";
 import { concatList, encodeRecordingVideo, jpegSize, RecordingExportError } from "../src/recording-export.ts";
@@ -281,7 +282,7 @@ describe("recording MP4 export", () => {
   test("a span past the export cap is refused as recording_too_long before ffmpeg runs", async () => {
     const err = await encodeRecordingVideo({
       frames: [sized(join(dir, "fake.jpg"), 0)],
-      endAtMs: 24 * 60 * 60_000 + 1,
+      endAtMs: WIRE_LIMITS.MAX_REVIEWED_SESSION_MS + 1,
       outPath: join(dir, "long.mp4"),
       ffmpegPath: join(dir, "no-such-ffmpeg"),
     }).catch((e: unknown) => e);
@@ -300,6 +301,19 @@ describe("recording MP4 export", () => {
       expect([1, 299.9, 300.1, 599.9].map((t) => colorAt(out, t))).toEqual(["red", "red", "blue", "blue"]);
     },
     30_000,
+  );
+
+  test.skipIf(!hasFfmpeg)(
+    "a recording of the longest session there can be still becomes a video",
+    async () => {
+      const out = join(dir, "day.mp4");
+      const lasts = WIRE_LIMITS.MAX_REVIEWED_SESSION_MS;
+      const frames = [sized(jpeg.red ?? "", 0), sized(jpeg.blue ?? "", lasts / 2)];
+      const video = await encodeRecordingVideo({ frames, endAtMs: lasts, outPath: out });
+      expect(video.durationMs).toBe(lasts);
+      expect(packetCount(out)).toBeLessThanOrEqual(4);
+      expect(Math.abs(probe(out).duration - lasts / 1000)).toBeLessThan(0.1);
+    },
   );
 
   test.skipIf(!hasFfmpeg)("the canvas comes from recorded sizes, never from re-reading frames", async () => {

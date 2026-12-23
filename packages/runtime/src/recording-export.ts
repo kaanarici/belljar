@@ -53,7 +53,7 @@ export interface EncodeRecordingVideoInput {
 
 const FPS = 25;
 /** Longer spans are refused up front: an encode must finish well inside one request. */
-export const MAX_EXPORT_DURATION_MS = WIRE_LIMITS.MAX_TTL_MS;
+export const MAX_EXPORT_DURATION_MS = WIRE_LIMITS.MAX_REVIEWED_SESSION_MS;
 
 /** Pixel size from a JPEG's start-of-frame marker, or undefined when the bytes are not a JPEG. */
 export function jpegSize(bytes: Uint8Array): { width: number; height: number } | undefined {

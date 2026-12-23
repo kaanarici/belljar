@@ -459,9 +459,10 @@ test("HTTP keeps an idle client for as long as a session can last, and a running
     const active = await server.init();
     const run = await server.run(active);
     const start = Date.now();
-    setSystemTime(new Date(start + 23 * 60 * 60_000));
+    // A review can keep a session a little longer than a day.
+    setSystemTime(new Date(start + 24 * 60 * 60_000 + 30_000));
     expect((await server.request(ping, idle)).status).toBe(200);
-    setSystemTime(new Date(start + 48 * 60 * 60_000));
+    setSystemTime(new Date(start + 49 * 60 * 60_000));
     expect((await server.request(ping, idle)).status).toBe(404);
     expect((await server.request(cancel, active)).status).toBe(202);
     expect(await run.result).toMatchObject({ status: "stopped" });

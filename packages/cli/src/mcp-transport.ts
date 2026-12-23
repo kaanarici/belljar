@@ -11,7 +11,7 @@ import type { McpServer, Reply } from "./mcp-server.ts";
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_CLIENTS = 1_024;
 /** A client may wait as long as a session lasts before it calls again, for a review say. */
-const IDLE_MS = WIRE_LIMITS.MAX_TTL_MS;
+const IDLE_MS = WIRE_LIMITS.MAX_REVIEWED_SESSION_MS;
 /** How long an unused one keeps its place when a new client needs it. */
 const CROWDED_IDLE_MS = WIRE_LIMITS.SESSION_IDLE_MS;
 const CLIENT_ID = /^[\x21-\x7e]{1,128}$/;
