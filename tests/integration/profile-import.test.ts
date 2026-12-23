@@ -119,6 +119,7 @@ test("a login goes into the folder a server opens, and nothing else of that Chro
   writeFileSync(key, `${"5a".repeat(32)}\n`, { mode: 0o600 });
 
   const before = contents(chrome);
+  expect(Object.keys(before).length).toBeGreaterThan(10);
   expect(await imported(chrome, "--domain", "localhost", ...place)).toMatchObject({
     ...{ exit: 0, ok: true, version: 1, imported: 2, filteredOut: 1, conflicts: [] },
     allowedOrigins: ["http://localhost"],
@@ -126,6 +127,13 @@ test("a login goes into the folder a server opens, and nothing else of that Chro
   expect(contents(chrome)).toEqual(before);
   const written = readdirSync(store).map((name) => readFileSync(join(store, name), "utf8"));
   expect(written.join()).not.toMatch(/signed_in_alice|never_import_me/);
+
+  const login = new LoginFolder({ dir: store, keyFile: key }).store.load({
+    ...{ principalId: "tenant", profileId: "mine" },
+  });
+  // One that Chrome would have dropped as it closed is still one of those.
+  const ends = (login?.data.cookies ?? []).map(({ name, expires }) => [name, expires !== undefined]);
+  expect(Object.fromEntries(ends)).toEqual({ sid: true, csrf: false });
 
   // Another value of a cookie that is saved already is told, and does not take its place.
   const again = await imported(await visited("bob", `${home}/bob`), "--domain", "localhost", ...place);
