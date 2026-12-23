@@ -330,7 +330,7 @@ func TestWatchCloseConcurrentRace(t *testing.T) {
 	sess := &BrowserSession{
 		http:       hc,
 		held:       held,
-		LeaseID:    "l",
+		ID:         "l",
 		Handle:     "h1",
 		Generation: 1,
 		Transport:  tr,

@@ -13,13 +13,9 @@ export {
 export type { SemanticBudgetOptions, SemanticMetrics } from "./meter.ts";
 export type { PlannedStep, SecretAuthorization, SemanticPage } from "./page.ts";
 export * from "./port.ts";
-export {
-  createSemanticSession,
-  replaySteps,
-  type SemanticActOptions,
-  type SemanticActResult,
-  type SemanticDriver,
-  type SemanticSession,
-  type SemanticSessionOptions,
-  type SemanticTranscriptEntry,
+export type {
+  SemanticActOptions,
+  SemanticActResult,
+  SemanticDriver,
+  SemanticTranscriptEntry,
 } from "./semantic.ts";

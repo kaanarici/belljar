@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import http from "node:http";
 import type net from "node:net";
-import { createBrowser, type ExfilAttemptEvent, parseAndVerifyTrace } from "../src/index.ts";
+import type { ExfilAttemptEvent } from "@belljar/contracts";
+import { createBrowser, parseAndVerifyTrace } from "../src/index.ts";
 
 let appServer!: http.Server;
 let attackerServer!: http.Server;
@@ -14,6 +15,7 @@ let appReceived: string[] = [];
 let attackerSockets: string[] = [];
 let appSockets: string[] = [];
 const upgradedSockets = new Set<net.Socket>();
+const IN_ADDRESS = "in_the_address_5566";
 
 function acceptWebSocket(req: http.IncomingMessage, socket: net.Socket, log: string[]): void {
   log.push(`upgrade ${req.url}`);
@@ -43,7 +45,10 @@ beforeAll(async () => {
       });
       return;
     }
+    if (url === "/redirects") return res.writeHead(302, { location: `/told?for=${IN_ADDRESS}` }).end();
     res.writeHead(200, { "content-type": "text/html" });
+    if (url.startsWith("/told"))
+      return res.end(`<title>For ${IN_ADDRESS}</title><a href="/file?for=${IN_ADDRESS}" download>File</a>`);
     res.end(`<!doctype html><html><body>
       <h1>Vault Login</h1>
       <input id="pw" aria-label="Password" type="password" />
@@ -310,6 +315,37 @@ describe("SDK: secret handles, outbound exfil tripwire, read-only watch, redacte
       await browser.close();
     }
   }, 30_000);
+
+  test("a session says no secret that a redirect put into its page's address and the page into its title", async () => {
+    await using browser = createBrowser({ warmPoolSize: 0 });
+    await using session = await browser.open({ allow: [appOrigin] });
+    await session.registerSecret("pw", IN_ADDRESS, { allowedOrigins: [appOrigin] });
+    const page = `${appOrigin}/redirects`;
+    const goto = await session.goto(page);
+    const { privateKey } = generateKeyPairSync("ed25519");
+    const signing = { privateKeyPem: `${privateKey.export({ type: "pkcs8", format: "pem" })}`, records: [] };
+    const signed = await session.issueSignedReceipt(signing);
+    const shown = `${appOrigin}/told?for=[REDACTED:pw]`;
+    expect([goto.finalUrl, goto.receipt.url]).toEqual([shown, shown]);
+    const tabs = await session.tabs();
+    expect(tabs).toMatchObject([{ url: shown, title: "For [REDACTED:pw]" }]);
+    const newTab = await session.newTab(page);
+    const switchTab = await session.switchTab(tabs[0]?.targetId ?? "");
+    await session.act({ op: "click", target: { role: "link", name: "File" } });
+    const said = {
+      ...{ goto, signed, tabs, newTab, switchTab },
+      act: await session.act({ op: "reload" }),
+      snapshot: await session.snapshot(),
+      handoff: await session.detectHandoff(),
+      apiSpec: await session.exportApiSpec(),
+      receipts: session.receipts(),
+      download: await session.waitForDownload(),
+      downloads: await session.listDownloads(),
+    };
+    expect(said.download.url).toBe(`${appOrigin}/file?for=[REDACTED:pw]`);
+    const telling = Object.entries(said).filter(([, answer]) => JSON.stringify(answer).includes(IN_ADDRESS));
+    expect(telling.map(([what]) => what)).toEqual([]);
+  }, 60_000);
 
   test("a secret belongs to its session, and one that is not set is refused by its name", async () => {
     await using browser = createBrowser({ warmPoolSize: 0 });

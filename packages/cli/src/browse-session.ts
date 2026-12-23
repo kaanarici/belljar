@@ -14,13 +14,8 @@ import {
   sha256Hex,
 } from "@belljar/contracts";
 
-import {
-  RemoteFiles,
-  RemoteHttpError,
-  type RemoteRequest,
-  RemoteServer,
-  redactActReceipt,
-} from "@belljar/sdk";
+import { RemoteHttpError } from "@belljar/sdk";
+import { RemoteFiles, type RemoteRequest, RemoteServer, redactActReceipt } from "@belljar/sdk/internal";
 import {
   type Answer,
   CliError,

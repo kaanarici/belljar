@@ -2,12 +2,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { ActionStep, ActReceipt, SnapshotNode } from "@belljar/contracts";
 import {
+  AgentError,
+  createAgentOn,
   createOpenAICompatibleModel,
-  createSemanticSession,
   type ModelPort,
-  replaySteps,
   type SemanticDriver,
-  SemanticError,
   type SemanticPage,
 } from "../src/index.ts";
 
@@ -79,7 +78,7 @@ const itemsSchema = {
 describe("semantic act/observe/extract over typed ops", () => {
   test("act turns the model's ref into a role+name query step and returns Belljar's receipt", async () => {
     const { driver, acted } = fakeDriver(catalog);
-    const nl = createSemanticSession(driver, scriptedModel(['{"op":"click","ref":"@e3"}']));
+    const nl = createAgentOn(driver, scriptedModel(['{"op":"click","ref":"@e3"}']));
     const result = await nl.act("click the Load button");
     expect(result.step).toEqual({ op: "click", target: { role: "button", name: "Load", exact: true } });
     expect(acted).toEqual([result.step]);
@@ -90,23 +89,23 @@ describe("semantic act/observe/extract over typed ops", () => {
   test("lookalike targets are refused as ambiguous_target before anything runs", async () => {
     const twins = page([node("@e1", "button", "Load"), node("@e2", "button", " load ")]);
     const { driver, acted } = fakeDriver(twins);
-    const nl = createSemanticSession(
+    const nl = createAgentOn(
       driver,
       scriptedModel(['{"op":"click","ref":"@e1"}', '{"candidates":[{"op":"click","ref":"@e2"}]}']),
     );
     const err = await nl.act("click Load").catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(SemanticError);
-    expect((err as SemanticError).code).toBe("ambiguous_target");
-    expect((err as SemanticError).candidates).toEqual(["@e1", "@e2"]);
+    expect(err).toBeInstanceOf(AgentError);
+    expect((err as AgentError).code).toBe("ambiguous_target");
+    expect((err as AgentError).candidates).toEqual(["@e1", "@e2"]);
     const obs = await nl.observe("the Load button").catch((e: unknown) => e);
-    expect((obs as SemanticError).code).toBe("ambiguous_target");
+    expect((obs as AgentError).code).toBe("ambiguous_target");
     expect(acted).toEqual([]);
     expect(nl.transcript.map((t) => t.error?.code)).toEqual(["ambiguous_target", "ambiguous_target"]);
   });
 
   test("a model refusal is a typed error, and unknown refs or extra fields are refused", async () => {
     const { driver, acted } = fakeDriver(catalog);
-    const nl = createSemanticSession(
+    const nl = createAgentOn(
       driver,
       scriptedModel([
         '{"refusal":"ambiguous","refs":["@e1","@e2"]}',
@@ -122,7 +121,7 @@ describe("semantic act/observe/extract over typed ops", () => {
       "model_output_invalid",
     ] as const) {
       const err = await nl.act("click it").catch((e: unknown) => e);
-      expect((err as SemanticError).code).toBe(code);
+      expect((err as AgentError).code).toBe(code);
     }
     expect(acted).toEqual([]);
   });
@@ -141,19 +140,19 @@ describe("semantic act/observe/extract over typed ops", () => {
       { items: [{ name: 7, href: "/items/beta" }] },
       { items: [] },
     ];
-    const nl = createSemanticSession(
+    const nl = createAgentOn(
       driver,
       scriptedModel([JSON.stringify({ data: good }), ...bad.map((data) => JSON.stringify({ data })), "{}"]),
     );
     expect(await nl.extract("all items", itemsSchema)).toEqual(good);
     for (let i = 0; i <= bad.length; i++) {
       const err = await nl.extract("all items", itemsSchema).catch((e: unknown) => e);
-      expect((err as SemanticError).code).toBe("model_output_invalid");
+      expect((err as AgentError).code).toBe("model_output_invalid");
     }
     const schemaErr = await nl
       .extract("x", { type: "object", patternProperties: {} })
       .catch((e: unknown) => e);
-    expect((schemaErr as SemanticError).code).toBe("invalid_schema");
+    expect((schemaErr as AgentError).code).toBe("invalid_schema");
   });
 
   test("secrets reach the model only as placeholders and require explicit caller authorization", async () => {
@@ -163,7 +162,7 @@ describe("semantic act/observe/extract over typed ops", () => {
     );
     const { driver, acted } = fakeDriver(withSecret);
     const model = scriptedModel(['{"op":"fill","ref":"@e1","value":"{{secret:api_tok}}"}']);
-    await createSemanticSession(driver, model).act("enter the api_tok secret", {
+    await createAgentOn(driver, model).act("enter the api_tok secret", {
       authorizeSecrets: {
         api_tok: { origin: "http://127.0.0.1", targetName: "API token", targetRole: "textbox" },
       },
@@ -200,27 +199,27 @@ describe("semantic act/observe/extract over typed ops", () => {
       '{"op":"fill","ref":"@e1","value":"{{secret:api_tok}}"}',
       '{"op":"fill","ref":"@e2","value":"{{secret:api_tok}}"}',
     ]);
-    const nl = createSemanticSession(driver, model);
+    const nl = createAgentOn(driver, model);
 
     // 1. No authorizeSecrets at all -> refused before driver.act
     const noAuth = await nl.act("click continue").catch((e: unknown) => e);
-    expect(noAuth).toBeInstanceOf(SemanticError);
-    expect((noAuth as SemanticError).code).toBe("secret_not_authorized");
+    expect(noAuth).toBeInstanceOf(AgentError);
+    expect((noAuth as AgentError).code).toBe("secret_not_authorized");
 
     // 2. type op without authorizeSecrets -> also refused
     const typeNoAuth = await nl.act("click continue").catch((e: unknown) => e);
-    expect((typeNoAuth as SemanticError).code).toBe("secret_not_authorized");
+    expect((typeNoAuth as AgentError).code).toBe("secret_not_authorized");
 
     // 3. Empty binding or role-only binding (neither origin nor targetName) -> refused
     const emptyBinding = await nl
       .act("enter secret", { authorizeSecrets: { api_tok: {} } })
       .catch((e: unknown) => e);
-    expect((emptyBinding as SemanticError).code).toBe("secret_not_authorized");
+    expect((emptyBinding as AgentError).code).toBe("secret_not_authorized");
 
     const roleOnly = await nl
       .act("enter secret", { authorizeSecrets: { api_tok: { targetRole: "textbox" } } })
       .catch((e: unknown) => e);
-    expect((roleOnly as SemanticError).code).toBe("secret_not_authorized");
+    expect((roleOnly as AgentError).code).toBe("secret_not_authorized");
 
     // 4. Wrong targetName (authorized for API token, model tried Promo code) -> refused
     const wrongTarget = await nl
@@ -228,7 +227,7 @@ describe("semantic act/observe/extract over typed ops", () => {
         authorizeSecrets: { api_tok: { origin: "https://shop.example", targetName: "API token" } },
       })
       .catch((e: unknown) => e);
-    expect((wrongTarget as SemanticError).code).toBe("secret_not_authorized");
+    expect((wrongTarget as AgentError).code).toBe("secret_not_authorized");
 
     // 5. Wrong origin -> refused
     const wrongOrigin = await nl
@@ -236,7 +235,7 @@ describe("semantic act/observe/extract over typed ops", () => {
         authorizeSecrets: { api_tok: { origin: "https://vault.example", targetName: "Promo code" } },
       })
       .catch((e: unknown) => e);
-    expect((wrongOrigin as SemanticError).code).toBe("secret_not_authorized");
+    expect((wrongOrigin as AgentError).code).toBe("secret_not_authorized");
 
     // 6. Wrong targetRole -> refused
     const wrongRole = await nl
@@ -246,7 +245,7 @@ describe("semantic act/observe/extract over typed ops", () => {
         },
       })
       .catch((e: unknown) => e);
-    expect((wrongRole as SemanticError).code).toBe("secret_not_authorized");
+    expect((wrongRole as AgentError).code).toBe("secret_not_authorized");
 
     expect(acted).toEqual([]);
     expect(nl.recordedSteps()).toEqual([]);
@@ -268,9 +267,9 @@ describe("semantic act/observe/extract over typed ops", () => {
   test("replaying recorded steps makes zero model calls", async () => {
     const { driver, acted } = fakeDriver(catalog);
     const model = scriptedModel(['{"op":"click","ref":"@e3"}']);
-    const nl = createSemanticSession(driver, model);
+    const nl = createAgentOn(driver, model);
     await nl.act("click Load");
-    const receipts = await replaySteps(driver, nl.recordedSteps());
+    const receipts = await nl.replay();
     expect(model.calls.length).toBe(1);
     expect(receipts.map((r) => r.effect)).toEqual(["confirmed"]);
     expect(acted.length).toBe(2);
@@ -320,9 +319,9 @@ describe("OpenAI-compatible model adapter", () => {
     const err = await createOpenAICompatibleModel({ baseUrl: url, model: "m" })
       .complete([{ role: "user", content: "x" }])
       .catch((e: unknown) => e);
-    expect((err as SemanticError).code).toBe("model_unavailable");
+    expect((err as AgentError).code).toBe("model_unavailable");
     expect(() =>
       createOpenAICompatibleModel({ baseUrl: "http://models.example.org/v1", model: "m" }),
-    ).toThrow(SemanticError);
+    ).toThrow(AgentError);
   });
 });

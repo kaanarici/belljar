@@ -98,20 +98,8 @@ export interface CreateBrowserOptions extends LocalLeaseProviderOptions {
   fetch?: typeof globalThis.fetch;
 }
 
-const LOCAL_ONLY: readonly (keyof CreateBrowserOptions)[] = [
-  "executablePath",
-  "warmPoolSize",
-  "maxConcurrent",
-  "defaultSpkiPins",
-  "graphicsMode",
-  "displayMode",
-  "extraChromeArgs",
-  "slotStartupTimeoutMs",
-  "admission",
-  "upstreamProxy",
-  "caBundlePem",
-  "onExfilAttempt",
-];
+/** A server decides everything else itself. */
+const FOR_A_SERVER = ["endpoint", "apiKey", "fetch", "defaultRenderProfile"];
 
 /** Where the server is, or undefined for Chrome on this machine. Throws on options a server decides for itself. */
 export function serverOf(
@@ -120,8 +108,8 @@ export function serverOf(
   const endpoint = (options.endpoint ?? process.env.BELLJAR_ENDPOINT)?.trim();
   if (!endpoint) return undefined;
   const isNamed = options.endpoint !== undefined;
-  for (const option of LOCAL_ONLY)
-    if (options[option] !== undefined)
+  for (const [option, value] of Object.entries(options))
+    if (value !== undefined && !FOR_A_SERVER.includes(option))
       throw new Error(
         isNamed
           ? `createBrowser({ endpoint }) cannot be combined with local engine option "${option}"`

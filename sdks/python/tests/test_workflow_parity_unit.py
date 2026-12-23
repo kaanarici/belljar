@@ -126,7 +126,7 @@ def _make_session(origin: str, *, handle: str = "lease-1", generation: int = 3, 
     return BrowserSession(
         http=http_client,
         held=HeldSession(http_client, "api_key_1", {}, set()),
-        lease_id=handle,
+        id=handle,
         handle=handle,
         generation=generation,
         transport=transport,

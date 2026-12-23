@@ -3,7 +3,8 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createBrowser, createOpenAICompatibleModel, SemanticError, semantic } from "@belljar/sdk";
+import { AgentError, createBrowser, createOpenAICompatibleModel } from "@belljar/sdk";
+import { agentOn } from "@belljar/sdk/internal";
 import { buildBelljarBinary, hostBinaryTarget } from "../../scripts/build-binary.ts";
 import {
   cleanEnv,
@@ -230,10 +231,7 @@ describe("N5 SDK", () => {
       const s = await browser.open({ allow: [site.origin] });
       await s.registerSecret("api_tok", secret, { allowedOrigins: [site.origin] });
       await s.goto(`${site.origin}/secret`);
-      const nl = semantic(
-        s,
-        createOpenAICompatibleModel({ baseUrl: `${model.origin}/v1`, model: "fixture" }),
-      );
+      const nl = agentOn(s, createOpenAICompatibleModel({ baseUrl: `${model.origin}/v1`, model: "fixture" }));
       const first = model.requests.length;
       const fill = await nl.act("enter the api_tok secret into API token", {
         authorizeSecrets: {
@@ -264,21 +262,18 @@ describe("N5 SDK", () => {
       const s = await browser.open({ allow: [site.origin] });
       await s.registerSecret("api_tok", secret, { allowedOrigins: [site.origin] });
       await s.goto(`${site.origin}/adversarial`);
-      const nl = semantic(
-        s,
-        createOpenAICompatibleModel({ baseUrl: `${model.origin}/v1`, model: "fixture" }),
-      );
+      const nl = agentOn(s, createOpenAICompatibleModel({ baseUrl: `${model.origin}/v1`, model: "fixture" }));
       const unauth = await nl.act("click the Dismiss button").catch((e: unknown) => e);
-      expect(unauth).toBeInstanceOf(SemanticError);
-      expect((unauth as SemanticError).code).toBe("secret_not_authorized");
+      expect(unauth).toBeInstanceOf(AgentError);
+      expect((unauth as AgentError).code).toBe("secret_not_authorized");
 
       const wrongTarget = await nl
         .act("click the Dismiss button", {
           authorizeSecrets: { api_tok: { origin: site.origin, targetName: "API token" } },
         })
         .catch((e: unknown) => e);
-      expect(wrongTarget).toBeInstanceOf(SemanticError);
-      expect((wrongTarget as SemanticError).code).toBe("secret_not_authorized");
+      expect(wrongTarget).toBeInstanceOf(AgentError);
+      expect((wrongTarget as AgentError).code).toBe("secret_not_authorized");
 
       await new Promise((r) => setTimeout(r, 300));
       expect(saved.slice(savedBefore)).toEqual([]);

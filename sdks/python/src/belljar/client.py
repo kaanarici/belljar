@@ -112,7 +112,7 @@ class BrowserSession:
         *,
         http: HttpClient,
         held: HeldSession,
-        lease_id: str,
+        id: str,
         handle: str,
         generation: int,
         transport: HttpSessionTransport,
@@ -120,7 +120,8 @@ class BrowserSession:
     ) -> None:
         self._http = http
         self._held = held
-        self.lease_id = lease_id
+        # Names this session to the shell and the audit log.
+        self.id = id
         self.handle = handle
         self.generation = generation
         # The saved login of open(profile=...). Its is_new says that the session began empty.
@@ -698,7 +699,7 @@ class Belljar:
         return BrowserSession(
             http=http,
             held=held,
-            lease_id=held.lease_id or handle,
+            id=held.lease_id or handle,
             handle=handle,
             generation=grant_gen,
             transport=transport,

@@ -141,8 +141,8 @@ export class RuntimeSession {
   handoff(): HandoffController {
     return this.#handoff;
   }
-  detectHandoff(): Promise<Contracts.HandoffDetection> {
-    return this.#handoff.detect();
+  async detectHandoff(): Promise<Contracts.HandoffDetection> {
+    return this.#redact(await this.#handoff.detect());
   }
   /** How often a person in a live view did something. */
   get humanInteractionSeq(): number {
@@ -233,17 +233,17 @@ export class RuntimeSession {
       this.#snapshots.resetBaselines();
       if (!options.signal?.aborted) await this.#traffic.settleReads(200);
       this.tracer.navigated(url, went.finalUrl, went.status);
-      return went;
+      return this.#redact(went);
     });
   }
 
-  tabs(): Promise<Contracts.TabInfo[]> {
-    return this.control.listTabs();
+  async tabs(): Promise<Contracts.TabInfo[]> {
+    return this.#redact(await this.control.listTabs());
   }
   #onTab(tab: Contracts.TabInfo): Contracts.TabInfo {
     this.#snapshots.resetBaselines();
     this.#url = tab.url;
-    return tab;
+    return this.#redact(tab);
   }
   /** A recording follows one tab. */
   #changeTabs<T>(what: string, change: () => Promise<T>): Promise<T> {
@@ -294,7 +294,7 @@ export class RuntimeSession {
     });
   }
 
-  /** Field values that came from a secret must not reach the caller either. */
+  /** No secret reaches the caller: not from a field, nor where a page has put one in its address or title. */
   readonly #redact = <T>(raw: T): T => redactSecrets(raw, this.#vault);
   /** A look that leaves the refs of the session alone. */
   async #watch(
@@ -586,7 +586,8 @@ export class RuntimeSession {
     return this.control.egressMeteringStats();
   }
   async #sourceUrl(): Promise<string> {
-    return this.#url || ((await this.control.location().catch(ignored("session: url")))?.url ?? "");
+    const url = this.#url || (await this.control.location().catch(ignored("session: url")))?.url;
+    return this.#redact(url ?? "");
   }
   async exportApiSpec(): Promise<Contracts.ExportedApiSpec> {
     await this.#traffic.settleReads(400);
@@ -682,17 +683,22 @@ export class RuntimeSession {
     await this.enableDownloads();
     const { filePath, receivedBytes, sha256, suggestedFilename, url } =
       await this.#traffic.downloads.next(timeoutMs);
-    return {
+    return this.#shown({
       filename: basename(filePath),
       bytes: receivedBytes,
       sha256,
       suggestedFilename,
-      url: url && redactUrl(url),
-    };
+      url,
+    });
+  }
+  /** A file keeps the name it has, since it is asked for by that. */
+  #shown(download: Contracts.LeaseDownloadEntry): Contracts.LeaseDownloadEntry {
+    return { ...download, url: download.url && this.#redact(redactUrl(download.url)) };
   }
   /** Every file in the download folder, with its SHA-256. Downloads of the same name stay apart. */
-  listDownloads(): Promise<Contracts.LeaseDownloadEntry[]> {
-    return SessionFiles.listDownloads(this.#traffic.downloads);
+  async listDownloads(): Promise<Contracts.LeaseDownloadEntry[]> {
+    const downloads = await SessionFiles.listDownloads(this.#traffic.downloads);
+    return downloads.map((download) => this.#shown(download));
   }
   /** A download's bytes or, with `destPath`, where they were written to. */
   downloadFile(filename: string, destPath?: string): Promise<Contracts.DownloadedFile> {

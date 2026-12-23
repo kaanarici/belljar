@@ -5,7 +5,9 @@ import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync }
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { downloadName, MAX_TRACE_BYTES, moveToFree, saveAtomically, WIRE_LIMITS } from "@belljar/contracts";
-import { compileTrace, parseAndVerifyTrace, runCompiledWorkflow } from "@belljar/sdk";
+import { compileTrace, parseAndVerifyTrace } from "@belljar/sdk";
+import { runCompiledWorkflow } from "@belljar/sdk/internal";
+
 import { CliError } from "./command.ts";
 import { arriving } from "./downloads.ts";
 import type { McpSession, McpSessions } from "./mcp-sessions.ts";

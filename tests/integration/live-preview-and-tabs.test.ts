@@ -8,14 +8,8 @@ import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { startRouter } from "@belljar/fleet";
-import {
-  type BelljarBrowser,
-  type BrowserSession,
-  createBrowser,
-  EgressRefusedError,
-  type LiveViewEndpoint,
-  TabError,
-} from "@belljar/sdk";
+import { type BelljarBrowser, type BrowserSession, createBrowser, EgressRefusedError } from "@belljar/sdk";
+import { type LiveViewEndpoint, TabError } from "@belljar/sdk/internal";
 
 const API_KEY = "belljar_sk_live_tabs_test_key_0123456789ab";
 const CAP_KEY = "belljar_cap_live_tabs_reader_0123456789ab";

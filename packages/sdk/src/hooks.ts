@@ -60,7 +60,7 @@ const verbs = {
   setHeaders: (headers: Record<string, string>) => ({ kind: "setHeaders", headers }) as const,
   fulfill: (response: Contracts.FulfillRequestInit) => ({ kind: "fulfill", ...response }) as const,
 };
-const NEUTRAL = {
+export const NEUTRAL = {
   beforeAction: "allow",
   afterAction: "ok",
   onRefusal: "giveUp",

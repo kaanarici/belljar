@@ -9,11 +9,11 @@ import https from "node:https";
 import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ReceiptCleanCertificationError } from "@belljar/runtime";
 import {
   createBrowser,
   EgressRefusedError,
   generateReceiptSigningKeyPair,
-  ReceiptCleanCertificationError,
   verifyReceipt,
 } from "../src/index.ts";
 

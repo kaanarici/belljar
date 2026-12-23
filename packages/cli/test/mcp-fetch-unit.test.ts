@@ -9,7 +9,8 @@ import net, { type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createEmptyResourceByteMap } from "@belljar/contracts";
-import { createBrowser, type RemoteFetchReply } from "@belljar/sdk";
+import { createBrowser } from "@belljar/sdk";
+import type { RemoteFetchReply } from "@belljar/sdk/internal";
 import { createMcpHandler } from "../src/mcp-server.ts";
 
 const CLI_ENTRY = resolve(import.meta.dir, "../src/cli.ts");

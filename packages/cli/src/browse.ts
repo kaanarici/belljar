@@ -15,7 +15,8 @@ import {
   summarizeSessionCapabilities,
   watchInput,
 } from "@belljar/contracts";
-import { RemoteHttpError, RemoteServer } from "@belljar/sdk";
+import { RemoteHttpError } from "@belljar/sdk";
+import { RemoteServer } from "@belljar/sdk/internal";
 import { FILE_VERBS } from "./browse-files.ts";
 import { BROWSE_HELP, helpOfVerb, unknownCommand } from "./browse-help.ts";
 import { MODEL_VERBS } from "./browse-model.ts";
