@@ -85,8 +85,9 @@ export const LINES = String.raw`  const CELL = {};
     if (typeof parts.at(-1) === "string") parts.push(parts.pop().replace(/[\s\ue000\ue001]+$/, ""));
     const controls = parts.filter((part) => typeof part !== "string");
     const hasText = parts.some((part) => typeof part === "string" && part.trim());
-    // Links and buttons with no word between them are a menu, not a sentence. Only a calendar is read by its rows.
-    const isSentence = parts.some((part) => typeof part === "string" && /[\p{L}\p{N}]/u.test(part));
+    // Links and buttons with nothing said between them are a menu, not a sentence: "a | b", but not "a, b (c)".
+    // Only a calendar is read by its rows.
+    const isSentence = parts.some((part) => typeof part === "string" && /[\p{L}\p{N},;(，、]/u.test(part));
     if (!INCLUDE_TEXT || (controls.length && !isSentence && head === "text" && !isGridRow)) {
       for (const control of controls) lines.push({ depth: runDepth, control });
     } else if ((controls.length || hasText) && take()) {

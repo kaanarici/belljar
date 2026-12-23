@@ -164,7 +164,7 @@ export const INTERACTIVE_REF = `      const isField = __P_LABEL_CONTROLS.has(tag
       // Same verdict as __pStrictlyVisible(el): ancestors and self came down the walk, only the box is left.
       const isLeaf =
         __BELLJAR_INTERACTIVE_TAGS.has(tagUpper) ||
-        (role !== "listbox" && role !== "combobox" && __BELLJAR_INTERACTIVE_ROLES.has(role));
+        (!/^(?:listbox|combobox|textbox|searchbox)$/.test(role) && __BELLJAR_INTERACTIVE_ROLES.has(role));
       const isClear = interactive && isTransparent(el, style);
       const box = interactive && !hidden && !isClear ? __pRect(el) : null;
       if (interactive && !(box?.width > 0 && box.height > 0)) {
@@ -247,7 +247,7 @@ export const INTERACTIVE_REF = `      const isField = __P_LABEL_CONTROLS.has(tag
           rect,
         };
         // What is chosen in a list that is no <select> is its value, not its name.
-        const isValue = !isField && isWord && given && given !== words && /^(?:combobox|textbox|searchbox|spinbutton|slider)$/.test(role);
+        const isValue = !isField && isWord && given && given !== words && words.length <= MAX_TEXT && /^(?:combobox|spinbutton|slider)$/.test(role);
         node.name = (isWord && !isValue && (isLeaf ? words : __pClean(words, MAX_GROUP_NAME))) || given || name || words || undefined;
         if (isValue) node.value = __pClean(words, MAX_TEXT);
         else if (!isField && given && given !== node.name) node.label = given;

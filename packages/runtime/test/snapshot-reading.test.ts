@@ -38,6 +38,8 @@ const PAGES: Record<string, string> = {
     <div><button aria-label="Delete row 3">Delete</button></div><div><button title=Close>×</button></div>
     <div><a href="/all" title=Tip>All of ${"these words ".repeat(20)}count</a></div><label>Email <b>address</b><input></label>
     <div><button role=combobox aria-label=Colour>Dark red</button></div><div tabindex=0>Open the map</div>`,
+  editor: `<div role=textbox contenteditable=true aria-label=Message><p>Dear Ada,</p><p>${"see you ".repeat(30)}soon.</p></div>
+    <p><a href="/a">Ada</a>, <a href="/b">Bob</a> (<a href="/c">site</a>)</p>`,
   toolbar: `<div><a href="/">Home</a> | <a href="/shop">Shop</a> <button>Search</button></div><p>Page 2 of 9 <button>Next</button></p>
     <table role=grid><tr><td><button>1</button></td><td><button>2</button></td></tr></table>`,
   faint: `<h2 style="display:inline">Plans</h2> <a href="/edit">edit</a><div tabindex=0 style="opacity:0"><p>Fades in later.</p></div><button style="opacity:0">Ghost</button>`,
@@ -142,6 +144,22 @@ describe("text", () => {
     }
     expect(find({ name: "menu" })?.label).toBe("Show navigation menu");
     expect(() => find({ name: "Delete" })).toThrow('button "Delete row 2"');
+  });
+
+  test("what is written in an editor is below it, all of it, and a list with commas is a line", async () => {
+    const { tree, find } = await read("editor");
+    const { ref } = find({ role: "textbox", name: "Message", exact: true }) ?? {};
+    expect(
+      tree
+        .replace(/@e\d+ \//g, "@ /")
+        .split("\n")
+        .slice(1),
+    ).toEqual([
+      `  textbox ${ref} "Message"`,
+      '    text "Dear Ada,"',
+      `    text "${"see you ".repeat(30)}soon."`,
+      '  text "[Ada @ /a], [Bob @ /b] ([site @ /c])"',
+    ]);
   });
 
   test("links and buttons are in a line only with words, or in a calendar", async () => {
