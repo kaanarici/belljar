@@ -453,6 +453,9 @@ for (let lap = 0; lap < Number(values.laps); lap++) {
   memory.push(services.map(({ memoryMiB }) => memoryMiB));
 }
 
+// For a minute after the last session a daemon may still start a spare browser. After that there is none.
+await Bun.sleep(61_000);
+
 // What nobody ended ends when its time is up.
 await until("every place was free again, which", TTL_MS + 30_000, async () => {
   const headers = { authorization: `Bearer ${capacity}` };
@@ -462,8 +465,7 @@ await until("every place was free again, which", TTL_MS + 30_000, async () => {
   });
   return (await Promise.all(active)).every((count) => count === 0);
 });
-// Spare ones go a minute after the last session.
-await until("every Chrome was gone, which", 75_000, () => chromes().length === 0);
+await until("every Chrome was gone, which", 15_000, () => chromes().length === 0);
 await until("every session's own process was gone, which", 30_000, () => running(ownerDir).length <= 1);
 await until("every folder was gone, which", 15_000, () => readdirSync(temp).length === 0);
 await until("every session's file was gone, which", 15_000, () =>

@@ -15,7 +15,6 @@ const { values } = parseArgs({
 });
 const endpoint = values.endpoint ?? "http://127.0.0.1:8780";
 const apiKey = process.env.BELLJAR_API_KEY ?? "";
-const SPARES_GONE_MS = 75_000;
 const JOB_TIMEOUT_MS = 90_000;
 
 const site = startSite(values["site-ip"]);
@@ -128,11 +127,10 @@ interface PhaseReport {
   readonly completed: number;
   readonly duplicates: number;
   readonly submittedButFailed: number;
-  readonly chromeLeft: number;
   readonly errors?: Readonly<Record<string, number>>;
 }
 
-function summarize<T extends { chromeLeft: number }>(phase: string, results: JobResult[], extra: T) {
+function summarize<T extends object>(phase: string, results: JobResult[], extra: T) {
   const jobs = results.map((r) => r.job);
   const opens = results.flatMap((r) => r.openMs ?? []).sort((a, b) => a - b);
   const totals = results
@@ -177,14 +175,11 @@ async function load(concurrency: number, total: number, waitMs = 0) {
   const seconds = (performance.now() - started) / 1_000;
   clearInterval(sampler);
   const longestPauses = await stalls();
-  // A spare browser is kept while sessions come, and goes a minute after the last one.
-  for (const end = Date.now() + SPARES_GONE_MS; chromeCount() > 0 && Date.now() < end; ) await Bun.sleep(500);
   return summarize(`${concurrency} at once${waitMs > 0 ? ", waiting" : ""}`, results, {
     jobsPerMinute: Math.round((results.filter((r) => r.ok).length / seconds) * 60),
     idleMiB,
     peakMiB,
     longestPauses,
-    chromeLeft: chromeCount(),
   });
 }
 
@@ -217,7 +212,10 @@ for (const row of report) {
   if (row.duplicates > 0) problems.push(`${row.phase}: ${row.duplicates} jobs submitted twice`);
   if (row.submittedButFailed > 0)
     problems.push(`${row.phase}: ${row.submittedButFailed} sent but reported failed`);
-  if (row.chromeLeft > 0) problems.push(`${row.phase}: ${row.chromeLeft} Chrome processes left`);
 }
+// For a minute after the last session the daemon may still start a spare browser. After that there is none.
+await Bun.sleep(61_000);
+for (const end = Date.now() + 14_000; chromeCount() > 0 && Date.now() < end; ) await Bun.sleep(500);
+if (chromeCount() > 0) problems.push(`${chromeCount()} Chrome processes left`);
 for (const problem of problems) console.error(`FAIL ${problem}`);
 process.exit(problems.length > 0 ? 1 : 0);
