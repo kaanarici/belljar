@@ -229,14 +229,18 @@ export async function serveLeaseArchive(
   const prefix = artifactKeys.archive(principalId, leaseId, kind);
   const listed = store ? await store.list(prefix) : [];
   if (!store || !listed.length) throw notFound("lease_not_found");
-  const entries = listed.map(({ about }) => about as LeaseDownloadEntry & LeaseTraceSummary & { id: string });
+  const entries = listed.map(
+    ({ about }) => about as LeaseDownloadEntry & LeaseTraceSummary & { id?: string },
+  );
   if (name === undefined) {
     const shown = entries.map(({ id: _, ...entry }) => entry);
     return jsonReply(200, { [kind]: shown, archived: true }, requestId);
   }
   const isTrace = kind === "traces";
   const chosen = entries.find((entry) => (isTrace ? entry.traceId : entry.filename) === name);
-  const found = chosen && (await store.get(artifactKeys.in(prefix, isTrace ? chosen.traceId : chosen.id)));
+  // One that was stored before it had an id is under its name.
+  const key = isTrace ? chosen?.traceId : (chosen?.id ?? chosen?.filename);
+  const found = key && (await store.get(artifactKeys.in(prefix, key)));
   if (!chosen || !found) throw notFound(isTrace ? "trace_not_found" : "download_not_found");
   if (!isTrace) return fileReply(found.body, { ...found, filename: chosen.filename }, requestId);
   const meta = { bytes: found.bytes, archived: true };

@@ -342,17 +342,19 @@ describe("routes", () => {
   test("a closed lease's downloads answer only its owner", async () => {
     const store = localArtifacts(join(root, "archive"));
     const archive = artifactKeys.archive("a", "lease", "downloads");
-    for (const filename of ["1.pdf", "2.pdf"])
-      await store.put(artifactKeys.in(archive, filename), bytes(filename), {
-        about: { id: filename, filename, bytes: 5 },
-      });
+    // The first was stored before files had an id.
+    for (const [key, about] of [
+      ["1.pdf", { filename: "1.pdf", bytes: 5 }],
+      ["some-id", { id: "some-id", filename: "2.pdf", bytes: 5 }],
+    ] as const)
+      await store.put(artifactKeys.in(archive, key), bytes(about.filename), { about });
     const get = (principalId: string, name?: string) =>
       serveLeaseArchive({ store, principalId, requestId: "r", audit }, "lease", "downloads", name);
     expect(await (await get("a")).json()).toMatchObject({
       archived: true,
       downloads: [{ filename: "1.pdf" }, {}],
     });
-    expect(await (await get("a", "2.pdf")).text()).toBe("2.pdf");
+    for (const name of ["1.pdf", "2.pdf"]) expect(await (await get("a", name)).text()).toBe(name);
     expect(get("a", "3.pdf")).rejects.toMatchObject({ status: 404, reason: "download_not_found" });
     expect(get("b")).rejects.toMatchObject({ status: 404, reason: "lease_not_found" });
   });
