@@ -11,7 +11,7 @@ bun install && bun run bench         # or one part: bun run bench speed | memory
 
 **What takes part.** All of them come as they are, with no options that make them faster. Belljar and Playwright 1.66.1 drive the same Google Chrome 158, headless. Steel is the image its README starts (`ghcr.io/steel-dev/steel-browser`, digest `sha256:024ff01a…`) and brings Chrome 156. Belljar's server is `belljar daemon` with a key and a port. Everything here is self-hosted; it says nothing about anybody's hosted service.
 
-**How to read it.** A cell is `median (lowest to highest)`. A job that fails or never ends stays in the count and in the time. One run is one moment on shared machines: expect other milliseconds, and the same order. The tables below are from [this run](https://github.com/kaanarici/belljar/actions/runs/51235685388), measured on 23 December 2026 on GitHub's free `ubuntu-24.04` runners with 4 cores and 16 GB. Each part had a machine of its own, so compare within a table, not between them.
+**How to read it.** A cell is `median (lowest to highest)`, or one number when all were the same. A job that fails or never ends stays in the count and in the time. One run is one moment on shared machines: expect other milliseconds, and the same order. The tables below are from [this run](https://github.com/kaanarici/belljar/actions/runs/51235685388), measured on 23 December 2026 on GitHub's free `ubuntu-24.04` runners with 4 cores and 16 GB. Each part had a machine of its own, so compare within a table, not between them.
 
 ## The same job
 
@@ -30,7 +30,7 @@ Open a session, load a shop page with 400 rows, read it, fill in three fields, s
 | Belljar, driven by Playwright | 711 (674 to 1,026) | 21 (16 to 316) | 79 | 358 | 68 | 137 | 48 | 0 |
 | Steel, driven by Playwright | 3,070 (3,022 to 3,148) | 887 (847 to 924) | 874 | 249 | 83 | 189 | 788 | 0 |
 
-A Belljar that is kept running starts the next browser before anybody asks, so its 3 and 14 ms are the time to be handed one. When none is ready, a session takes about 250 ms, which is where the server's slowest one comes from. The very first job on a cold machine is left out of the table and kept in the raw results.
+A Belljar that is kept running starts the next browser before anybody asks, so its 3 and 14 ms are the time to be handed one. When none is ready, a session takes about 250 ms, which is where the server's slowest one comes from. The steps show medians only. Their spread, and everybody's very first job on the cold machine, which is not in the table, are in the raw results.
 
 ## Memory
 
@@ -38,10 +38,10 @@ What the browsers and the server use together, 5 seconds after an order, with pa
 
 | Megabytes, n = 3 each | No session | One session | 5 sessions | Each further one |
 | --- | ---: | ---: | ---: | ---: |
-| Belljar, kept running | 0 | 704 (704 to 705) | 1,331 (1,328 to 1,331) | 157 |
-| Belljar server | 45 | 491 (491 to 492) | 1,402 (1,401 to 1,403) | 228 |
-| Playwright, a browser for each session | 0 | **446** (445 to 446) | 1,129 (1,128 to 1,129) | 171 |
-| Playwright, one browser for all sessions | 285 | 447 (445 to 447) | **753** (751 to 753) | **77** |
+| Belljar, kept running | 0 | 704 (704 to 705) | 1,331 (1,328 to 1,331) | 157 (156 to 157) |
+| Belljar server | 45 | 491 (491 to 492) | 1,402 (1,401 to 1,403) | 228 (227 to 228) |
+| Playwright, a browser for each session | 0 | **446** (445 to 446) | 1,129 (1,128 to 1,129) | 171 (170 to 171) |
+| Playwright, one browser for all sessions | 285 | 447 (445 to 447) | **753** (751 to 753) | **77** (76 to 77) |
 | Steel server | 697 | 777 (777 to 783) | one session only | |
 
 Belljar's figures include the browsers it keeps ready: two when it runs in your program, and on a server one while sessions keep coming.
