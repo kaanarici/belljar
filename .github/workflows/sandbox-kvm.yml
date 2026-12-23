@@ -8,6 +8,10 @@ on:
     branches: [experiment/half]
     paths: &paths
       - "packages/sandbox/**"
+      # What machines are made of besides, and what starts them.
+      - "packages/engine/**"
+      - "packages/daemon/**"
+      - "packages/contracts/**"
       - ".github/workflows/sandbox-kvm.yml"
   pull_request:
     paths: *paths

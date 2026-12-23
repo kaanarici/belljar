@@ -28,14 +28,17 @@ afterAll(async () => {
   if (dir) rmSync(dir, { recursive: true, force: true });
 });
 
-const machines = (options: Partial<FirecrackerLeaseProviderOptions> = {}) =>
-  new FirecrackerLeaseProvider({
-    manifest: JSON.parse(readFileSync(join(image, "cohort-manifest.json"), "utf8")),
-    manifestPublicKeyPem: readFileSync(join(image, "cohort-signing-key.pub.pem"), "utf8"),
-    verifyManifestFilesOnDisk: true,
-    memSizeMib: 1_024,
-    ...options,
-  });
+const optionsOf = (
+  options: Partial<FirecrackerLeaseProviderOptions> = {},
+): FirecrackerLeaseProviderOptions => ({
+  manifest: JSON.parse(readFileSync(join(image, "cohort-manifest.json"), "utf8")),
+  manifestPublicKeyPem: readFileSync(join(image, "cohort-signing-key.pub.pem"), "utf8"),
+  verifyManifestFilesOnDisk: true,
+  memSizeMib: 1_024,
+  ...options,
+});
+const machines = (options?: Partial<FirecrackerLeaseProviderOptions>) =>
+  new FirecrackerLeaseProvider(optionsOf(options));
 const spec = (more: Partial<LeaseSpec> = {}): LeaseSpec => ({
   principalId: "kvm",
   renderProfile: { mode: "headless-new" },
@@ -120,6 +123,41 @@ test.if(image !== "")(
       expect([url, await ask(url)]).toEqual([url, "failed"]);
     await lease.end("completed");
     expect(await left()).toEqual([]);
+  },
+  LIMIT_MS,
+);
+
+test.if(image !== "").each(["vsock_connect", "netns_tap"] as const)(
+  "a daemon that is killed takes its machines with it, and the next one starts clean (%s)",
+  async (egressTransport) => {
+    const firecrackers = () =>
+      sh("pgrep -x firecracker || true").then((pids) => pids.split("\n").filter(Boolean));
+    // Somebody else's daemon, which has nothing to do with it.
+    await using neighbour = machines();
+    const { control } = await neighbour.acquire(spec()).ready;
+    const others = await left();
+    const theirs = await firecrackers();
+
+    const egressPolicy = egressTransport === "netns_tap" ? { allowPublicInternet: true } : {};
+    const script = `const { FirecrackerLeaseProvider } = await import(${JSON.stringify(join(import.meta.dir, "../src/index.ts"))});
+      const provider = new FirecrackerLeaseProvider(${JSON.stringify(optionsOf({ egressTransport }))});
+      await provider.acquire(${JSON.stringify(spec({ egressPolicy }))}).ready;
+      console.log("up");
+      setInterval(() => {}, 1000);`;
+    const daemon = Bun.spawn([process.execPath, "-e", script], { stdout: "pipe", stderr: "inherit" });
+    await daemon.stdout.getReader().read();
+    expect((await firecrackers()).length).toBe(theirs.length + 1);
+    daemon.kill("SIGKILL");
+    await daemon.exited;
+    for (let i = 0; i < 60 && (await firecrackers()).length > theirs.length; i++) await Bun.sleep(50);
+    expect(await firecrackers()).toEqual(theirs);
+
+    await using next = machines({ egressTransport });
+    const lease = next.acquire(spec({ egressPolicy }));
+    await lease.ready;
+    await lease.end("completed");
+    expect(await left()).toEqual(others);
+    expect(await heading(control)).toBe("sum 42");
   },
   LIMIT_MS,
 );

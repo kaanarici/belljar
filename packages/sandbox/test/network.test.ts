@@ -12,6 +12,7 @@ import { HostLockHeldError, lockHost, run, start } from "../src/host.ts";
 import { Slots, slotAt } from "../src/slots.ts";
 import {
   assertEnforceable,
+  clearLeftNetworks,
   NetnsPolicyIncompatibleError,
   type NetnsTapConfig,
   NetnsTeardownError,
@@ -398,7 +399,7 @@ describe("a network card", () => {
     expect(removals(commands)).toEqual([
       "nft delete table inet belljar_host_3",
       "ip link del pvh3",
-      "ip netns del belljar-vm-3",
+      // The name stays as long as anything else does.
     ]);
     // Its names and addresses are not used again before it is gone, and only given back once.
     const nextSlots = () => Array.from({ length: 16_384 - 3 }, () => slots.take().slot);
@@ -444,6 +445,28 @@ describe("a network card", () => {
     expect(commands).toContain("ip netns pids belljar-vm-3");
     expect(commands.filter((line) => line.startsWith("ip netns add"))).toHaveLength(1);
     await card.close();
+  });
+
+  test("the next daemon clears all networks of a killed one, and only those", async () => {
+    const commands: string[] = [];
+    const run = async (command: readonly string[]) => {
+      const line = command.join(" ");
+      commands.push(line);
+      if (line === "ip netns list") return "belljar-vm-7 (id: 2)\nsomebody\nbelljar-vm-12\nmy-belljar-vm-3\n";
+      if (line === "nft -a list table ip filter")
+        return `chain FORWARD {\n accept comment "belljar-vm-7" # handle 4\n accept comment "mine" # handle 5\n}`;
+      return "";
+    };
+    await clearLeftNetworks({ run });
+    expect(commands.filter((line) => /delete|del /.test(line))).toEqual([
+      "nft delete rule ip filter FORWARD handle 4",
+      "nft delete table inet belljar_host_7",
+      "ip link del pvh7",
+      "ip netns del belljar-vm-7",
+      "nft delete table inet belljar_host_12",
+      "ip link del pvh12",
+      "ip netns del belljar-vm-12",
+    ]);
   });
 
   test("gets through a host's own firewall, whose rules it leaves as they were", async () => {

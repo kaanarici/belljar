@@ -43,7 +43,7 @@ bash -n packages/sandbox/rootfs/build-rootfs.sh
 bash -n deploy/install.sh
 gcc -O2 -Wall -Wextra -Werror packages/sandbox/guest/init.c -o /tmp/belljar-init
 gcc -O2 -Wall -Wextra -Werror packages/sandbox/host/prewarm-cache.c -o /tmp/belljar-prewarm-cache
-# Needs nftables and wireguard-tools
+# Needs nftables and wireguard-tools. It runs in a network of its own, so your firewall stays as it is.
 sudo env "PATH=$PATH" bun test packages/sandbox/test/network-linux.test.ts
 ```
 

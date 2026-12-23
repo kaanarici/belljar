@@ -2,10 +2,11 @@
 // Programs of the host: `ip`, `nft` and `wg`, which end by themselves, and Firecracker and tunnels, which run on.
 import { Database } from "bun:sqlite";
 import { execFile, spawn } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { settlesWithin } from "@belljar/contracts";
+import { ignored, isProcessAlive, settlesWithin } from "@belljar/contracts";
+import { sessionDirOwner } from "@belljar/engine/internal";
 
 const EXIT_LIMIT_MS = 10_000;
 
@@ -16,7 +17,10 @@ export interface Running {
   kill(): Promise<boolean>;
 }
 
-export function start([program = "", ...args]: readonly string[], cwd?: string): Running {
+/** The kernel ends it with this process, however that ends: after a kill nobody else would. */
+export function start(command: readonly string[], cwd?: string): Running {
+  const withUs = process.platform === "linux" ? ["setpriv", "--pdeathsig", "KILL"] : [];
+  const [program = "", ...args] = [...withUs, ...command];
   const child = spawn(program, args, { cwd, stdio: "ignore" });
   const exited = Promise.withResolvers<void>();
   let isGone = false;
@@ -78,4 +82,22 @@ export function lockHost(dir = lockDir()): () => void {
     throw (error as { code?: string }).code === "SQLITE_BUSY" ? new HostLockHeldError(path) : error;
   }
   return () => lock.close();
+}
+
+/**
+ * Ends the machines of daemons on this host that are gone. The kernel does that already, but not for daemons from
+ * before it was asked to. Each machine runs in a folder inside the one that names its daemon's process.
+ */
+export function endLeftMachines(): void {
+  if (process.platform !== "linux") return;
+  for (const pid of readdirSync("/proc").map(Number).filter(Boolean))
+    try {
+      const daemon = sessionDirOwner(readlinkSync(`/proc/${pid}/cwd`).split("/").at(-2) ?? "");
+      if (!daemon || isProcessAlive(daemon)) continue;
+      // Somebody may only be looking around in there.
+      if (readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").includes("--api-sock"))
+        process.kill(pid, "SIGKILL");
+    } catch (error) {
+      ignored("host: a process that ended meanwhile, or is somebody else's")(error);
+    }
 }
