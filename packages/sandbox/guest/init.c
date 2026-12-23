@@ -1053,7 +1053,9 @@ static bool setup_webrtc_preferences(
     int n = snprintf(
         prefs_buf,
         sizeof(prefs_buf),
-        "{\"webrtc\":{\"ip_handling_policy\":\"disable_non_proxied_udp\"}%s%.191s%s%s}",
+        "{\"webrtc\":{\"ip_handling_policy\":\"disable_non_proxied_udp\"}"
+        ",\"net\":{\"network_prediction_options\":2}"
+        ",\"profile\":{\"default_content_setting_values\":{\"webid_api\":2}}%s%.191s%s%s}",
         has_langs ? ",\"intl\":{\"accept_languages\":\"" : "",
         has_langs ? accept_languages : "",
         has_langs ? "\"}" : "",
@@ -1287,9 +1289,9 @@ static void launch_chrome_instance(
         }
         argv[argc++] = (char *)"--webrtc-ip-handling-policy=disable_non_proxied_udp";
         if (netns_tap_mode) {
-            argv[argc++] = (char *)"--disable-features=DnsOverHttps,HttpsUpgrades,HttpsFirstBalancedMode";
+            argv[argc++] = (char *)"--disable-features=DnsOverHttps,HttpsUpgrades,HttpsFirstBalancedMode,WebPaymentsJustInTimePaymentApp";
         } else {
-            argv[argc++] = (char *)"--disable-features=HttpsUpgrades,HttpsFirstBalancedMode";
+            argv[argc++] = (char *)"--disable-features=HttpsUpgrades,HttpsFirstBalancedMode,WebPaymentsJustInTimePaymentApp";
             argv[argc++] = (char *)"--proxy-server=http://127.0.0.1:18080";
             argv[argc++] = (char *)"--proxy-bypass-list=<-loopback>";
         }

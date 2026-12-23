@@ -132,6 +132,8 @@ export function buildChromeArgs(
     // Processes no page can tell are missing: one that draws the suggestions under the address bar, and one kept
     // ready for the next site. That makes going to another site a few milliseconds slower.
     ...["WebUIOmniboxPopup", "SpareRendererForSitePerProcess"],
+    // Chrome looks for payment apps at any address a page names, and shows nobody that request.
+    "WebPaymentsJustInTimePaymentApp",
   ]);
   const others = extraArgs.filter((arg) => {
     const features = parseDisableFeaturesSwitch(arg);
@@ -191,6 +193,10 @@ export function writePreferences(userDataDir: string, profile: RenderProfile): v
     intl: languages && { accept_languages: languages },
     // PDFs are downloaded then, and not shown.
     plugins: profile.enablePdfViewer === false ? { always_open_pdf_externally: true } : undefined,
+    // Chrome loads pages ahead and offers sign-ins from any address a page names, and shows nobody those requests.
+    // A person can turn off both.
+    net: { network_prediction_options: 2 },
+    profile: { default_content_setting_values: { webid_api: 2 } },
   };
   mkdirSync(folder, { recursive: true, mode: 0o700 });
   writeFileSync(join(folder, "Preferences"), JSON.stringify(preferences), { mode: 0o600 });
