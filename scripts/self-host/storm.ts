@@ -527,12 +527,17 @@ if (repeated.length)
   problems.push(`${repeated.length} forms arrived twice: ${repeated.slice(0, 5).map(([job]) => job)}`);
 for (const { job } of missing) problems.push(`${job} was told done, and its form never arrived`);
 for (const { job, error } of lies) problems.push(`${job} was told it was not sent, and it was: ${error}`);
-// By then a daemon has forgotten as many sessions as it learns of.
-const before = memory[Math.floor((memory.length - 1) / 2)] ?? [];
-const after = memory.at(-1) ?? [];
-for (const [i, { name }] of services.entries())
-  if ((after[i] ?? 0) > (before[i] ?? 0) * 1.1 + 5)
-    problems.push(`${name} grew from ${before[i]} to ${after[i]} MiB in the second half of the calm`);
+/** Of three laps, as one reading can be off by a tenth. */
+const typical = (service: number, lap: number) =>
+  memory
+    .slice(lap, lap + 3)
+    .map((all) => all[service] ?? 0)
+    .sort((a, b) => a - b)[1] ?? 0;
+for (const [i, { name }] of services.entries()) {
+  // By the middle a daemon has forgotten as many sessions as it learns of.
+  const [before, after] = [typical(i, (memory.length >> 1) - 2), typical(i, memory.length - 3)];
+  if (after > before * 1.1 + 5) problems.push(`${name} grew from ${before} to ${after} MiB in the calm`);
+}
 
 for (const service of services) service.isStopping = true;
 for (const service of services) service.process.kill("SIGTERM");
