@@ -249,11 +249,26 @@ describe("tabs that change while something is going on", () => {
 
   test("a page that asks whether to leave is left, and every other question is answered no", async () => {
     const { chrome, control } = await threeTabs();
-    const ask = (type: string) =>
+    for (const [i, type] of ["beforeunload", "confirm"].entries()) {
       chrome.say("Page.javascriptDialogOpening", { type, message: "Sure?", url: URL_A }, "sess-A");
-    for (const type of ["beforeunload", "confirm"]) ask(type);
-    await until(() => control.dialogs.answered.total === 2, "both answers");
+      await until(() => control.dialogs.answered.total === i + 1, "an answer");
+    }
     const answers = chrome.of("Page.handleJavaScriptDialog").map(({ params }) => params.accept);
     expect(answers).toEqual([true, false]);
+  });
+
+  test("what a page does after an answer has a later time than the answer, however fast it all goes", async () => {
+    const { chrome, control } = await threeTabs();
+    const goesOn: number[] = [];
+    chrome.answers["Page.handleJavaScriptDialog"] = () => {
+      goesOn.push(Date.now());
+      return {};
+    };
+    for (let i = 1; i <= 20; i++) {
+      chrome.say("Page.javascriptDialogOpening", { type: "alert", message: "Saved", url: URL_A }, "sess-A");
+      await until(() => control.dialogs.answered.total === i, "an answer");
+    }
+    const told = control.dialogs.answered.toArray().map(({ timestampMs }) => timestampMs);
+    expect(told.filter((at, i) => at >= (goesOn[i] ?? 0))).toEqual([]);
   });
 });
