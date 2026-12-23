@@ -16,16 +16,41 @@ history.replaceState(null, "", location.pathname + location.search);
 const base = location.pathname.replace(/\\/$/, ""), img = document.getElementById("v"), st = document.getElementById("s");
 const auth = { authorization: "Bearer " + token };
 let mode = "watch", w = 1, h = 1;
-const send = (e) => mode === "interactive" && fetch(base + "/input", { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify(e) }).then((r) => { if (r.status === 409) st.textContent = "Not accepted: someone else has control"; else if (r.ok && !done) st.textContent = "Interactive"; }).catch(() => {});
+const post = (path, body) => fetch(base + path, { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(15000) }).catch(() => undefined);
+// One request at a time: sent side by side, a letter could overtake the one before it, and Return the last one.
+const queue = [], cap = (d) => Math.max(-10000, Math.min(10000, d));
+// Something they did may not have arrived. It stays said, and the next press of Return only asks them to look.
+let sending, lost = "";
+const drain = async () => {
+  for (let e; (e = queue.shift()); ) {
+    const res = await post("/input", e);
+    if (!res || res.status >= 500) { lost = "unseen"; queue.length = 0; st.textContent = "Some input may not have arrived. Check the page"; }
+    else if (res.status === 409) st.textContent = "Not accepted: someone else has control";
+    else if (res.ok && !lost) st.textContent = "Interactive";
+  }
+  sending = undefined;
+};
+const send = (e) => {
+  if (mode !== "interactive" || returning) return;
+  const last = queue.at(-1);
+  if (e.type === "type" && last?.type === "type" && last.text.length + e.text.length <= 4096) last.text += e.text;
+  else if (e.type === "scroll" && last?.type === "scroll") Object.assign(last, e, { deltaX: cap(last.deltaX + e.deltaX), deltaY: cap(last.deltaY + e.deltaY) });
+  else queue.push(e);
+  sending ??= drain();
+};
 const at = (ev) => { const r = img.getBoundingClientRect(); return { x: Math.round((ev.clientX - r.left) * w / r.width), y: Math.round((ev.clientY - r.top) * h / r.height) }; };
 document.getElementById("bk").addEventListener("click", () => send({ type: "navigate", action: "back" }));
 document.getElementById("fw").addEventListener("click", () => send({ type: "navigate", action: "forward" }));
 document.getElementById("rl").addEventListener("click", () => send({ type: "navigate", action: "reload" }));
-let done = false;
+let done = false, returning = false;
 document.getElementById("rt").addEventListener("click", async () => {
-  const res = await fetch(base + "/return", { method: "POST", headers: { ...auth, "content-type": "application/json" }, body: "{}" }).catch(() => undefined);
+  if (returning) return;
+  returning = true;
+  await sending;
+  if (lost === "unseen") { lost = "seen"; returning = false; st.textContent += ", then press again"; return; }
+  const res = await post("/return", {});
   await res?.text();
-  if (!res?.ok) { st.textContent = "Could not return control"; return; }
+  if (!res?.ok) { returning = false; st.textContent = "Could not return control"; return; }
   done = true; mode = "watch"; document.body.dataset.mode = "watch"; document.body.dataset.controls = "off"; document.getElementById("stage").replaceChildren(st);
   st.textContent = "Control returned. You can close this page.";
 });
@@ -51,7 +76,7 @@ addEventListener("keydown", (ev) => { if (mode !== "interactive" || ev.metaKey |
       const ev = /^event: (.+)$/m.exec(block)?.[1], data = /^data: (.+)$/m.exec(block)?.[1];
       if (!data) continue;
       const msg = JSON.parse(data);
-      if (ev === "frame") { w = msg.width; h = msg.height; img.src = "data:image/jpeg;base64," + msg.data; if (!done && !st.textContent.startsWith("Not accepted")) st.textContent = mode === "interactive" ? "Interactive" : ""; }
+      if (ev === "frame") { w = msg.width; h = msg.height; img.src = "data:image/jpeg;base64," + msg.data; if (!done && !lost && !st.textContent.startsWith("Not accepted")) st.textContent = mode === "interactive" ? "Interactive" : ""; }
     }
   }
   if (!done) st.textContent = "Live view ended";
