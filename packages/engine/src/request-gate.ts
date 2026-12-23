@@ -3,9 +3,10 @@
 // read-only session, things nobody wants loaded, and whatever the session's own hook decides.
 import type * as Contracts from "@belljar/contracts";
 import { ignored, READ_ONLY_EGRESS_BLOCKED, READ_ONLY_EGRESS_METHODS } from "@belljar/contracts";
-import type { QuietCdpClient } from "./cdp.ts";
-import { parseTargetUrl, resolveAndValidateTarget } from "./egress.ts";
+import type { Params, QuietCdpClient } from "./cdp.ts";
+import { leavesSite, parseTargetUrl, resolveAndValidateTarget } from "./egress.ts";
 import { type RequestLog, resourceTypeOf, type SentRequest } from "./request-log.ts";
+import { SentHeaders } from "./sent-headers.ts";
 import type { ControlOptions, Rules, Target, Targets } from "./targets.ts";
 
 export const EVERY_REQUEST = ["http://*", "https://*"].map((urlPattern) => ({
@@ -52,6 +53,7 @@ const allowed = (headers: Record<string, string> = {}): HeaderEntry[] =>
 
 export class RequestGate {
   hook: Contracts.RequestHookHandler | null = null;
+  readonly #sent = new SentHeaders();
 
   constructor(
     private readonly cdp: QuietCdpClient,
@@ -79,7 +81,7 @@ export class RequestGate {
           resourceType: type.charAt(0).toUpperCase() + type.slice(1),
           requestStage: "Request",
         })),
-        ...(followOffsiteRedirects ? [] : [{ urlPattern: "https://*", requestStage: "Response" }]),
+        ...(followOffsiteRedirects === false ? [{ urlPattern: "https://*", requestStage: "Response" }] : []),
         ...(areVital ? EVERY_REQUEST : []),
       ],
       sockets: this.#isGuarding
@@ -91,19 +93,44 @@ export class RequestGate {
     };
   }
 
-  follow(): () => void {
-    return this.cdp.on("Fetch.requestPaused", (params, sessionId) => {
-      const target = this.targets.get(sessionId);
-      if (target) this.#handle(params as unknown as Paused, target).catch(ignored("gate"));
-    });
+  follow(): (() => void)[] {
+    const { secretVault } = this.options;
+    const on = (method: string, handler: (params: Params, sessionId: string) => void) =>
+      this.cdp.on(method, (params, sessionId = "") => {
+        if (this.targets.get(sessionId)) handler(params, sessionId);
+      });
+    const drop = ({ requestId }: Params) => this.#sent.drop(String(requestId));
+    return [
+      // Of the browser itself, which pauses for every tab, frame and worker.
+      this.cdp.on("Fetch.requestPaused", (params, sessionId) => {
+        if (sessionId === undefined) this.#handle(params as unknown as Paused).catch(ignored("gate"));
+      }),
+      on("Network.requestWillBeSent", (params, sessionId) => {
+        const { url } = params.request as SentRequest;
+        if (url.startsWith("https:") && secretVault?.guards(url)) this.#sent.add(sessionId, params);
+      }),
+      on("Network.loadingFinished", drop),
+      on("Network.loadingFailed", drop),
+      on("Page.frameNavigated", ({ frame }, sessionId) => {
+        if (!(frame as { parentId?: string }).parentId) this.#sent.leave(sessionId);
+      }),
+      this.cdp.on("Target.detachedFromTarget", ({ sessionId }) => this.#sent.leave(String(sessionId))),
+    ];
   }
 
-  async #handle(paused: Paused, target: Target): Promise<void> {
+  /** The receipt of a tab or worker that was closed because the rules do not reach it. */
+  noteClosed({ type, id = "", url = "" }: Target): void {
+    const isTab = type === "page";
+    const request = { url: url || "about:blank", method: "GET" };
+    const reason = `${isTab ? "new_tab" : type}_closed`;
+    this.log.refuse({ requestId: id, request }, reason, { resourceType: isTab ? "document" : "other" });
+  }
+
+  async #handle(paused: Paused): Promise<void> {
     const { requestId } = paused;
-    const send = (method: string, params?: object) =>
-      this.cdp.send(method, { requestId, ...params }, target.sessionId);
+    const send = (method: string, params?: object) => this.cdp.send(method, { requestId, ...params });
     try {
-      const [method, params] = await this.#judge(paused, target);
+      const [method, params] = await this.#judge(paused);
       await send(method, params);
     } catch (error) {
       ignored("gate")(error);
@@ -112,21 +139,24 @@ export class RequestGate {
     }
   }
 
-  async #judge(paused: Paused, target: Target): Promise<Verdict> {
+  async #judge(paused: Paused): Promise<Verdict> {
     const { request, resourceType, responseStatusCode: status, responseErrorReason: errorReason } = paused;
     if (errorReason) return ["Fetch.failRequest", { errorReason }];
-    if (status !== undefined) return this.#judgeRedirect(paused, status, target);
+    if (status !== undefined) return this.#judgeRedirect(paused, status);
     const refuse = (reason: string, how = "BlockedByClient"): Verdict => {
       this.log.refuse(paused, reason, { resourceType });
       return ["Fetch.failRequest", { errorReason: how }];
     };
-    const exfil = await this.#findSecret(paused, target);
+    // A service worker may answer for the page, and its sockets cannot be refused before it runs. Without its script
+    // it never does, and the page goes on without it.
+    const isWorker = ({ id, type, url }: Target) =>
+      id === paused.frameId && type === "service_worker" && url === request.url;
+    if (this.#isGuarding && this.targets.find(isWorker)) return refuse("service_worker_refused");
+    const exfil = await this.#findSecret(paused);
     if (exfil) {
       const isUnread = exfil.encoding === "unscannable";
-      const refused = refuse(
-        isUnread ? "exfiltration_unscannable_body" : "exfiltration_blocked",
-        "AccessDenied",
-      );
+      const reason = isUnread ? `exfiltration_unscannable_${exfil.location}` : "exfiltration_blocked";
+      const refused = refuse(reason, "AccessDenied");
       this.options.onExfilAttempt?.(exfil);
       return refused;
     }
@@ -183,46 +213,42 @@ export class RequestGate {
     }
   }
 
-  /** The secret a request would carry to a place it is not for. A body that cannot be read in full counts as one. */
-  async #findSecret(
-    { request, networkId }: Paused,
-    target: Target,
-  ): Promise<Contracts.ExfilAttemptEvent | null> {
+  /** The secret a request would carry to a place it is not for. What cannot be read in full counts as one. */
+  async #findSecret({ request, networkId }: Paused): Promise<Contracts.ExfilAttemptEvent | null> {
     const { secretVault: vault } = this.options;
-    if (!vault?.size) return null;
-    const { url, headers, postDataEntries: entries = [], postData, hasPostData } = request;
-    // An entry without its bytes is a file or a blob.
-    const isUnread = entries.some(({ bytes }) => typeof bytes !== "string");
-    let body: string | Uint8Array | undefined = entries.length
+    const { url, postDataEntries: entries = [], postData, hasPostData } = request;
+    if (!vault?.guards(url)) return null;
+    let { headers = {} } = request;
+    if (url.startsWith("https:")) {
+      // Chrome leaves bytes out of the headers it reports here.
+      let exact = this.#sent.take(networkId ?? "", url);
+      const hidden = exact ? null : vault.hiddenCopy(url, headers);
+      if (hidden && networkId) exact = await this.#sent.wait(networkId, url);
+      if (hidden && !exact) return hidden;
+      headers = { ...headers, ...exact };
+    }
+    const body = entries.length
       ? Buffer.concat(entries.map(({ bytes = "" }) => Buffer.from(bytes, "base64")))
       : postData;
-    if (body === undefined && hasPostData) {
-      const read = await this.cdp
-        .send<{ postData?: string; base64Encoded?: boolean }>(
-          "Network.getRequestPostData",
-          { requestId: networkId },
-          target.sessionId,
-        )
-        .catch(ignored("gate: request body"));
-      const text = read?.postData;
-      body = text !== undefined && read?.base64Encoded ? Buffer.from(text, "base64") : text;
-    }
-    const found = vault.inspectOutbound({ url, headers, body: isUnread ? undefined : body });
-    const hasUnreadBody = isUnread || (hasPostData && body === undefined);
-    return found ?? (hasUnreadBody ? vault.unscannableBody(url) : null);
+    const found = await vault.inspectInTurns({ url, headers, body });
+    // An entry without its bytes is a file or a blob.
+    const isUnread =
+      (hasPostData && body === undefined) || entries.some(({ bytes }) => typeof bytes !== "string");
+    return found ?? (isUnread ? vault.unscannableBody(url) : null);
   }
 
   /** Keeps a page on its origin when the policy says so. Plain HTTP goes through the proxy, which does the same. */
-  #judgeRedirect(paused: Paused, status: number, target: Target): Verdict {
-    const { request, resourceType, frameId, responseHeaders: entries = [] } = paused;
+  #judgeRedirect(paused: Paused, status: number): Verdict {
+    const { request, resourceType, responseHeaders: entries = [] } = paused;
     const headers = Object.fromEntries(entries.map(({ name, value }) => [name.toLowerCase(), value]));
     const { location } = headers;
     const isRedirect = status >= 300 && status < 400 && location !== undefined;
-    if (this.options.egressPolicy.followOffsiteRedirects || !isRedirect) return ["Fetch.continueResponse"];
+    if (this.options.egressPolicy.followOffsiteRedirects !== false || !isRedirect)
+      return ["Fetch.continueResponse"];
     const next = parseTargetUrl(URL.parse(location, request.url)?.href ?? "");
-    if (next && next.origin === parseTargetUrl(request.url)?.origin) return ["Fetch.continueResponse"];
+    const from = parseTargetUrl(request.url);
+    if (next && from && !leavesSite(from, next)) return ["Fetch.continueResponse"];
     const reason = next ? "offsite_redirect_blocked" : "offsite_redirect_invalid";
-    if (resourceType === "Document" && frameId === target.mainFrameId) target.refusedRedirect = reason;
     this.log.refuse(paused, reason, { resourceType, status: 403, responseHeaders: headers });
     return ["Fetch.failRequest", { errorReason: "BlockedByClient" }];
   }

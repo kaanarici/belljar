@@ -9,19 +9,21 @@ import {
   ignored,
   isDnsFailure,
   messageOf,
+  NAVIGATION_TIMEOUT_MS,
   noSiteAt,
   PageNotRespondingError,
 } from "@belljar/contracts";
 import { CdpTimeoutError, type QuietCdpClient, withPatience } from "./cdp.ts";
-import { parseTargetUrl, redactUrl, resolveAndValidateTarget } from "./egress.ts";
+import { leavesSite, parseTargetUrl, redactUrl, resolveAndValidateTarget } from "./egress.ts";
 import type { RequestLog } from "./request-log.ts";
 import type { ControlOptions, Targets } from "./targets.ts";
 import type { Worlds } from "./worlds.ts";
 
-const DEFAULT_TIMEOUT_MS = 15_000;
 const STOP_TIMEOUT_MS = 500;
 /** A page that is left has this long to show that no script holds it. */
 const LEAVE_MS = 1_500;
+/** More for the site than for the page, so that the proxy never answers before a late site does. */
+const SITE_GRACE_MS = 5_000;
 const DONE = { load: "Page.loadEventFired", domcontentloaded: "Page.domContentEventFired" } as const;
 
 interface Browser {
@@ -42,17 +44,15 @@ type Ending = Pick<Contracts.ActionReceipt, "outcome" | "detail" | "httpStatus">
 };
 
 const refused = (detail: string): Ending => ({ outcome: "egress_refused", detail });
-/** Why the request for `url` did not leave. */
-const unsent = (url: string, reason: string): Ending =>
-  isDnsFailure(reason)
-    ? { outcome: "source_blocked", detail: noSiteAt(url, reason), reason }
-    : refused(reason);
+/** Why the request for `url` did not leave. Says it of the redirect when that is not the address asked for. */
+const unsent = (url: string, reason: string, asked = url): Ending => {
+  if (isDnsFailure(reason)) return { outcome: "source_blocked", detail: noSiteAt(url, reason), reason };
+  const isRedirect = url !== asked && /^(?:origin_not_allowed|ssrf_)/.test(reason);
+  return refused(isRedirect ? `redirect_${reason}` : reason);
+};
 const failed = (detail: string): Ending => ({ outcome: "action_failed", detail });
 /** It may have arrived anyway. */
-const unknown = (what: string, error: unknown): Ending => ({
-  outcome: "action_unknown_after_dispatch",
-  detail: `${what}: ${messageOf(error)}`,
-});
+const unknown = (detail: string): Ending => ({ outcome: "action_unknown_after_dispatch", detail });
 
 export async function navigate(
   browser: Browser,
@@ -99,7 +99,7 @@ const HAS_CONTENT = `document.readyState !== "loading" || Boolean(document.title
 async function go(
   browser: Browser,
   url: string,
-  { signal, timeoutMs = DEFAULT_TIMEOUT_MS, waitUntil = "load" }: Contracts.NavigateOptions,
+  { signal, timeoutMs, waitUntil = "load" }: Contracts.NavigateOptions,
   isReload: boolean,
 ): Promise<Ending> {
   const { cdp, targets, worlds, log } = browser;
@@ -125,9 +125,10 @@ async function go(
       .send("Runtime.terminateExecution", undefined, { sessionId: tab.sessionId, timeoutMs: STOP_TIMEOUT_MS })
       .catch(ignored("navigation: stuck page"));
 
-  tab.status = tab.refusedRedirect = tab.loadingFrom = tab.address = undefined;
+  tab.status = tab.loadingFrom = tab.address = undefined;
   const cursor = log.receipts.total;
-  const left = Math.min(timeoutMs, Math.max(1, deadlineMs - Date.now()));
+  const left = Math.min(timeoutMs ?? NAVIGATION_TIMEOUT_MS, Math.max(1, deadlineMs - Date.now()));
+  if (timeoutMs !== undefined) broker.waitForSites(left + SITE_GRACE_MS);
   const over = new AbortController();
   const limits = { timeoutMs: left, signal: AbortSignal.any([over.signal, ...(signal ? [signal] : [])]) };
   const isDone =
@@ -144,7 +145,8 @@ async function go(
   /** Nothing came. What was there before stays, and is not replaced later. */
   const unanswered = async (why: string) => {
     await stop();
-    return failed(why);
+    const seconds = Math.round(left / 100) / 10;
+    return { ...failed(`navigation timed out after ${seconds} s: ${why}`), reason: "timed_out" };
   };
   let hasStarted = false;
   try {
@@ -158,9 +160,9 @@ async function go(
     hasStarted = true;
     if (frameId) tab.mainFrameId = frameId;
     if (errorText) {
-      if (tab.refusedRedirect) return refused(tab.refusedRedirect);
       const { items } = log.receipts.since(cursor);
-      return whyNot(errorText, tab.loadingFrom ?? asked.origin, items, broker.hasUpstreamProxy);
+      const origins = { at: tab.loadingFrom ?? asked.origin, asked: asked.origin };
+      return whyNot(errorText, origins, items, broker.hasUpstreamProxy);
     }
     // Without a loader it went to another place of the same page, and nothing loads.
     let isLoading: true | undefined;
@@ -169,14 +171,12 @@ async function go(
         if (!(error instanceof CdpTimeoutError)) throw error;
         isLoading = true;
       });
-    if (tab.refusedRedirect) return refused(tab.refusedRedirect);
     if (isLoading && !(await withPatience(LEAVE_MS, () => worlds.evaluate<boolean>(tab, HAS_CONTENT))))
-      return await unanswered(`the server sent no page within ${left} ms`);
+      return await unanswered("the server sent no page");
     const finalUrl = tab.address ?? (await worlds.evaluate<string>(tab, "location.href"));
-    const { origin } = parseTargetUrl(finalUrl) ?? asked;
-    // Chrome itself goes to the HTTPS side of a site first.
-    const own = [asked.origin, asked.origin.replace(/^http:/, "https:")];
-    if (!egressPolicy.followOffsiteRedirects && !own.includes(origin))
+    const reached = parseTargetUrl(finalUrl) ?? asked;
+    const { origin } = reached;
+    if (egressPolicy.followOffsiteRedirects === false && leavesSite(asked, reached))
       return refused("offsite_redirect_blocked");
     if (finalUrl.startsWith("chrome-error:")) {
       const why = log.receipts.since(cursor).items.findLast(({ blockedReason }) => blockedReason);
@@ -190,21 +190,20 @@ async function go(
         .since(cursor)
         .items.findLast((one) => one.blockedReason && one.origin === origin && one.status === httpStatus) ??
       {};
+    if (isDnsFailure(blockedReason)) return { ...unsent(finalUrl, `${blockedReason}`), finalUrl, httpStatus };
+    if (blockedReason && httpStatus === 403) return unsent(origin, blockedReason, asked.origin);
     const isBlocked = blockedReason !== undefined || httpStatus === 403 || httpStatus === 429;
     const outcome = isBlocked ? "source_blocked" : "ok";
-    if (isDnsFailure(blockedReason)) return { ...unsent(finalUrl, `${blockedReason}`), finalUrl, httpStatus };
     return { finalUrl, httpStatus, outcome, detail: blockedReason, isLoading };
   } catch (error) {
-    if (tab.refusedRedirect) return refused(tab.refusedRedirect);
     if (signal?.aborted) {
       await stop();
-      return unknown("navigation_aborted", error);
+      return unknown(`navigation_aborted: ${messageOf(error)}`);
     }
-    if (browser.isClosed) return unknown("control_broken_after_dispatch", error);
-    if (error instanceof CdpTimeoutError)
-      return await unanswered(`the server did not answer within ${left} ms`);
+    if (browser.isClosed) return unknown(`control_broken_after_dispatch: ${messageOf(error)}`);
+    if (error instanceof CdpTimeoutError) return await unanswered("the server did not answer");
     if (error instanceof PageNotRespondingError) return { ...failed(error.detail), reason: error.reason };
-    if (!hasStarted) return unknown("control_broken_after_dispatch", error);
+    if (!hasStarted) return unknown(`control_broken_after_dispatch: ${messageOf(error)}`);
     throw error;
   } finally {
     offArrival();
@@ -215,7 +214,7 @@ async function go(
 /** What Chrome's error stands for. The proxy knows better than Chrome why a connection did not come about. */
 function whyNot(
   errorText: string,
-  origin: string,
+  { at: origin, asked }: { readonly at: string; readonly asked: string },
   receipts: readonly Contracts.NetworkReceipt[],
   hasUpstreamProxy: boolean,
 ): Ending {
@@ -229,7 +228,7 @@ function whyNot(
   if (reason?.startsWith("upstream_proxy_")) return failed(`upstream_proxy_failed: ${reason} (${errorText})`);
   // A site that hung up or could not be reached was not refused by anybody.
   if (status >= 500) return { outcome: "source_blocked", detail: `${errorText}: ${reason}` };
-  if (reason) return unsent(origin, reason);
+  if (reason) return unsent(origin, reason, asked);
   if (hasUpstreamProxy && isTunnel) return failed(`upstream_proxy_failed (${errorText})`);
   if (errorText.includes("ERR_BLOCKED_BY_CLIENT")) return refused(errorText);
   return { outcome: "source_blocked", detail: errorText };

@@ -152,6 +152,7 @@ type EventHandler = (params: Params, sessionId?: string) => void;
 type AnyEventHandler = (method: string, params: Params, sessionId?: string) => void;
 interface Pending {
   readonly method: string;
+  readonly sessionId?: string;
   resolve(value: Params): void;
   reject(error: Error): void;
 }
@@ -234,6 +235,11 @@ export class QuietCdpClient {
     if (call && error) call.reject(new CdpProtocolError(call.method, error.code, error.message));
     else call?.resolve(result);
     if (typeof method !== "string") return;
+    // Chrome never answers what was sent to a session that has ended.
+    if (method === "Target.detachedFromTarget")
+      for (const one of this.#calls.values())
+        if (one.sessionId === params.sessionId)
+          one.reject(new Error(`CDP ${one.method} was not answered: its session ended`));
     for (const handler of this.#listeners.get(method) ?? []) handler(params, sessionId);
     for (const handler of this.#anyListeners) handler(method, params, sessionId);
   }
@@ -251,7 +257,7 @@ export class QuietCdpClient {
   #pending<T>(
     method: string,
     what: string,
-    { timeoutMs, signal }: CdpSendOptions,
+    { timeoutMs, signal, sessionId }: CdpSendOptions,
     start: (pending: Pending) => () => void,
   ): Promise<T> {
     if (signal?.aborted)
@@ -271,7 +277,7 @@ export class QuietCdpClient {
         forget();
         done(value);
       };
-    const over: Pending = { method, resolve: settle(resolve), reject: settle(reject) };
+    const over: Pending = { method, sessionId, resolve: settle(resolve), reject: settle(reject) };
     signal?.addEventListener("abort", abort, { once: true });
     const forget = start(over);
     return promise as Promise<T>;

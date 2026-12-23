@@ -257,6 +257,19 @@ export interface Ready {
   readonly done?: Field;
 }
 
+export interface Needs {
+  readonly isEnabled?: boolean;
+  readonly isUncovered?: boolean;
+  /** So often is the mouse pressed on it next. The page gets no press once another row has taken its place. */
+  readonly presses?: number;
+  /** What to do with it at once, in the same call. */
+  readonly also?: "focus" | "prepare";
+  /** Something is to be dropped there. The page keeps it, and does not watch it. */
+  readonly isDrop?: boolean;
+  /** Does not scroll to what can be seen already. */
+  readonly stays?: boolean;
+}
+
 /** Waits until the element can take input: there, visible, enabled, holding still, and not covered. */
 export async function makeReady(
   { place, target = "", snapshotId }: Aim,
@@ -264,20 +277,11 @@ export async function makeReady(
     timeoutMs,
     isEnabled = true,
     isUncovered = true,
-    also,
-    isDrop,
-    stays,
     beforeTry,
-  }: {
+    ...more
+  }: Needs & {
     timeoutMs: number;
-    isEnabled?: boolean;
-    isUncovered?: boolean;
-    /** What to do with it at once, in the same call. `beforeTry` runs before each. */
-    also?: "focus" | "prepare";
-    /** Something is to be dropped there. The page keeps it, and does not watch it. */
-    isDrop?: boolean;
-    /** Does not scroll to what can be seen already. */
-    stays?: boolean;
+    /** Runs before each try of `also`. */
     beforeTry?: () => Promise<void>;
   },
 ): Promise<Ready> {
@@ -288,9 +292,7 @@ export async function makeReady(
     stabilityMs: STILL_MS,
     requireEnabled: isEnabled,
     requireHitTest: isUncovered,
-    also,
-    isDrop,
-    stays,
+    ...more,
   };
   const deadline = Date.now() + timeoutMs;
   for (let wasCovered = false; ; ) {

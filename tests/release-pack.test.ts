@@ -3,7 +3,7 @@
 import { afterAll, expect, test } from "bun:test";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ask, until } from "../packages/daemon/test/harness.ts";
@@ -19,15 +19,11 @@ test("the packed CLI is healthy and runs sessions in processes of their own", as
     stdio: ["ignore", "ignore", "inherit"],
   });
   const { version } = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
-  const [install, home, owners] = ["install", "home", "owners"].map((name) => join(work, name)) as [
-    string,
-    string,
-    string,
-  ];
+  const [install, home] = [join(work, "install"), join(work, "home")];
   mkdirSync(install);
   execFileSync("tar", ["-xzf", join(out, `belljar-cli-${version}.tgz`), "-C", install]);
   const belljar = join(install, "package/bin/belljar");
-  const [key, locator] = ["belljar_sk_packed_0123456789", join(work, "locator.json")];
+  const key = "belljar_sk_packed_0123456789";
   const env = { ...process.env, BELLJAR_HOME: home, BELLJAR_DAEMON_API_KEY: key };
   const doctor = Bun.spawnSync([process.execPath, belljar, "doctor", "--json"], {
     cwd: work,
@@ -36,21 +32,31 @@ test("the packed CLI is healthy and runs sessions in processes of their own", as
   });
   expect(JSON.parse(doctor.stdout.toString())).toMatchObject({ ok: true });
 
-  const flags = ["--port=0", `--owner-dir=${owners}`, `--locator-file=${locator}`];
-  const daemon = spawn(process.execPath, [belljar, "daemon", ...flags], { cwd: work, env, stdio: "ignore" });
-  try {
-    await until(() => readdirSync(work).includes("locator.json"), 10_000);
-    const { url } = JSON.parse(readFileSync(locator, "utf8"));
-    const { status } = await ask(`${url}/v1/leases?waitMs=20000`, "POST", {
-      token: key,
-      headers: { "idempotency-key": "one" },
-      body: { ttlMs: 30_000 },
+  // It starts the process of a session from its own command line, which differs with how it was installed.
+  const link = join(work, "belljar-link");
+  symlinkSync(belljar, link);
+  for (const [name, program] of Object.entries({ bin: belljar, link })) {
+    const [owners, locator] = [join(work, `${name}-owners`), `${name}.json`];
+    const flags = ["--port=0", `--owner-dir=${owners}`, `--locator-file=${join(work, locator)}`];
+    const daemon = spawn(process.execPath, [program, "daemon", ...flags], {
+      cwd: work,
+      env,
+      stdio: "ignore",
     });
-    expect([201, 202]).toContain(status);
-    expect(readdirSync(owners).filter((name) => /^[0-9a-f]{16}\.json$/.test(name))).toHaveLength(1);
-  } finally {
-    const isGone = once(daemon, "exit");
-    daemon.kill("SIGTERM");
-    await isGone;
+    try {
+      await until(() => readdirSync(work).includes(locator), 10_000);
+      const { url } = JSON.parse(readFileSync(join(work, locator), "utf8"));
+      const { status } = await ask(`${url}/v1/leases?waitMs=20000`, "POST", {
+        token: key,
+        headers: { "idempotency-key": "one" },
+        body: { ttlMs: 30_000 },
+      });
+      expect([201, 202], name).toContain(status);
+      expect(readdirSync(owners).filter((file) => /^[0-9a-f]{16}\.json$/.test(file))).toHaveLength(1);
+    } finally {
+      const isGone = once(daemon, "exit");
+      daemon.kill("SIGTERM");
+      await isGone;
+    }
   }
 }, 90_000);

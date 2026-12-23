@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream, mkdirSync, renameSync, rmSync } from "node:fs";
+import { createReadStream, linkSync, lstatSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { type FileHandle, open } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
+import type { LeaseDownloadEntry } from "./pdf-types.ts";
 import { ignored } from "./process.ts";
 
 /** Header naming a streamed upload when the `filename` query parameter is absent. */
@@ -12,6 +13,12 @@ export const UPLOAD_FILENAME_HEADER = "x-belljar-filename";
 export function isSafeBasename(name: string): boolean {
   const bytes = Buffer.byteLength(name);
   return bytes > 0 && bytes <= 255 && name !== "." && !/[/\\\p{Cc}]|\.\./u.test(name);
+}
+
+/** What to call a saved download: as the page did, unless it gave no name or one that leads out of a folder. */
+export function downloadName(downloads: readonly LeaseDownloadEntry[], filename: string): string {
+  const { suggestedFilename = "" } = downloads.find((one) => one.filename === filename) ?? {};
+  return isSafeBasename(suggestedFilename) ? suggestedFilename : filename;
 }
 
 /** A streamed body passed `limit` bytes; the partial file is already gone. */
@@ -66,17 +73,36 @@ export async function writePrivateFile(
   return { bytes, sha256: hash.digest("hex") };
 }
 
-/** Streams `source` to a private `.partial` beside `destPath`, then moves it into place. */
+/** Gives a finished file its name on the same drive. Fails with `EEXIST` where there is one already. */
+export function moveToFree(path: string, destPath: string): void {
+  try {
+    linkSync(path, destPath);
+  } catch (error) {
+    // Some drives have no links, exFAT for one. There a file made between this look and the move is lost; to copy
+    // instead could leave half a file under the name.
+    const isTaken = lstatSync(destPath, { throwIfNoEntry: false }) !== undefined;
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw error;
+    if (isTaken) throw Object.assign(new Error(`${destPath} already exists`), { code: "EEXIST" });
+    renameSync(path, destPath);
+  }
+}
+
+/** Streams `source` to a private file beside `destPath`, then moves it into place. */
 export async function saveAtomically(
   destPath: string,
   source: AsyncIterable<Uint8Array> | Uint8Array,
   maxBytes: number,
+  /** Fails with `EEXIST` instead of replacing a file. */
+  { isNew = false } = {},
 ): Promise<WrittenFile> {
-  mkdirSync(dirname(destPath), { recursive: true });
-  const partial = `${destPath}.${randomUUID()}.partial`;
+  const dir = dirname(destPath);
+  mkdirSync(dir, { recursive: true });
+  // Not named after the file, whose name may be as long as names can be.
+  const partial = join(dir, `.${randomUUID()}.partial`);
   const written = await writePrivateFile(partial, source, maxBytes);
   try {
-    renameSync(partial, destPath);
+    if (isNew) moveToFree(partial, destPath);
+    else renameSync(partial, destPath);
   } finally {
     rmSync(partial, { force: true });
   }

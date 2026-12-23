@@ -2,15 +2,8 @@
 // Mouse and keyboard, sent to Chrome as real input. With `humanize` they move and type the way a person does.
 
 import type { HumanizeOptions, KeyModifier } from "@belljar/contracts";
-import { ActionRefusalError, ignored } from "@belljar/contracts";
-import {
-  CDP_MODIFIER_SHIFT,
-  type HeldKey,
-  heldKeys,
-  KEY_NAMES,
-  readChord,
-  resolveKeyDescriptor,
-} from "@belljar/engine";
+import { ignored } from "@belljar/contracts";
+import { CDP_MODIFIER_SHIFT, type HeldKey, heldKeys, resolveKeyDescriptor } from "@belljar/engine";
 import { BUTTONS } from "@belljar/engine/internal";
 
 import { pause } from "../waiting.ts";
@@ -363,17 +356,6 @@ export class Hand {
       await this.#mouse("mouseWheel", { deltaX: 0, deltaY: tick.deltaY });
       await pause(tick.delayMs);
     }
-  }
-
-  /** Presses a key, or several together such as `Control+a`. */
-  async chord(chord: string): Promise<void> {
-    const read = readChord(chord);
-    if (!read)
-      throw new ActionRefusalError(
-        "unknown_key",
-        `There is no key ${JSON.stringify(chord)}. There are single characters, ${KEY_NAMES.join(", ")}, and Alt, Control, ControlOrMeta, Meta or Shift held with one, as in Control+a`,
-      );
-    await this.holding(read.held, () => this.press(read.key, undefined, read.command));
   }
 
   /** Presses one key, with Shift when it takes one. Returns how long a person takes to the next. */

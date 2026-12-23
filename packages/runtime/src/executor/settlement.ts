@@ -16,7 +16,7 @@ import { pause, until } from "../waiting.ts";
 import { describeExpectation, findExpected, observed } from "./expectations.ts";
 import type { Point } from "./hand.ts";
 import { isHeard } from "./listeners.ts";
-import type { Before, Place } from "./place.ts";
+import { type Before, describeTarget, type Place } from "./place.ts";
 
 const DEFAULT_MAX_MS = 2_000;
 /** A page that will react to a click has begun to by then. */
@@ -47,6 +47,10 @@ interface After {
   readonly urlChangedInInputTurn?: boolean;
   readonly invalidEventFired?: boolean;
   readonly submitEventFired?: boolean;
+  /** Why the page never got the press. */
+  readonly heldBack?: string;
+  /** From when to when the page's own handlers of the input ran. */
+  readonly inputSpans?: readonly (readonly [start: number, end: number])[];
   readonly domDigest: string;
   readonly observerPresent: boolean;
   /** After a drag: something is somewhere else now, or says or shows something else. */
@@ -259,6 +263,8 @@ const READ_NEW = `(() => {
 
 export interface SettlementOptions {
   readonly control: QuietBrowserControl;
+  /** The tab the input went to. Another one may be in front by now. */
+  readonly tab: string;
   readonly traffic: Traffic;
   readonly departure: Departure;
   readonly place: Place;
@@ -271,7 +277,6 @@ export interface SettlementOptions {
   readonly downloadsBefore: number;
   /** How many network receipts there were. */
   readonly receiptsBefore: number;
-  readonly dialogsBefore: number;
 }
 
 export class Settlement {
@@ -280,6 +285,7 @@ export class Settlement {
   readonly #deadline: number;
   readonly #isPatient: boolean;
   readonly #signals: readonly ((listener: () => void) => () => void)[];
+  #heldBack?: string;
   /** Until then the page may still react to the input, whether somebody waits for it or not. */
   #noticedBy = 0;
 
@@ -291,6 +297,17 @@ export class Settlement {
   }
 
   async settle(): Promise<StepResult> {
+    const { step } = this.on;
+    const result = await this.#judge();
+    if ((step.op !== "click" && step.op !== "drag") || !this.#heldBack) return result;
+    // Not a refusal: a listener on the window may have heard the press before it was kept from the rest of the page.
+    const what = step.op === "click" ? "Click on" : "Drag of";
+    const reason = `${what} ${describeTarget(step)} was held back: ${this.#heldBack}`;
+    const outcome = "action_unknown_after_dispatch";
+    return { effect: "unverifiable", evidence: { reason }, outcome, failure: reason, page: result.page };
+  }
+
+  #judge(): Promise<StepResult> {
     const { step } = this.on;
     if ("expect" in step && step.expect) return this.#settleExpected(step.expect);
     if (step.op === "drag") return this.#settleDrop();
@@ -330,12 +347,6 @@ export class Settlement {
     return this.on.traffic.downloads.count > this.on.downloadsBefore;
   }
 
-  /** The page has told the person something. Of a question nobody knows whether the answer was the one wanted. */
-  #hasAlert(): boolean {
-    const { answered } = this.on.control.dialogs;
-    return answered.since(this.on.dialogsBefore).items.some(({ type }) => type === "alert");
-  }
-
   /** The network once `isEnough`, or as it is when time is up. */
   async #when(isEnough: (sight: Sight) => unknown, isPatient = this.#isPatient): Promise<Sight> {
     let sight = this.#look();
@@ -373,6 +384,7 @@ export class Settlement {
     try {
       const after = await Promise.race([read, gone.then(() => undefined)]);
       if (after?.snapshot && slot) slot.taken = after.snapshot;
+      this.#heldBack ??= after?.heldBack;
       return after ?? (await this.#readNew());
     } catch (error) {
       if (departure.isGone || isReplaced(error)) return this.#readNew();
@@ -438,6 +450,20 @@ export class Settlement {
     const isOwnDoing = traffic.changesOwnAddress || ambientNavSeen;
     const isNew = after.url !== "" && after.url !== url;
     return isNew && !isOwnDoing && (after.urlChangedInInputTurn || targetIsAnchorLink) === true;
+  }
+
+  /**
+   * The page answered the input with an `alert`. A `confirm` or a `prompt` only asks: the answer, above all the usual
+   * no, does not show that anything was done, and neither does an alert that comes with one ("Cancelled").
+   */
+  #hasAlerted({ inputSpans = [] }: After): boolean {
+    const { control, tab } = this.on;
+    const raised = control.dialogs
+      .answeredOn(tab)
+      .filter(({ openedAtMs, timestampMs }) =>
+        inputSpans.some(([start, end]) => openedAtMs >= start && timestampMs < end),
+      );
+    return raised.length > 0 && raised.every(({ type }) => type === "alert");
   }
 
   // Answering
@@ -596,14 +622,14 @@ export class Settlement {
         ? this.#result("suspected_noop", after, { domMutated: true, reason: "nav_server_rejected" })
         : this.#result("confirmed", after, { domMutated: true });
     }
-    if (this.#hasDownload() || departure.opened || this.#hasAlert())
-      return this.#result("confirmed", after, {});
+    if (this.#hasDownload() || departure.opened) return this.#result("confirmed", after, {});
     if (open.length && Date.now() >= this.#deadline) return this.#unanswered(open, after);
     if (answered)
       return this.#result("confirmed", after, { domMutated: true, requestMatched: observed(answered) });
     const urlChanged = this.#isTaken(after);
-    if (urlChanged || after.persistentDomChanged || this.#isTargetChanged(after))
-      return this.#result("confirmed", after, { urlChanged });
+    const alertRaised = this.#hasAlerted(after) || undefined;
+    if (alertRaised || urlChanged || after.persistentDomChanged || this.#isTargetChanged(after))
+      return this.#result("confirmed", after, { urlChanged, alertRaised });
     if (await this.#isUnheard(after)) return this.#nothing(after);
     const detail = `the ${step.op} was sent, but nothing on the page or the network shows what it did`;
     return this.#unknown("unconfirmed_handler_activity", detail, after);
@@ -721,7 +747,7 @@ export class Settlement {
         return noop(isSelect ? "selection_unchanged" : "value_unchanged");
       }
       case "drag":
-        if (hasChanged || this.#isValueChanged(after) || this.#hasAlert()) return isConfirmed;
+        if (hasChanged || this.#isValueChanged(after) || this.#hasAlerted(after)) return isConfirmed;
         // Something else has changed, or there was nothing to look at, as in a frame of another site.
         return after.persistentDomChanged || after.isArranged === undefined
           ? { effect: "unverifiable", reason: "nothing_moved" }

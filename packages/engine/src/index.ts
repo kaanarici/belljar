@@ -49,7 +49,6 @@ export {
   CDP_MODIFIER_SHIFT,
   type HeldKey,
   heldKeys,
-  KEY_NAMES,
   readChord,
   resolveKeyDescriptor,
 } from "./keyboard.ts";

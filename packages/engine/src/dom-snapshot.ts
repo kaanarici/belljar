@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import type { ActionRefusalReason, SnapshotNode, WebMcpToolDescriptor } from "@belljar/contracts";
+import {
+  type ActionRefusalReason,
+  SNAPSHOT_NODES,
+  type SnapshotNode,
+  type WebMcpToolDescriptor,
+} from "@belljar/contracts";
 import { DOM_PRIMITIVES } from "./dom-primitives.ts";
 import { DOM_TARGETS } from "./dom-targets.ts";
 import * as SnapshotLines from "./snapshot-lines.ts";
@@ -69,7 +74,7 @@ export const SNAPSHOT_SOURCE = `const __belljarRead = ({ options, scope }, isLon
   const SLOT = __belljarSnapshotSlot(scope.refs);
   // Read-only snapshots number themselves in-page; owner snapshots carry the session tracker's id.
   const SNAPSHOT_ID = scope.refs === "owner" ? (scope.snapshotId ?? 1) : (globalThis[SLOT.key]?.snapshotId ?? 0) + 1;
-  const MAX_NODES = opts.maxNodes ?? 500;
+  const MAX_NODES = opts.maxNodes ?? ${SNAPSHOT_NODES};
   const MAX_TEXT = opts.maxTextLength ?? 120;
   const MAX_PROSE = opts.maxTextLength ?? 500;
   const INCLUDE_TEXT = opts.includeText ?? !opts.interactive;

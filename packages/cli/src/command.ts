@@ -32,7 +32,7 @@ export class CliError extends Error {
 }
 /** A site that only sends its visitors on, as many do to their `www`. No flag helps, but the other address does. */
 function whereItLeads(why: string): string | undefined {
-  if (!why.includes("offsite_redirect_blocked")) return undefined;
+  if (!/redirect_(?:blocked|origin_not_allowed)/.test(why)) return undefined;
   const { protocol, host = "" } = URL.parse(/https?:\/\/\S+/.exec(why)?.[0] ?? "") ?? {};
   const guess = host && !host.startsWith("www.") ? `, often ${protocol}//www.${host}` : "";
   return `It leads to another site. Open that address itself${guess}`;

@@ -4,7 +4,7 @@ import { realpathSync, statSync } from "node:fs";
 import { isAbsolute, sep } from "node:path";
 import type * as Contracts from "@belljar/contracts";
 import { ActionRefusalError, ignored, SecretVaultError } from "@belljar/contracts";
-import { heldKeys, type QuietBrowserControl } from "@belljar/engine";
+import { heldKeys, type QuietBrowserControl, readChord } from "@belljar/engine";
 
 import { pause } from "../waiting.ts";
 import { type Box, Hand, type Pace, type Pointer, type Send } from "./hand.ts";
@@ -15,6 +15,7 @@ import {
   DEFAULT_TIMEOUT_MS,
   type Field,
   makeReady,
+  type Needs,
   observe,
   Place,
   type Ready,
@@ -27,6 +28,8 @@ const FILE_CHECK_MS = 20;
 const FRAME_RETRY_MS = 20;
 const FRAME_DRAWN_MS = 1_000;
 const REACH_TIMES = 3;
+/** What a drag needs of what it takes hold of. */
+const GRIP: Needs = { stays: true, presses: 1 };
 
 export type InputStep = Extract<
   Contracts.ActionStep,
@@ -81,9 +84,7 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
     secret === undefined &&
     place.frameIndex === undefined &&
     !hand.isHumanPointing;
-  const ready = async (
-    needs: { isEnabled?: boolean; isUncovered?: boolean; also?: "focus" | "prepare"; stays?: boolean } = {},
-  ): Promise<Ready> => {
+  const ready = async (needs: Needs = {}): Promise<Ready> => {
     if (aim.point) return watch({ isPressed: needs.isEnabled !== false });
     if (target === undefined)
       throw new ActionRefusalError("target_not_found", `${step.op} step missing valid target`);
@@ -101,6 +102,12 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
     });
     return found;
   };
+  /** Without `humanize` the press lands in the middle, where the page expects it. */
+  const click = async (...how: Parameters<Hand["click"]>) => {
+    const { x, y } = on.pointer.at ?? { x: 0, y: 0 };
+    if (hand.isHumanPointing) await place.call("aimPress", { x: x - place.offset.x, y: y - place.offset.y });
+    await hand.click(...how);
+  };
   const gone = () => new ActionRefusalError("node_detached", `${step.op} target disappeared: ${target}`);
 
   switch (step.op) {
@@ -112,8 +119,8 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
       return found;
     }
     case "click": {
-      const { button, count, modifiers = [] } = step;
-      const { box, before, rerenderSurvived } = await ready();
+      const { button, count = 1, modifiers = [] } = step;
+      const { box, before, rerenderSurvived } = await ready({ presses: count });
       await hand.point(box);
       // Until Chrome has drawn a frame of another site for the first time, what is meant for it lands on the page around it.
       const isLate = async () => place.frameIndex !== undefined && !(await call<boolean>("isPointedAt"));
@@ -129,7 +136,7 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
       const { isHeard: heard, frameId } = isAsked ? await isHeard(control, kind, box) : {};
       await hand.dwell(26, 88);
       await on.begin();
-      await hand.holding(modifiers, () => hand.click(button, count));
+      await hand.holding(modifiers, () => click(button, count));
       const [{ name: apart } = {}] = heldKeys(["ControlOrMeta"]);
       const isApart =
         button === "middle" || heldKeys(modifiers).some(({ name }) => name === apart || name === "Shift");
@@ -138,15 +145,17 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
       return { ...sent, endedAtMs: Date.now() };
     }
     case "drag":
-      return drag(on, hand, await ready({ stays: true }));
+      return drag(on, hand, await ready(GRIP));
     case "press": {
+      // Refused before the page notices anything.
+      const { held, key, command } = readChord(step.key);
       const { before, rerenderSurvived, done } =
         target === undefined
           ? await watch({ isFocus: true })
           : await ready({ isUncovered: false, also: "focus" });
       if (target !== undefined && !done) await call("focus");
       if (!done) await on.begin();
-      await hand.chord(step.key);
+      await hand.holding(held, () => hand.press(key, undefined, command));
       return { before, rerenderSurvived, endedAtMs: Date.now() };
     }
     case "fill":
@@ -159,18 +168,19 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
       const notAField =
         step.op === "fill" && target !== undefined ? await call<string | undefined>("notAField") : undefined;
       if (notAField) throw new ActionRefusalError("not_a_text_field", notAField);
-      const { box, before, rerenderSurvived, done } = isFocus
-        ? await watch({ isFocus })
-        : await ready(step.op === "fill" ? { also: "prepare" } : {});
-      const sent = { before, rerenderSurvived, text };
       // Chrome gives keys to whatever has the focus, and the page around a frame can take that away from it. So
       // there a secret is written by our own code in the frame and never travels as keys.
       const isTyped = secret === undefined || place.frameIndex === undefined;
+      const isClicked = isTyped && hand.isHumanPointing && !isFocus;
+      const { box, before, rerenderSurvived, done } = isFocus
+        ? await watch({ isFocus })
+        : await ready({ presses: Number(isClicked), also: step.op === "fill" ? "prepare" : undefined });
+      const sent = { before, rerenderSurvived, text };
       if (!done) await on.begin();
-      if (isTyped && hand.isHumanPointing && !isFocus) {
+      if (isClicked) {
         await hand.point(box);
         await hand.dwell(26, 88);
-        await hand.click();
+        await click();
       }
       if (step.op === "type") {
         if (!isFocus) await call("focus", { caretToEnd: true });
@@ -377,7 +387,7 @@ async function drag(on: InputContext, hand: Hand, { before, rerenderSurvived }: 
   /** Scrolling to one can have moved the other, and a page that still loads moves both. */
   const reach = async (): Promise<boolean> => {
     for (let i = 0; i < REACH_TIMES; i++) {
-      const start = aim.point ?? (await makeReady(aim, { timeoutMs: DEFAULT_TIMEOUT_MS, stays: true })).box;
+      const start = aim.point ?? (await makeReady(aim, { ...GRIP, timeoutMs: DEFAULT_TIMEOUT_MS })).box;
       await hand.point(start);
       const { x, y } = on.pointer.at ?? start;
       const { offset } = aim.place;

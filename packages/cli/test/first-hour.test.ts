@@ -99,7 +99,8 @@ describe("15. a page in one line", () => {
   });
 
   test("one that leads elsewhere says where to go instead", async () => {
-    const elsewhere = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.redirect(home) });
+    const fetch = () => Response.redirect("https://elsewhere.example.net/");
+    const elsewhere = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch });
     const from = `http://127.0.0.1:${elsewhere.port}/`;
     try {
       for (const command of [["open"], ["browse", "open"]]) {
@@ -108,7 +109,7 @@ describe("15. a page in one line", () => {
         expect([command, code, stdout, stderr]).toEqual([command, 1, "", says]);
       }
       const h = harness({ createBrowser: undefined, allowLoopbackEgress: true });
-      const refused = h.err(await h.call("browser_open", { url: from, allow: [from, home] }));
+      const refused = h.err(await h.call("browser_open", { url: from, allow: [from] }));
       expect(refused.message).toContain("It leads to another site. Open that address");
       await h.handler.close();
     } finally {

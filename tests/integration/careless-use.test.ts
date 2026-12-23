@@ -62,7 +62,7 @@ describe.each([
     expect(half).toMatchObject({ isLoading: true, status: 200, receipt: { outcome: "ok" } });
     expect((await session.snapshot()).tree).toContain("Half");
     expect(await failure(session.goto(`${origin}/never`, { timeoutMs: 1_000 }))).toBe(
-      `ActionRefusalError: ${origin}/never did not load: the server did not answer within 1000 ms`,
+      `ActionRefusalError: ${origin}/never did not load: navigation timed out after 1 s: the server did not answer`,
     );
     // The page before it is still there and can be used.
     expect((await session.snapshot()).title).toBe("Half");

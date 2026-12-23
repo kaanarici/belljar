@@ -12,6 +12,7 @@ import {
   ignored,
   inTurn,
   type LeaseStatus,
+  type PendingLease,
   sha256Hex,
   type WireErrorBody,
 } from "@belljar/contracts";
@@ -45,7 +46,7 @@ export class Placement {
     private readonly nodes: Nodes,
     private readonly intents: Intents,
     /** Writes a session down, before anyone hears of it. More than once if nobody knows whether it worked. */
-    private readonly onPlaced: (route: Route, createdAtMs: number) => Promise<unknown>,
+    private readonly onPlaced: (route: Route, acquired: PendingLease) => Promise<unknown>,
     private readonly fetch: typeof globalThis.fetch,
   ) {}
 
@@ -102,10 +103,9 @@ export class Placement {
     if (status === 201 || status === 202) {
       const reply = body as CreateReply;
       const { acquired, bootId = "" } = reply;
-      const { leaseId, deadlineMs, acquiredAtMs } = acquired;
-      const route = { nodeId: node.nodeId, bootId, leaseId, principalId: intent.tenantId, deadlineMs };
+      const route = { nodeId: node.nodeId, bootId, leaseId: acquired.leaseId, principalId: intent.tenantId };
       const change = { state: "accepted", bootId, acquired } as const;
-      const isMine = await this.onPlaced(route, acquiredAtMs)
+      const isMine = await this.onPlaced(route, acquired)
         .then(() => this.intents.change(intent, change))
         .catch((error: unknown) => {
           // The session is there. Asking again with the same key finds it.

@@ -157,7 +157,7 @@ test("Go: a context that ends does not take the session with it", async () => {
 }, 60_000);
 
 describe("what a session on a server says of itself", () => {
-  const encryptionKey = new Uint8Array(32).fill(7);
+  const store = new EncryptedProfileStore({ masterKey: new Uint8Array(32).fill(7) });
   const on = (daemon: Daemon) =>
     createBrowser({ endpoint: `http://127.0.0.1:${daemon.server.port}`, apiKey: KEY });
 
@@ -174,11 +174,11 @@ describe("what a session on a server says of itself", () => {
   });
 
   test("what cannot be sent is refused, and a profile it has not got opens nothing", async () => {
-    await using daemon = new Daemon({ encryptionKey });
+    await using daemon = new Daemon({ profiles: store });
     await using browser = on(daemon);
-    const store = new EncryptedProfileStore({ masterKey: encryptionKey });
-    const data = { cookies: [], origins: [], savedAtMs: 1 };
-    store.save({ principalId: "p", profileId: "work", allowedOrigins: [], data });
+    const cookie = { name: "sid", value: "1", domain: "a.example", path: "/" };
+    const data = { cookies: [cookie], origins: [], savedAtMs: 1 };
+    store.save({ principalId: "p", profileId: "work", allowedOrigins: ["https://a.example"], data });
     const local: OpenSessionOptions[] = [
       { principalId: "p", profile: { store, profileId: "work", required: true } },
       { upstreamProxy: { url: "http://proxy.example:8080", tier: "isp" } },

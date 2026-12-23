@@ -4,7 +4,7 @@ import type * as Contracts from "@belljar/contracts";
 import { ignored, settlesWithin } from "@belljar/contracts";
 import type { QuietBrowserControl } from "@belljar/engine";
 import { PAGE_FACTS } from "@belljar/engine/internal";
-import { normalizeAllowedOrigins } from "./profiles.ts";
+import { normalizeAllowedOrigins, ProfileRefusedError } from "./profiles.ts";
 
 const COOKIES_MS = 5_000;
 const DATABASES_MS = 3_000;
@@ -129,14 +129,18 @@ export async function captureProfile(
   control: QuietBrowserControl,
   wanted: readonly string[] = [],
 ): Promise<{ data: Contracts.ProfileBundleData; allowedOrigins: string[] }> {
-  const { cookies, origin, localStorage, sessionStorage, indexedDb } = await exportState(control);
-  const isSite = Boolean(origin) && origin !== "null";
-  const allowedOrigins = normalizeAllowedOrigins(wanted.length ? wanted : isSite ? [origin] : []);
-  const isIncluded = isSite && (!allowedOrigins.length || allowedOrigins.includes(origin));
+  const { url, origin, localStorage, sessionStorage, indexedDb } = await exportState(control);
+  if (!/^https?:/.test(url))
+    throw new ProfileRefusedError(
+      "no_page",
+      "Nothing was saved: the session is not on a website. Open the site and sign in first.",
+    );
+  const allowedOrigins = normalizeAllowedOrigins(wanted.length ? wanted : [origin]);
+  const stored = { origin, localStorage, sessionStorage, indexedDb };
   return {
     data: {
-      cookies: allowedOrigins.length ? await readCookies(control, allowedOrigins) : cookies,
-      origins: isIncluded ? [{ origin, localStorage, sessionStorage, indexedDb }] : [],
+      cookies: await readCookies(control, allowedOrigins),
+      origins: allowedOrigins.includes(origin) ? [stored] : [],
       savedAtMs: Date.now(),
     },
     allowedOrigins,

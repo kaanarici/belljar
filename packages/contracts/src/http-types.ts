@@ -38,6 +38,10 @@ export const WIRE_LIMITS = {
   MAX_TTL_MS,
   /** A session that nobody has used for this long ends, however much of its time is left. */
   SESSION_IDLE_MS: 30 * 60_000,
+  /** How long a person gets for a review. */
+  DEFAULT_REVIEW_MS: 5 * 60_000,
+  /** A session a review keeps alive may last this long, so that one of `MAX_TTL_MS` fits into a new session. */
+  MAX_REVIEWED_SESSION_MS: MAX_TTL_MS + 60_000,
   DEFAULT_DEDUP_HORIZON_MS: 24 * 60 * 60_000,
   /** One streamed `application/octet-stream` upload (daemon, FleetRouter, SDK, CLI and MCP). */
   MAX_UPLOAD_BYTES: 100 * 1024 * 1024,

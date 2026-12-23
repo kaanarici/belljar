@@ -242,6 +242,8 @@ test("the guest starts Chrome with the switches and the preferences the host cou
     "/tmp/belljar-profile/Default/Preferences",
     "ip_handling_policy",
     "--no-first-run",
+    "--disable-features=HttpsUpgrades,HttpsFirstBalancedMode",
+    "--disable-features=DnsOverHttps,HttpsUpgrades,HttpsFirstBalancedMode",
     "--no-default-browser-check",
     "--disable-background-networking",
     "--disable-component-update",

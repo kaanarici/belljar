@@ -108,7 +108,7 @@ await session.act({ op: "reload" });
 
 `drag` works for what the browser drags (HTML5 drag and drop) and for libraries that follow the mouse, such as dnd-kit. Either end can be a point. A place that is covered or gone is refused before anything is touched, and a card that glides back is not `confirmed`. For a point, `receipt.evidence.hit` says what was there, such as `button "Send"`. `reload` is refused on a page that answered a form, since Chrome would send the form again. Python, Go, `browse act` and MCP take the same steps as JSON.
 
-- `allow` is the egress allow-list. Leave it out and `goto()` fails closed. `allow: ["*"]` opens the public web but still blocks private, loopback, link-local and cloud-metadata addresses.
+- `allow` is the egress allow-list. Leave it out and `goto()` fails closed. `allow: ["*"]` opens the public web but still blocks private, loopback, link-local and cloud-metadata addresses. `http://shop.com` and `https://shop.com` are two addresses: list both when the site sends http visitors to https. A redirect is followed to any address the list allows, so list `https://www.shop.com` too if `https://shop.com` sends visitors there. `egressPolicy: { followOffsiteRedirects: false }` (`egress` in Python, `Egress` in Go) refuses redirects to another origin, except from a site's http address to its own https one.
 - `snapshot()` returns the page as text, in the order a person reads it. Links, buttons and fields stay in their sentences, each with a ref, which is what a model passes as `target`. CSS selectors work too.
 
   ```text
@@ -117,11 +117,12 @@ await session.act({ op: "reload" });
   ```
 
   Addresses on the page's own site leave the site out. Text of the page can't pass for a ref: there, `@e7` is written `\@e7`.
-- An open dialog, menu, list, calendar or alert comes first. A long page is read from the screen on, up to 500 lines and controls. Whatever is cut, there or in a long text, says so and how to get it: `snapshot({ search: "refund" })` looks through up to 10,000, and `maxNodes` and `maxTextLength` raise the limits.
+- An open dialog, menu, list, calendar or alert comes first. A long page is read from the screen on, up to 500 lines and controls. Whatever is cut, there or in a long text, says so and how to get it, and a page that goes on has `truncated: true`. `snapshot({ search: "refund" })`, `searchSnapshot(/refund/)`, `browse snapshot --search` and MCP `search` look through up to 10,000, and `maxNodes` and `maxTextLength` raise the limits.
 - A second `snapshot()` tells only what changed since the one before, if the page is still the same document. `diff: false` always returns all of it.
 - To find controls on a long page, use `session.snapshot({ interactive: true, diff: false })`, `browse snapshot --interactive` or `interactive: true` on MCP `browser_snapshot`. The view keeps the page header and each control's ancestors. Use a full snapshot to read status messages. Each view tracks its own diffs.
+- `goto()` waits up to 30 s for a page on every client; `timeoutMs` changes that. When the time is up and the page can be used, it returns with `isLoading: true`: one image that never comes stops nobody. When nothing came it throws, with "navigation timed out after 30 s". A site the session may not reach throws too.
 - To use a daemon or router instead of local Chrome, pass `createBrowser({ endpoint, apiKey })`. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). When every browser is busy, `open()` throws `LeaseRefusedError`; `open({ waitMs: 60_000 })` waits for one instead.
-- A session ends by itself after 5 minutes (one minute from Python and Go). Ask for up to 24 hours with `ttlMs`, `--ttl-ms`, `ttl_ms` in Python or `TTLMs` in Go. It ends sooner when nobody has used it for 30 minutes, so a client that dies does not hold a browser all day. Calls, an attached driver, someone watching a live view and an open review link count as use. Asking for its status and a running recording do not. The next call then says that nobody used it, with the reason `idle_expired`.
+- A session closes itself after 5 minutes. Ask for up to 24 hours with `ttlMs`, `--ttl-ms`, `ttl_ms` in Python or `TTLMs` in Go. It ends sooner when nobody has used it for 30 minutes, so a client that dies does not hold a browser all day. Calls, an attached driver, someone watching a live view and an open review link count as use. Asking for its status and a running recording do not. The next call then says that nobody used it, with the reason `idle_expired`.
 - A session on a server is yours until the server says it is gone. If a connection breaks while one is made or ended, the client asks again under the same key. If nobody answers, `browser.close()` throws `SessionsLeftOpenError` with the ids that may still be open, and calling it again tries again. If an action was sent and not answered, or cancelled with its `signal`, the client asks the server whether it had begun. If not, it never will: a cancelled one throws an error with `code: "aborted"`. If it had begun, or nobody can say, it throws `ActionUnknownAfterDispatchError`: look at the page before you repeat it.
 - On Node 24+, install the SDK tarball, or run `bun run build` and import `packages/sdk/dist/index.js` (self-contained ESM with `.d.ts`).
 
@@ -137,7 +138,7 @@ EgressRefusedError: https://example.org is not in this session's allow list (ori
 - `error.reason` is a code such as `target_not_found`, `ambiguous_ref`, `invalid_step` or `controller_busy`. `error.receipt` is the receipt. An `EgressRefusedError` is an `ActionRefusalError` too, so one `catch` gets both.
 - **What may have worked does not throw.** If a click was sent and nothing shows what it did, the receipt says so: `effect` is `unverifiable` or `suspected_noop`, not `confirmed`. Look at the page before you repeat it. To be told when an outcome is missing, name it: `act(step, { expect: { textContains: "Thank you" } })`.
 - **A loop that hands results to a model** passes `{ throwOnRefusal: false }` and gets every receipt back.
-- `goto()` returns for a page that answers 404 or 403. It is a page; `status` tells. It also returns when a page can be used but has not finished loading in time (15 s, or `timeoutMs`), and then has `isLoading: true`. It throws when nothing came.
+- `goto()` returns for a page that answers 404 or 403. It is a page; `status` tells.
 - **No call waits for ever.** When a script holds the page, a step ends after 10 s, or its own `timeoutMs` if that is longer than 3 s, with the reason `page_not_responding`. The next `goto()` stops that script. A script that only takes long, while the page still answers, is waited for.
 - A click that opens a tab is `confirmed`, and `receipt.openedTab` names the tab. The session stays where it is until `session.switchTab(receipt.openedTab.targetId)`.
 
@@ -170,6 +171,82 @@ console.log(result.status);
 
 `qwen2.5:7b` finished every trial of a click and a three-step form on a 4-core server without a GPU, in 15 to 42 s each. A 3B model managed single clicks only. A finished run is the model's claim, not proof. Check the destination yourself when the outcome matters.
 
+### One step in plain language
+
+For a single step instead of a whole task, `observe` suggests steps without running them, `do` runs one, and `extract` returns data that matches your JSON schema. They use the same model:
+
+```bash
+export BELLJAR_MODEL_URL=http://localhost:11434/v1 BELLJAR_MODEL=qwen2.5:7b
+bun run belljar browse open https://news.ycombinator.com --allow https://news.ycombinator.com
+bun run belljar browse observe "the link to the next page"
+bun run belljar browse do "open the next page"
+echo '{"type":"object","properties":{"titles":{"type":"array","items":{"type":"string"}}},"required":["titles"]}' > titles.json
+bun run belljar browse extract "the titles of the first three stories" --schema titles.json
+bun run belljar browse close
+```
+
+From the SDK, save this as `plain.ts` inside the clone and run `bun plain.ts`:
+
+```ts
+import { createBrowser, createOpenAICompatibleModel, semantic } from "@belljar/sdk";
+
+const model = createOpenAICompatibleModel({ baseUrl: "http://localhost:11434/v1", model: "qwen2.5:7b" });
+await using browser = createBrowser();
+await using session = await browser.open({ allow: ["https://news.ycombinator.com"] });
+await session.goto("https://news.ycombinator.com");
+
+const page = semantic(session, model);
+const { receipt } = await page.act("open the next page");
+console.log(receipt.effect);
+const { titles } = await page.extract<{ titles: string[] }>("the titles of the first three stories", {
+  type: "object",
+  properties: { titles: { type: "array", items: { type: "string" } } },
+  required: ["titles"],
+});
+console.log(titles);
+```
+
+The model only proposes a step or data. Belljar checks it against the page and the schema, and refuses what does not fit. It cannot tell whether a title is the right one.
+
+### Stay signed in
+
+A profile keeps a site's cookies and storage, encrypted with your key, so the next session starts signed in. Save this as `signed-in.ts` inside the clone and run `bun signed-in.ts` twice. The first run prints a link where you sign in; the second needs nothing:
+
+```ts
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  createBrowser,
+  EncryptedProfileStore,
+  FileProfileStorage,
+  generateProfileMasterKey,
+} from "@belljar/sdk";
+
+const site = "https://news.ycombinator.com";
+const keyFile = "belljar-profile.key"; // whoever has this file can open the saved login
+if (!existsSync(keyFile)) writeFileSync(keyFile, generateProfileMasterKey(), { mode: 0o600 });
+const store = new EncryptedProfileStore({
+  masterKey: readFileSync(keyFile),
+  storage: new FileProfileStorage("belljar-profiles"),
+});
+const profile = { store, profileId: "me", allowedOrigins: [site] };
+
+await using browser = createBrowser();
+await using session = await browser.open({ allow: [site], principalId: "me", profile });
+if (session.profileVersion === undefined) {
+  await session.goto(`${site}/login`);
+  await session.withHumanControl(async ({ url }) => {
+    console.log(`Sign in at ${url} then press Enter here`);
+    for await (const _ of console) break;
+    return "resume";
+  });
+  await session.saveProfile(store, profile);
+}
+await session.goto(site);
+console.log((await session.snapshot()).tree);
+```
+
+Cookies and storage are saved only for `allowedOrigins`, and a profile opens only for the `principalId` that saved it. When the site signs you out, delete `belljar-profiles` and run it again.
+
 ### What each client can do
 
 | Workflow                           | TypeScript SDK | CLI        | MCP | Python and Go |
@@ -194,6 +271,8 @@ const decision = await session.withHumanControl(async ({ url, expiresAtMs }) =>
 );
 if (decision === "resume") await session.snapshot();
 ```
+
+The person has 5 minutes unless you pass `{ ttlMs }`. The session stays alive for all of it, even when it was opened for less, up to 24 hours from when it opened, or a lower limit the server's operator set. A review that does not fit is refused before the link is made. The same holds for `openLiveView({ mode: "interactive" })`, MCP `browser_yield`, and interactive links from Python and Go.
 
 Belljar pauses agent input before sharing the view and revokes it before resuming. Only continue on an explicit `"resume"`. On cancellation, expiry or a review error the session stays paused on the server: every action is refused with `controller_busy`. Call `withHumanControl()` again to continue, with whatever the person had typed still on the page, or close the session.
 
@@ -224,7 +303,7 @@ flowchart LR
 
 - **One browser per session.** Each session gets a fresh Chrome process or microVM. Every state change carries a generation number, so stale callers are rejected.
 - **No main-world CDP.** Belljar drives Chrome over the DevTools pipe and never calls `Runtime.enable` in the page's main world. DOM reads and actions run in an isolated world.
-- **Egress through a policy.** Browser traffic leaves through a host-side proxy that checks the allow-list and pins DNS. For HTTPS, the proxy sees only the `CONNECT` host and port; secret scanning and off-site redirect checks for HTTPS run inside the browser through CDP `Fetch`. The opt-in microVM `netns_tap` mode enforces policy in the kernel and at DNS instead. Details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#threat-model-summary).
+- **Egress through a policy.** Browser traffic leaves through a host-side proxy that checks the allow-list and pins DNS. For HTTPS, the proxy sees only the `CONNECT` host and port; secret scanning, and refusing off-site redirects when a session asks for that, run for HTTPS inside the browser through CDP `Fetch`. The opt-in microVM `netns_tap` mode enforces policy in the kernel and at DNS instead. Details in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#threat-model-summary).
 - **Stateless routing.** Session handles are HMAC-signed, so any router replica can serve an existing session.
 
 ## Capabilities
@@ -353,7 +432,7 @@ The [self-check](#measured-numbers) covers default settings, not Playwright comp
 
 ### Dialogs, uploads, one-time codes
 
-Native `alert`/`confirm`/`prompt` dialogs are auto-handled by policy instead of hanging and reported on action receipts when they fire. They are dismissed by default (`beforeunload` is accepted so navigation proceeds). A policy only applies to **future** dialogs, so arm it before the click that opens one: `await session.setDialogPolicy("accept")`, `await session.setDialogPolicy({ accept: true, promptText: "Ada", once: true })` (answer only the next dialog, then dismiss), or a local handler. `belljar browse dialog accept` and MCP `browser_dialog` with `action: "accept"` are one-shot by default: they accept the next dialog and dismiss any later surprise, unless you pass `--persist` or `persist: true`. A one-shot accept disarms back to dismiss when the next action or batch ends, even if no dialog fired, and also when that action is denied before it runs: a refusal (`stale_snapshot`, `controller_busy`), a `beforeAction` hook deny or fault, or an MCP `browser_act` rejected on its arguments. Only that unspent one-shot accept is disarmed; a persistent accept or a newer policy stays. A policy change waits for in-flight actions, and `await session.dialogs()` lists what happened.
+Native `alert`/`confirm`/`prompt` dialogs are auto-handled by policy instead of hanging and reported on action receipts when they fire. They are dismissed by default (`beforeunload` is accepted so navigation proceeds). A click whose only effect is an `alert` is `confirmed`; one that opens a `confirm` or `prompt` is not, because the default answer is no. To say yes, accept the next dialog and click again. A policy only applies to **future** dialogs, so arm it before the click that opens one: `await session.setDialogPolicy("accept")`, `await session.setDialogPolicy({ accept: true, promptText: "Ada", once: true })` (answer only the next dialog, then dismiss), or a local handler. `belljar browse dialog accept` and MCP `browser_dialog` with `action: "accept"` are one-shot by default: they accept the next dialog and dismiss any later surprise, unless you pass `--persist` or `persist: true`. A one-shot accept disarms back to dismiss when the next action or batch ends, even if no dialog fired, and also when that action is denied before it runs: a refusal (`stale_snapshot`, `controller_busy`), a `beforeAction` hook deny or fault, or an MCP `browser_act` rejected on its arguments. Only that unspent one-shot accept is disarmed; a persistent accept or a newer policy stays. A policy change waits for in-flight actions, and `await session.dialogs()` lists what happened.
 
 `browser.open({ uploadRoots: ["/abs/dir"] })` lets `upload` steps read files from those directories only. Pass `enablePdfViewer: false` (or `belljar browse open --no-pdf-viewer`, or MCP `browser_open` with `enablePdfViewer: false`) to download direct `application/pdf` navigations instead of opening Chrome's built-in PDF viewer (Chrome aborts the page navigation with `net::ERR_ABORTED` as the download begins; retrieve the file via `waitForDownload()`, `listDownloads()`, or `downloadFile()`). `browser.registerSecret(name, base32Seed, { allowedOrigins, type: "totp" })` fills the current 6-digit code by name, under the same origin rules as other secrets.
 
@@ -377,7 +456,7 @@ Runnable OpenAI, Anthropic and local-model examples live in [examples/llm/](exam
 
 ## Scope and limits
 
-- **The secret tripwire is defense in depth.** It catches known secret values, and common encodings of them, leaving for the wrong origin. It does not replace the egress allow-list or least-privilege credentials.
+- **The secret tripwire is defense in depth.** It catches known secret values, and [common encodings of them](SECURITY.md#which-copies-of-a-secret-are-blocked), leaving for the wrong origin. It does not replace the egress allow-list or least-privilege credentials.
 - **Forks are same-principal only.** A fork copies cookies and storage, so clones stay with the tenant that owns the source. Read-only branches block writes, but side-effecting GETs still go out.
 - **Platform verification.** Linux x86_64 with official Google Chrome is the primary platform, verified on every push and pull request by [GitHub Actions CI](.github/workflows/ci.yml) and locally via `bun run check:ci`. macOS with local Chrome works for developer-local use. Firecracker/KVM stays experimental with no automated KVM CI.
 - **Firecracker needs Linux x86_64 with `/dev/kvm`.** macOS and plain Linux run the local Chrome backend, which is not a multi-tenant boundary. The microVM paths are experimental and have no automated CI on real KVM.

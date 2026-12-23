@@ -199,20 +199,26 @@ describe("CLI belljar fetch command", () => {
 
     // Missing key file fails closed and never creates the key file
     const missingKey = join(scratchDir, "does-not-exist.key");
-    const failRes = await runBelljarCli([
-      "fetch",
-      `${origin}/auth`,
-      "--allow",
-      origin,
-      "--profile",
-      "cli-auth",
-      "--profile-dir",
-      profileDir,
-      "--profile-key-file",
-      missingKey,
-      "--json",
-    ]);
-    expect(failRes.status).toBe(1);
+    const failsWith = async (dir: string) => {
+      const res = await runBelljarCli([
+        "fetch",
+        `${origin}/auth`,
+        "--allow",
+        origin,
+        "--profile",
+        "cli-auth",
+        "--profile-dir",
+        dir,
+        "--profile-key-file",
+        missingKey,
+        "--json",
+      ]);
+      expect(res.status).toBe(1);
+      return res.stdout + res.stderr;
+    };
+    expect(await failsWith(profileDir)).toContain('"key_missing"');
+    // A missing folder is named, not the key.
+    expect(await failsWith(join(scratchDir, "no-folder"))).toContain('"folder_missing"');
     expect(existsSync(missingKey)).toBe(false);
   });
 });

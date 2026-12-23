@@ -33,6 +33,7 @@ import {
   type ListLeasesReplyV1,
   metricsReply,
   openDbOnceUp,
+  type PendingLease,
   PROTOCOL_VERSION,
   READ_TABLES,
   type RelayData,
@@ -163,7 +164,7 @@ export function startRouter(options: RouterOptions): RouterServer {
     perTenant: options.maxIntentsPerTenant ?? 10_000,
   });
   const sessions = new Sessions(intentsReady);
-  const placement = new Placement(nodes, intents, (route, createdAtMs) => begin(route, createdAtMs), fetch);
+  const placement = new Placement(nodes, intents, (route, acquired) => begin(route, acquired), fetch);
   const audit = new AuditLog(open(options.auditDb ?? beside, AUDIT_TABLES), routerId);
   const control = open(options.controlDb ?? beside, [...WEBHOOK_TABLES, ...READ_TABLES]);
   const reads = new GraduatedReads(new SqlReads(control));
@@ -192,10 +193,10 @@ export function startRouter(options: RouterOptions): RouterServer {
     if (!(await webhooks.emit(principalId, event, leaseId, `${id}:${leaseId}`)))
       throw new Error("the webhook was not queued");
   }
-  const begin = (route: Route, createdAtMs: number) =>
+  const begin = (route: Route, acquired: PendingLease) =>
     Promise.all([
-      sessions.add(route, createdAtMs),
-      logBegin(route, createdAtMs),
+      sessions.add(route, acquired),
+      logBegin(route, acquired.acquiredAtMs),
       sendHook("lease.created", route, "created"),
     ]);
   function end(route: Route, { event, reason }: Omit<LeaseEnd, "leaseId">): void {
@@ -255,9 +256,9 @@ export function startRouter(options: RouterOptions): RouterServer {
     const waitMs = Math.min(WIRE_LIMITS.MAX_CREATE_WAIT_MS, Number(wait));
     const placed = await placement.create(key, asked.value, waitMs, asCaller(caller));
     const { node, bootId, reply, status } = placed;
-    const { leaseId, deadlineMs } = reply.acquired;
-    const route = { nodeId: node.nodeId, bootId, leaseId, principalId, deadlineMs };
-    const handle = handles.seal(route);
+    const { leaseId, acquiredAtMs } = reply.acquired;
+    const route = { nodeId: node.nodeId, bootId, leaseId, principalId };
+    const handle = handles.seal(route, acquiredAtMs);
     return jsonReply(status, { ...reply, handle }, requestId, { location: HTTP_V1_ROUTES.lease(handle) });
   }
 
@@ -280,8 +281,8 @@ export function startRouter(options: RouterOptions): RouterServer {
         if (!answer.ok || !isTheirs || !bootId) throw new Error(`HTTP ${answer.status}`);
         const { leases } = (await answer.json()) as ListLeasesReplyV1;
         return leases.map((lease) => {
-          const { leaseId, expiresAtMs: deadlineMs } = lease;
-          return { ...lease, handle: handles.seal({ nodeId, bootId, leaseId, principalId, deadlineMs }) };
+          const { leaseId, createdAtMs } = lease;
+          return { ...lease, handle: handles.seal({ nodeId, bootId, leaseId, principalId }, createdAtMs) };
         });
       } catch (error) {
         if (error instanceof HttpError) throw error;

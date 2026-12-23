@@ -95,6 +95,7 @@ export class QuietBrowserControl {
       options,
       () => this.#gate.rules(),
       () => this.assertOpen(),
+      (target) => this.#gate.noteClosed(target),
     );
     this.log = new RequestLog(cdp, this.targets, options);
     this.#gate = new RequestGate(cdp, this.targets, this.log, options);
@@ -106,7 +107,7 @@ export class QuietBrowserControl {
   static async attach(options: ControlOptions): Promise<QuietBrowserControl> {
     const control = new QuietBrowserControl(options);
     const { targets, log } = control;
-    const cleanups = [...targets.follow(), ...log.follow(), control.#gate.follow()];
+    const cleanups = [...targets.follow(), ...log.follow(), ...control.#gate.follow()];
     if (options.capability !== "read") cleanups.push(control.dialogs.follow());
     const offVault = options.secretVault?.onRegister(() => {
       control.#wanted += 1;
@@ -114,8 +115,7 @@ export class QuietBrowserControl {
     });
     for (const off of [...cleanups, offVault]) if (off) control.#cleanups.add(off);
     await Promise.all([
-      targets.prepareTab(targets.active),
-      targets.holdShared(),
+      targets.start(),
       control.worlds.mainFrame(targets.active).catch(ignored("control: main frame")),
     ]);
     return control;

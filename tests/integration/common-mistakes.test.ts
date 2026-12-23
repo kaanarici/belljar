@@ -162,9 +162,9 @@ function check(
     ["twins", "ambiguous_ref", ['2 controls fit "Twin": button "Twin" @e', ', button "Twin" @e', say.look]],
     ["part", "target_not_found", ['There is no control named "OK"', say.look]],
     ["button", "not_a_text_field", ["That is a button, not a text field"]],
-    ["key", "unknown_key", ['There is no key "Retrun"', "Escape", "Enter"]],
+    ["key", "unknown_key", ['Unknown key "Retrun"', "Escape", "Enter"]],
     ["bare", "invalid_url", ['"example.org" is not a full address. Did you mean https://example.org?']],
-    ["never", "navigation_failed", ["/never did not load: the server did not answer within 1500 ms"]],
+    ["never", "timed_out", ["/never did not load: navigation timed out after 1.5 s"]],
     [
       "stuck",
       "page_not_responding",

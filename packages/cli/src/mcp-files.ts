@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // MCP tools that read or write files: in one folder of the operator's, and never over a file that is there already.
 // So no page can have a file of this machine changed, or sent to it.
-import { linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { MAX_TRACE_BYTES, saveAtomically, WIRE_LIMITS } from "@belljar/contracts";
+import { downloadName, MAX_TRACE_BYTES, moveToFree, saveAtomically, WIRE_LIMITS } from "@belljar/contracts";
 import { compileTrace, parseAndVerifyTrace, runCompiledWorkflow } from "@belljar/sdk";
 import { CliError } from "./command.ts";
 import { arriving } from "./downloads.ts";
@@ -75,11 +75,11 @@ export class OutputDir {
     const exists = () => new CliError("out_path_exists", "outPath already exists");
     if (lstatSync(path, { throwIfNoEntry: false })) throw exists();
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    // Finished elsewhere first: a link fails where a file is, instead of replacing it.
+    // Finished elsewhere first, so that nobody finds half a file.
     const stage = mkdtempSync(join(real, ".stage-"));
     try {
       await write(join(stage, "file"));
-      linkSync(join(stage, "file"), path);
+      moveToFree(join(stage, "file"), path);
       return path;
     } catch (error) {
       throw (error as NodeJS.ErrnoException).code === "EEXIST" ? exists() : error;
@@ -109,14 +109,13 @@ export const fileTools = (sessions: McpSessions, dir: OutputDir): Tool[] => [
     async run({ session }, { filename: wanted, outPath }) {
       if (wanted === undefined) return answer({ downloads: await session.listDownloads() });
       let about = {};
-      const path = await dir.save(outPath, wanted, async (draft) => {
-        const { filename, bytes, sha256 } = await arriving(
-          wanted,
-          () => session.downloadFile(wanted, draft),
-          () => session.listDownloads(),
-        );
-        about = { filename, bytes, sha256 };
-      });
+      const list = () => session.listDownloads();
+      const save = async () =>
+        dir.save(outPath, outPath ?? downloadName(await list(), wanted), async (draft) => {
+          const { filename, bytes, sha256 } = await session.downloadFile(wanted, draft);
+          about = { filename, bytes, sha256 };
+        });
+      const path = await arriving(wanted, save, list);
       return answer({ ...about, path });
     },
   }),

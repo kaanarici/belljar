@@ -101,6 +101,15 @@ export function evaluateTargetPolicy(
   return isListed ? { allowed: true } : { allowed: false, reason: "origin_not_allowed" };
 }
 
+/**
+ * Whether going from one address to another leaves the site. From its http address to its own https one does not,
+ * though the origin changes. That address still has to be allowed.
+ */
+export function leavesSite(from: ParsedTarget, to: ParsedTarget): boolean {
+  const isOwnHttps = from.origin === `http://${from.hostname}` && to.origin === `https://${from.hostname}`;
+  return from.origin !== to.origin && !isOwnHttps;
+}
+
 export type CheckedAddress = { readonly allowed: true; readonly ip: string; readonly family: 4 | 6 };
 
 /** The name is not there, or whoever should know did not answer. */

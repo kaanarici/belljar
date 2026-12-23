@@ -413,6 +413,8 @@ export class RemoteSession implements Backend.SessionBackend {
       ttlMs,
       fps,
     });
+    // A review keeps the session alive.
+    this.lease.deadlineMs = Math.max(this.lease.deadlineMs, grant.expiresAtMs);
     const { origin } = new URL(endpoint.url);
     return {
       mode,

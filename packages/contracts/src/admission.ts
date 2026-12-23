@@ -47,6 +47,8 @@ export interface Place {
 interface Counted extends Place {
   use: Use;
   readonly enteredAtMs: number;
+  /** Since when somebody uses it. */
+  activeAtMs?: number;
   startingAtMs?: number;
   isUp: boolean;
   upAtMs: number;
@@ -64,6 +66,8 @@ const SETTLED_MS = 5_000;
 const MIN_RESERVE_MIB = 512;
 /** Above this, sessions wait for a processor so often that one more slows down all of them. */
 const MAX_CPU_PRESSURE = 0.5;
+/** Above this there is no time to spare for a browser that nobody has asked for. */
+const SPARE_CPU_PRESSURE = 0.2;
 /** So many are let in, or one for each core where that is more, however busy the processors are. */
 const SURE_SESSIONS = 8;
 /** How many ended sessions are remembered. */
@@ -202,7 +206,9 @@ export class HostAdmission {
     if (reading && use === "active" && this.#places.size >= Math.max(SURE_SESSIONS, reading.cores)) {
       if (reading.cpuPressure > MAX_CPU_PRESSURE) return because("host_cpu_ceiling");
       // How busy the last ones keep the processors has to show first.
-      const ages = [...this.#places].map(({ enteredAtMs }) => Date.now() - enteredAtMs);
+      const ages = [...this.#places].flatMap(({ activeAtMs }) =>
+        activeAtMs === undefined ? [] : Date.now() - activeAtMs,
+      );
       const last = ages.sort((a, b) => a - b)[this.#startsAtOnce - 1] ?? PRESSURE_MS;
       if (last < PRESSURE_MS) return because("too_many_starting", PRESSURE_MS - last);
     }
@@ -228,6 +234,19 @@ export class HostAdmission {
     if (isNeededToStart) this.#start(place);
     return place;
   }
+  /**
+   * A place for a browser that nobody has asked for and that can be done without. There is one only when nobody waits
+   * for a browser, the processors have time to spare and the memory is known to be enough.
+   */
+  enterSpare(): Place | Refusal {
+    const isTaken = this.#places.size >= this.maxSessions;
+    if (isTaken) return { reason: "max_active_slots_reached", retryAfterMs: this.#untilOneEndsMs() };
+    const { cpuPressure = 1 } = this.#sample() ?? {};
+    const isAwaited = [...this.#places].some(({ use, isUp }) => use === "active" && !isUp);
+    if (isAwaited || cpuPressure > SPARE_CPU_PRESSURE)
+      return { reason: "host_cpu_ceiling", retryAfterMs: this.#untilOneEndsMs() };
+    return this.enter("starting");
+  }
   /** A place for one that runs already. */
   adopt(): Place {
     return this.#add("active", true);
@@ -240,6 +259,7 @@ export class HostAdmission {
       turn,
       go,
       enteredAtMs: Date.now(),
+      activeAtMs: use === "active" ? Date.now() : undefined,
       isUp,
       upAtMs: Date.now(),
       usedMiB: 0,
@@ -260,6 +280,7 @@ export class HostAdmission {
         if (this.#count("active") >= this.maxSessions)
           return { reason: "max_active_slots_reached", retryAfterMs: this.#untilOneEndsMs() };
         place.use = "active";
+        place.activeAtMs = Date.now();
         return undefined;
       },
       wait: () => {
@@ -301,8 +322,9 @@ export class HostAdmission {
   }
 
   /**
-   * Ends the largest one when half of the reserve is used up, or when a very large one would leave nothing in a
-   * second, before the kernel ends whatever it likes: a session may grow to any size after it was let in.
+   * Ends one that waits, or else the largest one, when half of the reserve is used up, or when a very large one would
+   * leave nothing in a second, before the kernel ends whatever it likes: a session may grow to any size after it was
+   * let in.
    */
   #relieve(): void {
     const reading = this.#sample();
@@ -315,7 +337,7 @@ export class HostAdmission {
     this.#sample();
     const [largest] = [...this.#places]
       .filter((place) => place !== this.#evicted)
-      .sort((a, b) => b.usedMiB - a.usedMiB);
+      .sort((a, b) => Number(b.use === "warm") - Number(a.use === "warm") || b.usedMiB - a.usedMiB);
     if (!largest || (!isShort && largest.usedMiB < HEAVY_SESSION_MIB)) return;
     this.#evictedAtMs = Date.now();
     this.#evicted = largest;
