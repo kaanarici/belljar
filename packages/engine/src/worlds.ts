@@ -142,10 +142,11 @@ export class Worlds {
       const ask = async (missing: readonly PageModule[]) => {
         const install = missing.map(({ name, source }) => `${slot(name)}??=${source};`).join("");
         const call = `m?{value:await m[${JSON.stringify(op)}](${literal(args)})}:{isGone:true}`;
-        const expression = `(async()=>{${install}const m=${slot(module.name)};return ${call}})()`;
+        // As one string: Chrome copies an object property by property, and converts it twice on its way here.
+        const expression = `(async()=>{${install}const m=${slot(module.name)};return JSON.stringify(${call})})()`;
         const reply = await this.#evaluate(target, contextId, expression);
         for (const { name } of missing) installed.add(name);
-        return reply?.value as { value?: T; isGone?: true };
+        return JSON.parse(String(reply?.value)) as { value?: T; isGone?: true };
       };
       const reply = await ask(modules.filter(({ name }) => !installed.has(name)));
       // The document was replaced without a word: everything has to be sent again.

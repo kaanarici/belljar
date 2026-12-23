@@ -69,7 +69,9 @@ export class FakeChrome {
       case "Runtime.evaluate": {
         const call = pageCall(params.expression);
         const value = this.page(call?.op ?? "", call?.args ?? params.expression);
-        return Promise.resolve(value).then((value) => ({ result: { value: call ? { value } : value } }));
+        return Promise.resolve(value).then((value) => ({
+          result: { value: call ? JSON.stringify({ value }) : value },
+        }));
       }
       default:
         return {};
