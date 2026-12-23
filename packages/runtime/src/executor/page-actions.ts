@@ -1482,6 +1482,10 @@ export const ACTIONS: PageModule = {
     if (__pDisabled(el)) return { ok: false, reason: "target_disabled", detail: "upload target is disabled", retry: true };
     return { ok: true };
   },
+  isPointedAt: ({ target, snapshotId }) => {
+    const found = __belljarResolvePinned(target, snapshotId ?? null);
+    return !found.ok || found.entry.el.matches(":hover");
+  },
   // The point must land on a frame, through frames of the same origin, and not on something above it.
   frameHit: (a) => {
     let doc = document;

@@ -17,7 +17,19 @@ import {
 } from "@belljar/sdk";
 import { CliError } from "./command.ts";
 import type { McpSessions } from "./mcp-sessions.ts";
-import { answer, answerOf, bool, changing, loose, oneOf, type Tool, text, texts, whole } from "./mcp-tool.ts";
+import {
+  answer,
+  answerOf,
+  bool,
+  CHANGING,
+  LOOKING,
+  loose,
+  oneOf,
+  type Tool,
+  text,
+  texts,
+  whole,
+} from "./mcp-tool.ts";
 import { costLimits, type Env, PRICES } from "./model-costs.ts";
 
 export function modelTools(sessions: McpSessions, model: ModelPort, env: Env): Tool[] {
@@ -29,18 +41,17 @@ export function modelTools(sessions: McpSessions, model: ModelPort, env: Env): T
     asked.set(session, nl);
     return nl;
   };
-  const instruction = text("What to do or find, in plain words");
-  const reading = (title: string) => ({ title, readOnlyHint: true, openWorldHint: true });
+  const instruction = text();
   const shown = ({ steps }: Pick<AgentTurnResult, "steps">) =>
     steps.map((step) => ({ ...step, receipt: redactActReceipt(step.receipt) }));
 
   return [
     sessions.tool({
       name: "browser_nl_act",
-      description: `Natural-language act through the operator's model (${model.id}): it picks one typed step on the current page and Belljar's executor runs it and writes the receipt. Lookalike targets are refused as ambiguous_target, never guessed.`,
+      description: `Have the operator's model (${model.id}) pick one step for an instruction, and take it. If several controls fit, it is refused, not guessed.`,
       fields: { instruction },
       needs: ["instruction"],
-      hints: changing("Act from an instruction"),
+      hints: CHANGING,
       async run({ session }, { instruction }) {
         const nl = nlOf(session);
         const { ref, step, receipt } = await nl.act(instruction);
@@ -52,11 +63,10 @@ export function modelTools(sessions: McpSessions, model: ModelPort, env: Env): T
     }),
     sessions.tool({
       name: "browser_nl_observe",
-      description:
-        "Typed candidate steps (with refs) for an instruction, from the operator's model. Runs nothing.",
+      description: "Steps that would fit an instruction, from the operator's model. Takes none.",
       fields: { instruction },
       needs: ["instruction"],
-      hints: reading("Observe from an instruction"),
+      hints: LOOKING,
       async run({ session }, { instruction }) {
         const nl = nlOf(session);
         return answer({ candidates: await nl.observe(instruction), metrics: nl.metrics() });
@@ -65,10 +75,10 @@ export function modelTools(sessions: McpSessions, model: ModelPort, env: Env): T
     sessions.tool({
       name: "browser_nl_extract",
       description:
-        'Data from the current page that strictly matches a JSON schema (types, required, additionalProperties, enum, bounds; format "uri" strings must be hrefs on the page). Invalid model output is refused as model_output_invalid, never coerced.',
-      fields: { instruction, schema: loose("JSON schema for the result") },
+        'Data from the page, by the operator\'s model, that matches a JSON schema or is refused. A string with format "uri" must be a link on the page.',
+      fields: { instruction, schema: loose("JSON schema") },
       needs: ["instruction", "schema"],
-      hints: reading("Extract from an instruction"),
+      hints: LOOKING,
       async run({ session }, { instruction, schema }) {
         const nl = nlOf(session);
         return answer({ data: await nl.extract(instruction, schema), metrics: nl.metrics() });
@@ -76,9 +86,8 @@ export function modelTools(sessions: McpSessions, model: ModelPort, env: Env): T
     }),
     sessions.tool({
       name: "browser_nl_replay",
-      description:
-        "Rerun every successful browser_nl_act step of this session with no model calls; receipts come from Belljar's executor.",
-      hints: changing("Replay recorded steps"),
+      description: "Repeat the browser_nl_act steps of this session that worked, without a model.",
+      hints: CHANGING,
       async run({ session }) {
         const steps = nlOf(session).recordedSteps();
         if (!steps.length) throw new CliError("nothing_recorded", "No successful browser_nl_act steps yet");
@@ -90,27 +99,20 @@ export function modelTools(sessions: McpSessions, model: ModelPort, env: Env): T
     }),
     sessions.tool({
       name: "browser_agent_run",
-      description: `Run a bounded multi-step agent task through the operator's model (${model.id}). Enforces maxSteps (default ${DEFAULT_AGENT_MAX_STEPS}, max ${MAX_AGENT_MAX_STEPS}), optional per-run maxTokens and maxCostUsd caps (a USD cap needs ${PRICES.input} and ${PRICES.output} on the server and is refused without them), handoff detection, strict JSON schema output validation, optional judge, and optional instruction-keyed action cache. Cancelling the request stops the run. Belljar executes and receipts every browser action.`,
+      description: `Have the operator's model (${model.id}) work towards a goal, step by step. It stops at a cap, when a person is needed, or when the request is cancelled. "completed" is the model's claim: check it.`,
       fields: {
-        goal: text("Task goal for the agent in plain words"),
-        schema: loose("Optional strict JSON schema for structured output"),
-        maxSteps: whole(
-          1,
-          MAX_AGENT_MAX_STEPS,
-          `Maximum planning steps (default ${DEFAULT_AGENT_MAX_STEPS}, max ${MAX_AGENT_MAX_STEPS})`,
-        ),
-        followUps: texts("Optional sequential follow-up goals in the same live browser session"),
-        judge: bool("Verify completion with an independent model judge against the live page and receipts"),
-        useCache: bool("Reuse verified steps from this session's instruction-keyed action cache"),
-        onDrift: oneOf(
-          ["fail", "replan"],
-          "Behavior when a cached step fails on a changed page (default: fail)",
-        ),
-        maxTokens: whole(1, undefined, "Optional total token cap for this run"),
-        maxCostUsd: text('Optional USD cap for this run as a decimal string, e.g. "0.10"'),
+        goal: text(),
+        schema: loose("JSON schema for the result"),
+        maxSteps: whole(1, MAX_AGENT_MAX_STEPS, `Default ${DEFAULT_AGENT_MAX_STEPS}`),
+        followUps: texts("Goals for after it, in the same session"),
+        judge: bool("Have the model check the end against the page"),
+        useCache: bool("Repeat steps that worked for this goal before"),
+        onDrift: oneOf(["fail", "replan"], "When such a step fails; default fail"),
+        maxTokens: whole(1),
+        maxCostUsd: text(`Such as "0.10". Needs ${PRICES.input} and ${PRICES.output} on the server`),
       },
       needs: ["goal"],
-      hints: changing("Run bounded agent task"),
+      hints: CHANGING,
       async run({ session }, { goal, schema, followUps = [], onDrift = "fail", ...wish }, signal) {
         const { maxSteps, maxTokens, maxCostUsd, judge, useCache } = wish;
         const cache = useCache ? (caches.get(session) ?? new ActionCache({ onDrift })) : undefined;

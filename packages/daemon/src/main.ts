@@ -95,6 +95,7 @@ function daemonOptions(config: DaemonConfig, logins: LoginFolder): DaemonOptions
     firecracker: config.backend === "firecracker" ? firecrackerOptions(config) : undefined,
     admission: admissionFor(config),
     asyncReap: config["async-reap"],
+    isJournalShared: config["owner-dir"] !== undefined,
     caBundlePem: readCaBundle(config["ca-bundle"]),
     apiKeys: [
       {

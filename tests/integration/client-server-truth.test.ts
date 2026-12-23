@@ -6,7 +6,7 @@ import { formatGenerationEtag } from "@belljar/contracts";
 import { startDaemon } from "@belljar/daemon";
 import { startRouter } from "@belljar/fleet";
 import { EncryptedProfileStore } from "@belljar/runtime";
-import { ask, KEY, until } from "../../packages/daemon/test/harness.ts";
+import { ask, Daemon, KEY, until } from "../../packages/daemon/test/harness.ts";
 import { buildGo, CLIENTS } from "../../packages/sdk/test/clients.ts";
 import { LossyNetwork } from "../../packages/sdk/test/lossy-network.ts";
 
@@ -119,3 +119,34 @@ describe.each(CLIENTS)("%s", (_name, connect) => {
     }
   }, 60_000);
 });
+
+test.each(CLIENTS)(
+  "%s: what a router's daemon did not answer may have happened",
+  async (_name, connect) => {
+    const token = "service-token-0123456789";
+    await using daemon = new Daemon({ routerServiceTokens: [{ token, allowAnyLoopback: true }] });
+    const between = new LossyNetwork(`http://127.0.0.1:${daemon.server.port}`);
+    const router = startRouter({
+      nodes: [{ nodeId: "node-1", origin: await between.up() }],
+      apiKeys: [{ key: KEY, principalId: "tenant-a", keyId: "a" }],
+      routeSecret: "s".repeat(32),
+      intentsDb: ":memory:",
+      capacityKey: "capacity-key",
+      nodeServiceToken: token,
+    });
+    await router.ready;
+    const client = connect(router.origin);
+    expect((await client.tell("open")).ok).toBe(true);
+    between.lose = ({ route }) => (route === "POST /v1/leases/:id/ops" ? "reply" : undefined);
+    expect(await client.tell("act")).toMatchObject({ code: "action_unknown_after_dispatch" });
+    // Never got there: it did not happen, and trying again is safe.
+    between.lose = ({ route }) => (route === "POST /v1/leases/:id/ops" ? "request" : undefined);
+    expect((await client.tell("act")).code).not.toBe("action_unknown_after_dispatch");
+    between.lose = () => undefined;
+    expect((await client.tell("close")).ok).toBe(true);
+    await client.stop();
+    await router.close();
+    await between.down();
+  },
+  60_000,
+);

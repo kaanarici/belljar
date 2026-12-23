@@ -2,8 +2,14 @@
 // A session on a server is ours from before it is asked for until the server says it is gone. What was sent and
 // not answered is not a failure: it is asked again until somebody knows. Python and Go do the same.
 import type * as Contracts from "@belljar/contracts";
-import { BelljarError, HTTP_V1_ROUTES, LeaseExpiredError, StaleGenerationError } from "@belljar/contracts";
-import { isUnsent, type LeaseRef, RemoteHttpError, type RemoteServer } from "./remote-http.ts";
+import {
+  BelljarError,
+  HTTP_V1_ROUTES,
+  isUnsent,
+  LeaseExpiredError,
+  StaleGenerationError,
+} from "@belljar/contracts";
+import { type LeaseRef, RemoteHttpError, type RemoteServer } from "./remote-http.ts";
 
 const FIRST_PAUSE_MS = 250;
 const MAX_PAUSE_MS = 2_000;
@@ -23,7 +29,7 @@ class Unanswered extends Error {}
 function isUnclear(error: unknown, isAskedAgain: boolean): boolean {
   if (error instanceof RemoteHttpError)
     return (
-      error.code === "placement_unknown" ||
+      ["placement_unknown", "owner_unreachable"].includes(error.code) ||
       (isAskedAgain ? error.status >= 500 : [502, 504].includes(error.status))
     );
   return !(error instanceof BelljarError) && (isAskedAgain || !isUnsent(error));

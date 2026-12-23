@@ -2,7 +2,13 @@
 // Finds out what an input really did, from what the server answered, where the tab went and what the page shows.
 // What the page does by itself counts for nothing, and when nobody can tell, the answer is that nobody can tell.
 import type * as Contracts from "@belljar/contracts";
-import { defined, formatEgressRefusedMessage, ignored, READ_ONLY_EGRESS_BLOCKED } from "@belljar/contracts";
+import {
+  defined,
+  formatEgressRefusedMessage,
+  ignored,
+  isDnsFailure,
+  READ_ONLY_EGRESS_BLOCKED,
+} from "@belljar/contracts";
 import { type QuietBrowserControl, redactUrl } from "@belljar/engine";
 import type { RawSnapshotResult, RefScope } from "@belljar/engine/internal";
 import type { Call, Traffic } from "../traffic.ts";
@@ -533,7 +539,7 @@ export class Settlement {
     if (!page || !reason) return undefined;
     const { url } = page;
     const failure = formatEgressRefusedMessage(url, reason);
-    const more = { outcome: "egress_refused", failure } as const;
+    const more = { outcome: isDnsFailure(reason) ? "action_failed" : "egress_refused", failure } as const;
     return (after) => ({ ...this.#result("refused", after, { reason }, more), page: { url, title: "" } });
   }
 

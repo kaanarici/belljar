@@ -35,16 +35,33 @@ You need Bun 1.4.4+ and Google Chrome. On Linux, install [Google Chrome](https:/
 ```bash
 git clone https://github.com/kaanarici/belljar.git && cd belljar
 bun install
-bun run belljar browse --help
+bun run belljar open https://news.ycombinator.com
 ```
 
-Help does not launch Chrome. To start a real session from the clone:
+That prints the page. To click and fill in, keep a browser open between commands:
 
 ```bash
-bun run belljar browse open https://news.ycombinator.com --allow https://news.ycombinator.com
+bun run belljar browse open https://news.ycombinator.com
+bun run belljar browse eval 'document.querySelector(".titleline > a").href'
+bun run belljar browse click --name More
 bun run belljar browse snapshot
 bun run belljar browse close
 ```
+
+A session reaches the site it was opened on. To let it reach others, list all of them: `--allow https://a.example --allow https://b.example`. `belljar browse --help` lists the commands, and each has its own `--help`. To type just `belljar`, from any folder, run `(cd packages/cli && bun link)` once.
+
+**A password the agent never sees.** Describe your secrets in a file that only you can read (`chmod 600 secrets.json`). The value itself stays in an environment variable:
+
+```json
+{ "secrets": [{ "name": "pw", "env": "APP_PASSWORD", "allowedOrigins": ["https://app.example.com"] }] }
+```
+
+```bash
+bun run belljar browse open https://app.example.com/login --secrets-file secrets.json
+bun run belljar browse fill --name Password --secret pw
+```
+
+It is filled on its own sites only, and hidden wherever the page shows it. MCP takes [the same file](#mcp).
 
 ### Install from release tarballs
 
@@ -54,13 +71,13 @@ bun run belljar browse close
 sha256sum -c SHA256SUMS.txt
 bun add ./belljar-sdk-0.1.0.tgz ./belljar-cli-0.1.0.tgz   # or: npm install ./belljar-*.tgz
 bunx belljar doctor
-bunx belljar browse open https://news.ycombinator.com --allow https://news.ycombinator.com
+bunx belljar open https://news.ycombinator.com
 mkdir -p .agents/skills/belljar && bunx belljar skill > .agents/skills/belljar/SKILL.md
 ```
 
 `@belljar/sdk` imports on Node 24+ and Bun 1.4.4+. The `belljar` CLI (`doctor`, `browse`, `mcp`, `skill`, `view`) needs Bun on `PATH`, including under `npx`.
 
-For MCP over stdio, run `bun run mcp` from the clone or use the [client configuration](#mcp). The MCP server opens its own sessions. A named `browse` session belongs to the CLI daemon.
+For MCP over stdio, run `bun run mcp` from the clone or [connect your agent](#mcp) with one line. The MCP server opens its own sessions. A named `browse` session belongs to the CLI daemon.
 
 For an agent, see the [skill](skills/belljar/SKILL.md). For the SDK, save this as `hn.ts` inside the clone and run `bun hn.ts`:
 
@@ -102,7 +119,7 @@ await session.act({ op: "reload" });
   Addresses on the page's own site leave the site out. Text of the page can't pass for a ref: there, `@e7` is written `\@e7`.
 - An open dialog, menu, list, calendar or alert comes first. A long page is read from the screen on, up to 500 lines and controls. Whatever is cut, there or in a long text, says so and how to get it, and a page that goes on has `truncated: true`. `snapshot({ search: "refund" })`, `searchSnapshot(/refund/)`, `browse snapshot --search` and MCP `search` look through up to 10,000, and `maxNodes` and `maxTextLength` raise the limits.
 - A second `snapshot()` tells only what changed since the one before, if the page is still the same document. `diff: false` always returns all of it.
-- To find controls on a long page, use `session.snapshot({ interactive: true, diff: false })`, `browse snapshot --interactive` or `interactive: true` on MCP `browser_open` and `browser_snapshot`. The view keeps the page header and each control's ancestors. Use a full snapshot to read status messages. Each view tracks its own diffs.
+- To find controls on a long page, use `session.snapshot({ interactive: true, diff: false })`, `browse snapshot --interactive` or `interactive: true` on MCP `browser_snapshot`. The view keeps the page header and each control's ancestors. Use a full snapshot to read status messages. Each view tracks its own diffs.
 - `goto()` waits up to 30 s for a page on every client; `timeoutMs` changes that. A page that takes longer returns the outcome `action_unknown_after_dispatch` with "navigation timed out after 30 s", so check `receipt.outcome`. A site the session may not reach throws.
 - To use a daemon or router instead of local Chrome, pass `createBrowser({ endpoint, apiKey })`. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). When every browser is busy, `open()` throws `LeaseRefusedError`; `open({ waitMs: 60_000 })` waits for one instead.
 - A session closes itself after 5 minutes. Ask for up to 24 hours with `ttlMs`, `--ttl-ms`, `ttl_ms` in Python or `TTLMs` in Go. It ends sooner when nobody has used it for 30 minutes, so a client that dies does not hold a browser all day. Calls, an attached driver, someone watching a live view and an open review link count as use. Asking for its status and a running recording do not. The next call then says that nobody used it, with the reason `idle_expired`.
@@ -236,7 +253,7 @@ Cookies and storage are saved only for `allowedOrigins`, and a profile opens onl
 | Open, read, act, tabs, screenshots | yes            | yes        | yes | yes           |
 | Upload and download files          | yes            | yes        | yes | yes           |
 | Pause for a person, live view      | yes            | pause only | yes | yes           |
-| Fill registered secrets            | yes            | no         | yes | no            |
+| Fill registered secrets            | yes            | yes        | yes | no            |
 | Record a run and download it       | yes            | yes        | yes | no            |
 | Tasks with your model              | yes            | yes        | yes | no            |
 | Persistent workspaces              | yes            | yes        | no  | no            |
@@ -420,15 +437,19 @@ Native `alert`/`confirm`/`prompt` dialogs are auto-handled by policy instead of 
 
 ### MCP
 
-`belljar mcp` serves its own browser sessions to Claude Code, Cursor, Codex or any MCP client, over stdio or loopback HTTP. APIs the session discovers can be added as tools at runtime. Replace the path with the absolute path to your clone:
+`belljar mcp` gives any MCP client browsers of its own. For Claude Code, run this in the clone:
 
-```json
-{
-  "mcpServers": {
-    "belljar": { "command": "bun", "args": ["/absolute/path/to/belljar/packages/cli/src/cli.ts", "mcp"] }
-  }
-}
+```bash
+claude mcp add belljar -- bun "$PWD/packages/cli/src/cli.ts" mcp
 ```
+
+Codex takes the same after `codex mcp add belljar --`. For Cursor, Claude Desktop and others, `bun run belljar mcp --print-config` prints the JSON to paste. Options go after `mcp` in both:
+
+- `--secrets-file secrets.json`: passwords, keys and one-time codes. It is [the same file](#quickstart) as in the shell. The agent calls `browser_fill_secret` with `"secret": "pw"`, and never sees the value. For a one-time code, add `"type": "totp"` to the secret and give it the base32 seed.
+- `--allow https://app.example.com`: the most that any session may reach. Without it, `browser_open` has to say.
+- `--allow-eval`: lets the agent run JavaScript on the page. It is off by default.
+
+The 18 tools take up about 10,000 characters of an agent's context. `browser_open` answers with the address, title and status; the agent then reads what it needs with `browser_snapshot`, or asks for the page at once with `snapshot: true`. JSON APIs that a site was seen to use, and with `--allow-dynamic-mutations` its forms, become tools at runtime.
 
 Runnable OpenAI, Anthropic and local-model examples live in [examples/llm/](examples/llm/), including a multi-step observe-act loop (`agent-loop.ts`) that sends the model only snapshot diffs. The agent skill in [skills/belljar/SKILL.md](skills/belljar/SKILL.md) teaches coding agents the same workflow.
 
@@ -438,7 +459,7 @@ Runnable OpenAI, Anthropic and local-model examples live in [examples/llm/](exam
 - **Forks are same-principal only.** A fork copies cookies and storage, so clones stay with the tenant that owns the source. Read-only branches block writes, but side-effecting GETs still go out.
 - **Platform verification.** Linux x86_64 with official Google Chrome is the primary platform, verified on every push and pull request by [GitHub Actions CI](.github/workflows/ci.yml) and locally via `bun run check:ci`. macOS with local Chrome works for developer-local use. Firecracker/KVM stays experimental with no automated KVM CI.
 - **Firecracker needs Linux x86_64 with `/dev/kvm`.** macOS and plain Linux run the local Chrome backend, which is not a multi-tenant boundary. The microVM paths are experimental and have no automated CI on real KVM.
-- **Capabilities are per surface.** `session.capabilities()` reports what the SDK can do. `belljar browse capabilities` and MCP `browser_capabilities` report only features their commands or tools can invoke (dialogs, tabs, handoff, humanize); the rest read `not_exposed_on_surface`. On Node 24, local sessions report raw CDP and Playwright mode as `bun_runtime_required`.
+- **Capabilities are per surface.** `session.capabilities()` reports what the SDK can do. `belljar browse capabilities` and MCP `browser_sessions` with a `sessionId` report only features their commands or tools can invoke; the rest read `not_exposed_on_surface`. On Node 24, local sessions report raw CDP and Playwright mode as `bun_runtime_required`.
 - **Not an anti-bot tool.** Belljar does not solve or bypass CAPTCHAs or challenges. The self-check shows Belljar looks like the same Chrome without automation; whether a site lets that Chrome in depends on the site and your network exit.
 - **Bring your own model and your own Chrome.** Belljar includes a bounded task loop but no model, and does not bundle or redistribute Chrome ([THIRD_PARTY.md](THIRD_PARTY.md)).
 

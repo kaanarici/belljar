@@ -37,7 +37,8 @@ function writePackage(dir: string, fields: Record<string, unknown>): void {
 
 /** Fails when a bundle imports anything other than a runtime builtin. */
 function assertSelfContained(file: string): void {
-  const text = readFileSync(file, "utf8");
+  // The scanner does not take the line that names the program, though JavaScript does.
+  const text = readFileSync(file, "utf8").replace(/^#!.*/, "");
   const transpiler = new Bun.Transpiler({ loader: "js" });
   const bare = transpiler
     .scanImports(text)

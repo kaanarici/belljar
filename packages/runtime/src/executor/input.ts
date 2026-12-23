@@ -25,6 +25,8 @@ import type { Sent } from "./settlement.ts";
 const MAX_UPLOAD_FILES = 20;
 const SCROLL_CHECK_MS = 35;
 const FILE_CHECK_MS = 20;
+const FRAME_RETRY_MS = 20;
+const FRAME_DRAWN_MS = 1_000;
 const REACH_TIMES = 3;
 /** What a drag needs of what it takes hold of. */
 const GRIP: Needs = { stays: true, presses: 1 };
@@ -120,6 +122,12 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
       const { button, count = 1, modifiers = [] } = step;
       const { box, before, rerenderSurvived } = await ready({ presses: count });
       await hand.point(box);
+      // Until Chrome has drawn a frame of another site for the first time, what is meant for it lands on the page around it.
+      const isLate = async () => place.frameIndex !== undefined && !(await call<boolean>("isPointedAt"));
+      for (const deadline = Date.now() + FRAME_DRAWN_MS; Date.now() < deadline && (await isLate()); ) {
+        await pause(FRAME_RETRY_MS);
+        await hand.point(box);
+      }
       const isNative = before.targetHasNativeAction && button !== "right";
       // Someone who expects something waits for that anyway.
       const mayAct = before.targetHasInlineHandler || isNative || step.expect;

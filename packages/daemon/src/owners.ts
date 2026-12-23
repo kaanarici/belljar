@@ -102,6 +102,8 @@ export class Owners {
     owner.place.release();
     this.#owners.delete(owner.slot);
     rmSync(this.#path(owner.slot, "json"), { force: true });
+    // What one that was lost had to say stays for whoever looks into it, until this daemon starts again.
+    if (owner.isOver) rmSync(this.#path(owner.slot, "log"), { force: true });
   }
 
   /** When it did not answer: one that is only busy stays. */
@@ -171,6 +173,8 @@ export class Owners {
     owner = await this.#reach(slot, () => isStarting, place);
     if (owner) return owner;
     child.kill("SIGKILL");
+    // It may have been up, while this process was not there to see it.
+    rmSync(this.#path(slot, "json"), { force: true });
     throw new HttpError(503, "service_unavailable", "owner_start_failed", 1_000, { retryable: true });
   }
 

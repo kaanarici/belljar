@@ -22,7 +22,10 @@ import { runtimeDir } from "./local-daemon.ts";
 import { until } from "./lock.ts";
 
 const STATE_PROBE_BYTES = 4_096;
-const LAUNCH_LIMIT_MS = 5_000;
+/** A slow machine is not a broken one. */
+const LAUNCH_LIMIT_MS = 20_000;
+/** What a session waits for Chrome, unless it is told otherwise. */
+const SESSION_WAIT_MS = 15_000;
 const EGRESS_LIMIT_MS = 1_500;
 const REAP_LIMIT_MS = 600;
 const NO_SANDBOX = /--(?:no-sandbox|disable-(?:setuid|seccomp-filter|namespace)-sandbox)/;
@@ -46,6 +49,13 @@ export interface DoctorCheck {
   readonly hint?: string;
   readonly ms: number;
 }
+
+const seconds = (ms: number) => `${(ms / 1_000).toFixed(1)} s`;
+/** A machine that passes, and on which sessions still will not always open. */
+export const slowLaunch = (ms: number): string | undefined =>
+  ms <= SESSION_WAIT_MS
+    ? undefined
+    : `Chrome took ${seconds(ms)} to start, and a session waits ${seconds(SESSION_WAIT_MS)}. Close other programs, or pass slotStartupTimeoutMs to createBrowser()`;
 
 /** `work` says what it found, or throws what is wrong. */
 export async function check(name: string, work: () => string | Promise<string>): Promise<DoctorCheck> {
@@ -154,10 +164,10 @@ const LAUNCH_FAILURES: readonly (readonly [RegExp, reason: string, hint: string]
     "Ensure Google Chrome can launch with --headless=new and stdio pipe fd 3/4 on this host",
   ],
 ];
-export function launchFailure(error: unknown): Unhealthy {
+export function launchFailure(error: unknown, afterMs = 0): Unhealthy {
   const message = messageOf(error);
   const [, reason, hint] = LAUNCH_FAILURES.find(([pattern]) => pattern.test(message)) ?? ["", "", ""];
-  return new Unhealthy(reason, message, hint);
+  return new Unhealthy(reason, `${message} (after ${seconds(afterMs)})`, hint);
 }
 
 function commandLineOf(pid: number): string {
@@ -302,13 +312,15 @@ export const DOCTOR: Command = {
         try {
           session = await browser.open({ allow: [] });
         } catch (error) {
-          throw launchFailure(error);
+          throw launchFailure(error, performance.now() - from);
         } finally {
           note();
         }
         coldLaunchMs = Math.max(1, Math.round(performance.now() - from));
         const { bootMode, engineDigest } = session.readiness;
-        return `Ready in ${coldLaunchMs}ms (boot=${bootMode}, digest=${engineDigest})`;
+        const slow = slowLaunch(coldLaunchMs);
+        if (slow) warnings.push(slow);
+        return `Chrome was ready in ${seconds(coldLaunchMs)} (boot=${bootMode}, digest=${engineDigest})`;
       });
       const open = session;
       if (open) {

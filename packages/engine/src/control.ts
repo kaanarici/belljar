@@ -2,7 +2,13 @@
 // The browser of one lease, as its session holds it. Every command goes through here: refused if the session may
 // only look, and held back while pages still have to be told about a new secret.
 import type * as Contracts from "@belljar/contracts";
-import { ActionRefusalError, ControlAuthError, EgressRefusedError, ignored } from "@belljar/contracts";
+import {
+  ActionRefusalError,
+  ControlAuthError,
+  EgressRefusedError,
+  ignored,
+  isDnsFailure,
+} from "@belljar/contracts";
 import type { Params, QuietCdpClient } from "./cdp.ts";
 import { Dialogs } from "./dialogs.ts";
 import type { RawSnapshotResult, RefScope } from "./dom-snapshot.ts";
@@ -347,9 +353,12 @@ export class QuietBrowserControl {
     const tab = await this.targets.open();
     if (url === undefined) return tab;
     const { receipt } = await this.navigate(url);
-    if (receipt.outcome === "egress_refused") {
+    const { outcome, refusalReason: reason, detail } = receipt;
+    if (outcome === "egress_refused" || isDnsFailure(reason)) {
       await this.targets.close(tab.targetId, before);
-      throw new EgressRefusedError(url, receipt.refusalReason ?? "origin_not_allowed", receipt.detail);
+      throw outcome === "egress_refused"
+        ? new EgressRefusedError(url, reason ?? "origin_not_allowed", detail)
+        : new ActionRefusalError(`${reason}`, `${url} did not load: ${detail}`);
     }
     return this.targets.info(tab.targetId);
   }

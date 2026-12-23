@@ -783,6 +783,60 @@ describe("draining and restarting", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  test("sessions a daemon had when it died are in its log as lost, once", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "belljar-lost-"));
+    const files = { journalDb: join(dir, "journal.sqlite"), auditDb: join(dir, "audit.sqlite") };
+    // It is still there, but as far as the others can tell it crashed.
+    const first = new Daemon(files);
+    const done = await first.open();
+    await done.end();
+    const { leaseId } = await first.open();
+    await first.server.audit.flush();
+    const db = await openDb(files.auditDb, []);
+    await db`DELETE FROM belljar_audit WHERE lease_id = ${leaseId}`;
+    for (let i = 0; i < 2; i++) {
+      await using next = new Daemon(files);
+      const lost = async () => (await next.ask("/v1/audit?event=lease.lost")).body.events;
+      await until(async () => (await lost()).length > 0);
+      await Bun.sleep(50);
+      expect((await lost()).map((entry: { leaseId: string }) => entry.leaseId)).toEqual([leaseId]);
+      const { events } = (await next.ask(`/v1/audit?leaseId=${leaseId}`)).body;
+      expect(events.map(({ event }: { event: string }) => event)).toEqual(["lease.created", "lease.lost"]);
+    }
+    await first.server.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("an end that was not in the log yet when the daemon died is there after the next start, once", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "belljar-end-"));
+    const files = { journalDb: join(dir, "journal.sqlite"), auditDb: join(dir, "audit.sqlite") };
+    const first = new Daemon(files);
+    const session = await first.open();
+    const { audit } = first.server;
+    const write = audit.write.bind(audit);
+    const gate = hold();
+    audit.write = async (record) => {
+      if (record.event === "lease.ended") await gate.promise;
+      return write(record);
+    };
+    const ending = session.end();
+    await until(() => first.browsers.active === 0);
+    await Bun.sleep(50);
+    const ends = async (daemon: Daemon) =>
+      (await daemon.ask(`/v1/audit?leaseId=${session.leaseId}`)).body.events.filter(
+        ({ id }: { id: string }) => id.startsWith("ended:"),
+      );
+    {
+      await using next = new Daemon(files);
+      await until(async () => (await ends(next)).length === 1);
+    }
+    gate.resolve();
+    await ending;
+    expect(await ends(first)).toHaveLength(1);
+    await first.server.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
   test("an idle daemon goes, a busy one stays", async () => {
     const gone = hold();
     const daemon = new Daemon({ idleShutdownMs: 300, onIdleShutdown: gone.resolve });

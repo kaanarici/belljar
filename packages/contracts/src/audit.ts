@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // The audit log: who did what to which lease. Entries name secrets, files and origins, never their contents.
-import { debuglog } from "node:util";
 import type { Db } from "./db.ts";
 import { badRequest, HttpError, jsonReply } from "./http-server.ts";
+import { ignored } from "./process.ts";
 import { decode, int, map, object, oneOf, text } from "./shape.ts";
+
+const log = ignored("audit");
 
 export const AUDIT_EVENT_TYPES = [
   "lease.created",
@@ -54,7 +56,8 @@ export interface AuditEvent {
   readonly meta?: Readonly<Record<string, string | number | boolean | undefined>>;
 }
 /** An `id` recorded twice keeps its first entry, so replicas can report the same event. */
-export type AuditRecord = Omit<AuditEvent, "id" | "tsMs" | "nodeId"> & { readonly id?: string };
+export type AuditRecord = Omit<AuditEvent, "id" | "tsMs" | "nodeId"> &
+  Partial<Pick<AuditEvent, "id" | "tsMs">>;
 
 export interface AuditQuery {
   readonly principalId?: string;
@@ -99,8 +102,12 @@ export class AuditLog {
     private readonly nodeId: string,
   ) {}
 
-  /** Never holds up or fails the request it reports. Ids made here sort in the order they were made. */
-  record({ id = Bun.randomUUIDv7(), ...record }: AuditRecord): void {
+  /** Never holds up or fails the request it reports. */
+  record(record: AuditRecord): void {
+    void this.write(record).catch(log);
+  }
+  /** Settles once it is written down, and fails when it cannot be. Ids made here sort in the order they were made. */
+  write({ id = Bun.randomUUIDv7(), ...record }: AuditRecord): Promise<void> {
     const entry: AuditEvent = { id, tsMs: Date.now(), nodeId: this.nodeId, ...record };
     const { principalId, leaseId = null, event, tsMs } = entry;
     const row = {
@@ -111,15 +118,15 @@ export class AuditLog {
       event,
       entry: JSON.stringify(entry),
     };
-    this.#writes = this.#writes
-      .then(async () => {
-        const db = await this.db;
-        await db`INSERT INTO belljar_audit ${db(row)} ON CONFLICT (id) DO NOTHING`;
-        if (db.options.filename === ":memory:" && ++this.#recorded % 1_000 === 0)
-          await db`DELETE FROM belljar_audit WHERE id NOT IN
-            (SELECT id FROM belljar_audit ORDER BY ts_ms DESC, id DESC LIMIT ${MEMORY_ENTRIES})`;
-      })
-      .catch((error: unknown) => debuglog("belljar")(`audit: could not record ${event}: ${error}`));
+    const written = this.#writes.then(async () => {
+      const db = await this.db;
+      await db`INSERT INTO belljar_audit ${db(row)} ON CONFLICT (id) DO NOTHING`;
+      if (db.options.filename === ":memory:" && ++this.#recorded % 1_000 === 0)
+        await db`DELETE FROM belljar_audit WHERE id NOT IN
+          (SELECT id FROM belljar_audit ORDER BY ts_ms DESC, id DESC LIMIT ${MEMORY_ENTRIES})`;
+    });
+    this.#writes = Promise.allSettled([written]);
+    return written;
   }
 
   async flush(): Promise<void> {

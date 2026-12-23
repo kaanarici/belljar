@@ -203,6 +203,21 @@ describe.each(databases)("placing sessions (%s)", (intentsDb) => {
     expect(acquired(fleet).reduce((a, b) => a + b)).toBe(1);
   });
 
+  test("a session the database could not hear of is not denied, and is found under its key", async () => {
+    await using fleet = await Fleet.start(1, {
+      intentsDb: intentsDb === ":memory:" ? freshFile() : intentsDb,
+    });
+    const { openDb } = await import("@belljar/contracts");
+    const location = intentsDb === ":memory:" ? join(dir, `${files}.sqlite`) : intentsDb;
+    const db = await openDb(location, []);
+    await db`ALTER TABLE belljar_sessions RENAME TO belljar_away`;
+    const key = randomUUID();
+    expect(refusal(await fleet.create(key))[1]).toBe("placement_unknown");
+    await db`ALTER TABLE belljar_away RENAME TO belljar_sessions`;
+    expect((await fleet.create(key)).status).toBe(201);
+    expect(acquired(fleet)).toEqual([1]);
+  });
+
   test("a request that is wrong is refused as the daemon refuses it, and the key stays free", async () => {
     await using fleet = await Fleet.start(1, { intentsDb });
     const key = randomUUID();
@@ -272,6 +287,21 @@ describe("a session behind a router", () => {
     }
     await fresh.close();
   });
+
+  test("is reached through a router that started while its database was down", async () => {
+    await using fleet = await Fleet.start(1);
+    const session = await fleet.open();
+    const lonely = fleet.replica({ intentsDb: "postgres://nobody@127.0.0.1:1/none" });
+    expect((await fleet.ask(session.at, "GET", {}, lonely)).body.state).toBe("leased");
+    expect(refusal(await fleet.ask("/readyz", "GET", {}, lonely))[2]).toBe("intent_store_unavailable");
+    let isGivenUp = false;
+    lonely.ready.catch(() => {
+      isGivenUp = true;
+    });
+    await Bun.sleep(1_500);
+    expect(isGivenUp).toBe(false);
+    await lonely.close();
+  }, 20_000);
 
   test("belongs to its tenant, and a handle that was tampered with is nothing", async () => {
     await using fleet = await Fleet.start(1);
@@ -411,6 +441,20 @@ describe("a session behind a router", () => {
       expect(got.filter((e) => e.endsWith(leaseId))).toHaveLength(1);
     }
   }, 40_000);
+
+  test("is in the log from its beginning, though its router died before it had written that down", async () => {
+    const auditDb = freshFile();
+    await using fleet = await Fleet.start(1, { auditDb });
+    const session = await fleet.open();
+    const { openDb } = await import("@belljar/contracts");
+    await (await openDb(auditDb, []))`DELETE FROM belljar_audit`;
+    await fleet.ask(session.at, "DELETE", { headers: session.headers });
+    const log = async () => (await fleet.ask("/v1/audit")).body.events;
+    await until(async () => (await log()).length === 2);
+    const [created, ended] = await log();
+    expect([created.event, ended.event]).toEqual(["lease.created", "lease.ended"]);
+    expect(created.tsMs).toBeLessThan(ended.tsMs);
+  });
 
   test("has one id, in every answer, event and receipt, and can be asked for by it", async () => {
     await using fleet = await Fleet.start(2, { allowLoopbackWebhooks: true });

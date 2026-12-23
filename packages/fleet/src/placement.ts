@@ -12,12 +12,13 @@ import {
   ignored,
   inTurn,
   type LeaseStatus,
+  type PendingLease,
   sha256Hex,
   type WireErrorBody,
 } from "@belljar/contracts";
+import type { Route } from "./handles.ts";
 import type { Intent, IntentKey, Intents } from "./intents.ts";
 import type { Node, Nodes } from "./nodes.ts";
-import type { Sessions } from "./sessions.ts";
 
 const log = ignored("placement");
 
@@ -29,7 +30,6 @@ export interface Placed {
   readonly node: Node;
   readonly bootId: string;
   readonly reply: CreateReply;
-  readonly isNew: boolean;
 }
 
 /** A create that may have started a session. Asking again with the same key finds out. */
@@ -45,7 +45,8 @@ export class Placement {
   constructor(
     private readonly nodes: Nodes,
     private readonly intents: Intents,
-    private readonly sessions: Sessions,
+    /** Writes a session down, before anyone hears of it. More than once if nobody knows whether it worked. */
+    private readonly onPlaced: (route: Route, acquired: PendingLease) => Promise<unknown>,
     private readonly fetch: typeof globalThis.fetch,
   ) {}
 
@@ -102,13 +103,18 @@ export class Placement {
     if (status === 201 || status === 202) {
       const reply = body as CreateReply;
       const { acquired, bootId = "" } = reply;
-      const { leaseId, deadlineMs } = acquired;
-      const { nodeId } = node;
-      await this.sessions.add({ leaseId, principalId: intent.tenantId, nodeId, bootId }, deadlineMs);
+      const route = { nodeId: node.nodeId, bootId, leaseId: acquired.leaseId, principalId: intent.tenantId };
       const change = { state: "accepted", bootId, acquired } as const;
-      if (!(await this.intents.change(intent, change))) return undefined;
+      const isMine = await this.onPlaced(route, acquired)
+        .then(() => this.intents.change(intent, change))
+        .catch((error: unknown) => {
+          // The session is there. Asking again with the same key finds it.
+          log(error);
+          throw unknown();
+        });
+      if (!isMine) return undefined;
       this.creates.accepted += 1;
-      return { status, node, bootId, reply, isNew: true };
+      return { status, node, bootId, reply };
     }
     const { error } = body as WireErrorBody;
     if (status === 429 && error.code === "capacity_refused") {
@@ -168,6 +174,6 @@ export class Placement {
     const status = (await answer.json()) as LeaseStatus;
     this.creates.replayed += 1;
     const reply = { handle: acquired.leaseId, bootId, acquired, status };
-    return { status: status.ready || status.retirement ? 201 : 202, node, bootId, reply, isNew: false };
+    return { status: status.ready || status.retirement ? 201 : 202, node, bootId, reply };
   }
 }

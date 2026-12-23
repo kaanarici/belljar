@@ -7,8 +7,10 @@ import {
   defined,
   formatEgressRefusedMessage,
   ignored,
+  isDnsFailure,
   messageOf,
   NAVIGATION_TIMEOUT_MS,
+  noSiteAt,
 } from "@belljar/contracts";
 import type { QuietCdpClient } from "./cdp.ts";
 import { leavesSite, parseTargetUrl, redactUrl, resolveAndValidateTarget } from "./egress.ts";
@@ -31,14 +33,19 @@ interface Browser {
 }
 
 /** How it ended. For a refusal, `detail` is its reason. */
-type Ending = Pick<Contracts.ActionReceipt, "outcome" | "detail" | "httpStatus"> & { finalUrl?: string };
+type Ending = Pick<Contracts.ActionReceipt, "outcome" | "detail" | "httpStatus"> & {
+  finalUrl?: string;
+  /** Of a page that was not refused and yet has one. */
+  reason?: string;
+};
 
 const refused = (detail: string): Ending => ({ outcome: "egress_refused", detail });
-/** Says it of the redirect when the address that was refused is not the one asked for. */
-const refusedAt = (origin: string, asked: string, reason: string): Ending =>
-  refused(
-    origin !== asked && /^(?:origin_not_allowed|ssrf_|dns_)/.test(reason) ? `redirect_${reason}` : reason,
-  );
+/** Why the request for `url` did not leave. Says it of the redirect when that is not the address asked for. */
+const unsent = (url: string, reason: string, asked = url): Ending => {
+  if (isDnsFailure(reason)) return { outcome: "source_blocked", detail: noSiteAt(url, reason), reason };
+  const isRedirect = url !== asked && /^(?:origin_not_allowed|ssrf_)/.test(reason);
+  return refused(isRedirect ? `redirect_${reason}` : reason);
+};
 const failed = (detail: string): Ending => ({ outcome: "action_failed", detail });
 /** It may have arrived anyway. */
 const unknown = (detail: string): Ending => ({ outcome: "action_unknown_after_dispatch", detail });
@@ -51,7 +58,8 @@ export async function navigate(
 ): Promise<Contracts.NavigateResult> {
   const startedAtMs = Date.now();
   const start = performance.now();
-  const { finalUrl = url, outcome, detail, httpStatus } = await go(browser, url, options, isReload);
+  const ended = await go(browser, url, options, isReload);
+  const { finalUrl = url, outcome, detail, httpStatus, reason } = ended;
   const isRefused = outcome === "egress_refused" && detail !== undefined;
   const navMs = Math.round(performance.now() - start);
   const shown = redactUrl(finalUrl);
@@ -66,7 +74,7 @@ export async function navigate(
     url: shown,
     httpStatus,
     detail: isRefused ? formatEgressRefusedMessage(shown, detail) : detail,
-    refusalReason: isRefused ? detail : undefined,
+    refusalReason: isRefused ? detail : reason,
   });
   return defined({ receipt, url: finalUrl, finalUrl, status: httpStatus, navMs });
 }
@@ -88,7 +96,7 @@ async function go(
   if (!asked) return refused("invalid_url");
   const checked = await resolveAndValidateTarget(asked, egressPolicy, asked.protocol === "https:");
   assertWanted();
-  if (!checked.allowed) return refused(checked.reason);
+  if (!checked.allowed) return unsent(url, checked.reason);
   if (browser.isClosed) return failed("control_closed_before_dispatch");
 
   tab.status = tab.refusedRedirect = tab.loadingFrom = tab.address = undefined;
@@ -141,7 +149,8 @@ async function go(
         .since(cursor)
         .items.findLast((one) => one.blockedReason && one.origin === origin && one.status === httpStatus) ??
       {};
-    if (blockedReason && httpStatus === 403) return refusedAt(origin, asked.origin, blockedReason);
+    if (isDnsFailure(blockedReason)) return { ...unsent(finalUrl, `${blockedReason}`), finalUrl, httpStatus };
+    if (blockedReason && httpStatus === 403) return unsent(origin, blockedReason, asked.origin);
     const isBlocked = blockedReason !== undefined || httpStatus === 403 || httpStatus === 429;
     const outcome = isBlocked ? "source_blocked" : "ok";
     return { finalUrl, httpStatus, outcome, detail: blockedReason };
@@ -181,7 +190,7 @@ function whyNot(
   if (reason?.startsWith("upstream_proxy_")) return failed(`upstream_proxy_failed: ${reason} (${errorText})`);
   // A site that hung up or could not be reached was not refused by anybody.
   if (status >= 500) return { outcome: "source_blocked", detail: `${errorText}: ${reason}` };
-  if (reason) return refusedAt(origin, asked, reason);
+  if (reason) return unsent(origin, reason, asked);
   if (hasUpstreamProxy && isTunnel) return failed(`upstream_proxy_failed (${errorText})`);
   if (errorText.includes("ERR_BLOCKED_BY_CLIENT")) return refused(errorText);
   return { outcome: "source_blocked", detail: errorText };

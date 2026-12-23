@@ -384,7 +384,7 @@ describe("downloads, uploads and PDF across SDK, CLI and MCP (real daemon + Chro
       await call("browser_act", { sessionId, steps });
       const downloads = await until(
         async () =>
-          (await call("browser_downloads", { sessionId })).downloads as Contracts.LeaseDownloadEntry[],
+          (await call("browser_download", { sessionId })).downloads as Contracts.LeaseDownloadEntry[],
         (d) => d.length === 3,
         "mcp downloads",
       );

@@ -1,23 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
 // `belljar open`: one page in a browser that is gone afterwards.
-import { messageOf, NAVIGATION_TIMEOUT_MS } from "@belljar/contracts";
+import { NAVIGATION_TIMEOUT_MS } from "@belljar/contracts";
 import { createBrowser, EgressRefusedError } from "@belljar/sdk";
-import { parseAllow } from "./allow.ts";
-import { CliError, type Command, EXIT_ERROR, flag, option, repeated } from "./command.ts";
+import { pageUrl, parseAllow } from "./allow.ts";
+import { CliError, type Command, EXIT_ERROR, endOf, flag, option, repeated } from "./command.ts";
 import { looksFrom, STEALTH_OPTIONS } from "./looks.ts";
 
 export const OPEN: Command = {
-  usage: "open <url> --allow <origin> [options]",
-  summary: "Open a URL in a single-use browser and print its accessibility snapshot.",
+  usage: "open <url> [options]",
+  summary:
+    "Print a page as text, from a browser that is gone afterwards. To click or fill in, use belljar browse open.",
   takes: [1, 1],
   options: {
-    allow: repeated("<origin>", "Allowed egress origin (repeatable; use '*' for public internet)"),
+    allow: repeated(
+      "<origin>",
+      "Site it may reach (repeatable; default: the one of <url>; '*' = all public sites)",
+    ),
     "timeout-ms": option("<ms>", "Navigation timeout in milliseconds (default: 30000)"),
     ...STEALTH_OPTIONS,
     json: flag("Emit JSON output"),
   },
   async run([target = ""], flags) {
-    const allow = parseAllow(flags.list("allow"), { isLoopbackAllowed: true });
+    const given = flags.list("allow");
+    const allow = parseAllow(given.length ? given : [pageUrl(target)], { isLoopbackAllowed: true });
     const timeoutMs = flags.whole("timeout-ms") ?? NAVIGATION_TIMEOUT_MS;
     const looks = looksFrom(flags);
     try {
@@ -32,13 +37,11 @@ export const OPEN: Command = {
       throw new CliError("navigation_failed", why, EXIT_ERROR, about);
     } catch (error) {
       if (error instanceof CliError) throw error;
-      const isUnlisted = error instanceof EgressRefusedError && error.reason === "origin_not_allowed";
-      if (!isUnlisted || allow.length) throw new CliError("open_failed", messageOf(error));
-      const origin = URL.parse(error.url)?.origin ?? error.url;
-      throw new CliError(
-        "open_failed",
-        `${origin} is not allowed (origin_not_allowed); pass --allow ${origin} or --allow "*" for public internet`,
-      );
+      if (!(error instanceof EgressRefusedError) || error.reason !== "origin_not_allowed")
+        throw endOf(error, "open_failed");
+      // The list is replaced by the flag, so the site itself has to be named again.
+      const all = [...allow, URL.parse(error.url)?.origin ?? error.url].map((origin) => `--allow ${origin}`);
+      throw new CliError("origin_not_allowed", `${error.detail}. To allow it: ${all.join(" ")}`);
     }
   },
 };

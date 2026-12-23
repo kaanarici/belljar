@@ -141,9 +141,20 @@ export function narrowEgressPolicy(parent: EgressPolicy, requested?: EgressPolic
   });
 }
 
+/** Whether a name led nowhere. Nobody refused anything then. */
+export const isDnsFailure = (reason = ""): boolean => /^dns_/.test(reason);
+/** A machine without a network does not know any name, so nobody is told that a site does not exist for sure. */
+export function noSiteAt(url: string, reason: string): string {
+  const host = URL.parse(url)?.hostname ?? url;
+  return reason === "dns_unavailable"
+    ? `no answer from DNS about ${host} (${reason}). Try again`
+    : `no site at ${host}, as DNS does not know that name (${reason}). Check the spelling, and that the machine with the browser is online`;
+}
+
 /** What happened, in no client's language. What to do about it is `adviceFor`. */
 export function formatEgressRefusedMessage(url: string, reason: string): string {
   const origin = URL.parse(url)?.origin ?? url;
+  if (isDnsFailure(reason)) return `${url} did not load: ${noSiteAt(url, reason)}`;
   if (reason === "origin_not_allowed")
     return `${origin} is not in this session's allow list (origin_not_allowed)`;
   if (reason === "ssrf_private_ip_blocked" && isLoopbackHost(URL.parse(url)?.hostname ?? ""))

@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import {
+  ActionRefusalError,
   ActionUnknownAfterDispatchError,
   ATTEMPT_HEADER,
   attachSnapshotHelpers,
@@ -14,6 +15,7 @@ import {
   HTTP_V1_ROUTES,
   ignored,
   isPlainObject,
+  isUnsent,
   LeaseExpiredError,
   messageOf,
   streamWatch,
@@ -24,7 +26,6 @@ import type * as Backend from "./backend.ts";
 import type { HeldSession } from "./held-session.ts";
 import { type DownloadTraceOptions, RemoteFiles } from "./remote-files.ts";
 import {
-  isUnsent,
   RemoteHttpError,
   type RemoteRequest,
   type RemoteServer,
@@ -178,7 +179,9 @@ export class RemoteSession implements Backend.SessionBackend {
       signal,
     });
     const { value, meta, evidence } = await request.catch(async (error: unknown) => {
-      if (error instanceof BelljarError || isUnsent(error)) throw error;
+      const isAnswer =
+        error instanceof BelljarError && (error as RemoteHttpError).code !== "owner_unreachable";
+      if (isAnswer || isUnsent(error)) throw error;
       // It was sent, so it may have happened, also when the caller no longer wants it.
       if (idempotencyKey && op !== "snapshot" && !(await this.#callOff(attempt)))
         throw new ActionUnknownAfterDispatchError(op, idempotencyKey, messageOf(error));
@@ -285,8 +288,12 @@ export class RemoteSession implements Backend.SessionBackend {
     try {
       return await this.#call("tabOpen", { url });
     } catch (error) {
-      if (!url || !(error instanceof RemoteHttpError) || error.code !== "egress_refused") throw error;
-      throw new EgressRefusedError(url, error.reason ?? "origin_not_allowed");
+      if (!url || !(error instanceof RemoteHttpError)) throw error;
+      const { code, reason = "" } = error;
+      const [, unknown] = /\((dns_\w+)\)/.exec(reason) ?? [];
+      if (unknown) throw new ActionRefusalError(unknown, reason);
+      if (code !== "egress_refused") throw error;
+      throw new EgressRefusedError(url, reason || "origin_not_allowed");
     }
   }
   switchTab = (targetId: string): Promise<Contracts.TabInfo> => this.#call("tabSwitch", { targetId });

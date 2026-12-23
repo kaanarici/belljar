@@ -301,7 +301,10 @@ class HttpClient:
 def is_unanswered(error: BelljarHttpError) -> bool:
     """Whether the server may have done what it was asked: it was sent, and nothing came back."""
     unsent = (ConnectionRefusedError, socket.gaierror, ssl.SSLError)
-    return error.status == 0 and not isinstance(getattr(error.__cause__, "reason", None), unsent)
+    if error.status:
+        # A router's word for it: its daemon did not answer.
+        return error.code == "owner_unreachable"
+    return not isinstance(getattr(error.__cause__, "reason", None), unsent)
 
 
 def _write_private_file(path: Path, content: str) -> None:
