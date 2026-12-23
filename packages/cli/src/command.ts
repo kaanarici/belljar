@@ -15,7 +15,7 @@ export const EXIT_ERROR = 1;
 /** The session is over, or its page is no longer what the command was about. */
 export const EXIT_STALE = 2;
 export const EXIT_REFUSED = 3;
-/** Nobody can say whether it was done. */
+/** No answer came, so nobody can say whether it was done. */
 export const EXIT_UNKNOWN = 4;
 
 /** Ends a command without an answer. Scripts read the code, people the message. */

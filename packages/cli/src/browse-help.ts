@@ -95,7 +95,10 @@ export const BROWSE_HELP = [
   ...Object.entries(COMMANDS).map(([name, [about]]) => `  ${name.padEnd(13)}${about}`),
   "",
   "For the options of one: belljar browse <command> --help. All take --json, and --session <name> to have several.",
-  "Exit codes: 1 failed or refused, 2 the session is over, 3 the server refused, 4 nobody can say whether it was done.",
+  "Exit codes: 0 done, 1 failed or refused, 2 there is no session or it is over, 3 the server refused, 4 no answer came,",
+  "so nobody can say whether it was done.",
+  "A step that was sent is 0, also when nothing shows that it worked, or when a question it raised was answered no. Its",
+  "effect tells them apart: effect=confirmed is one that worked. With --json it is .receipt.effect.",
   "Guide for agents: belljar skill",
 ].join("\n");
 

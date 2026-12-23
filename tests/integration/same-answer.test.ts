@@ -361,6 +361,8 @@ describe("dialogs", () => {
     const { sessionId } = (await call("browser_open", { url: `${origin}/ask`, allow: [origin] })).data;
     for (const target of ["#confirm", "#prompt", "#told"]) {
       const clicked = await browse("click", target);
+      // The click did what it was told, so a script goes on. What it asked about is in the text.
+      expect(clicked.code).toBe(0);
       expect(clicked.out).toContain("effect=unverifiable");
       expect(clicked.out).toContain("dismissed");
       const acted = await call("browser_act", { sessionId, steps: [{ op: "click", target }] });

@@ -11,13 +11,13 @@ import {
   tooLong,
   WIRE_LIMITS,
 } from "@belljar/contracts";
-import { RemoteHttpError } from "@belljar/sdk";
 import { loadSecretManifest, RemoteServer } from "@belljar/sdk/internal";
 import { isOfUse, pageUrl, parseAllow, policyFor } from "./allow.ts";
 import {
   assertArrived,
   closeSession,
   endSession,
+  isAnswer,
   isOver,
   OpenSession,
   refusalOf,
@@ -157,9 +157,8 @@ export async function openSession(
       json: body,
     });
   } catch (error) {
-    // No answer of the server itself: there may be a browser now. The next `open` like this one gets it.
-    if (!(error instanceof RemoteHttpError) || (error.status >= 500 && error.code === "internal_error"))
-      throw new CliError("create_failed", messageOf(error), EXIT_UNKNOWN);
+    // There may be a browser now. The next `open` like this one gets it.
+    if (!isAnswer(error)) throw new CliError("create_failed", messageOf(error), EXIT_UNKNOWN);
     if (error.status < 500) saved.forget(name);
     throw refusalOf(error);
   }

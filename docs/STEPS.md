@@ -86,6 +86,7 @@ console.log(receipt.steps.length, receipt.title); // 3 Thank you, Bo
 | `unverifiable`, `suspected_noop` | It was sent, and nothing shows that it worked | Look at the page before you repeat it |
 | `refused`                        | It was not done                               | Read `error.reason`                   |
 
+- **In the shell a step that was sent exits with 0,** also when nothing shows that it worked, or when a question it raised was answered no. A script that has to know reads `effect`: `belljar browse click --name Delete --json | jq -e '.receipt.effect == "confirmed"'`. Exit code 4 means that no answer came, so nobody can say whether it was done. `belljar browse --help` lists them all.
 - **To be told when an outcome is missing, name it.** `expect` takes `textContains` or `urlContains`:
 
   ```ts
@@ -116,7 +117,7 @@ console.log((await session.dialogs()).map(({ message, handledAction }) => `${mes
 ```
 
 - `once` accepts only the next dialog, and only until the next step has ended, whether one opened or not. `"accept"` goes on accepting, and `promptText` answers a `prompt`. In the shell and over MCP, accepting is for the next one unless you add `--persist` or `persist: true`.
-- A click whose only effect is an `alert` is `confirmed`. One that opens a `confirm` or `prompt` is not, because the default answer is no.
+- A click whose only effect is an `alert` is `confirmed`. One that opens a `confirm` or `prompt` is not, because the default answer is no. That is no error: the click did what it was told, and `belljar browse` exits with 0.
 - `beforeunload` is accepted, so that the session can leave a page.
 
 `browser.open({ enablePdfViewer: false })` downloads a PDF address instead of showing it. `goto()` then ends as the download begins; [get the file](SESSIONS.md#files) with `waitForDownload()`.

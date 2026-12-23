@@ -47,6 +47,10 @@ export interface Durable {
   readonly run: string;
 }
 
+/** The server's own answer. Without one nobody can say whether what was asked for was done. */
+export const isAnswer = (error: unknown): error is RemoteHttpError =>
+  error instanceof RemoteHttpError && !(error.status >= 500 && error.code === "internal_error");
+
 /** What the server refused, under its general code. The reason is in the message. */
 export function refusalOf(error: RemoteHttpError): CliError {
   const [, refused = ""] = /^action_refused:(.+)$/.exec(error.reason ?? "") ?? [];
@@ -169,10 +173,9 @@ export class OpenSession {
         throw lostWithServer(name);
       }
       if (isRefused(error)) throw outOfReach(name, state);
-      if (!(error instanceof RemoteHttpError))
-        throw durable
-          ? new CliError("action_unknown_after_dispatch", messageOf(error), EXIT_UNKNOWN)
-          : new CliError("op_failed", messageOf(error));
+      if (isChange && !isAnswer(error))
+        throw new CliError("action_unknown_after_dispatch", messageOf(error), EXIT_UNKNOWN);
+      if (!(error instanceof RemoteHttpError)) throw new CliError("op_failed", messageOf(error));
       const { code, status } = error;
       // Another server than the one it was opened on does not know it.
       const isLost = [401, 404].includes(status) && state.isLocal && this.server.origin !== state.endpoint;
