@@ -32,6 +32,7 @@ import {
   ACT_OPTIONS,
   assertKnown,
   EGRESS_OPTIONS,
+  EXTRACT_OPTIONS,
   FORK_OPTIONS,
   GOTO_OPTIONS,
   RUN_OPTIONS,
@@ -252,6 +253,24 @@ export class BrowserSession {
         : this.#act(step, { ...options }),
     );
     return assertDone(receipt, [step], options);
+  }
+
+  /**
+   * The text of what a CSS selector matches; with `all`, of everything it matches. Throws when a lone selector matches
+   * nothing. With a selector for each field it returns a value for each, and `null` for what is not there.
+   */
+  extract(selector: string, options?: { all?: false }): Promise<string>;
+  extract(selector: string, options: { all: true }): Promise<string[]>;
+  extract<const F extends Record<string, Contracts.ExtractFieldSpec>>(
+    fields: F,
+  ): Promise<{ [K in keyof F]: F[K] extends { all: true } ? string[] : string | null }>;
+  async extract(
+    what: string | Record<string, Contracts.ExtractFieldSpec>,
+    options?: { all?: boolean },
+  ): Promise<unknown> {
+    assertKnown("extract()", options, EXTRACT_OPTIONS);
+    const from = typeof what === "string" ? { selector: what, ...options } : { schema: what };
+    return (await this.act({ op: "extract", ...from })).value;
   }
 
   /** An "accept the next dialog" from before ends with this action, even if it never got as far as the page. */

@@ -14,9 +14,12 @@ import {
   decodeLiveViewInput,
   HttpError,
   ignored,
+  inTurn,
+  isPlainObject,
   jsonReply,
   type LiveViewMode,
   liveInputTurn,
+  PageNotRespondingError,
   readJson,
   replyToError,
   settlesWithin,
@@ -156,6 +159,27 @@ export async function liveFrame({ open, requestId }: LiveCall): Promise<Response
   });
 }
 
+/** How long Return waits for the page to take what the person did before it. */
+const LAST_INPUT_MS = 10_000;
+/** Sessions whose page has not answered to what a person did last. It may still take it, as one that was frozen does. */
+const unanswered = new WeakSet<RuntimeSession>();
+const MOST_KEPT = 64;
+const kept = new WeakMap<RuntimeSession, Map<string, Promise<object>>>();
+/** A browser whose connection breaks before the answer sends the request again by itself. It gets the first one's answer. */
+function answerOnce(
+  runtime: RuntimeSession,
+  key: string | undefined,
+  work: () => Promise<object>,
+): Promise<object> {
+  if (!key) return work();
+  const answers = kept.get(runtime) ?? new Map<string, Promise<object>>();
+  kept.set(runtime, answers);
+  const answer = answers.get(key) ?? work();
+  answers.set(key, answer);
+  for (const oldest of answers.keys()) if (answers.size > MOST_KEPT) answers.delete(oldest);
+  return answer;
+}
+
 /** What a person does, or their giving control back. */
 export async function liveInput({ req, requestId, open }: LiveCall, isReturn: boolean): Promise<Response> {
   if (!open().viewer.isInteractive)
@@ -164,11 +188,28 @@ export async function liveInput({ req, requestId, open }: LiveCall, isReturn: bo
   const { viewer, runtime } = open();
   const input = isReturn ? undefined : decodeLiveViewInput(body);
   if (input && !input.ok) throw badRequest(input.reason);
+  const work = async () => {
+    if (input)
+      return runtime
+        .dispatchHumanInput(input.value, { id: viewer.id, turn: liveInputTurn(body) })
+        .catch((error) => {
+          if (error instanceof PageNotRespondingError || !(error instanceof ActionRefusalError))
+            unanswered.add(runtime);
+          throw error;
+        });
+    const last = inTurn(runtime.control, async () => {
+      if (!unanswered.has(runtime)) return;
+      // Input goes before a timer, so once this is back the page has taken what was sent.
+      await runtime.control.evaluateIsolated("new Promise((done) => setTimeout(done))");
+      unanswered.delete(runtime);
+    });
+    if (!(await settlesWithin(last, LAST_INPUT_MS)) || unanswered.has(runtime))
+      throw new HttpError(409, "bad_request", "last_input_in_flight");
+    return { interval: runtime.writers.returnControl(viewer.id), turn: runtime.writers.turn };
+  };
   try {
-    const done = input
-      ? await runtime.dispatchHumanInput(input.value, { id: viewer.id, turn: liveInputTurn(body) })
-      : { interval: runtime.writers.returnControl(viewer.id), turn: runtime.writers.turn };
-    return jsonReply(200, { ok: true, ...done }, requestId);
+    const key = isPlainObject(body) && body.once ? `${viewer.id} ${body.once}` : undefined;
+    return jsonReply(200, { ok: true, ...(await answerOnce(runtime, key, work)) }, requestId);
   } catch (error) {
     if (!(error instanceof ActionRefusalError)) throw error;
     const status = error.reason === "unknown_key" ? 400 : 409;

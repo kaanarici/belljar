@@ -76,7 +76,7 @@ page "Practice shop" (http://127.0.0.1:4000/)
 await session.goto(`${shop}/order`);
 await session.act({ op: "fill", target: { name: "Name" }, value: "Ada" });
 await session.act({ op: "click", target: { role: "button", name: "Send" } });
-console.log((await session.act({ op: "extract", selector: "h1" })).value); // Thank you, Ada
+console.log(await session.extract("h1")); // Thank you, Ada
 ```
 
 A target is a control by its name, as a person would say it. A ref such as `@e3` or a CSS selector works too. [All steps](docs/STEPS.md): drag, select, keys, points on the screen and more.
@@ -89,7 +89,7 @@ await session.goto(`${shop}/login`);
 await session.act({ op: "fill", target: { name: "User" }, value: "ada" });
 await session.act({ op: "fill", target: { name: "Password" }, secret: "pw" });
 await session.act({ op: "click", target: { role: "button", name: "Sign in" } });
-console.log((await session.act({ op: "extract", selector: "h1" })).value); // Hello, ada
+console.log(await session.extract("h1")); // Hello, ada
 ```
 
 Run it with `PW="correct horse 9" bun first.ts`. The value is filled only on `allowedOrigins`, and hidden in the page text and pictures an agent gets. A request that carries it elsewhere is stopped if it is in [a form Belljar recognises](SECURITY.md#which-copies-of-a-secret-are-blocked).
@@ -106,7 +106,7 @@ if (mine.profile?.isNew) {
   await mine.act({ op: "click", target: { role: "button", name: "Sign in" } });
   await mine.saveProfile();
 }
-console.log((await mine.act({ op: "extract", selector: "h1" })).value); // Hello, ada
+console.log(await mine.extract("h1")); // Hello, ada
 ```
 
 The second run is signed in from the start. The login is encrypted, with its key beside it: that protects a copied file, [not a stolen laptop](SECURITY.md#the-key-of-saved-logins).
@@ -143,7 +143,7 @@ const { price } = await agent.extract<{ price: number }>("the price of the desk 
 });
 console.log(price); // 49
 await agent.run("Open the order page", { maxSteps: 5 });
-console.log((await session.act({ op: "extract", selector: "h1" })).value); // Order
+console.log(await session.extract("h1")); // Order
 ```
 
 The answer matches your schema or is refused, and a task that isn't finished throws. Whether it is the right price, or the task is really done, is still the model's word: check what matters, as the last line does. [What small models manage](docs/AGENT-TOOLS.md#with-your-own-model).
@@ -173,7 +173,7 @@ const page = remote.contexts()[0]!.pages()[0]!;
 await page.goto(shop);
 await release();
 await session.act({ op: "click", target: { name: "Order" } });
-console.log((await session.act({ op: "extract", selector: "h1" })).value); // Order
+console.log(await session.extract("h1")); // Order
 ```
 
 `release()` gives control back, and Belljar goes on where Playwright stopped. [When its time runs out first](docs/SESSIONS.md#other-programs-on-the-same-browser).

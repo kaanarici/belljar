@@ -49,7 +49,7 @@ print(picture.mime_type)  # image/png
 session.goto(f"{shop}/order")
 session.act({"op": "fill", "target": {"name": "Name"}, "value": "Ada"})
 session.act({"op": "click", "target": {"role": "button", "name": "Send"}})
-print(session.act({"op": "extract", "selector": "h1"})["value"])  # Thank you, Ada
+print(session.extract("h1"))  # Thank you, Ada
 ```
 
 ## 3. and 4. Sign in without showing the password, and stay signed in
@@ -65,7 +65,7 @@ if mine.profile.is_new:
     mine.act({"op": "fill", "target": {"name": "Password"}, "secret": "pw"})
     mine.act({"op": "click", "target": {"role": "button", "name": "Sign in"}})
     mine.save_profile()
-print(mine.act({"op": "extract", "selector": "h1"})["value"])  # Hello, ada
+print(mine.extract("h1"))  # Hello, ada
 ```
 
 Run it with `PW="correct horse 9"`. [What is hidden, and where logins are kept](../../docs/LOGINS.md).

@@ -59,8 +59,33 @@ A wrong field is refused by name before anything runs.
 await session.goto(`${shop}/board`);
 await session.act({ op: "drag", target: "#card", to: "#done" });
 await session.act({ op: "select", target: { name: "Toppings" }, value: ["Ham", "Olives"] });
-console.log((await session.act({ op: "extract", selector: "#done" })).value); // Done:Write tests
+console.log(await session.extract("#done")); // Done:Write tests
 ```
+
+`session.extract()` takes the `extract` step and hands you what it read: one text, all of them, or a value for each field, with `null` for a field that is not there.
+
+```ts
+await session.goto(shop);
+console.log(await session.extract("main li a", { all: true }));
+console.log(
+  await session.extract({
+    first: { selector: "main li" },
+    link: { selector: "main li a", attr: "href" },
+    sale: { selector: ".sale" },
+  }),
+);
+```
+
+```text
+[ "Desk lamp", "Chair", "Notebook" ]
+{
+  first: "Desk lamp $49",
+  link: "/item/lamp",
+  sale: null,
+}
+```
+
+It is `extract` in Python, with `all=True`. Go has `Extract` and `ExtractAll`, and takes fields as a step.
 
 `drag` works for what the browser drags (HTML5 drag and drop) and for libraries that follow the mouse, such as dnd-kit. A place that is covered or gone is refused before anything is touched. For a point, `receipt.evidence.hit` says what was there. `reload` is refused on a page that answered a form, since Chrome would send the form again.
 

@@ -126,6 +126,27 @@ func (s *BrowserSession) Act(ctx context.Context, step, options map[string]any) 
 	return receipt, checkDone(receipt, step)
 }
 
+// Extract returns the text of what a CSS selector matches. The error is an *ActionRefusalError when nothing does. For
+// a value for each of several fields, take the step {"op": "extract", "schema": ...} with Act.
+func (s *BrowserSession) Extract(ctx context.Context, selector string) (string, error) {
+	receipt, err := s.Act(ctx, map[string]any{"op": "extract", "selector": selector}, nil)
+	text, _ := receipt["value"].(string)
+	return text, err
+}
+
+// ExtractAll returns the text of everything a CSS selector matches, which may be nothing.
+func (s *BrowserSession) ExtractAll(ctx context.Context, selector string) ([]string, error) {
+	receipt, err := s.Act(ctx, map[string]any{"op": "extract", "selector": selector, "all": true}, nil)
+	values, _ := receipt["value"].([]any)
+	texts := make([]string, 0, len(values))
+	for _, value := range values {
+		if text, ok := value.(string); ok {
+			texts = append(texts, text)
+		}
+	}
+	return texts, err
+}
+
 func (s *BrowserSession) Snapshot(ctx context.Context, in SnapshotCatalogInput) (map[string]any, error) {
 	return s.Catalog.Snapshot(ctx, in)
 }

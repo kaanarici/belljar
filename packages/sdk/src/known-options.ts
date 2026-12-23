@@ -93,6 +93,7 @@ export const ACT_OPTIONS: Names<Contracts.ActOptions> = {
   humanize: true,
   signal: true,
 };
+export const EXTRACT_OPTIONS: Names<{ all?: boolean }> = { all: true };
 const { expect: _ofOneStep, ...OF_ANY_STEP } = ACT_OPTIONS;
 export const RUN_OPTIONS: Names<Contracts.BatchRunOptions> = { ...OF_ANY_STEP, stopOnError: true };
 export const SNAPSHOT_OPTIONS = { ...PAGE_OPS.snapshot.fields, signal: true };

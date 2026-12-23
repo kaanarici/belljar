@@ -183,6 +183,16 @@ class BrowserSession:
             receipt["snapshot"] = Snapshot(receipt["snapshot"])
         return assert_done(receipt, step) if _throws(options) else receipt
 
+    def extract(self, what: str | dict[str, dict[str, Any]], *, all: bool = False) -> Any:
+        """The text of what a CSS selector matches; with ``all=True`` a list of everything it matches.
+
+        Raises ``ActionRefusalError`` when a lone selector matches nothing. With a selector for each field, such as
+        ``{"title": {"selector": "h1"}, "links": {"selector": "a", "attr": "href", "all": True}}``, it returns a value
+        for each, and ``None`` for what is not there.
+        """
+        wanted = {"selector": what, "all": all} if isinstance(what, str) else {"schema": what}
+        return self.act({"op": "extract", **wanted}).get("value")
+
     def snapshot(self, **kwargs: Any) -> Snapshot:
         """What is on the page: ``["tree"]`` to read, and ``.find(role="button", name="Send")`` for one element.
 
