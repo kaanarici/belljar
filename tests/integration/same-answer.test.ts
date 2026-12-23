@@ -169,7 +169,7 @@ describe("a page longer than one snapshot", () => {
 
   test("MCP, TypeScript, Python and Go find it too", async () => {
     const call = clients.mcp();
-    const opened = await call("browser_open", { url: `${origin}/long`, allow: [origin] });
+    const opened = await call("browser_open", { url: `${origin}/long`, allow: [origin], snapshot: true });
     expect(opened.data).toMatchObject({ ok: true, truncated: true });
     const { sessionId } = opened.data;
     const found = await call("browser_snapshot", { sessionId, search: "link 2999" });
@@ -424,7 +424,7 @@ test("a key that does not exist is refused before anything is pressed", async ()
   const refused = await browse("press", "Banana", "input");
   expect(refused.code).not.toBe(0);
   expect(refused.err).toContain('Unknown key "Banana"');
-  expect((await browse("press", "Ctrl+A", "input")).err).toContain("use fill");
+  expect((await browse("press", "Ctrl+A", "input")).err).toContain("written Control+a");
   expect(await browse("press", "ArrowDown", "input")).toMatchObject({ code: 0 });
   await browse("close");
   const python = await clients.python(`
@@ -592,7 +592,7 @@ except belljar.BelljarHttpError as error:
     await call("browser_act", { sessionId, steps: [{ op: "click", target: "#report" }] });
     let files: { filename: string }[] = [];
     for (let i = 0; i < 100 && files.length === 0; i++) {
-      files = (await call("browser_downloads", { sessionId })).data.downloads;
+      files = (await call("browser_download", { sessionId })).data.downloads;
       await Bun.sleep(20);
     }
     const { path } = (await call("browser_download", { sessionId, filename: files[0]?.filename })).data;
