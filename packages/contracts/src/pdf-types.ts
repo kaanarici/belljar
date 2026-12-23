@@ -37,6 +37,8 @@ export interface LeaseDownloadEntry {
   sha256: string;
   /** What the site called it. */
   suggestedFilename: string;
+  /** Where it came from, without what may be a credential. Empty when Chrome did not say. */
+  url: string;
 }
 
 /** The longest one `waitForDownload` may take. */

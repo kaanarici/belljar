@@ -368,6 +368,7 @@ class WorkflowParityUnitTest(unittest.TestCase):
                                 "bytes": len(raw_blob),
                                 "suggestedFilename": "report final.bin",
                                 "sha256": blob_sha,
+                                "url": "https://example.com/report",
                             }
                         ]
                     },
@@ -415,6 +416,7 @@ class WorkflowParityUnitTest(unittest.TestCase):
                         bytes=len(raw_blob),
                         suggested_filename="report final.bin",
                         sha256=blob_sha,
+                        url="https://example.com/report",
                     )
                 ],
             )

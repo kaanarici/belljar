@@ -4,6 +4,7 @@ import { createBrowser, EgressRefusedError } from "@belljar/sdk";
 import { pageUrl, parseAllow } from "./allow.ts";
 import { CliError, type Command, EXIT_ERROR, endOf, flag, option, repeated } from "./command.ts";
 import { looksFrom, STEALTH_OPTIONS } from "./looks.ts";
+import { profileFrom } from "./profile-option.ts";
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 
@@ -17,6 +18,7 @@ export const OPEN: Command = {
       "<origin>",
       "Site it may reach (repeatable; default: the one of <url>; '*' = all public sites)",
     ),
+    profile: option("<name>", "With the login that belljar browse save-profile saved under this name"),
     "timeout-ms": option("<ms>", "Navigation timeout in milliseconds (default: 15000)"),
     ...STEALTH_OPTIONS,
     json: flag("Emit JSON output"),
@@ -26,10 +28,16 @@ export const OPEN: Command = {
     const allow = parseAllow(given.length ? given : [pageUrl(target)], { isLoopbackAllowed: true });
     const timeoutMs = flags.whole("timeout-ms") ?? DEFAULT_TIMEOUT_MS;
     const looks = looksFrom(flags);
+    const profile = profileFrom(flags);
     try {
       await using browser = createBrowser({ endpoint: "", warmPoolSize: 0, maxConcurrent: 1 });
       const ttlMs = Math.max(30_000, timeoutMs * 2);
-      await using session = await browser.open({ allow, ...looks, ttlMs });
+      await using session = await browser.open({ allow, ...looks, ttlMs, profile });
+      if (session.profile?.isNew)
+        throw new CliError(
+          "profile_not_found",
+          `Nothing is saved as "${profile}" yet. To sign in and save it: belljar browse open ${target} --profile ${profile}`,
+        );
       const { url, status, navMs, receipt } = await session.goto(target, { waitUntil: "load", timeoutMs });
       const snapshot = await session.snapshot({ diff: false });
       const about = { url, status, navMs, persona: session.persona, snapshot };

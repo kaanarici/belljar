@@ -14,7 +14,7 @@ import {
   toDialogPolicy,
   wrongStep,
 } from "@belljar/contracts";
-import type { QuietBrowserControl } from "@belljar/engine";
+import { type QuietBrowserControl, redactUrl } from "@belljar/engine";
 import {
   AUTOMATION,
   type Screencast,
@@ -35,7 +35,7 @@ import {
   withExpect,
 } from "./executor/steps.ts";
 import { Absence, HandoffController } from "./handoff.ts";
-import { captureProfile, restoreProfile } from "./page-state.ts";
+import { type Captured, captureProfile, restoreProfile } from "./page-state.ts";
 import { prepareReceiptEvidence, type ReceiptSigning, signPreparedReceiptEvidence } from "./receipts.ts";
 import { Recorder, type RecordingVideoExportOptions } from "./recorder.ts";
 import { redactSecrets } from "./redaction.ts";
@@ -102,6 +102,8 @@ export class RuntimeSession {
   #turn?: Promise<unknown>;
   #hasOneShotDialog = false;
   #isClosed = false;
+  /** What it was given of a saved login, or was last saved of it. */
+  #profile?: Captured;
 
   constructor(
     readonly control: QuietBrowserControl,
@@ -655,8 +657,9 @@ export class RuntimeSession {
     );
     return cookies.map(({ name, value }) => `${name}=${value}`).join("; ") || undefined;
   }
-  captureProfileData(allowedOrigins?: readonly string[]): ReturnType<typeof captureProfile> {
-    return captureProfile(this.control, allowedOrigins);
+  async captureProfileData(allowedOrigins?: readonly string[]): Promise<Captured> {
+    this.#profile = await captureProfile(this.control, allowedOrigins, this.#profile);
+    return this.#profile;
   }
   async restoreProfileData(
     data: Contracts.ProfileBundleData,
@@ -664,6 +667,7 @@ export class RuntimeSession {
   ): Promise<void> {
     using _turn = this.writers.enter(AUTOMATION);
     await restoreProfile(this.control, data, allowedOrigins);
+    this.#profile = { data, allowedOrigins: allowedOrigins ?? [] };
   }
 
   get downloadDirectory(): string | null {
@@ -675,9 +679,15 @@ export class RuntimeSession {
   /** The next finished download that no earlier call returned. */
   async waitForDownload(timeoutMs = 10_000): Promise<Contracts.LeaseDownloadEntry> {
     await this.enableDownloads();
-    const { filePath, receivedBytes, sha256, suggestedFilename } =
+    const { filePath, receivedBytes, sha256, suggestedFilename, url } =
       await this.#traffic.downloads.next(timeoutMs);
-    return { filename: basename(filePath), bytes: receivedBytes, sha256, suggestedFilename };
+    return {
+      filename: basename(filePath),
+      bytes: receivedBytes,
+      sha256,
+      suggestedFilename,
+      url: url && redactUrl(url),
+    };
   }
   /** Every file in the download folder, with its SHA-256. Downloads of the same name stay apart. */
   listDownloads(): Promise<Contracts.LeaseDownloadEntry[]> {

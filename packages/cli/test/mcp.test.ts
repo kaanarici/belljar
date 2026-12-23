@@ -25,6 +25,7 @@ const MCP_FEATURE_TOOLS: Partial<Record<SessionFeature, [tool: string, argument?
   tabs: ["browser_tabs"],
   humanize: ["browser_act", "humanize"],
   secrets: ["browser_fill_secret"],
+  profiles: ["browser_save_profile"],
 };
 const MCP_TOOL_FEATURES = Object.keys(MCP_FEATURE_TOOLS);
 
@@ -119,6 +120,7 @@ describe("MCP handler protocol", () => {
         "browser_yield",
         "browser_call",
         "browser_sessions",
+        "browser_save_profile",
         "browser_close",
         "browser_download",
         "browser_upload",

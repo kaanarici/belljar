@@ -118,6 +118,7 @@ type DownloadEntry struct {
 	Bytes             int64  `json:"bytes"`
 	SuggestedFilename string `json:"suggestedFilename"`
 	SHA256            string `json:"sha256"`
+	URL               string `json:"url"`
 }
 
 // DownloadedFile is a download that was fetched: its content in Data, or in the file at Path.

@@ -134,3 +134,100 @@ describe.each(CLIENTS)("%s", (name, command, more) => {
       expect(existsSync(join(home, "profiles", "master.key"))).toBe(where === "on this machine");
     }, 90_000);
 });
+
+describe("a login saved in one place is there in the others", () => {
+  const origin = site.url.origin;
+  for (const where of ["on this machine", "on a server"])
+    test(`from the shell to MCP and back ${where}`, async () => {
+      const env = {
+        ...clean,
+        ...(where === "on a server" ? remote : {}),
+        ...{ BELLJAR_HOME: join(root, `shell ${where}`), BELLJAR_DAEMON_IDLE_MS: "1000", APP_PW: PW },
+      };
+      const secrets = join(root, "secrets.json");
+      const pw = { name: "pw", env: "APP_PW", allowedOrigins: [origin] };
+      writeFileSync(secrets, JSON.stringify({ secrets: [pw] }), { mode: 0o600 });
+      const shell = async (...args: string[]) => {
+        const run = Bun.spawn([process.execPath, CLI, ...args], { env, stdout: "pipe", stderr: "pipe" });
+        const said = await Promise.all([new Response(run.stdout).text(), new Response(run.stderr).text()]);
+        return said.join("");
+      };
+      const names = [`shell-${where}`, `agent-${where}`].map((name) => name.replaceAll(" ", "-"));
+      const [mine = "", agents = ""] = names;
+
+      const opened = await shell(
+        ...["browse", "open", `${origin}/login`, "--profile", mine, "--secrets-file", secrets],
+      );
+      expect(opened).toContain(
+        `Nothing is saved as "${mine}" yet. Sign in, then: belljar browse save-profile`,
+      );
+      expect(await shell("browse", "save-profile")).toContain("Nothing was saved");
+      await shell("browse", "fill", "--name", "User", "ada");
+      await shell("browse", "fill", "--name", "Password", "--secret", "pw");
+      await shell("browse", "click", "--name", "Sign in");
+      expect(await shell("browse", "save-profile")).toContain(`Saved the login of ${origin} as "${mine}"`);
+      await shell("browse", "close");
+      expect(await shell("browse", "save-profile")).toContain("No active session");
+      const again = await shell("browse", "open", `${origin}/account`, "--profile", mine);
+      expect(again).not.toContain("Nothing is saved");
+      expect(await shell("browse", "snapshot")).toContain("Signed in as ada");
+      await shell("browse", "close");
+
+      const flags = ["--allow", origin, "--allow-loopback-egress", "--secrets-file", secrets];
+      const mcp = Bun.spawn([process.execPath, CLI, "mcp", ...flags], { env, stdin: "pipe", stdout: "pipe" });
+      const lines = mcp.stdout.pipeThrough(new TextDecoderStream()).getReader();
+      let rest = "";
+      const call = async (name: string, args: object) => {
+        const params = { name, arguments: args };
+        mcp.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params })}\n`);
+        mcp.stdin.flush();
+        for (;;) {
+          const end = rest.indexOf("\n");
+          if (end < 0) {
+            const { value, done } = await lines.read();
+            if (done) throw new Error("mcp ended");
+            rest += value;
+            continue;
+          }
+          const message = JSON.parse(rest.slice(0, end));
+          rest = rest.slice(end + 1);
+          if (message.id === 1) return JSON.parse(message.result.content[0].text);
+        }
+      };
+      try {
+        const kept = await call("browser_open", { url: `${origin}/account`, profile: mine });
+        expect(kept).toMatchObject({ title: "Signed in as ada", profile: { name: mine, isNew: false } });
+        const { sessionId, profile } = await call("browser_open", {
+          url: `${origin}/login`,
+          profile: agents,
+        });
+        expect(profile).toEqual({ name: agents, isNew: true });
+        const steps = [{ op: "fill", target: { name: "User" }, value: "ada" }];
+        await call("browser_act", { sessionId, steps });
+        await call("browser_fill_secret", {
+          ...{ sessionId, target: { name: "Password" }, secret: "pw", submit: true },
+        });
+        expect(await call("browser_save_profile", { sessionId })).toMatchObject({
+          profile: agents,
+          version: 1,
+        });
+        const bare = await call("browser_open", { url: `${origin}/account` });
+        expect((await call("browser_save_profile", { sessionId: bare.sessionId })).error.message).toContain(
+          "pass profile, a name, to browser_open",
+        );
+      } finally {
+        mcp.stdin.end();
+        await mcp.exited;
+      }
+      await shell("browse", "open", `${origin}/account`, "--profile", agents);
+      expect(await shell("browse", "snapshot")).toContain("Signed in as ada");
+      await shell("browse", "close");
+      if (where === "on this machine") {
+        // One page, and gone: with the login, and never as if there were one.
+        expect(await shell("open", `${origin}/account`, "--profile", mine)).toContain("Signed in as ada");
+        expect(await shell("open", `${origin}/account`, "--profile", "typo")).toContain(
+          'Nothing is saved as "typo"',
+        );
+      }
+    }, 120_000);
+});

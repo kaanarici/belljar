@@ -25,6 +25,8 @@ export interface SavedSession {
   readonly token: string;
   /** Whether it can be given secrets. */
   readonly hasSecrets?: boolean;
+  /** The saved login it was opened with. */
+  readonly profile?: string;
   /** How the last command left it. Where somebody else has been since, the next one is refused. */
   seen: Pick<SessionMetaDelta, "latestSnapshotId" | "humanInteractionSeq" | "turn">;
   unanswered?: Unanswered;

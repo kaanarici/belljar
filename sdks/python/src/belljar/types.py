@@ -162,6 +162,7 @@ class DownloadEntry:
     bytes: int
     suggested_filename: str
     sha256: str
+    url: str
 
     @classmethod
     def from_wire(cls, raw: dict[str, Any]) -> DownloadEntry:
@@ -170,6 +171,7 @@ class DownloadEntry:
             bytes=int(raw["bytes"]),
             suggested_filename=str(raw["suggestedFilename"]),
             sha256=str(raw["sha256"]),
+            url=str(raw["url"]),
         )
 
 

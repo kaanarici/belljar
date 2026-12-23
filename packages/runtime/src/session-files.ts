@@ -20,6 +20,7 @@ import {
   WIRE_LIMITS,
   writePrivateFile,
 } from "@belljar/contracts";
+import { redactUrl } from "@belljar/engine";
 import type { Downloads } from "./downloads.ts";
 
 /** How Chrome names a download until somebody asks for another name. */
@@ -47,7 +48,8 @@ export function listDownloads(downloads: Downloads): Promise<Contracts.LeaseDown
   const files = filesOf(downloads).map(async ({ filename, path, bytes, receipt }) => {
     const isSame = receipt?.sha256 && receipt.receivedBytes === bytes;
     const sha256 = isSame ? receipt.sha256 : await sha256OfFile(path);
-    return { filename, bytes, sha256, suggestedFilename: receipt?.suggestedFilename ?? filename };
+    const { suggestedFilename = filename, url = "" } = receipt ?? {};
+    return { filename, bytes, sha256, suggestedFilename, url: url && redactUrl(url) };
   });
   return Promise.all(files);
 }

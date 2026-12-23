@@ -72,6 +72,7 @@ export interface OpenRequest {
   readonly enablePdfViewer?: boolean;
   readonly extensionIds?: readonly string[];
   readonly secrets?: readonly string[];
+  readonly profile?: string;
   readonly ttlMs?: number;
   readonly looks: SessionStealthOptions;
 }
@@ -361,7 +362,7 @@ export class McpSessions {
     secrets: readonly RegisterLeaseSecretRequest[],
   ): Promise<ToolResult> {
     const { defaultStealth = {}, allowDynamicMutations = false } = this.limits;
-    const { looks, ttlMs = DEFAULT_TTL_MS } = request;
+    const { looks, profile, ttlMs = DEFAULT_TTL_MS } = request;
     const asked = normalizeSessionStealth(looks);
     const usual = normalizeSessionStealth(looks.stealth === false ? {} : defaultStealth);
     const stripResourceTypes: EgressPolicy["stripResourceTypes"] = stripResources
@@ -374,6 +375,7 @@ export class McpSessions {
       enablePdfViewer,
       extensionIds,
       ttlMs,
+      profile,
       persona: asked.persona ?? usual.persona,
       humanize: asked.humanize ?? usual.humanize,
     });
@@ -394,6 +396,7 @@ export class McpSessions {
         status,
         readOnly,
         persona: id && { id, preset, geo },
+        profile: session.profile && { name: session.profile.name, isNew: session.profile.isNew },
         secrets: secrets.length ? secrets.map(({ name }) => name) : undefined,
       };
       if (isWanted) {

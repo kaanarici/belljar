@@ -124,14 +124,22 @@ export async function importState(
   if (state.origin && state.origin !== "null") await control.evaluateIsolated(restoreScript(state));
 }
 
+/** What a profile holds, and whose it is. */
+export interface Captured {
+  readonly data: Contracts.ProfileBundleData;
+  readonly allowedOrigins: readonly string[];
+}
+
 /**
  * What a profile keeps: the cookies of its origins, and the storage of the page if it is one of theirs. Its origins
- * are those the session names in its allow list and, where that is the whole internet, the page's.
+ * are those the session names in its allow list and, where that is the whole internet, the page's. What the session
+ * began with stays, or a visit to one site would lose the login at another.
  */
 export async function captureProfile(
   control: QuietBrowserControl,
   wanted: readonly string[] = [],
-): Promise<{ data: Contracts.ProfileBundleData; allowedOrigins: string[] }> {
+  before?: Captured,
+): Promise<Captured> {
   const { url, origin, localStorage, sessionStorage, indexedDb } = await exportState(control);
   if (!url.startsWith("http"))
     throw new ProfileError(
@@ -140,19 +148,24 @@ export async function captureProfile(
     );
   const { allowedOrigins: named = [], allowLoopbackOrigins = [] } = control.options.egressPolicy;
   const own = [...named, ...allowLoopbackOrigins].filter((one) => !one.includes("*"));
-  const allowedOrigins = normalizeAllowedOrigins(wanted.length ? wanted : [...own, origin]);
+  const allowedOrigins = normalizeAllowedOrigins(
+    wanted.length ? wanted : [...own, origin, ...(before?.allowedOrigins ?? [])],
+  );
   const cookies = await readCookies(control, allowedOrigins);
-  const stored = { origin, localStorage, sessionStorage, indexedDb };
-  const isIncluded = allowedOrigins.includes(origin);
-  if (
-    !cookies.length &&
-    !(isIncluded && [localStorage, sessionStorage, indexedDb ?? []].some((one) => Object.keys(one).length))
-  )
+  const others = (before?.data.origins ?? []).filter((one) => one.origin !== origin);
+  const origins = [{ origin, localStorage, sessionStorage, indexedDb }, ...others].filter((one) =>
+    allowedOrigins.includes(one.origin),
+  );
+  const isEmpty = (one: Contracts.ProfileOriginStorage) =>
+    [one.localStorage, one.sessionStorage ?? {}, one.indexedDb ?? []].every(
+      (kept) => !Object.keys(kept).length,
+    );
+  if (!cookies.length && origins.every(isEmpty))
     throw new ProfileError(
       "empty",
       `Nothing was saved: ${allowedOrigins.join(", ")} set no cookies and stored nothing. Sign in first`,
     );
-  return { data: { cookies, origins: isIncluded ? [stored] : [], savedAtMs: Date.now() }, allowedOrigins };
+  return { data: { cookies, origins, savedAtMs: Date.now() }, allowedOrigins };
 }
 
 /** Brings a profile back: cookies now, and storage when the first page of each origin loads. */

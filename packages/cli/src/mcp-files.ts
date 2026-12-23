@@ -150,7 +150,7 @@ export const fileTools = (sessions: McpSessions, dir: OutputDir): Tool[] => [
   sessions.tool({
     name: "browser_trace",
     description:
-      "Record the session as a signed file, or replay one without a model, from traceId or tracePath with publicKeyPath or allowUnpinned. A replay stops where the page differs and fills no secret.",
+      "Record a signed file, or replay one without a model: a traceId, or tracePath with publicKeyPath or allowUnpinned. Replay stops where the page differs and fills no secret.",
     fields: {
       action: oneOf(["start", "stop", "list", "download", "replay"]),
       traceId: text(),

@@ -27,7 +27,7 @@ const FEATURE_RULES = {
   // Local pause/resume is controller state any role may set; the daemon refuses it on read grants.
   handoff: "rbt",
   // The daemon wants a full grant: a profile is every cookie of the site.
-  profiles: "mf",
+  profiles: "mfbt",
   tabs: "mbt",
   fork: "m",
   humanize: "mbt",
