@@ -4,27 +4,39 @@ import { realpathSync, statSync } from "node:fs";
 import { isAbsolute, sep } from "node:path";
 import type * as Contracts from "@belljar/contracts";
 import { ActionRefusalError, ignored, SecretVaultError } from "@belljar/contracts";
-import type { QuietBrowserControl } from "@belljar/engine";
+import { heldKeys, type QuietBrowserControl } from "@belljar/engine";
 
 import { pause } from "../waiting.ts";
 import { type Box, Hand, type Pace, type Pointer, type Send } from "./hand.ts";
 import { isHeard } from "./listeners.ts";
-import { type Aim, type Before, DEFAULT_TIMEOUT_MS, type Field, makeReady, type Ready } from "./place.ts";
+import {
+  type Aim,
+  type Before,
+  DEFAULT_TIMEOUT_MS,
+  type Field,
+  makeReady,
+  observe,
+  Place,
+  type Ready,
+} from "./place.ts";
 import type { Sent } from "./settlement.ts";
 
 const MAX_UPLOAD_FILES = 20;
 const SCROLL_CHECK_MS = 35;
 const FILE_CHECK_MS = 20;
+const REACH_TIMES = 3;
 
 export type InputStep = Extract<
   Contracts.ActionStep,
-  { op: "click" | "hover" | "upload" | "fill" | "type" | "press" | "select" | "scroll" }
+  { op: "click" | "drag" | "hover" | "upload" | "fill" | "type" | "press" | "select" | "scroll" }
 >;
 type Refusable = { ok: boolean; reason?: Contracts.ActionRefusalReason; detail?: string };
 
 export interface InputContext {
   readonly control: QuietBrowserControl;
   readonly aim: Aim;
+  /** Where a drag is to end. */
+  readonly drop?: Drop;
   readonly pace: Pace | null;
   readonly pointer: Pointer;
   readonly vault?: Contracts.SecretResolver;
@@ -55,9 +67,9 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
     secret !== undefined,
   );
 
-  /** For a step without an element: only what the page does next is watched. */
-  const observe = async (): Promise<Ready> => {
-    const before = await place.call<Before>("observe");
+  /** For a step that names no element. */
+  const watch = async (more?: { isFocus?: boolean; isPressed?: boolean }): Promise<Ready> => {
+    const before = await observe(aim, more);
     await on.guard();
     return { before, rerenderSurvived: false, box: aim.point ?? { x: 0, y: 0 } };
   };
@@ -68,9 +80,9 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
     place.frameIndex === undefined &&
     !hand.isHumanPointing;
   const ready = async (
-    needs: { isEnabled?: boolean; isUncovered?: boolean; also?: "focus" | "prepare" } = {},
+    needs: { isEnabled?: boolean; isUncovered?: boolean; also?: "focus" | "prepare"; stays?: boolean } = {},
   ): Promise<Ready> => {
-    if (aim.point) return observe();
+    if (aim.point) return watch({ isPressed: needs.isEnabled !== false });
     if (target === undefined)
       throw new ActionRefusalError("target_not_found", `${step.op} step missing valid target`);
     if (needs.also && isDirect) {
@@ -98,25 +110,35 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
       return found;
     }
     case "click": {
+      const { button, count, modifiers = [] } = step;
       const { box, before, rerenderSurvived } = await ready();
       await hand.point(box);
+      const isNative = before.targetHasNativeAction && button !== "right";
       // Someone who expects something waits for that anyway.
-      const mayAct =
-        before.targetHasInlineHandler || before.targetHasNativeAction || step.expect || aim.point;
+      const mayAct = before.targetHasInlineHandler || isNative || step.expect;
       const isAsked = !mayAct && place.frameIndex === undefined;
-      const { isHeard: heard, frameId } = isAsked ? await isHeard(control, "click", box) : {};
+      const kind = button === "right" ? "right_click" : "click";
+      const { isHeard: heard, frameId } = isAsked ? await isHeard(control, kind, box) : {};
       await hand.dwell(26, 88);
       await on.begin();
-      await hand.click();
-      const sent = { before, rerenderSurvived, isUnheard: heard === false, frameId, point: box };
+      await hand.holding(modifiers, () => hand.click(button, count));
+      const [{ name: apart } = {}] = heldKeys(["ControlOrMeta"]);
+      const isApart =
+        button === "middle" || heldKeys(modifiers).some(({ name }) => name === apart || name === "Shift");
+      const opensTab = before.targetIsAnchorLink && isApart;
+      const sent = { before, rerenderSurvived, isUnheard: heard === false, opensTab, frameId, point: box };
       return { ...sent, endedAtMs: Date.now() };
     }
+    case "drag":
+      return drag(on, hand, await ready({ stays: true }));
     case "press": {
       const { before, rerenderSurvived, done } =
-        target === undefined ? await observe() : await ready({ isUncovered: false, also: "focus" });
+        target === undefined
+          ? await watch({ isFocus: true })
+          : await ready({ isUncovered: false, also: "focus" });
       if (target !== undefined && !done) await call("focus");
       if (!done) await on.begin();
-      await hand.press(step.key);
+      await hand.chord(step.key);
       return { before, rerenderSurvived, endedAtMs: Date.now() };
     }
     case "fill":
@@ -125,21 +147,22 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
         secret === undefined
           ? ((step.op === "fill" ? step.value : step.text) ?? "")
           : await reveal(on, secret);
-      const { box, before, rerenderSurvived, done } = await ready(
-        step.op === "fill" ? { also: "prepare" } : {},
-      );
+      const isFocus = step.op === "type" && target === undefined;
+      const { box, before, rerenderSurvived, done } = isFocus
+        ? await watch({ isFocus })
+        : await ready(step.op === "fill" ? { also: "prepare" } : {});
       const sent = { before, rerenderSurvived, text };
       // Chrome gives keys to whatever has the focus, and the page around a frame can take that away from it. So
       // there a secret is written by our own code in the frame and never travels as keys.
       const isTyped = secret === undefined || place.frameIndex === undefined;
       if (!done) await on.begin();
-      if (isTyped && hand.isHumanPointing) {
+      if (isTyped && hand.isHumanPointing && !isFocus) {
         await hand.point(box);
         await hand.dwell(26, 88);
         await hand.click();
       }
       if (step.op === "type") {
-        await call("focus", { caretToEnd: true });
+        if (!isFocus) await call("focus", { caretToEnd: true });
         if (isTyped) await hand.type(text, step.delayMs);
         else await call("fill", { phase: "set", append: true, value: text });
         return sent;
@@ -169,12 +192,10 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
     case "select": {
       const { box: _, ...found } = await ready();
       await on.begin();
-      const done = await call<{ ok: boolean; selected?: string; error?: string }>("select", {
-        value: step.value,
-      });
-      if (!done.ok) throw new Error(done.error ?? `select failed for ${target}`);
-      const { selected = step.value } = done;
-      return { ...found, value: selected, text: selected };
+      type Selected = { ok: boolean; selected?: string | string[]; text?: string; error?: string };
+      const { ok, error, selected, text } = await call<Selected>("select", { value: step.value });
+      if (!ok) throw new Error(error ?? `select failed for ${target}`);
+      return { ...found, value: selected, text };
     }
     case "scroll":
       return scroll(step, on, hand, call);
@@ -222,13 +243,13 @@ function secretSender(on: InputContext, secret: string): Send {
 type Call = <T>(op: string, args?: object) => Promise<T>;
 
 async function scroll(
-  { y, deltaY }: Extract<InputStep, { op: "scroll" }>,
+  { y, deltaY, deltaX }: Extract<InputStep, { op: "scroll" }>,
   on: InputContext,
   hand: Hand,
   call: Call,
 ): Promise<Sent> {
   const { aim, pace } = on;
-  type Position = { scrollTop: number; scrollHeight: number; clientHeight: number };
+  type Position = { scrollTop: number; scrollHeight: number; clientHeight: number; scrollLeft?: number };
   type Reply = Refusable &
     Position & {
       rerenderSurvived: boolean;
@@ -240,6 +261,8 @@ async function scroll(
       target: aim.target ?? null,
       y: y ?? null,
       deltaY: deltaY ?? null,
+      deltaX: deltaX ?? null,
+      at: aim.point,
       mode,
     });
     if (reply.ok) return reply;
@@ -248,21 +271,27 @@ async function scroll(
       reply.detail ?? "scroll target not found",
     );
   };
-  const before = await aim.place.call<Before>("observe");
-  const answer = ({
-    scrollTop,
-    scrollHeight,
-    clientHeight,
-    scrollChanged,
-    rerenderSurvived,
-  }: Reply): Sent => ({
+  const before = await observe(aim);
+  const answer = ({ rerenderSurvived, scrollChanged, ok: _, rect: __, ...value }: Reply): Sent => ({
     before,
     rerenderSurvived,
     scrollChanged,
-    value: { scrollTop, scrollHeight, clientHeight },
+    value,
   });
   await on.begin();
-  if (pace?.scroll && (deltaY !== undefined || y !== undefined)) {
+  // At a point there may be a map as well, which takes the wheel and scrolls nothing.
+  if (aim.point && y === undefined) {
+    const { scrollTop, scrollLeft } = await ask("locate");
+    await hand.point(aim.point);
+    await hand.turn(deltaX ?? 0, deltaY ?? 0);
+    for (let i = 0; ; i++) {
+      await pause(SCROLL_CHECK_MS);
+      const now = await ask("read");
+      const isMoved = now.scrollTop !== scrollTop || now.scrollLeft !== scrollLeft;
+      if (isMoved || i === 3) return answer({ ...now, scrollChanged: isMoved });
+    }
+  }
+  if (pace?.scroll && deltaX === undefined && (deltaY !== undefined || y !== undefined)) {
     const start = await ask("locate");
     const { rect } = start;
     const over = rect?.width && rect.height ? { ...rect, x: rect.cx, y: rect.cy } : undefined;
@@ -281,6 +310,84 @@ async function scroll(
     if (last.scrollTop !== start.scrollTop) return answer({ ...last, scrollChanged: true });
   }
   return answer(await ask("apply"));
+}
+
+/** Where a drag is to end: found, and known to be free, before it begins. */
+export interface Drop {
+  readonly aim: Aim;
+  readonly node?: Contracts.SnapshotNode;
+  /** What was at the point. */
+  readonly hit?: string;
+  readonly isOpaque?: boolean;
+}
+
+export async function findDrop(
+  control: QuietBrowserControl,
+  aim: Aim,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
+): Promise<Drop> {
+  const { place, point, node, name, target = "" } = aim;
+  if (!point) {
+    await makeReady(aim, { timeoutMs, isEnabled: false, isDrop: true, stays: true }).catch((error) => {
+      if (name === undefined || !(error instanceof ActionRefusalError)) throw error;
+      throw new ActionRefusalError(
+        error.reason,
+        error.detail.replaceAll(target.replace("@n", "@e"), name).replaceAll(target, name),
+      );
+    });
+    return { aim, node };
+  }
+  const found = await place.call<{ hit: string; isOpaque: boolean } | null>("dropAt", point);
+  if (found) return { aim, ...found };
+  const { cssLayoutViewport: window } = await control.send<{
+    cssLayoutViewport: { clientWidth: number; clientHeight: number };
+  }>("Page.getLayoutMetrics");
+  throw new ActionRefusalError(
+    "target_not_found",
+    `There is nothing at ${point.x},${point.y}: the window is ${window.clientWidth}x${window.clientHeight}`,
+  );
+}
+
+async function drag(on: InputContext, hand: Hand, { before, rerenderSurvived }: Ready): Promise<Sent> {
+  const { control, aim, drop } = on;
+  const { place, point, frameIndex } = { ...drop?.aim, frameIndex: drop?.aim.place.frameIndex };
+  const whereTo = async (): Promise<Box> => {
+    if (point) return point;
+    const { offset } =
+      frameIndex === undefined ? new Place(control) : await Place.inFrame(control, frameIndex);
+    const found = await place?.call<{ cx: number; cy: number; width: number; height: number } | null>(
+      "dropBox",
+    );
+    if (!found)
+      throw new ActionRefusalError("node_detached", "what it was to be dropped on is gone; it was put back");
+    return { x: found.cx + offset.x, y: found.cy + offset.y, width: found.width, height: found.height };
+  };
+  const to = await whereTo();
+  /** Scrolling to one can have moved the other, and a page that still loads moves both. */
+  const reach = async (): Promise<boolean> => {
+    for (let i = 0; i < REACH_TIMES; i++) {
+      const start = aim.point ?? (await makeReady(aim, { timeoutMs: DEFAULT_TIMEOUT_MS, stays: true })).box;
+      await hand.point(start);
+      const { x, y } = on.pointer.at ?? start;
+      const { offset } = aim.place;
+      const look = { distance: Math.hypot(to.x - x, to.y - y), at: { x: x - offset.x, y: y - offset.y } };
+      const seen = await aim.place.call<{ isCanvas: boolean } | null>("beforeDrag", look);
+      if (seen) return seen.isCanvas;
+    }
+    throw new ActionRefusalError("target_unstable", `Target moved away from under the mouse: ${aim.target}`);
+  };
+  const isCanvas = await reach();
+  await on.begin();
+  await hand.drag({
+    onCarried: (listener) =>
+      control.on("Input.dragIntercepted", (params) => listener(params as { data: object })),
+    isHeld: !isCanvas,
+    to: whereTo,
+  });
+  const ends = [before.hit ?? aim.name ?? aim.target, drop?.hit ?? drop?.aim.name ?? drop?.aim.target];
+  const hit = before.hit || drop?.hit ? ends.join(" -> ") : undefined;
+  const isOpaque = before.isOpaque || drop?.isOpaque || frameIndex !== aim.place.frameIndex;
+  return { before: { ...before, hit, isOpaque }, rerenderSurvived, endedAtMs: Date.now() };
 }
 
 async function upload(

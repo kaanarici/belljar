@@ -48,6 +48,11 @@ belljar browse fill --name Password --secret pw   # see "Secrets and TOTP"
 belljar browse snapshot --diff          # only lines that changed
 belljar browse fill @e4 --stdin < value.txt   # value never echoed
 belljar browse hover @e9
+belljar browse click @e9 --button right   # or --count 2, --modifiers Shift,ControlOrMeta
+belljar browse drag @e3 @e8               # or --name Write --to-name Done; both ends can be a point: 120,80
+belljar browse select @e5 Ham Cheese      # several, where the list takes them
+belljar browse press ControlOrMeta+a
+belljar browse reload
 belljar browse back
 belljar browse scroll 600
 belljar browse dialog accept            # accept the NEXT dialog only, then dismiss (--persist keeps accepting, --text fills a prompt)
@@ -81,7 +86,7 @@ const receipt = await session.act({ op: "click", target: more }, { returnSnapsho
 console.log(receipt.effect, receipt.snapshot?.tree);
 ```
 
-Steps for `act()`, with their fields: `goto` (`url`), `click` and `hover` (`target`), `fill` (`target`, and `value` or `secret`), `type` (`target`, and `text` or `secret`), `select` (`target`, `value`), `press` (`key`, `target?`), `scroll` (`deltaY` or `y`, `target?`), `back`, `forward`, `upload` (`target`, `files`), `waitFor` (`selector`, `text` or `networkIdle`), `extract` (`selector?`, `all?`, `schema?`) and `eval` (`fn`). A wrong field is refused by name before anything runs. `session.run([...steps])` runs a batch with one receipt and stops at the first step that fails.
+Steps for `act()`, with their fields: `goto` (`url`), `click` (`target`, `button?`: `"right"` or `"middle"`, `count?`: 2 for a double click, `modifiers?`: a list of `Alt`, `Control`, `ControlOrMeta`, `Meta`, `Shift`), `drag` (`target`, `to`), `hover` (`target`), `fill` (`target`, and `value` or `secret`), `type` (`text`, or `secret` with a `target`; without a `target` it goes to what has the focus), `select` (`target`, `value`: one, or a list for several), `press` (`key`, also several together such as `Control+a`, `target?`), `scroll` (`deltaY`, `deltaX` or `y`, `target?`), `back`, `forward`, `reload`, `upload` (`target`, `files`), `waitFor` (`selector`, `text` or `networkIdle`), `extract` (`selector?`, `all?`, `schema?`) and `eval` (`fn`). A wrong field is refused by name before anything runs. For `click`, `drag`, `hover` and `scroll` a target can also be a point `{ x, y }` in the screenshot; `evidence.hit` says what was there. To write at a point, click it and then `type` without a target. `session.run([...steps])` runs a batch with one receipt and stops at the first step that fails.
 
 `act()`, `run()` and `goto()` throw for a refused or failed step, with `reason` and `receipt` on the error. In a loop that hands results to a model, pass `{ throwOnRefusal: false }` and read `receipt.ok` and `receipt.error`.
 

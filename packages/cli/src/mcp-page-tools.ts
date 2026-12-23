@@ -55,7 +55,7 @@ import {
   whole,
 } from "./mcp-tool.ts";
 
-const HUMANIZE = loose("true or { speed, seed, ... }", "boolean", "object");
+const HUMANIZE = loose("", "boolean", "object");
 const NAVIGATION = { waitUntil: "load", timeoutMs: 30_000 } as const;
 
 function decoded<T>(name: string, decode: (raw: unknown) => DecodeResult<T>, raw: unknown): T | undefined {
@@ -65,7 +65,7 @@ function decoded<T>(name: string, decode: (raw: unknown) => DecodeResult<T>, raw
   throw invalid(`Invalid ${name}: ${result.reason}`);
 }
 
-const ALLOW = texts('"https://example.com", ..., or "*" for all public sites', { minItems: 1 });
+const ALLOW = texts("Origins such as https://a.com, or * for all public sites", { minItems: 1 });
 /** What the operator lets a session reach at most, if anything is said about it. */
 const limitOf = (ceiling: readonly string[]) =>
   ceiling.length ? ` (default and most: ${ceiling.join(", ")})` : "";
@@ -81,12 +81,12 @@ function openTool(sessions: McpSessions, ceiling: readonly string[]): Tool {
       interactive: bool("Also read its controls"),
       readOnly: bool("Only GET, HEAD, OPTIONS"),
       ttlMs: whole(1_000, WIRE_LIMITS.MAX_TTL_MS, `Default ${DEFAULT_TTL_MS}`),
-      secrets: texts("Names; default: all for these sites"),
+      secrets: texts("Default: all for these sites"),
       stripResources: bool("No images, media, fonts"),
       enablePdfViewer: bool("false: download PDFs"),
       extensionIds: texts("", { maxItems: MAX_EXTENSIONS_PER_LEASE }),
       maxBytes: whole(1),
-      stealth: loose("Look and move like a person", "boolean", "object"),
+      stealth: loose("Human-like", "boolean", "object"),
       persona: loose("A preset such as mobile, or { preset, geo, locale, ... }", ...["string", "object"]),
       humanize: HUMANIZE,
     },
@@ -114,7 +114,7 @@ const WORDS: Readonly<Record<string, string>> = {
   diffOnly: "Only what changed",
   search: "Only lines with this text",
   contextLines: "",
-  after: "Last cursor",
+  after: "",
   waitMs: "",
   query: "",
 };
@@ -146,7 +146,7 @@ const actTool = (sessions: McpSessions, allowEval: boolean): Tool =>
   sessions.tool({
     name: "browser_act",
     description:
-      'Take steps in order, up to one that is refused or fails (isError). Answers with receipts and what changed. effect "confirmed" was seen to work; on "unverifiable" or "suspected_noop", look before you repeat it.',
+      'Take steps in order, up to one that is refused or fails (isError). Answers with receipts and what changed. Unless its effect is "confirmed", look before you repeat a step.',
     fields: {
       steps: stepsSchema(allowEval),
       gotoUrl: text("Go here first"),
@@ -409,7 +409,7 @@ export const pageTools = (
   }),
   tool({
     name: "browser_close",
-    description: "End a session and its Chrome.",
+    description: "End a session.",
     fields: { sessionId: text() },
     needs: ["sessionId"],
     hints: ADDING,
@@ -437,7 +437,7 @@ export const fetchTool = (sessions: McpSessions, ceiling: readonly string[], isR
       format: oneOf(FORMATS),
       maxChars: whole(1, undefined, `Default ${FETCHED_CHARS}`),
       from: whole(0, undefined, "Skip so many characters"),
-      profileId: text("Remote server only"),
+      profileId: text(),
       maxBytes: whole(1, MAX_FETCH_MAX_BYTES),
       timeoutMs: whole(1, 120_000),
     },

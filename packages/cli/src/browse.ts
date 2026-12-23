@@ -84,7 +84,12 @@ function aimed(
   if (name || role) return [{ role, name, exact }, ...args];
   if (exact) throw badRequest("--exact needs --name");
   const [target, ...rest] = args;
-  return [target, ...rest];
+  return [target && pointOr(target), ...rest];
+}
+/** `120,80` is a point: no CSS selector looks like that. */
+function pointOr(target: string): Contracts.ActionTarget {
+  const [, x, y] = /^(\d+(?:\.\d+)?),(\d+(?:\.\d+)?)$/.exec(target) ?? [];
+  return x && y ? { x: Number(x), y: Number(y) } : target;
 }
 
 /** A command that takes one step on the page. */
@@ -107,7 +112,7 @@ const taking = (
     if (hasFailed(receipt)) {
       // A page can make what was typed its own, and then nobody knows it by sight.
       const why = (effect === "refused" || !isTyped) && error;
-      const typed = "value" in step ? step.value : "text" in step && step.text;
+      const typed = step.op === "fill" ? step.value : step.op === "type" && step.text;
       const shown = why && typed ? why.replaceAll(typed, "[what was typed]") : why;
       const detail = tell(shown || `${op} failed (${effect})`);
       const reason = evidence.reason ?? outcome;
@@ -128,7 +133,12 @@ const taking = (
       outcome === "action_unknown_after_dispatch"
         ? "\nNobody can say whether it worked: look at the page before you do it again"
         : "";
-    const done = [DONE[op] ?? `Ran ${op}`, op === "press" ? step.op === "press" && step.key : receipt.target]
+    const { hit } = evidence;
+    const done = [
+      DONE[op] ?? `Ran ${op}`,
+      op === "press" ? step.op === "press" && step.key : receipt.target,
+      hit && `on ${hit}`,
+    ]
       .filter(Boolean)
       .join(" ");
     return { payload: { receipt }, text: tell(`${done} (effect=${effect}${where})${tab}${doubt}`) };
@@ -136,6 +146,8 @@ const taking = (
 });
 const DONE: Partial<Record<Contracts.ActionStep["op"], string>> = {
   click: "Clicked",
+  drag: "Dragged",
+  reload: "Reloaded",
   hover: "Hovered",
   fill: "Filled",
   type: "Typed into",
@@ -159,6 +171,7 @@ function typed<const Field extends string>(field: Field, given: string | undefin
   const text = given ?? readFileSync(0, "utf8").replace(/\r?\n$/, "");
   return { [field]: text } as Record<Field, string>;
 }
+const MAX_CHOICES = 100;
 const AIMED = "<target> | --name N [--role R]";
 /** A step that aims at something and takes from `min` to `max` arguments more. */
 const aiming = (
@@ -182,7 +195,43 @@ const aiming = (
 };
 
 const STEP_VERBS: Readonly<Record<string, SessionVerb>> = {
-  click: aiming("click", "", [0, 0], (target) => ({ op: "click", target }), DURABLE_OPTIONS),
+  click: aiming(
+    "click",
+    " [--button B] [--count N] [--modifiers M,...]",
+    [0, 0],
+    (target, _, flags) => ({
+      op: "click",
+      target,
+      button: flags.text("button") as "right" | undefined,
+      count: flags.whole("count", 1),
+      modifiers: flags.text("modifiers")?.split(",") as Contracts.KeyModifier[] | undefined,
+    }),
+    {
+      button: option("<left|right|middle>", "right opens the menu of the page"),
+      count: option("<n>", "2 is a double click"),
+      modifiers: option(
+        "<keys>",
+        "Held down: Shift, Alt, Control, Meta or ControlOrMeta, with commas between",
+      ),
+      ...DURABLE_OPTIONS,
+    },
+  ),
+  drag: aiming(
+    "drag",
+    " (<to> | --to-name N [--to-role R])",
+    [0, 1],
+    (target, [given], flags) => {
+      const [name, role] = [flags.text("to-name"), flags.text("to-role")];
+      const isNamed = Boolean(name || role);
+      if (isNamed === (given !== undefined)) throw badRequest("Say where to: <to>, or --to-name");
+      return { op: "drag", target, to: isNamed ? { name, role } : pointOr(given ?? "") };
+    },
+    {
+      "to-name": option("<name>", "Onto the control with this in its name"),
+      "to-role": option("<role>", "And of this kind"),
+      ...DURABLE_OPTIONS,
+    },
+  ),
   hover: aiming("hover", "", [0, 0], (target) => ({ op: "hover", target }), HUMANIZE_OPTIONS),
   fill: aiming(
     "fill",
@@ -200,9 +249,13 @@ const STEP_VERBS: Readonly<Record<string, SessionVerb>> = {
   ),
   select: aiming(
     "select",
-    " <value>",
-    [1, 1],
-    (target, [value = ""]) => ({ op: "select", target, value }),
+    " <value>...",
+    [1, MAX_CHOICES],
+    (target, [value = "", ...more]) => ({
+      op: "select",
+      target,
+      value: more.length ? [value, ...more] : value,
+    }),
     DURABLE_OPTIONS,
   ),
   press: taking(
@@ -226,6 +279,7 @@ const STEP_VERBS: Readonly<Record<string, SessionVerb>> = {
     HUMANIZE_OPTIONS,
   ),
   back: taking("back", [0, 0], () => ({ op: "back" }), {}),
+  reload: taking("reload", [0, 0], () => ({ op: "reload" }), {}),
   forward: taking("forward", [0, 0], () => ({ op: "forward" }), {}),
   text: taking(
     "text [<selector>] [--all]",

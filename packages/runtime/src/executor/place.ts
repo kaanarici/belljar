@@ -54,6 +54,7 @@ export interface Aim {
   readonly point?: Point;
   readonly snapshotId?: number;
 }
+type Aimed = { readonly target?: ActionTarget; readonly timeoutMs?: number };
 
 const isPoint = (target: ActionTarget): target is Point =>
   typeof target === "object" && "x" in target && target.ref === undefined;
@@ -68,15 +69,19 @@ const describeQuery = ({ role, name }: ActionQueryTarget) =>
 /** What receipts call the target of a step. */
 export function describeTarget(step: ActionStep): string | undefined {
   // It may be a step that was refused for making no sense.
-  const { url, selector, target } = Object(step) as {
+  const { url, selector, target, to } = Object(step) as {
     url?: string;
     selector?: string;
     target?: ActionTarget;
+    to?: ActionTarget;
   };
   if (url !== undefined || selector !== undefined) return url ?? selector;
-  if (!target || typeof target !== "object") return target;
-  if (isPoint(target)) return `point(${target.x},${target.y})`;
-  return target.ref ?? describeQuery(target);
+  const say = (target?: ActionTarget) => {
+    if (!target || typeof target !== "object") return target;
+    if (isPoint(target)) return `point(${target.x},${target.y})`;
+    return target.ref ?? describeQuery(target);
+  };
+  return to === undefined ? say(target) : `${say(target)} -> ${say(to)}`;
 }
 
 /** Named by role and name, and so looked up on the page. */
@@ -137,11 +142,10 @@ async function lookUp(
 /** Finds out what a step means by its target. The element itself is looked for later, in the page. */
 export async function aimAt(
   control: QuietBrowserControl,
-  step: ActionStep,
+  { target: wanted, timeoutMs = DEFAULT_TIMEOUT_MS }: Aimed,
   pinned: number | undefined,
 ): Promise<Aim> {
   const top = new Place(control);
-  const wanted = "target" in step ? step.target : undefined;
   if (wanted === undefined) return { place: top, snapshotId: pinned };
   if (typeof wanted === "object" && isPoint(wanted)) {
     const { x, y } = wanted;
@@ -152,14 +156,19 @@ export async function aimAt(
       );
     return { place: top, point: { x, y } };
   }
-  const { timeoutMs = DEFAULT_TIMEOUT_MS } = step as { timeoutMs?: number };
   const node = isQuery(wanted) ? await lookUp(control, wanted, timeoutMs) : undefined;
   const found = node?.ref ?? refOf(wanted as ActionTarget) ?? "";
   const inFrame = parseFrameRef(found);
   const place = inFrame ? await Place.inFrame(control, inFrame.frameIndex) : top;
   const target = inFrame?.ref ?? found;
   // It has just been looked up, in a table that no snapshot of the caller changes.
-  if (node) return { place, target: target.replace("@e", "@n"), name: describeTarget(step), node };
+  if (node)
+    return {
+      place,
+      target: target.replace("@e", "@n"),
+      name: describeQuery(wanted as ActionQueryTarget),
+      node,
+    };
   return { place, target, snapshotId: pinned };
 }
 
@@ -181,6 +190,21 @@ export interface Before {
   readonly ambientResourcePaths?: readonly string[];
   readonly ambientNavSeen?: boolean;
   readonly domDigest: string;
+  /** What was at the point. */
+  readonly hit?: string;
+  /** It went into a frame of another site, where nobody sees from here what it does. */
+  readonly isOpaque?: boolean;
+}
+type Refusal = { readonly reason: ActionRefusalReason; readonly detail: string };
+
+/** Starts watching at a point, where the focus is or anywhere, and says how things are. */
+export async function observe(
+  { place, point: at }: Aim,
+  more: { isFocus?: boolean; isPressed?: boolean } = {},
+): Promise<Before> {
+  const { refusal, ...before } = await place.call<Before & { refusal?: Refusal }>("observe", { at, ...more });
+  if (refusal) throw new ActionRefusalError(refusal.reason, refusal.detail);
+  return before;
 }
 
 type Found =
@@ -220,6 +244,8 @@ export async function makeReady(
     isEnabled = true,
     isUncovered = true,
     also,
+    isDrop,
+    stays,
     beforeTry,
   }: {
     timeoutMs: number;
@@ -227,6 +253,10 @@ export async function makeReady(
     isUncovered?: boolean;
     /** What to do with it at once, in the same call. `beforeTry` runs before each. */
     also?: "focus" | "prepare";
+    /** Something is to be dropped there. The page keeps it, and does not watch it. */
+    isDrop?: boolean;
+    /** Does not scroll to what can be seen already. */
+    stays?: boolean;
     beforeTry?: () => Promise<void>;
   },
 ): Promise<Ready> {
@@ -238,6 +268,8 @@ export async function makeReady(
     requireEnabled: isEnabled,
     requireHitTest: isUncovered,
     also,
+    isDrop,
+    stays,
   };
   const deadline = Date.now() + timeoutMs;
   for (let wasCovered = false; ; ) {

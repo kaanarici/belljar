@@ -31,13 +31,15 @@ const onTarget = (needs: string[], takes: string[] = [], note?: string) =>
   step(needs, [...takes, "snapshotId", "timeoutMs"], note);
 const STEPS = {
   goto: step(["url"], ["waitUntil", "timeoutMs"]),
-  click: onTarget(["target"]),
+  reload: step([], ["waitUntil", "timeoutMs"]),
+  click: onTarget(["target"], ["button", "count", "modifiers"], "target, button?, count?, modifiers?"),
+  drag: onTarget(["target", "to"]),
   hover: onTarget(["target"]),
   fill: onTarget(["target", "value"]),
-  select: onTarget(["target", "value"]),
-  type: onTarget(["target", "text"], ["delayMs"]),
-  press: onTarget(["key"], ["target"]),
-  scroll: onTarget([], ["target", "y", "deltaY"], "deltaY or y"),
+  select: onTarget(["target", "value"], [], "target, value (or a list)"),
+  type: onTarget(["text"], ["target", "delayMs"], "text, target?"),
+  press: onTarget(["key"], ["target"], "key such as Control+a"),
+  scroll: onTarget([], ["target", "y", "deltaY", "deltaX"], "deltaY, deltaX or y"),
   back: step([], ["timeoutMs"]),
   forward: step([], ["timeoutMs"]),
   upload: onTarget(["target", "files"]),
@@ -46,13 +48,17 @@ const STEPS = {
     ["selector", "text", "networkIdle", "idleMs", "timeoutMs"],
     "selector, text or networkIdle",
   ),
-  extract: step([], ["selector", "all"], "selector?, all? (text)"),
+  extract: step([], ["selector", "all"], "selector?, all?"),
   eval: step(["fn"], []),
 } satisfies Record<ActionStep["op"], StepKind>;
 
 const FIELDS: Readonly<Record<string, JsonSchema>> = {
-  target: loose("@eN ref, { role?, name?, exact? } or CSS selector", ...["string", "object"]),
-  value: text(),
+  target: loose("@eN ref, { role?, name?, exact? }, CSS selector or point { x, y }", ...["string", "object"]),
+  to: loose("", "string", "object"),
+  button: oneOf(["left", "right", "middle"]),
+  count: whole(1, 3),
+  modifiers: { type: "array", items: oneOf(["Alt", "Control", "ControlOrMeta", "Meta", "Shift"]) },
+  value: { type: ["string", "array"], items: text() },
   text: text(),
   key: text(),
   url: text(),
@@ -60,6 +66,7 @@ const FIELDS: Readonly<Record<string, JsonSchema>> = {
   selector: text(),
   files: texts("", { minItems: 1 }),
   deltaY: { type: "number" },
+  deltaX: { type: "number" },
   y: { type: "number" },
   delayMs: whole(0),
   networkIdle: bool(),
@@ -72,6 +79,12 @@ const FIELDS: Readonly<Record<string, JsonSchema>> = {
 
 export function stepsSchema(allowEval: boolean): JsonSchema {
   const { fn, ...fields } = FIELDS;
+  // Which words a field takes is said when it gets another one.
+  const bare = ({ enum: _, items, ...field }: JsonSchema): JsonSchema => ({
+    ...field,
+    items: items && bare(items),
+  });
+  const named = Object.fromEntries(Object.entries(fields).map(([name, field]) => [name, bare(field)]));
   const kinds = Object.entries<StepKind>(STEPS).filter(([op]) => allowEval || op !== "eval");
   const guide = kinds.map(([op, { needs, note = needs.join(", ") }]) => `${op} ${note}`.trim());
   return {
@@ -79,7 +92,7 @@ export function stepsSchema(allowEval: boolean): JsonSchema {
     items: {
       type: "object",
       description: guide.join("; "),
-      properties: { op: text(), ...fields, ...(fn && allowEval && { fn }) },
+      properties: { op: text(), ...named, ...(fn && allowEval && { fn }) },
       required: ["op"],
     },
   };
@@ -121,6 +134,7 @@ export function compactRun(receipt: BatchActionReceipt): Record<string, unknown>
     effect: rest.effect,
     outcome: rest.outcome === "ok" ? undefined : rest.outcome,
     target: rest.ok ? undefined : target,
+    hit: rest.evidence?.hit,
     refusalReason: refusalOf(rest),
     error,
     hint: hintFor({ ...rest, error }, target, op === "goto" ? target : rest.url),

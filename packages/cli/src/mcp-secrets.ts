@@ -25,7 +25,7 @@ export const secretTool = (sessions: McpSessions): Tool =>
     fields: {
       target: loose<ActionTarget>("", ...["string", "object"]),
       secret: text(),
-      submit: bool("Press Enter"),
+      submit: bool(),
       mode: oneOf(["fill", "type"]),
       snapshot: bool(),
       timeoutMs: whole(0),

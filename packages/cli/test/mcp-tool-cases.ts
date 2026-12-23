@@ -76,8 +76,8 @@ describe("MCP step ops (fake browser)", () => {
       const ops = item.description.split("; ").map((one) => one.split(" ")[0] ?? "");
       expect(ops.toSorted()).toEqual(
         [
-          ...["back", "click", "extract", "fill", "forward", "goto", "hover", "press", "scroll", "select"],
-          ...["type", "upload", "waitFor", ...(allowEval ? ["eval"] : [])],
+          ...["back", "click", "drag", "extract", "fill", "forward", "goto", "hover", "press", "reload"],
+          ...["scroll", "select", "type", "upload", "waitFor", ...(allowEval ? ["eval"] : [])],
         ].toSorted(),
       );
       expect(Object.keys(item.properties)).not.toContain("secret");

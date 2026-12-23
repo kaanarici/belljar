@@ -3,7 +3,7 @@
 import { helpOf, type Options } from "./command.ts";
 
 const TARGET = `A target is a control by its name, as it is on the page now: --name Send, with --role button if several fit.
-Or an @eN ref from the last snapshot, or a CSS selector.`;
+Or an @eN ref from the last snapshot, a CSS selector, or a point in the screenshot: 120,80.`;
 const KEYED = `With --key the daemon writes the step down before it takes it, and takes it only once under that key, also when
 its answer got lost (exit code 4). It needs --expect-text or --expect-url, which prove that it worked.`;
 const MODEL = `The model is any OpenAI-compatible one: --model-url and --model, or BELLJAR_MODEL_URL, BELLJAR_MODEL,
@@ -25,14 +25,16 @@ Then: belljar browse fill --name Password --secret pw`,
   snapshot: ["Print the page as text, with an @eN ref for each control"],
   text: ["Print the text of the page, or of what a CSS selector matches"],
   click: ["Click a control: click --name Send", `${TARGET}\n\n${KEYED}`],
+  drag: ["Drag one thing onto another: drag --name Write --to-name Done", `${TARGET}\n\n${KEYED}`],
   fill: ["Fill in a field: fill --name Email ada@example.com", `${TARGET}\n\n${KEYED}`],
   type: ["Type into a field key by key", `${TARGET}\n\n${KEYED}`],
-  select: ["Choose an option by its value", `${TARGET}\n\n${KEYED}`],
-  press: ["Press a key, such as Enter or Tab", `${TARGET}\n\n${KEYED}`],
+  select: ["Choose an option, or several where the list takes them", `${TARGET}\n\n${KEYED}`],
+  press: ["Press a key, such as Enter, or keys together: press Control+a", `${TARGET}\n\n${KEYED}`],
   hover: ["Move the mouse over a control", TARGET],
   scroll: ["Scroll by so many pixels, or up: scroll -400"],
   back: ["Go back"],
   forward: ["Go forward"],
+  reload: ["Load the page again"],
   eval: ["Run JavaScript on the page and print its value: eval document.title"],
   act: ["Take any one step, as JSON", KEYED],
   screenshot: ["Save a picture and print its path"],

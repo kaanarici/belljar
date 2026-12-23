@@ -139,7 +139,7 @@ export const fileTools = (sessions: McpSessions, dir: OutputDir): Tool[] => [
   sessions.tool({
     name: "browser_pdf",
     description: "Save the page as PDF. Secrets are not covered in it.",
-    fields: { outPath: OUT, landscape: bool(), printBackground: bool(), pageRanges: text("1-3, 5") },
+    fields: { outPath: OUT, landscape: bool(), printBackground: bool(), pageRanges: text() },
     hints: ADDING,
     async run({ session }, { outPath, ...how }) {
       const { data, pageCount, mimeType } = await session.pdf(how);
@@ -150,7 +150,7 @@ export const fileTools = (sessions: McpSessions, dir: OutputDir): Tool[] => [
   sessions.tool({
     name: "browser_trace",
     description:
-      "Record the session as a signed file, and replay one without a model. replay takes traceId or tracePath, and publicKeyPath or allowUnpinned; it stops where the page differs, and fills no secret.",
+      "Record the session as a signed file, or replay one without a model, from traceId or tracePath with publicKeyPath or allowUnpinned. A replay stops where the page differs and fills no secret.",
     fields: {
       action: oneOf(["start", "stop", "list", "download", "replay"]),
       traceId: text(),

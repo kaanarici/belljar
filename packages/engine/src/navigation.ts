@@ -54,10 +54,12 @@ export async function navigate(
   browser: Browser,
   url: string,
   options: Contracts.NavigateOptions = {},
+  isReload = false,
 ): Promise<Contracts.NavigateResult> {
   const startedAtMs = Date.now();
   const start = performance.now();
-  const { finalUrl = url, outcome, detail, httpStatus, reason } = await go(browser, url, options);
+  const ended = await go(browser, url, options, isReload);
+  const { finalUrl = url, outcome, detail, httpStatus, reason } = ended;
   const isRefused = outcome === "egress_refused" && detail !== undefined;
   const navMs = Math.round(performance.now() - start);
   const shown = redactUrl(finalUrl);
@@ -81,6 +83,7 @@ async function go(
   browser: Browser,
   url: string,
   { signal, timeoutMs = DEFAULT_TIMEOUT_MS, waitUntil = "load" }: Contracts.NavigateOptions,
+  isReload: boolean,
 ): Promise<Ending> {
   const { cdp, targets, worlds, log } = browser;
   const { egressPolicy, broker, deadlineMs } = browser.options;
@@ -111,9 +114,10 @@ async function go(
   let hasStarted = false;
   try {
     const address = { sessionId: tab.sessionId, timeoutMs: left, signal };
-    const { frameId, errorText } = await cdp.send<{ frameId?: string; errorText?: string }>(
-      "Page.navigate",
-      { url },
+    type Reply = { frameId?: string; loaderId?: string; errorText?: string };
+    const { frameId, loaderId, errorText } = await cdp.send<Reply>(
+      isReload ? "Page.reload" : "Page.navigate",
+      isReload ? undefined : { url },
       address,
     );
     hasStarted = true;
@@ -123,7 +127,8 @@ async function go(
       const { items } = log.receipts.since(cursor);
       return whyNot(errorText, tab.loadingFrom ?? asked.origin, items, broker.hasUpstreamProxy);
     }
-    await isDone;
+    // Without a loader it went to another place of the same page, and nothing loads.
+    if (isReload || loaderId) await isDone;
     if (tab.refusedRedirect) return refused(tab.refusedRedirect);
     const finalUrl = tab.address ?? (await worlds.evaluate<string>(tab, "location.href"));
     const { origin } = parseTargetUrl(finalUrl) ?? asked;

@@ -204,6 +204,31 @@ describe("17. what every agent pays for on every turn", () => {
     expect(JSON.stringify(tools).length).toBeLessThan(10_000);
   });
 
+  test("it says that an agent can drag, and that a target can be a point; the rest comes with a mistake", async () => {
+    const h = harness();
+    const { sessionId } = h.meta(await h.call("browser_open", OPEN));
+    const act = (step: object) => h.call("browser_act", { sessionId, steps: [step] });
+    const steps = JSON.stringify((await h.tools()).find(({ name }) => name === "browser_act"));
+    for (const word of ["drag target, to", "point { x, y }", "button?", "count?", "modifiers?", "reload"])
+      expect(steps).toContain(word);
+    const point = { x: 120, y: 80 };
+    const good = [
+      { op: "drag", target: { name: "Write" }, to: point },
+      { op: "click", target: point, button: "right", count: 2, modifiers: ["Shift"] },
+      { op: "select", target: "@e1", value: ["Ham", "Cheese"] },
+      { op: "reload" },
+    ];
+    for (const step of good) h.meta(await act(step));
+    expect(h.log.runs.flatMap((run) => run.steps)).toEqual(good);
+    const click = { op: "click", target: "@e1" };
+    expect(h.err(await act({ ...click, button: "rihgt" })).message).toEndWith(
+      'is one of "left", "right", "middle"',
+    );
+    expect(h.err(await act({ ...click, modifiers: ["Shfit"] })).message).toContain("ControlOrMeta");
+    expect(h.err(await act({ op: "drag", target: "@e1" })).message).toContain('needs "to"');
+    await h.handler.close();
+  });
+
   test("a wrong field gets the right ones, as the list says no more about them", async () => {
     const h = harness();
     const { sessionId } = h.meta(await h.call("browser_open", OPEN));
