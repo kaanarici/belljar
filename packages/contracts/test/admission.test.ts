@@ -373,11 +373,11 @@ describe("starts", () => {
 
   test("counted as light ones get in at once where they fit, until they show that they are not", () => {
     const small = machine({ lightSessions: 8 });
-    Object.assign(small.host, { availableMiB: 3_072, cores: 4 });
+    small.host.availableMiB = 3_072;
     for (let i = 0; i < 8; i++) expect(typeof small.open(0, false)).toBe("object");
     expect(small.open(0, false)).toBe("host_memory_ceiling");
     const full = machine({ lightSessions: 8 });
-    Object.assign(full.host, { availableMiB: 1_700, cores: 4 });
+    full.host.availableMiB = 1_700;
     expect(typeof full.open(0, false)).toBe("object");
     expect(typeof full.open(0, false)).toBe("object");
     expect(full.open(0, false)).toBe("host_memory_ceiling");
