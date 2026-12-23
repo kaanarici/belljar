@@ -102,7 +102,7 @@ A daemon keeps the last 4,096 creates of each tenant until 24 hours after the se
 
 ## How many sessions a daemon takes
 
-A daemon asks the machine, not a fixed count, and so does `createBrowser()` in your own program: there `maxConcurrent` is the most there can be, `admission: false` leaves the machine out of it (then 8, or `maxConcurrent`), and `open({ waitMs })` waits for room. Under Node on a Mac the machine cannot be asked, and it is always so. A session gets in when all of this holds:
+A daemon asks the machine, not a fixed count, and so does `createBrowser()` in your own program: there `maxConcurrent` is the most there can be, `admission: false` leaves the machine out of it (then 8, or `maxConcurrent`), and `open({ waitMs })` waits for room. Under Node on a Mac the machine cannot be asked, and it is always so. There, too, the first eight count as light ones (256 MiB each) until they show otherwise. A session gets in when all of this holds:
 
 - **Memory:** what is free, less a reserve (a tenth of the memory, at least 512 MiB) and less what the sessions here are still expected to grow by, is enough for one more. A session that has run for 5 seconds is expected to need what it needed at most so far. A new one is expected to need what nine out of ten sessions here stay below; as long as more are new than have shown their size, it counts with 1,200 MiB. The first session only has to fit: 256 MiB besides half of the reserve.
 - **Processors:** work waited for a processor in less than half of the last two seconds. The first eight, or one for each core where that is more, are always let in. Beyond that, only half as many as there are cores (at least two) may come every two seconds, so that how busy they are shows before more follow.

@@ -34,6 +34,8 @@ export interface LocalLeaseProviderOptions extends ChromeMachineOptions {
   secretVault?: SecretVault;
 }
 
+/** Whoever opens eight sessions at once in a program of their own gets them where they fit. */
+const OWN_PROGRAM: Contracts.HostAdmissionOptions = { lightSessions: 8 };
 const canMeasure = process.platform !== "darwin" || process.versions.bun !== undefined;
 
 const DEFAULT_PROFILE: Contracts.RenderProfile = {
@@ -46,7 +48,7 @@ export class LocalLeaseProvider extends LeaseProvider<ChromeKind, ChromeMachine>
   protected override readonly onExfilAttempt?: LocalLeaseProviderOptions["onExfilAttempt"];
 
   constructor(private readonly options: LocalLeaseProviderOptions = {}) {
-    const { warmPoolSize = "demand", maxConcurrent, admission = canMeasure ? {} : false } = options;
+    const { warmPoolSize = "demand", maxConcurrent, admission = canMeasure && OWN_PROGRAM } = options;
     super({ admission, maxConcurrent, warmPoolSize });
     assertSafeChromeExtraArgs(options.extraChromeArgs ?? []);
     inspectChromeBinary(options.executablePath);

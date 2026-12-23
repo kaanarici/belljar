@@ -10,6 +10,11 @@ export interface HostAdmissionOptions {
   maxMemoryMiB?: number;
   /** What every session is sure to come to need (default: what sessions here turn out to use). */
   sessionMemoryMiB?: number;
+  /**
+   * So many sessions are taken for light ones until they show what they need (default: only the first). More are let
+   * in at once that way, and one may have to go when they turn out to be heavy.
+   */
+  lightSessions?: number;
   /** Tells about the machine (default: this one). */
   host?: Host;
 }
@@ -154,11 +159,13 @@ export class HostAdmission {
    * that has shown its size vouches for one new one. The others may be heavy, as far as anybody knows.
    */
   #expectedMiB(): (index: number) => number {
-    const { sessionMemoryMiB } = this.options;
+    const { sessionMemoryMiB, lightSessions = 0 } = this.options;
     if (sessionMemoryMiB) return () => sessionMemoryMiB;
+    const areLight = this.#places.size < lightSessions;
     const known = [...this.#past, ...[...this.#places].filter(isSettled)].map(({ peakMiB }) => peakMiB);
     const usual = known.sort((a, b) => a - b)[Math.floor(known.length * 0.9)] ?? 0;
-    return (index) => Math.max(index < known.length ? LIGHT_SESSION_MIB : HEAVY_SESSION_MIB, usual);
+    return (index) =>
+      Math.max(areLight || index < known.length ? LIGHT_SESSION_MIB : HEAVY_SESSION_MIB, usual);
   }
 
   #memory(reading: HostReading) {
