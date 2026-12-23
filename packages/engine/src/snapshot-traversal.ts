@@ -162,10 +162,14 @@ export const FRAME_TRAVERSAL = `      if (tagUpper === "IFRAME" || tagUpper === 
 
 export const INTERACTIVE_REF = `      const isField = __P_LABEL_CONTROLS.has(tagUpper);
       // Same verdict as __pStrictlyVisible(el): ancestors and self came down the walk, only the box is left.
-      const box = interactive && !hidden ? __pRect(el) : null;
+      const isLeaf =
+        __BELLJAR_INTERACTIVE_TAGS.has(tagUpper) ||
+        (role !== "listbox" && role !== "combobox" && __BELLJAR_INTERACTIVE_ROLES.has(role));
+      const isClear = interactive && isTransparent(el, style);
+      const box = interactive && !hidden && !isClear ? __pRect(el) : null;
       if (interactive && !(box?.width > 0 && box.height > 0)) {
-        // Nobody can use it, but what it says may still be there to read.
-        if (isField || isClear) return;
+        // Nobody can use it, but what it says may still be there to read, or fade in with what is around it.
+        if (isField || (isLeaf && isClear && Number.parseFloat(style?.opacity) <= 0)) return;
       } else if (interactive) {
         if (!take()) return leaveOut(el);
         const prevMeta = el[SLOT.refSymbol];
@@ -187,9 +191,10 @@ export const INTERACTIVE_REF = `      const isField = __P_LABEL_CONTROLS.has(tag
         }
         usedRefs.add(ref);
         interactiveCount++;
-        const name = __pLabelFor(el, MAX_TEXT);
-        const given = isField ? name : __pGivenName(el, MAX_TEXT);
-        const words = isField ? "" : wordsOn(el, tagUpper).replace(/\\s+/g, " ").trim();
+        const called = __pGivenName(el, MAX_TEXT);
+        const name = __pLabelFor(el, MAX_TEXT, called, tagUpper);
+        const given = isField ? name : called;
+        const words = isField ? "" : __pClean(wordsOn(el, tagUpper), Infinity);
         const isWord = /[\\p{L}\\p{N}]/u.test(words);
         const baseSig = role + "::" + name;
         const nth = sigCounts.get(baseSig) || 0;
@@ -271,11 +276,8 @@ export const INTERACTIVE_REF = `      const isField = __P_LABEL_CONTROLS.has(tag
         const control = { ref };
         if (words && words !== node.name && (isWord || !node.name)) control.words = words;
         if (isWord && given && given !== __pClean(words, MAX_TEXT)) control.label = given;
-        const address = node.href ? addressOf(el) : "";
+        const address = node.href ? addressOf(el, node.href) : "";
         if (address !== (node.href || "")) control.address = address;
-        const isLeaf =
-          __BELLJAR_INTERACTIVE_TAGS.has(tagUpper) ||
-          (role !== "listbox" && role !== "combobox" && __BELLJAR_INTERACTIVE_ROLES.has(role));
         if (isLeaf) {
           if (!isInLine && !solid) endLine();
           add(control, depth);

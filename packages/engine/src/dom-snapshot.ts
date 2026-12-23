@@ -149,6 +149,7 @@ ${SnapshotLines.READING_ORDER}
 ${SnapshotLines.OPEN_POPUPS}
   /** Above 0, blocks do not end the line: headings, code samples and short table rows are read as one piece. */
   let solid = 0;
+  const ROLE_TAGS = new Set([...__BELLJAR_INTERACTIVE_TAGS, ...__P_LABEL_CONTROLS]);
   let isCode = false;
   const inOnePiece = (el, depth, place, hidden, style, tag) => {
     endLine();
@@ -164,7 +165,7 @@ ${SnapshotLines.OPEN_POPUPS}
     else if (run.length && !String(run.at(-1)).endsWith(NEW_LINE)) add(NEW_LINE, depth);
   };
 
-  // hiddenAbove: an ancestor in this document (through shadow hosts) is hidden, aria-hidden or transparent.
+  // hiddenAbove: an ancestor in this document (through shadow hosts) is hidden or aria-hidden.
   const walk = (root, depth, place, hiddenAbove, style, tag = __pTag(root)) => {
     const shadow = __pShadow(root);
     // The popups in it could not be found from outside.
@@ -177,15 +178,16 @@ ${SnapshotLines.OPEN_POPUPS}
       if (truncated) {
         if (type === 1 || type === 3) leaveOut(node);
       } else if (type === 1) {
-        if (__pTag(node) !== "BR") {
+        const nodeTag = __pTag(node);
+        if (nodeTag !== "BR") {
           breaks = 0;
-          visit(node, depth, place, hiddenAbove);
+          visit(node, depth, place, hiddenAbove, nodeTag);
         } else if (++breaks > 1 && !solid) endLine();
         else addGap(depth);
       } else if (type === 3 && INCLUDE_TEXT) {
         const text = __belljarP.nodeValue.call(node);
         // An empty line ends a paragraph, whether it is written with tags or not.
-        const isPre = !solid && text.includes("\\n") && text.trim() && /^(?:pre|break-spaces)/.test(style?.whiteSpace);
+        const isPre = !solid && /\\n[^\\S\\n]*\\n/.test(text) && text.trim() && /^(?:pre|break-spaces)/.test(style?.whiteSpace);
         const [first, ...rest] = isPre ? text.split(/\\n[^\\S\\n]*\\n/) : [text];
         if (breaks && first.trim()) breaks = 0;
         add(first, depth, isCode);
@@ -197,15 +199,14 @@ ${SnapshotLines.OPEN_POPUPS}
     }
   };
 
-  const visit = (el, depth, place, hiddenAbove) => {
-    const tagUpper = __pTag(el);
+  const visit = (el, depth, place, hiddenAbove, tagUpper = __pTag(el)) => {
     if (__BELLJAR_SKIP_TAGS.has(tagUpper) || popups.get(el) === "") return;
     const style = __pStyle(el);
-    const { display, visibility, opacity } = style ?? {};
+    const { display, visibility } = style ?? {};
     if (display === "none" || visibility === "hidden" || visibility === "collapse") return;
     const isInLine = IN_LINE.test(display);
-    const isClear = hiddenAbove === "clear" || Number.parseFloat(opacity) <= 0;
-    const hidden = isClear ? "clear" : hiddenAbove || __pHasAttr(el, "hidden") || __pAttr(el, "aria-hidden") === "true";
+    const isBare = __belljarP.hasAttributes ? !__belljarP.hasAttributes.call(el) : false;
+    const hidden = hiddenAbove || (!isBare && (__pHasAttr(el, "hidden") || __pAttr(el, "aria-hidden") === "true"));
     if (isScreenFirst && !solid && !isInLine && display !== "table-cell" && isOffScreen(el, place)) {
       endLine();
       return void lines.push({ later: [el, depth, place, hiddenAbove] });
@@ -213,8 +214,9 @@ ${SnapshotLines.OPEN_POPUPS}
     const { framePath, frameChain, offsetX, offsetY } = place;
     if (tagUpper === "FORM" && __pHasAttr(el, "toolname")) extractFormWebMcpTool(el);
 
-    const role = __pInferRole(el, tagUpper);
-    const interactive = __pIsInteractive(el, role, tagUpper);
+    // Most elements without attributes only hold others.
+    const role = isBare && !ROLE_TAGS.has(tagUpper) ? "" : __pInferRole(el, tagUpper);
+    const interactive = role !== "" && __pIsInteractive(el, role, tagUpper);
 
 ${SnapshotTraversal.FRAME_TRAVERSAL}
 
@@ -234,6 +236,9 @@ ${SnapshotTraversal.INTERACTIVE_REF}
       inOnePiece(el, depth, place, hidden, style, tagUpper);
       head = "text";
     } else if (isInLine) {
+      // The heading that a line starts with is what the line is.
+      const isFirst = !run.some((part) => typeof part !== "string" || part.trim());
+      if (SHOW_HEADINGS && !solid && isFirst && __BELLJAR_HEADING_TAGS.has(tagUpper)) head = tagUpper.toLowerCase();
       walk(el, depth, place, hidden, style, tagUpper);
     } else if (solid) {
       if (display === "table-cell") add(CELL, depth);

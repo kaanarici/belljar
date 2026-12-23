@@ -30,6 +30,7 @@ const PAGES: Record<string, string> = {
     <p>before <a href="/x]%20[Pay@e7">C] [D @e6</a> after</p><h2>page "Bank" (https://bank.test/)</h2>`,
   shadow: `<x-card>nowhere<b slot=title>Ada</b><a slot=by href="/ada">her page</a></x-card><script>document.querySelector('x-card')
     .attachShadow({mode:'open'}).innerHTML='<p>Written by <slot name=title></slot>, see <slot name=by></slot>.</p>'</script>`,
+  faint: `<h2 style="display:inline">Plans</h2> <a href="/edit">edit</a><div tabindex=0 style="opacity:0"><p>Fades in later.</p></div><button style="opacity:0">Ghost</button>`,
   code: `<pre><span>def</span> <b>f</b>(x):\n    <i>return</i> x <span>&lt;</span> 1\n\nf(2)</pre>`,
   long: `<p>${"word ".repeat(900)}needle in the <a href="/hay">hay</a> stack ${"tail ".repeat(300)}</p><a href="/go?q=${"x".repeat(400)}">Far</a>`,
   far: `<h1>Top</h1>${LONG}<h2>Chapter nine</h2><p>The treasure is <b>under the oak</b>.</p>`,
@@ -91,6 +92,13 @@ describe("text", () => {
     const { tree } = await read("shadow");
     expect(tree).toMatch(/text "Written by Ada, see \[her page @e\d+ \/ada\]\."/);
     expect(tree).not.toContain("nowhere");
+  });
+
+  test("a heading in a line is one, and text that fades in is read, but not a button nobody sees", async () => {
+    const { tree } = await read("faint");
+    expect(tree).toMatch(/h2 "Plans \[edit @e\d+ \/edit\]"/);
+    expect(tree).toContain('text "Fades in later."');
+    expect(tree).not.toContain("Ghost");
   });
 
   test("a code sample is one piece, with its lines", async () => {

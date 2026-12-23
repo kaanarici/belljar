@@ -51,6 +51,11 @@ export const LINES = String.raw`  const CELL = {};
   };
   const endLine = () => {
     if (!run.length) return;
+    if (run.length === 1 && typeof run[0] === "string" && !run[0].trim()) {
+      run = [];
+      head = "text";
+      return;
+    }
     const parts = [];
     let text = "";
     let isNewCell = false;
@@ -87,6 +92,7 @@ export const LINES = String.raw`  const CELL = {};
     } else if ((controls.length || hasText) && take()) {
       lines.push({ depth: runDepth, ...(head === "text" ? {} : { head }), parts: parts.filter(Boolean), ...(unread ? { unread } : {}) });
     }
+    head = "text";
   };
   /** A line for an element, and what is inside of it below. A single line of text goes on the same one. */
   const around = (line, readInside) => {
@@ -104,7 +110,7 @@ export const LINES = String.raw`  const CELL = {};
 
   /** What is drawn inside an element: the page's own nodes are in the slots of its shadow tree. */
   const inside = (node, tag) => {
-    const shadow = __pIsElement(node) ? __pShadow(node) : null;
+    const shadow = tag ? __pShadow(node) : null;
     if (shadow) return __pChildNodes(shadow);
     if (tag === "SLOT") {
       const given = node.assignedNodes();
@@ -116,6 +122,7 @@ export const LINES = String.raw`  const CELL = {};
   const IN_LINE = /^(?:inline|contents|ruby)/;
   /** The words a person reads on a control. */
   const wordsOn = (el, tag) => {
+    if (!__pChildren(el).length && !__pShadow(el)) return __pText(el);
     let out = "";
     const children = inside(el, tag);
     for (let i = 0; i < children.length; i++) {
@@ -133,9 +140,15 @@ export const LINES = String.raw`  const CELL = {};
     }
     return out;
   };
+  /** Whether it, or something around it, is drawn with no opacity at all. */
+  const isTransparent = (el, style) =>
+    __belljarP.checkVisibility ? !__belljarP.checkVisibility.call(el, { opacityProperty: true }) : Number.parseFloat(style?.opacity) <= 0;
   const [pageAddress] = location.href.split("#");
+  const isPlainBase = document.baseURI?.split("#")[0] === pageAddress;
   const site = location.origin + "/";
-  const addressOf = (el) => {
+  const addressOf = (el, written) => {
+    // Most are written that way already.
+    if (isPlainBase && el.ownerDocument === document && /^(?:#|\/(?!\/))[\w\-./?=&#%:;,+~!$'()*]*$/.test(written)) return written;
     const { href } = el;
     if (typeof href !== "string" || /^javascript:/i.test(href)) return "";
     if (href.startsWith(pageAddress) && href[pageAddress.length] === "#") return href.slice(pageAddress.length);

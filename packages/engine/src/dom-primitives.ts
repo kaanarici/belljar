@@ -42,6 +42,8 @@ const __belljarP = (() => {
     getAttribute: EP.getAttribute,
     hasAttribute: EP.hasAttribute,
     getBoundingClientRect: EP.getBoundingClientRect,
+    checkVisibility: EP.checkVisibility,
+    hasAttributes: EP.hasAttributes,
     querySelector: EP.querySelector,
     querySelectorAll: EP.querySelectorAll,
     scrollIntoView: EP.scrollIntoView,
@@ -167,7 +169,7 @@ const __pDisabled = (el) => {
 };
 const __pClean = (str, maxLen = 120) => {
   if (!str) return "";
-  const s = String(str).replace(/\\s+/g, " ").trim();
+  const s = /^\\s|\\s$|\\s\\s|[^\\S ]/.test(str) ? String(str).replace(/\\s+/g, " ").trim() : String(str);
   return s.length > maxLen ? s.slice(0, maxLen - 1) + "…" : s;
 };
 const __pStyle = (el) => {
@@ -217,7 +219,8 @@ const __BELLJAR_HEADING_TAGS = new Set(["H1", "H2", "H3", "H4", "H5", "H6"]);
 
 const __pInferRole = (el, tag = __pTag(el)) => {
   // The first of several, and never text that could pass for something else.
-  const [, explicit] = /^\\s*([a-z-]+)(?:\\s|$)/i.exec(__pAttr(el, "role") || "") || [];
+  const given = __pAttr(el, "role");
+  const [, explicit] = (given && /^\\s*([a-z-]+)(?:\\s|$)/i.exec(given)) || [];
   if (explicit) return explicit.toLowerCase();
   if (tag === "A" && __pHasAttr(el, "href")) return "link";
   if (tag === "BUTTON") return "button";
@@ -332,10 +335,8 @@ const __pGivenName = (el, maxLen = 120) => {
   return "";
 };
 /** What an element is called: the name it is given, else what is written on it, and its tooltip only then. */
-const __pLabelFor = (el, maxLen = 120) => {
-  const given = __pGivenName(el, maxLen);
+const __pLabelFor = (el, maxLen = 120, given = __pGivenName(el, maxLen), tag = __pTag(el)) => {
   if (given) return given;
-  const tag = __pTag(el);
   const text = __P_LABEL_CONTROLS.has(tag) ? "" : __pText(el);
   if (/[\\p{L}\\p{N}]/u.test(text)) return __pClean(text, maxLen);
   const told = __pAttr(el, "placeholder") || __pAttr(el, "title") || __pAttr(el, "alt");
@@ -399,6 +400,7 @@ const __pFingerprint = (s) => {
   return s.length + ":" + (fnv >>> 0).toString(16) + ":" + (djb >>> 0).toString(16);
 };
 const __pHasTag = (node, tag) => {
+  if (__pIsElement(node) && __belljarP.querySelector.call(node, tag)) return true;
   const sr = __pIsElement(node) ? __pShadow(node) : null;
   if (sr && __pHasTag(sr, tag)) return true;
   const kids = __pChildren(node);
