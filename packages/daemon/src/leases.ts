@@ -170,8 +170,7 @@ export class LeaseManager {
     const { acquired } = found;
     if (found instanceof Lease) await this.#settled(found, waitMs, signal);
     const status = found instanceof Lease ? this.status(found, actor) : endedStatus(acquired.leaseId, found);
-    const { bootId } = this.options;
-    const reply = { handle: acquired.leaseId, bootId, acquired, status, endsWithServer: true } as const;
+    const reply = { handle: acquired.leaseId, bootId: this.options.bootId, acquired, status };
     return { status: status.ready || !(found instanceof Lease) ? 201 : 202, reply };
   }
 

@@ -263,9 +263,7 @@ export function startRouter(options: RouterOptions): RouterServer {
     const { leaseId, acquiredAtMs } = reply.acquired;
     const route = { nodeId: node.nodeId, bootId, leaseId, principalId };
     const handle = handles.seal(route, acquiredAtMs);
-    return jsonReply(status, { ...reply, handle, endsWithServer: undefined }, requestId, {
-      location: HTTP_V1_ROUTES.lease(handle),
-    });
+    return jsonReply(status, { ...reply, handle }, requestId, { location: HTTP_V1_ROUTES.lease(handle) });
   }
 
   /** The caller's sessions on every daemon, or an error that names the daemons that did not answer. */

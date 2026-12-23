@@ -164,8 +164,7 @@ func (s *heldSession) ask(ctx context.Context) (map[string]any, error) {
 			s.leaseID = id
 		}
 	}
-	endsWithServer, _ := created["endsWithServer"].(bool)
-	s.http.sessionsEndWithIt.Store(endsWithServer)
+	s.http.learnPlace(created["endsWith"])
 	s.path = "/v1/leases/" + url.PathEscape(handle)
 	s.generation = generationOf(created["status"])
 	return created, nil

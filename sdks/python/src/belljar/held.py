@@ -87,7 +87,7 @@ class HeldSession:
             except BelljarHttpError:
                 self._by.discard(self)
                 raise
-            self._http.sessions_end_with_it = created.get("endsWithServer") is True
+            self._http.learn_place(created.get("endsWith"))
             self._path = f"/v1/leases/{urllib.parse.quote(str(created['handle']), safe='')}"
             self._generation = int(created["status"]["generation"])
             self.lease_id = str(created.get("acquired", {}).get("leaseId") or created["handle"])

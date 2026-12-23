@@ -8,6 +8,7 @@ import {
   type AuditLog,
   assertSameOrigin,
   badRequest,
+  type CreateReply,
   decode,
   decodeCreateLease,
   decodeLabelFilters,
@@ -21,6 +22,7 @@ import {
   metricsReply,
   object,
   PROTOCOL_VERSION,
+  placeOf,
   ROUTER_PRINCIPAL_HEADER,
   replyToError,
   serveArtifacts,
@@ -187,7 +189,9 @@ export function serveDaemon(options: HttpOptions): DaemonServer {
     }
     const asked = await readBody(req, decodeCreateLease);
     const { status, reply } = await manager.create(actor, key, asked, { waitMs, signal: req.signal });
-    return jsonReply(status, reply, requestId, { location: HTTP_V1_ROUTES.lease(reply.handle) });
+    const endsWith = owners ? undefined : placeOf(server.port ?? 0);
+    const location = HTTP_V1_ROUTES.lease(reply.handle);
+    return jsonReply(status, { ...reply, endsWith } satisfies CreateReply, requestId, { location });
   }
 
   function drainOverHttp(req: Request, url: URL, requestId: string): Response {

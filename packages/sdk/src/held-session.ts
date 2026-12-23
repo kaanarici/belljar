@@ -9,6 +9,7 @@ import {
   isRefused,
   isUnsent,
   LeaseExpiredError,
+  placeOf,
   StaleGenerationError,
 } from "@belljar/contracts";
 import { ServerUnreachableError } from "./errors.ts";
@@ -67,7 +68,7 @@ export interface Held {
 
 export class HeldSession implements Held {
   #at?: LeaseRef & { readonly handle: string };
-  #endsWithServer = false;
+  #endsWith?: string;
   #asking?: Promise<Contracts.CreateReply>;
   #ending?: Promise<Contracts.RetirementReceipt>;
 
@@ -96,7 +97,7 @@ export class HeldSession implements Held {
       (reply) => {
         const { leaseId, generation } = reply.status;
         this.#at = { handle: reply.handle, leaseId, generation };
-        this.#endsWithServer = reply.endsWithServer ?? false;
+        this.#endsWith = reply.endsWith;
         return reply;
       },
       (error: unknown) => {
@@ -109,10 +110,10 @@ export class HeldSession implements Held {
     return this.#asking;
   }
 
-  /** Whether `error` means that its server is gone, and its browser too. One elsewhere may be out of reach. */
+  /** Whether `error` means that its server is gone, and its browser too. */
   isLostWith(error: unknown): boolean {
-    const { hostname } = new URL(this.server.origin);
-    return this.#endsWithServer && isRefused(error) && isLoopbackHost(hostname);
+    const { hostname, port } = new URL(this.server.origin);
+    return isRefused(error) && isLoopbackHost(hostname) && this.#endsWith === placeOf(port);
   }
 
   /** Resolves once the server has it back, or is gone with it. Fails when it is gone already, and when nobody can say. */

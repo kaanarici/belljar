@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Passes a session's requests and sockets on to the server that runs it.
+import { createHash } from "node:crypto";
+import { hostname } from "node:os";
 import type { Server, ServerWebSocket, WebSocketHandler } from "bun";
 import { BoundedSocket } from "./bounded-socket.ts";
 import { UPLOAD_FILENAME_HEADER } from "./file-transfer.ts";
@@ -42,6 +44,13 @@ export function isUnsent(error: unknown): boolean {
     String(code ?? cause?.code ?? cause?.message),
   );
 }
+
+/**
+ * This machine and a port on it, as a digest. A tunnel, a router or a container that a client talks to instead is in
+ * another place, so it can go while the server is still there. Python and Go do the same.
+ */
+export const placeOf = (port: number | string): string =>
+  createHash("sha256").update(`${hostname()}:${port}`).digest("hex");
 
 /** Nothing listens at the address. */
 export function isRefused(error: unknown): boolean {

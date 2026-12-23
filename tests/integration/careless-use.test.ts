@@ -146,8 +146,9 @@ test("the shell and MCP open a page that never finishes loading", async () => {
   await Promise.all([inShell(), inMcp()]);
 }, 90_000);
 
-describe.each(CLIENTS)("%s, when its server is gone", (_name, connect) => {
-  test("says that the session ended, and has nothing left to close", async () => {
+describe.each(CLIENTS)("%s", (_name, connect) => {
+  // One that is only out of reach may still have it: packages/sdk/test/ownership.test.ts.
+  test("says that a session ended with its server, and has nothing left to close", async () => {
     const doomed = start();
     const client = connect(doomed.origin, origin);
     expect(await client.tell("open")).toMatchObject({ ok: true });
@@ -161,36 +162,6 @@ describe.each(CLIENTS)("%s, when its server is gone", (_name, connect) => {
     );
     expect(await client.tell("close")).toMatchObject({ ok: true });
     await client.stop();
-  }, 90_000);
-
-  test("says what may be left where a session can outlive the server, as behind a router", async () => {
-    const hidden = start();
-    // A router says nothing of what ends with it.
-    const router = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      idleTimeout: 0,
-      async fetch(req) {
-        const { pathname, search } = new URL(req.url);
-        const body = req.method === "GET" ? undefined : await req.arrayBuffer();
-        const { method, headers } = req;
-        const reply = await fetch(`${hidden.origin}${pathname}${search}`, { method, headers, body });
-        const { endsWithServer: _, ...rest } = (await reply.json()) as Record<string, unknown>;
-        return Response.json(rest, { status: reply.status });
-      },
-    });
-    const at = router.url.origin;
-    const client = connect(at, origin);
-    expect(await client.tell("open")).toMatchObject({ ok: true });
-    const [lease] = [...hidden.manager.leases.values()];
-    await router.stop(true);
-    const silent = `The Belljar server at ${at} does not answer`;
-    expect((await client.tell("act")).error).toStartWith(silent);
-    const { error } = await client.tell("end");
-    expect(error).toStartWith(silent);
-    expect(error).toContain(`${lease?.leaseId}`);
-    await client.stop();
-    await hidden.close();
   }, 90_000);
 });
 

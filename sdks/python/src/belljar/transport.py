@@ -206,8 +206,13 @@ class HttpClient:
         if self.is_loopback:
             handlers.append(urllib.request.ProxyHandler({}))
         self._opener = urllib.request.build_opener(*handlers)
-        # The server said so of a session. One that is not on this machine may only be out of reach.
+        # Whether the sessions end when nobody listens there any more: not behind a tunnel, a router or a container.
         self.sessions_end_with_it = False
+
+    def learn_place(self, ends_with: object) -> None:
+        """``ends_with`` is what the server says of a session: a digest of its machine and port."""
+        place = f"{socket.gethostname()}:{urllib.parse.urlsplit(self.origin).port}"
+        self.sessions_end_with_it = self.is_loopback and ends_with == hashlib.sha256(place.encode()).hexdigest()
 
     def request_bytes(
         self,
@@ -237,7 +242,7 @@ class HttpClient:
     ) -> Any:
         """The open response; any failure or non-2xx reply is raised as ``BelljarHttpError``."""
         req = urllib.request.Request(f"{self.origin}{path}", data=data, headers=headers, method=method)
-        is_lost = self.is_loopback and self.sessions_end_with_it and path.startswith("/v1/leases/")
+        is_lost = self.sessions_end_with_it and path.startswith("/v1/leases/")
         with _network_errors(self.origin, ends_sessions=is_lost):
             try:
                 return self._opener.open(req, timeout=timeout)

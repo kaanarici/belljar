@@ -194,20 +194,17 @@ export class Owners {
           throw error;
         });
       }
-      const asked = { ...this.#headers(), "idempotency-key": key, "content-type": "application/json" };
+      const headers = { ...this.#headers(), "idempotency-key": key, "content-type": "application/json" };
       const path = `${HTTP_V1_ROUTES.leases}${url.search}`;
-      const reply = await fetch(`${owner.url}${path}`, { method: "POST", headers: asked, body }).catch(log);
+      const reply = await fetch(`${owner.url}${path}`, { method: "POST", headers, body }).catch(log);
       owner.place.started();
       if (!reply) {
         this.#check(owner);
         throw new HttpError(503, "service_unavailable", "owner_unreachable", 1_000, { retryable: true });
       }
-      if (!reply.ok) return new Response(reply.body, { status: reply.status, headers: reply.headers });
-      const { endsWithServer: _, ...created } = (await reply.json()) as CreateReply;
-      owner.leaseId = created.handle;
-      const headers = new Headers(reply.headers);
-      headers.delete("content-length");
-      return Response.json(created, { status: reply.status, headers });
+      const text = await reply.text();
+      if (reply.ok) owner.leaseId = (JSON.parse(text) as CreateReply).handle;
+      return new Response(text, { status: reply.status, headers: reply.headers });
     });
   }
 

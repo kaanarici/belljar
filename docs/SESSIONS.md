@@ -25,7 +25,7 @@ A session on a server is yours until the server says it is gone.
 
 - **While one is made or ended,** the client asks again under the same key, so no second browser starts. If nobody answers, `browser.close()` throws `SessionsLeftOpenError` with the ids that may still be open. Calling it again tries again.
 - **When a step is sent and not answered,** or cancelled with its `signal`, the client asks whether it had begun. If not, it never will. If it had, or nobody can say, it throws `ActionUnknownAfterDispatchError`: look at the page before you repeat it.
-- **When a server on this machine is gone,** its sessions ended with it. Every call says so, `close()` has nothing left to do, and a new session is the way on. Behind a router or with `--owner-dir` a session can outlive the server, and then the client says that nobody knows.
+- **When a server on this machine is gone,** its sessions ended with it. Every call says so, `close()` has nothing left to do, and a new session is the way on. Behind a router, a tunnel or a container, or with `--owner-dir`, a session can go on without what the client talks to. Then it says that nobody knows.
 - **When every browser is busy,** `open()` throws `LeaseRefusedError`. `open({ waitMs: 60_000 })` waits for one instead.
 
 ## Files

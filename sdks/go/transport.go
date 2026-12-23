@@ -161,7 +161,7 @@ type HTTPClient struct {
 	Origin     string
 	IsLoopback bool
 	client     *http.Client
-	// The server said so of a session. One that is not on this machine may only be out of reach.
+	// Whether they end when nobody listens there any more: not behind a tunnel, a router or a container.
 	sessionsEndWithIt atomic.Bool
 }
 
@@ -190,6 +190,14 @@ func NewHTTPClient(endpoint string, allowInsecureLoopback bool) (*HTTPClient, er
 		},
 	}
 	return &HTTPClient{Origin: origin, IsLoopback: loopback, client: client}, nil
+}
+
+// learnPlace takes what the server says of a session: a digest of its machine and port.
+func (c *HTTPClient) learnPlace(endsWith any) {
+	origin, _ := url.Parse(c.Origin)
+	host, err := os.Hostname()
+	sum := sha256.Sum256([]byte(host + ":" + origin.Port()))
+	c.sessionsEndWithIt.Store(err == nil && c.IsLoopback && endsWith == hex.EncodeToString(sum[:]))
 }
 
 func (c *HTTPClient) RequestBytes(ctx context.Context, method, path string, opts RequestOptions) (int, []byte, http.Header, error) {
@@ -251,7 +259,7 @@ func (c *HTTPClient) RequestBytes(ctx context.Context, method, path string, opts
 		message := ""
 		if !isSent.Load() && reqCtx.Err() == nil {
 			message = "The Belljar server at " + c.Origin + " does not answer. Check that it runs there, then try again"
-			isOfSession := c.IsLoopback && c.sessionsEndWithIt.Load() && strings.HasPrefix(path, "/v1/leases/")
+			isOfSession := c.sessionsEndWithIt.Load() && strings.HasPrefix(path, "/v1/leases/")
 			if isOfSession && errors.Is(err, syscall.ECONNREFUSED) {
 				return 0, nil, nil, &HTTPError{
 					Code:     "lease_lost",
