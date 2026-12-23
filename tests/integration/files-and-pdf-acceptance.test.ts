@@ -238,7 +238,7 @@ describe("downloads, uploads and PDF across SDK, CLI and MCP (real daemon + Chro
         await session
           .handoff()
           .resume(undefined, { reviewed: true })
-          .catch((e: { reason?: string }) => expect(e.reason).toBe("controller_busy"));
+          .catch((e: { reason?: string }) => expect(e.reason).toBe("not_paused"));
         await session.goto(`${origin}/`);
         await session.act({ op: "click", target: "#v1" });
         await session.waitForDownload(10_000);

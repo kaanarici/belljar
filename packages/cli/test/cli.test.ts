@@ -5,9 +5,6 @@ import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { isProcessAlive, SESSION_FEATURES } from "@belljar/contracts";
 import { parseDaemonOptions } from "@belljar/daemon";
-
-import type { LiveOptions, LiveReport } from "@belljar/evals";
-import { runCli } from "../src/cli.ts";
 import { until } from "../src/lock.ts";
 import { run, scratch, spawned } from "./cli-harness.ts";
 
@@ -15,15 +12,15 @@ const dir = scratch();
 const EM_DASH = "\u2014";
 
 describe("help", () => {
-  test("lists user commands apart from maintainer benchmarks", async () => {
+  test("lists user commands apart from maintainers' checks", async () => {
     const { code, out } = await run(["--help"]);
     expect([code, out.includes(EM_DASH)]).toEqual([0, false]);
-    const benchmarks = out.indexOf("Maintainer benchmarks:");
+    const checks = out.indexOf("Checks for maintainers:");
     const at = (command: string) => out.indexOf(`\n  ${command} `);
     for (const command of ["doctor", "fetch", "open", "browse", "mcp", "view", "trace", "skill", "daemon"])
-      expect([command, at(command) > 0 && at(command) < benchmarks]).toEqual([command, true]);
-    for (const command of ["oracle", "eval", "bench", "bench-live"])
-      expect([command, at(command) > benchmarks]).toEqual([command, true]);
+      expect([command, at(command) > 0 && at(command) < checks]).toEqual([command, true]);
+    for (const command of ["oracle", "eval"])
+      expect([command, at(command) > checks]).toEqual([command, true]);
   });
 
   test("of a command says how it is used, and runs nothing", async () => {
@@ -32,7 +29,7 @@ describe("help", () => {
       [["daemon", "-h"], "--allow-loopback-egress"],
       [["daemon", "status", "--help"]],
       [["router", "-h"], "--max-intents-per-tenant"],
-      ...[["oracle"], ["eval"], ["bench"], ["bench-live"], ["open"], ["fetch"], ["doctor"], ["skill"]].map(
+      ...[["oracle"], ["eval"], ["open"], ["fetch"], ["doctor"], ["skill"]].map(
         (command) => [[...command, "--help"]] as const,
       ),
       ...[["browse"], ["browse", "open"], ["view"], ["trace"], ["mcp"], ["workspace"], ["audit"]].map(
@@ -61,7 +58,6 @@ describe("flags", () => {
       ["doctor", "--bogus-flag"],
       ["oracle", "--bogus-flag"],
       ["eval", "--bogus-flag"],
-      ["bench", "--iterations", "notanumber"],
       ["browse", "snapshot", "--dif"],
       ["daemon", "--unknown-flag"],
       ["daemon", "--allow-loopback"],
@@ -100,22 +96,6 @@ describe("flags", () => {
     const both = { BELLJAR_DAEMON_API_KEY: "from-env" };
     expect(parseDaemonOptions(["--api-key-file", file], both)["api-key"]).toBe("from-file");
     expect(parseDaemonOptions([], both)["api-key"]).toBe("from-env");
-  });
-
-  test("of bench-live reach the live run", async () => {
-    const received: LiveOptions[] = [];
-    const runLive = async (options: LiveOptions = {}) => {
-      received.push(options);
-      return { attempts: [], usableRate: {}, flows: [], leakedPids: [] } as unknown as LiveReport;
-    };
-    const live = (...flags: string[]) => runCli(["bench-live", "--json", ...flags], { runLive });
-    expect(await live("--cohort", "isp", "--sites", "2", "--flows", "--no-strip-compare")).toBe(0);
-    expect(await live()).toBe(0);
-    expect(received).toMatchObject([
-      { cohort: "isp", maxSites: 2, includeFlows: true, compareAssetStrip: false },
-      { cohort: "direct", includeFlows: false, compareAssetStrip: true },
-    ]);
-    expect((await run(["bench-live", "--cohort", "mobile"])).code).toBe(1);
   });
 });
 

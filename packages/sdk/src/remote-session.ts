@@ -23,6 +23,7 @@ import {
 import type * as Runtime from "@belljar/runtime";
 import { signedTrace, signPreparedReceiptEvidence } from "@belljar/runtime";
 import type * as Backend from "./backend.ts";
+import { ServerUnreachableError, SessionsLeftOpenError } from "./errors.ts";
 import type { HeldSession } from "./held-session.ts";
 import { type DownloadTraceOptions, RemoteFiles } from "./remote-files.ts";
 import {
@@ -181,7 +182,8 @@ export class RemoteSession implements Backend.SessionBackend {
     const { value, meta, evidence } = await request.catch(async (error: unknown) => {
       const isAnswer =
         error instanceof BelljarError && (error as RemoteHttpError).code !== "owner_unreachable";
-      if (isAnswer || isUnsent(error)) throw error;
+      if (isUnsent(error)) throw new ServerUnreachableError(this.server.origin, error);
+      if (isAnswer) throw error;
       // It was sent, so it may have happened, also when the caller no longer wants it.
       if (idempotencyKey && op !== "snapshot" && !(await this.#callOff(attempt)))
         throw new ActionUnknownAfterDispatchError(op, idempotencyKey, messageOf(error));
@@ -521,7 +523,12 @@ export class RemoteSession implements Backend.SessionBackend {
     }
   }
 
-  end(reason: Contracts.RetirementReason): Promise<Contracts.RetirementReceipt> {
-    return this.#held.close(clockSays(reason) ? "client_ended" : reason);
+  async end(reason: Contracts.RetirementReason): Promise<Contracts.RetirementReceipt> {
+    try {
+      return await this.#held.close(clockSays(reason) ? "client_ended" : reason);
+    } catch (error) {
+      if (error instanceof BelljarError) throw error;
+      throw new SessionsLeftOpenError([this.lease.leaseId], [error], this.server.origin);
+    }
   }
 }

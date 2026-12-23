@@ -31,6 +31,9 @@ func (e *HTTPError) Error() string {
 			detail = e.Code
 		}
 	}
+	if e.Status == 0 {
+		return detail
+	}
 	return fmt.Sprintf("%s (HTTP %d)", detail, e.Status)
 }
 

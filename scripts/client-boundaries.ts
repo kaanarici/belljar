@@ -155,11 +155,6 @@ export function checkClientBoundaries(repoRoot: string, srcTexts: ReadonlyMap<st
       checkSpecifiers(relPath, text, CLI_CLIENT_ALLOWED_WS, "CLI client command", violations);
     }
   }
-  // The benchmark runner that compares products must not import this one.
-  for (const file of new Bun.Glob("bench/arch-suite/{run.ts,src/**/*.ts}").scanSync(repoRoot)) {
-    const text = readFileSync(join(repoRoot, file), "utf8");
-    checkSpecifiers(file, text, new Set(), "benchmark runner", violations);
-  }
   checkPythonSdkBoundaries(repoRoot, violations);
   checkGoSdkBoundaries(repoRoot, violations);
   return violations;

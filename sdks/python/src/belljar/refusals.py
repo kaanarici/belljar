@@ -25,6 +25,8 @@ def _advice(reason: str | None, detail: str, target: Any, url: str) -> str | Non
         return f"Give its whole name or its role, or a ref. {_LOOK}"
     if reason in ("stale_snapshot", "node_detached"):
         return f"A ref is good until the page changes. {_LOOK}"
+    if reason in ("page_not_responding", "page_not_ready"):
+        return "Go to a page again to get away from it"
     if reason == "expect_unmet":
         return f"The step was sent, so look before you repeat it. {_LOOK}"
     if reason == "controller_busy":

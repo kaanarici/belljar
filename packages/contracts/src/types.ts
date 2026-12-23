@@ -164,6 +164,8 @@ export interface NavigateResult {
   finalUrl: string;
   status?: number;
   navMs: number;
+  /** The page is there and can be used, but it had not finished loading when the time was up. */
+  isLoading?: true;
 }
 
 /** An out-of-process iframe target; `frameIndex` is stable for the control's lifetime and names `@f<index>e<n>` refs. */
