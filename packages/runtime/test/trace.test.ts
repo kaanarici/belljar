@@ -165,6 +165,7 @@ test("an action names its element, however it was given, until the page changes"
   trace.saw([node("@e1", "button", "Buy now"), node("@e2", "link"), node("@e3", "button", "Sell")]);
   trace.did({ op: "click", target: "@e1" });
   trace.did({ op: "click", target: node("@e2", "link") });
+  trace.tracer.found(node("@e9", "button", "Buy later"));
   trace.did({ op: "click", target: { role: "button", name: "Buy" } });
   trace.did({ op: "click", target: { role: "button" } });
   trace.did({ op: "click", target: { x: 1, y: 2 } });
@@ -176,8 +177,8 @@ test("an action names its element, however it was given, until the page changes"
   expect(actions.map(({ targetDescriptor }) => targetDescriptor)).toEqual([
     { role: "button", name: "Buy now" },
     { role: "link" },
-    // As the page has it, not as it was asked for.
-    { role: "button", name: "Buy now" },
+    // As it was found on the page of that moment, not as it was asked for or as a snapshot has it.
+    { role: "button", name: "Buy later" },
     ...[undefined, undefined, undefined, undefined],
   ]);
 });

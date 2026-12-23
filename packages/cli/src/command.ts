@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // What all commands have in common: their flags, their help, their answer, and the code they end with.
 import { type ParseArgsOptionsConfig, parseArgs } from "node:util";
-import { BelljarError, messageOf } from "@belljar/contracts";
+import {
+  ActionRefusalError,
+  type AdviceWords,
+  adviceFor,
+  BelljarError,
+  EgressRefusedError,
+  messageOf,
+} from "@belljar/contracts";
 
 export const EXIT_OK = 0;
 export const EXIT_ERROR = 1;
@@ -23,6 +30,14 @@ export class CliError extends Error {
     super(message);
   }
 }
+/** A refusal with its advice. */
+export function refusal(
+  { reason, detail, ...about }: { reason: string; detail: string; target?: unknown; url?: string },
+  say: AdviceWords,
+): CliError {
+  const advice = adviceFor({ reason, detail, ...about }, say);
+  return new CliError(reason, advice ? `${detail}. ${advice}` : detail);
+}
 export const badRequest = (message: string) => new CliError("bad_request", message);
 
 /** What a script gets to see of an error of the daemon. */
@@ -33,9 +48,22 @@ export function exitCodeOf({ code, status = 0 }: { code: string; status?: number
   return isRefused || [401, 403, 429].includes(status) ? EXIT_REFUSED : EXIT_ERROR;
 }
 
+/** What to do next, as flags and commands. */
+export const FLAGS: AdviceWords = {
+  byName: (name) => `--name ${JSON.stringify(name)}`,
+  look: `"belljar browse snapshot" shows what is on the page`,
+  allow: (origin) => `Allow it with --allow ${origin}`,
+  takeBack: `If this pause is yours, end it with "belljar browse resume"; if a person is reviewing the page, wait for them`,
+};
+
 /** Any error as the end of a command. `otherwise` is the code of one that is not ours. */
-export function endOf(error: unknown, otherwise: string): CliError {
+export function endOf(error: unknown, otherwise: string, say: AdviceWords = FLAGS): CliError {
   if (error instanceof CliError) return error;
+  // The SDK says what to do in TypeScript, which nobody writes here.
+  if (error instanceof EgressRefusedError || error instanceof ActionRefusalError) {
+    const url = error instanceof EgressRefusedError ? error.url : undefined;
+    return refusal({ reason: error.reason, detail: error.detail, url }, say);
+  }
   const {
     reason,
     code,

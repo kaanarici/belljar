@@ -60,14 +60,14 @@ describe("open", () => {
     expect(await browse.open()).toMatchObject({
       exit: 1,
       code: "navigation_failed",
-      error: "net::ERR_FAILED",
+      error: `${SITE} did not load: net::ERR_FAILED`,
     });
     expect(browse.kept()).toBe(false);
     expect(daemon.browsers.active).toBe(0);
 
     const refused = { finalUrl: SITE, receipt: { outcome: "egress_refused", detail: "off_site" } };
     relay.instead = page({ goto: refused });
-    expect(await browse.open()).toMatchObject({ exit: 3, code: "egress_refused" });
+    expect(await browse.open()).toMatchObject({ exit: 1, code: "egress_refused" });
 
     const down = () => new Response("bad gateway", { status: 502 });
     relay.instead = (request) => (request.method === "DELETE" ? down() : page({ goto: failed })(request));
@@ -181,7 +181,6 @@ describe("a session between commands", () => {
         snapshotId: META.latestSnapshotId,
         expectedHumanInteractionSeq: META.humanInteractionSeq,
         expectedTurn: META.turn,
-        throwOnRefusal: false,
         humanize: { speed: 2 },
       },
     });
@@ -200,10 +199,11 @@ describe("a session between commands", () => {
       ...{ exit: 1, code: "not_visible", error: "it is hidden" },
     });
     // What was typed may be in the error of a field.
+    browse.relay.instead = page({ act: refused("node_detached", 'name "Pin" became "hunter2"') });
     const { error } = await browse.json(["fill", "@e1", "hunter2"]);
-    expect(error).toBe("fill failed (refused)");
-    browse.relay.instead = page({ act: refused("stale_snapshot") });
-    expect(await browse.json(["click", "@e1"])).toMatchObject({ exit: 2, code: "stale_snapshot" });
+    expect(error).toStartWith('name "Pin" became "[what was typed]". A ref is good until the page changes.');
+    browse.relay.instead = page({ act: refused("stale_snapshot", "There is no @e1") });
+    expect(await browse.json(["click", "@e1"])).toMatchObject({ exit: 1, code: "stale_snapshot" });
   });
 
   test("what was typed is not repeated", async () => {

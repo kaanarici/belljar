@@ -148,7 +148,6 @@ export class ChromeMachine implements Machine {
     const { renderProfile, egressPolicy, upstreamProxy, stagedExtensionDirs = [] } = spec;
     const { cdp, userAgent, page, ...tab } = await this.up;
     const broker = this.#broker as HostEgressBroker;
-    broker.bind(leaseId, generation, egressPolicy, upstreamProxy, vault);
     const apart = stagedExtensionDirs.length
       ? await this.#loadExtensions(cdp, stagedExtensionDirs)
       : undefined;
@@ -164,6 +163,8 @@ export class ChromeMachine implements Machine {
       page,
       applyIdentity(cdp, { sessionId: bound.sessionId, type: "page" }, identity, renderProfile),
     ]);
+    // Chrome calls home as it starts. Any sooner, and that would leave and be on the lease's bill.
+    broker.bind(leaseId, generation, egressPolicy, upstreamProxy, vault);
     return { ...bound, identity, initialMainFrameId: apart ? undefined : mainFrameId };
   }
 

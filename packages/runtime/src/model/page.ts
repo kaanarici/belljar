@@ -9,7 +9,7 @@ import {
   type PageSnapshot,
   type SnapshotNode,
 } from "@belljar/contracts";
-import { findByName, isQuery, refOf } from "../executor/place.ts";
+import { isQuery, refOf } from "../executor/place.ts";
 import { type ExtractSchema, validateExtracted } from "./extract-schema.ts";
 import { type ReplySchema, SemanticError } from "./port.ts";
 
@@ -239,7 +239,9 @@ export function assertSecretAuthorized(
   if (!origin?.trim() && !targetName?.trim()) throw refuse("for this call: name its origin or its field");
   if (origin !== undefined && (!webOrigin(origin) || webOrigin(origin) !== webOrigin(page.url)))
     throw refuse(`for ${page.url}`);
-  const node = onPage(page, isQuery(target) ? findByName(target, page).ref : refOf(target));
+  const node = isQuery(target)
+    ? attachSnapshotHelpers({ ...page }).find(target)
+    : onPage(page, refOf(target));
   const isField =
     node &&
     (targetName === undefined || same(node.name, targetName)) &&

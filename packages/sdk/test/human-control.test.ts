@@ -16,7 +16,15 @@ async function setup() {
   const session = await browser.open({ allow: [] });
   asked.length = 0;
   const ops = () => asked.map(({ body }) => JSON.parse(body).op);
-  const act = async () => (await session.act({ op: "press", key: "Enter" })).evidence.reason;
+  const act = () =>
+    session.act({ op: "press", key: "Enter" }).then(
+      ({ effect }) => effect,
+      ({ reason, message }) => {
+        // Nobody is told to overrule the person who is reviewing the page, or who said no.
+        if (!message.includes("Session is paused for handoff")) expect(message).not.toContain("resume()");
+        return reason;
+      },
+    );
   return { session, failing, ops, act };
 }
 const busy = { reason: "controller_busy" };

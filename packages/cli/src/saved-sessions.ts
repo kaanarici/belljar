@@ -31,6 +31,8 @@ export interface SavedSession {
 export interface Saved {
   readonly session?: SavedSession;
   readonly opening?: Unanswered & { readonly deadlineMs: number };
+  /** Its server was stopped, and it ended with it. */
+  readonly isLost?: boolean;
 }
 
 export class SavedSessions {
@@ -55,10 +57,14 @@ export class SavedSessions {
   forget(name: string): void {
     rmSync(this.#path(name), { force: true });
   }
+  /** Those that are open or opening. */
   list(): (Saved & { readonly name: string })[] {
     mkdirSync(this.#dir, { recursive: true, mode: 0o700 });
     const names = readdirSync(this.#dir).flatMap((file) => /^(.+)\.json$/.exec(file)?.[1] ?? []);
-    return names.sort().map((name) => ({ name, ...this.read(name) }));
+    return names
+      .sort()
+      .map((name) => ({ name, ...this.read(name) }))
+      .filter(({ isLost }) => !isLost);
   }
 
   /** One command at a time for each session. */

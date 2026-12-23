@@ -307,8 +307,8 @@ describe("sessions on the CLI's own daemon", () => {
     const { stdout } = await browse(["capabilities", "--session", "ro"]);
     expect(stdout).toMatch(/^readOnly\s+true$/m);
     const before = posts;
-    const { receipt } = await ro("click", "#Write");
-    expect([receipt.effect, receipt.evidence.reason]).toEqual(["partial", "readonly_egress_blocked"]);
+    const write = await browse(["click", "#Write", "--session", "ro"]);
+    expect([write.code, write.stderr]).toEqual([1, expect.stringContaining("The session may only read")]);
     await ro("act", '{"op":"waitFor","text":"blocked","timeoutMs":5000}');
     expect(posts).toBe(before);
     await ro("close");
@@ -333,11 +333,26 @@ describe("sessions on the CLI's own daemon", () => {
       0,
       { running: true, pid, liveSessions: 1 },
     ]);
-    expect(JSON.parse((await own("stop")).stdout)).toMatchObject({ stopped: true, pid });
+    expect(JSON.parse((await own("stop")).stdout)).toMatchObject({
+      stopped: true,
+      pid,
+      endedSessions: ["v"],
+    });
     expect(isProcessAlive(pid)).toBe(false);
     expect(JSON.parse((await browse(["ls", "--json"])).stdout).sessions).toEqual([]);
     expect((await own("status")).code).toBe(1);
     expect(JSON.parse((await own("stop")).stdout)).toMatchObject({ stopped: false });
+
+    const why = [
+      2,
+      expect.stringContaining('Session "v" ended because its server stopped. Open a new one with'),
+    ];
+    const stopped = await browse(["snapshot", "--session", "v"]);
+    expect([stopped.code, stopped.stderr]).toEqual(why);
+    await v("open", home);
+    process.kill(daemon().pid, "SIGKILL");
+    const killed = await browse(["snapshot", "--session", "v"]);
+    expect([killed.code, killed.stderr]).toEqual(why);
 
     await v("open", home);
     const { pid: next } = daemon();

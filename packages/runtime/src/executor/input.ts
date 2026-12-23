@@ -9,10 +9,9 @@ import type { QuietBrowserControl } from "@belljar/engine";
 import { pause } from "../waiting.ts";
 import { type Box, Hand, type Pace, type Pointer, type Send } from "./hand.ts";
 import { isHeard } from "./listeners.ts";
-import { type Aim, type Before, type Field, makeReady, type Ready } from "./place.ts";
+import { type Aim, type Before, DEFAULT_TIMEOUT_MS, type Field, makeReady, type Ready } from "./place.ts";
 import type { Sent } from "./settlement.ts";
 
-const DEFAULT_TIMEOUT_MS = 3_000;
 const MAX_UPLOAD_FILES = 20;
 const SCROLL_CHECK_MS = 35;
 const FILE_CHECK_MS = 20;

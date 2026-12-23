@@ -260,7 +260,7 @@ describe("replaying in a browser", () => {
     expect(String(await failure(workflow.run({ ...options, session })))).toContain("the browser died");
   });
 
-  test("an element asked for by name is looked up in a new snapshot when none was recorded", async () => {
+  test("an element asked for by name is left to the session, which looks at the page", async () => {
     const workflow = await workflowOf((trace) =>
       trace.did({ op: "click", target: { role: "button", name: "Buy" } }),
     );
@@ -272,7 +272,7 @@ describe("replaying in a browser", () => {
       return take();
     };
     await workflow.run({ ...options, session });
-    expect(snapshots).toBe(1);
+    expect(snapshots).toBe(0);
     expect(acted).toEqual([{ op: "click", target: { role: "button", name: "Buy" } }]);
   });
 

@@ -597,10 +597,16 @@ export const ACTIONS: PageModule = {
   const {
     __belljarP, __pTag, __pId, __pAttr, __pConnected, __pText, __pShadow, __pOwnerDoc, __pRootNode, __pRect,
     __pIframeDoc, __pVal, __pChecked, __pDisabled, __pStrictlyVisible, __pInferRole, __belljarViewportRect,
-    __belljarResolvePinned, snapshot,
+    __belljarResolvePinned, __belljarSnapshotSlot, snapshot,
   } = globalThis[Symbol.for("belljar.isolated.dom")];
   ${ACTIVE_ELEMENT}${LAYOUT_STATE}${PENDING}${OBSERVER}${HIT_TEST}
   return Object.freeze({
+  // The ref the caller's own snapshot gave to an element that was looked up by name.
+  ownRef: ({ ref }) => {
+    const { key, refSymbol } = __belljarSnapshotSlot("owner");
+    const known = globalThis[__belljarSnapshotSlot("named").key]?.refs.get(ref)?.el[refSymbol];
+    return known && known.snapshotId === globalThis[key]?.snapshotId ? known.ref : null;
+  },
   // Finds the target, waits until it holds still and can be hit, and starts watching what the input does.
   target: async (a) => {
     const { target, expectedSnapshotId, requireEnabled, requireHitTest, stabilityMs, also } = a;
@@ -610,7 +616,8 @@ export const ACTIONS: PageModule = {
       const immediateRefusal =
         resolved.reason === "stale_snapshot" ||
         resolved.reason === "ambiguous_ref" ||
-        resolved.reason === "node_detached";
+        resolved.reason === "node_detached" ||
+        Boolean(resolved.isFinal);
       return { ok: false, reason: resolved.reason, detail: resolved.detail, immediateRefusal };
     }
 
@@ -619,7 +626,7 @@ export const ACTIONS: PageModule = {
     const tag = __pTag(el).toLowerCase();
 
     if (!__pConnected(el)) {
-      return { ok: false, reason: "node_detached", detail: "Target node is detached: " + target, immediateRefusal: target.startsWith("@e") };
+      return { ok: false, reason: "node_detached", detail: "Target node is detached: " + target, immediateRefusal: /^@[en]/.test(target) };
     }
     if (requireEnabled && __pDisabled(el)) {
       return { ok: false, reason: "target_disabled", detail: "Target is disabled: " + target };

@@ -13,8 +13,11 @@ const LATE = {
   rejected: `fetch("/api/reject?" + ms, { method: "POST" })`,
   lost: `fetch("/api/lost?" + ms, { method: "POST" }).catch(() => {})`,
   dialog: `alert("late " + ms)`,
+  tab: `window.open("/?tab=" + ms)`,
+  apart: `window.open("/?tab=" + ms, "_blank", "noopener")`,
 };
 const VIA = {
+  handler: `late()`,
   timer: `setTimeout(late, ms)`,
   "timer, slow once": `setTimeout(late, count > 1 ? 0 : ms)`,
   interval: `{ const id = setInterval(() => { clearInterval(id); late(); }, ms); }`,
@@ -118,6 +121,8 @@ describe("what a page does late", () => {
       expect([ok, outcome]).toEqual([false, "action_unknown_after_dispatch"]);
       expect(evidence.reason).toBe("lost_reply");
     },
+    tab: ({ openedTab }) => expect(openedTab).toBeDefined(),
+    apart: ({ openedTab }) => expect(openedTab).toBeDefined(),
     dialog: ({ dialogs }, ms) => expect(dialogs?.map(({ message }) => message)).toEqual([`late ${ms}`]),
   };
 
@@ -160,19 +165,37 @@ describe("what a page does late", () => {
   });
 
   for (const ms of [50, 150])
-    for (const what of Object.keys(LATE) as (keyof typeof LATE)[])
+    for (const what of Object.keys(LATE).filter(
+      (name) => name !== "tab" && name !== "apart",
+    ) as (keyof typeof LATE)[])
       test(`${what} after ${ms} ms is in the receipt`, async () => {
         await open(what, "timer", ms);
         inReceipt[what](await click(), ms);
       });
 
-  for (const via of Object.keys(VIA).filter((name) => !name.startsWith("timer")) as (keyof typeof VIA)[])
+  for (const via of Object.keys(VIA).filter(
+    (name) => !/^(?:timer|handler)/.test(name),
+  ) as (keyof typeof VIA)[])
     test(`a page that gets there by ${via} is waited for`, async () => {
       for (const ms of [50, 110]) {
         await open("text", via, ms);
         inReceipt.text(await click(), ms);
       }
     });
+
+  test("a tab that the page opens is in the receipt, at once or late", async () => {
+    for (const ms of [0, 50, 150]) {
+      await open("tab", "timer", ms);
+      const { effect, openedTab } = await click();
+      expect([ms, effect, openedTab?.url]).toEqual([ms, "confirmed", `${server.url.origin}/?tab=${ms}`]);
+      await session.closeTab(openedTab?.targetId ?? "");
+    }
+    // Such a tab does not keep the page waiting until Chrome has told us of it.
+    await open("apart", "handler", 7);
+    const { effect, openedTab } = await click();
+    expect([effect, openedTab?.url]).toEqual(["confirmed", `${server.url.origin}/?tab=7`]);
+    await session.closeTab(openedTab?.targetId ?? "");
+  });
 
   test("a click that shows nothing until 400 ms later is not called confirmed", async () => {
     for (const what of ["text", "rejected", "dialog"] as const) {

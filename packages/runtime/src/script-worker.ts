@@ -5,7 +5,9 @@ import { attachSnapshotHelpers } from "@belljar/contracts";
 
 const INSIDE = `(ask, log, done, failed) => {
   "use strict";
-  const helpers = (${attachSnapshotHelpers});
+  const attach = (${attachSnapshotHelpers});
+  const helpers = (snapshot) =>
+    attach(snapshot, (message) => Object.assign(new Error(message), { reason: "ambiguous_ref" }));
   const withHelpers = (receipt) => {
     if (receipt?.snapshot) helpers(receipt.snapshot);
     return receipt;

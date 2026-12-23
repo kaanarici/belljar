@@ -28,16 +28,16 @@ describe("MCP step ops (fake browser)", () => {
         h.err(await h.call("browser_act", { sessionId, steps: [step] })).message;
       expect(await bad({ op: "upload", target: "@e2", files: [] })).toContain("files");
       expect(await bad({ op: "upload", target: "@e2" })).toContain("files");
-      expect(await bad({ op: "fill", target: "@e2", secret: "s" })).toContain('unknown field "secret"');
-      expect(await bad({ op: "type", target: "@e2", secret: "s" })).toContain('unknown field "secret"');
-      expect(await bad({ op: "fill", target: "@e2" })).toContain("value is required");
-      expect(await bad({ op: "type", target: "@e2" })).toContain("text is required");
-      expect(await bad({ op: "hover", target: "@e1", files: ["/x"] })).toContain('unknown field "files"');
-      expect(await bad({ op: "back", target: "@e1" })).toContain('unknown field "target"');
-      expect(await bad({ op: "hover" })).toContain("target is required");
-      expect(await bad({ op: "click", target: "@e1", fn: "x" })).toContain('unknown field "fn"');
+      expect(await bad({ op: "fill", target: "@e2", secret: "s" })).toContain('has no field "secret"');
+      expect(await bad({ op: "type", target: "@e2", secret: "s" })).toContain('has no field "secret"');
+      expect(await bad({ op: "fill", target: "@e2" })).toContain('fill needs "value"');
+      expect(await bad({ op: "type", target: "@e2" })).toContain('type needs "text"');
+      expect(await bad({ op: "hover", target: "@e1", files: ["/x"] })).toContain('has no field "files"');
+      expect(await bad({ op: "back", target: "@e1" })).toContain('has no field "target"');
+      expect(await bad({ op: "hover" })).toContain('hover needs "target"');
+      expect(await bad({ op: "click", target: "@e1", fn: "x" })).toContain('has no field "fn"');
       expect(await bad({ op: "eval", fn: "1" })).toContain("--allow-eval");
-      expect(await bad({ op: "dance" })).toContain("op must be one of");
+      expect(await bad({ op: "dance" })).toContain('there is no step "dance"');
       expect(h.log.runs).toHaveLength(1);
     } finally {
       await h.handler.close();

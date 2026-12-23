@@ -116,10 +116,8 @@ const expectation = object<{ request?: ActionRequestExpectation }>(
   { name: "expect", unknown: "keep" },
 );
 
-const step = object<{ op: string; expect?: object }>(
-  { op: text(64), expect: expectation },
-  { required: ["op"], unknown: "keep" },
-) as Check<ActionStep>;
+/** The session says what is wrong with the rest of a step, in words. */
+const step = object<{ expect?: object }>({ expect: expectation }, { unknown: "keep" }) as Check<ActionStep>;
 const actOptions = object(
   { returnSnapshot: oneOf("none", "diff", "full"), humanize, expect: expectation },
   { unknown: "keep" },
