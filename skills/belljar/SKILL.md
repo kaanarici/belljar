@@ -127,7 +127,7 @@ In a screenshot a striped box covers every line and field where a registered sec
 
 - `alert`/`confirm`/`prompt` dialogs are auto-handled by policy instead of hanging and reported on action receipts when they fire. Default is dismiss (and accept `beforeunload`). A policy applies only to **future** dialogs: arm it before the step that opens one. Use `await session.setDialogPolicy("accept")`, `await session.setDialogPolicy({ accept: true, promptText: "Ada", once: true })` (next dialog only, then dismiss), or a local handler `(d) => ({ accept: true, promptText: "Ada" })`. `belljar browse dialog accept [--text "Ada"]` and MCP `browser_dialog` `action: "accept"` are one-shot by default; add `--persist` or `persist: true` to keep accepting. A one-shot accept (`once: true`) disarms back to dismiss when the next action or batch ends, even if no dialog fired. It also disarms when that action is denied before it runs: a refusal (for example `stale_snapshot` or `controller_busy`), a `beforeAction` hook deny or fault, or an MCP `browser_act` rejected on its arguments. Only that unspent one-shot accept disarms; a persistent accept or a newer policy stays. Arm it right before the step that opens the dialog. Read what happened with `await session.dialogs()` or `belljar browse dialogs`.
 - An `upload` step takes only files the session was given, by the path that returns: SDK `session.uploadFile(path)`, `belljar browse upload <path>` or MCP `browser_upload`. `await session.waitForDownload()` returns the next download, and `session.downloadFile(file.filename, dest)` fetches it.
-- To stay signed in between runs, open with a name, `browser.open({ allow, profile: "acct" })`, and call `session.saveProfile()` once signed in. `session.profile.isNew` says that nothing was saved yet.
+- To stay signed in between runs, open with a name and save once signed in. Shell: `belljar browse open <url> --profile acct`, then `belljar browse save-profile`. MCP: `browser_open` with `profile`, then `browser_save_profile`. SDK: `browser.open({ allow, profile: "acct" })`, then `session.saveProfile()`. The first time it is empty, and the answer says so (`isNew`). The name works in all three.
 - `session.cookieHeader(url)` returns the `Cookie` header the browser would send (for credentialed replay).
 
 ## Login walls and humans
@@ -166,10 +166,11 @@ belljar mcp --print-config                                         # JSON for an
 
 Answers are short unless you ask for more. `browser_open` gives the address, title and status, `browser_act` and `browser_fill_secret` what changed; `snapshot: true` on any of them adds the whole page.
 
-- `browser_open` (`url`, `allow`): a new session. `readOnly: true` lets no write out.
+- `browser_open` (`url`, `allow`, `profile`): a new session. `readOnly: true` lets no write out.
 - `browser_snapshot`: the page as text with refs. On a long page use `search`, or `interactive` for controls only.
 - `browser_act`: `steps`, with the fields listed above, after `gotoUrl` if given. `eval` needs a server started with `--allow-eval`.
 - `browser_fill_secret`: a password or one-time code by name.
+- `browser_save_profile`: after signing in, keeps the login for the next `browser_open` with the same `profile`.
 - `browser_screenshot`, `browser_pdf`, `browser_tabs`, `browser_watch` (wait for the page to change).
 - `browser_dialog`: answer the next alert, confirm or prompt; arm it before the step that opens one.
 - `browser_download`: list downloads, or save one with `filename`. `browser_upload`: send a file, whose path an `upload` step takes.

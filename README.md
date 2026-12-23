@@ -177,7 +177,7 @@ console.log(result.status);
 | Upload and download files          | yes            | yes        | yes | yes           |
 | Pause for a person, live view      | yes            | pause only | yes | yes           |
 | Fill registered secrets            | yes            | yes        | yes | yes           |
-| Stay signed in between runs        | yes            | no         | no  | yes           |
+| Stay signed in between runs        | yes            | yes        | yes | yes           |
 | Record a run and download it       | yes            | yes        | yes | no            |
 | Tasks with your model              | yes            | yes        | yes | no            |
 | Persistent workspaces              | yes            | yes        | no  | no            |
@@ -307,7 +307,17 @@ if (session.profile?.isNew) {
 }
 ```
 
-The next session with `profile: "acct"` starts with the same cookies and storage. `saveProfile()` keeps those of every site in `allow` or, with `"*"`, of the site the session is on; `allowedOrigins` names others. It refuses when there is nothing to save, such as on a blank page. A site can sign you out at any time, so check the page rather than `isNew` when it matters.
+The next session with `profile: "acct"` starts with the same cookies and storage. `saveProfile()` keeps those of every site in `allow` or, with `"*"`, of the site the session is on; `allowedOrigins` names others. What the login already had of other sites stays. It refuses when there is nothing to save, such as on a blank page. A site can sign you out at any time, so check the page rather than `isNew` when it matters.
+
+The name works the same everywhere. A login saved from the shell is there for an agent and for your code:
+
+```bash
+belljar browse open https://app.example.com/login --profile acct   # sign in, then:
+belljar browse save-profile
+belljar open https://app.example.com/account --profile acct        # read one page with it
+```
+
+Over MCP, `browser_open` takes `"profile": "acct"` and `browser_save_profile` saves it.
 
 Logins are encrypted. Without a server they are in `~/.belljar/profiles`, with their key beside them in `master.key`, both readable only by your user. **That protects a login someone copies, not a stolen laptop:** whoever has both has the login. Set `BELLJAR_PROFILE_KEY` (32 bytes, hex or base64) to keep the key elsewhere. A server keeps its logins itself ([how](docs/DEPLOYMENT.md#saved-logins)).
 
@@ -401,10 +411,10 @@ claude mcp add belljar -- bun "$PWD/packages/cli/src/cli.ts" mcp
 Codex takes the same after `codex mcp add belljar --`. For Cursor, Claude Desktop and others, `bun run belljar mcp --print-config` prints the JSON to paste. Options go after `mcp` in both:
 
 - `--secrets-file secrets.json`: passwords, keys and one-time codes. It is [the same file](#quickstart) as in the shell. The agent calls `browser_fill_secret` with `"secret": "pw"`, and never sees the value. For a one-time code, add `"type": "totp"` to the secret and give it the base32 seed.
-- `--allow https://app.example.com`: the most that any session may reach. Without it, `browser_open` has to say.
+- `--allow https://app.example.com`: the most that any session may reach. Without it, `browser_open` has to say. An agent that knows the name of one of your [saved logins](#stay-signed-in) can use it, so name the sites here if it should not reach all of them.
 - `--allow-eval`: lets the agent run JavaScript on the page. It is off by default.
 
-The 18 tools take up about 10,000 characters of an agent's context. `browser_open` answers with the address, title and status; the agent then reads what it needs with `browser_snapshot`, or asks for the page at once with `snapshot: true`. JSON APIs that a site was seen to use, and with `--allow-dynamic-mutations` its forms, become tools at runtime.
+The 19 tools take up about 10,000 characters of an agent's context. `browser_open` answers with the address, title and status; the agent then reads what it needs with `browser_snapshot`, or asks for the page at once with `snapshot: true`. JSON APIs that a site was seen to use, and with `--allow-dynamic-mutations` its forms, become tools at runtime.
 
 Runnable OpenAI, Anthropic and local-model examples live in [examples/llm/](examples/llm/), including a multi-step observe-act loop (`agent-loop.ts`) that sends the model only snapshot diffs. The agent skill in [skills/belljar/SKILL.md](skills/belljar/SKILL.md) teaches coding agents the same workflow.
 

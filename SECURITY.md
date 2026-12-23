@@ -62,6 +62,7 @@ What can still be read:
 
 - **It protects** a login file that is copied, attached or backed up without the key, and one tenant's login from another's: a file moved to another name, version or tenant doesn't open.
 - **It does not protect** against whoever can read your files: another program of your user, an administrator, a backup of the whole folder, or a stolen laptop without disk encryption. The key lies beside the data.
+- **Whoever starts sessions as you can use your logins by name,** also an agent over MCP. It reaches only the sites its session may reach, so give `belljar mcp` an `--allow` list.
 - **For more than that,** give the key from elsewhere with `BELLJAR_PROFILE_KEY` or a mounted `BELLJAR_PROFILE_KEY_FILE`. Then no key is written.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#threat-model-summary) for the data-lifetime table and the threat model.

@@ -264,7 +264,7 @@ describe("sessions on the CLI's own daemon", () => {
         "pdf",
         "dialogs",
       ] as const),
-      ...(["handoff", "tabs", "humanize", "secrets"] as const),
+      ...(["handoff", "profiles", "tabs", "humanize", "secrets"] as const),
     ]);
   }, 30_000);
 
