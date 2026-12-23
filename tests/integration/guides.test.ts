@@ -112,6 +112,7 @@ test("README: stay signed in", async () => {
   const start = () =>
     Bun.spawn([process.execPath, "signed-in.ts"], {
       cwd: dir,
+      env: { ...process.env, BELLJAR_HOME: join(dir, "home") },
       stdin: "pipe",
       stdout: "pipe",
       stderr: "inherit",
@@ -147,7 +148,7 @@ test("README: stay signed in", async () => {
   expect(await second.exited).toBe(0);
   expect(again).not.toContain("press Enter");
   expect(again).toContain("signed in as ada");
-  expect(existsSync(join(dir, "belljar-profiles"))).toBe(true);
+  expect(existsSync(join(dir, "home/profiles/master.key"))).toBe(true);
 }, 60_000);
 
 test("skill: the CLI and MCP can upload, and open without a list allows the page's own site", async () => {

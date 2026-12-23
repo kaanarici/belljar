@@ -209,42 +209,41 @@ The model only proposes a step or data. Belljar checks it against the page and t
 
 ### Stay signed in
 
-A profile keeps a site's cookies and storage, encrypted with your key, so the next session starts signed in. Save this as `signed-in.ts` inside the clone and run `bun signed-in.ts` twice. The first run prints a link where you sign in; the second needs nothing:
+A profile is a name for a saved login. Save this as `signed-in.ts` inside the clone and run `bun signed-in.ts` twice. The first run prints a link where you sign in; the second needs nothing:
 
 ```ts
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import {
-  createBrowser,
-  EncryptedProfileStore,
-  FileProfileStorage,
-  generateProfileMasterKey,
-} from "@belljar/sdk";
+import { createBrowser } from "@belljar/sdk";
 
 const site = "https://news.ycombinator.com";
-const keyFile = "belljar-profile.key"; // whoever has this file can open the saved login
-if (!existsSync(keyFile)) writeFileSync(keyFile, generateProfileMasterKey(), { mode: 0o600 });
-const store = new EncryptedProfileStore({
-  masterKey: readFileSync(keyFile),
-  storage: new FileProfileStorage("belljar-profiles"),
-});
-const profile = { store, profileId: "me", allowedOrigins: [site] };
-
 await using browser = createBrowser();
-await using session = await browser.open({ allow: [site], principalId: "me", profile });
-if (session.profileVersion === undefined) {
+await using session = await browser.open({ allow: [site], profile: "acct" });
+if (session.profile?.isNew) {
+  // Nothing was saved under this name yet, so the session began empty.
   await session.goto(`${site}/login`);
   await session.withHumanControl(async ({ url }) => {
     console.log(`Sign in at ${url} then press Enter here`);
     for await (const _ of console) break;
     return "resume";
   });
-  await session.saveProfile(store, profile);
+  await session.saveProfile();
 }
 await session.goto(site);
 console.log((await session.snapshot()).tree);
 ```
 
-Cookies and storage are saved only for `allowedOrigins`, and a profile opens only for the `principalId` that saved it. When the site signs you out, delete `belljar-profiles` and run it again.
+The next session with `profile: "acct"` starts with the same cookies and storage. `saveProfile()` keeps those of every site in `allow` or, with `"*"`, of the site the session is on; `allowedOrigins` names others. What the login already had of other sites stays. It refuses when there is nothing to save, such as on a blank page. A site can sign you out at any time, so check the page rather than `isNew` when it matters.
+
+The name works the same everywhere. A login saved from the shell is there for an agent and for your code:
+
+```bash
+belljar browse open https://app.example.com/login --profile acct   # sign in, then:
+belljar browse save-profile
+belljar open https://app.example.com/account --profile acct        # read one page with it
+```
+
+Over MCP, `browser_open` takes `"profile": "acct"` and `browser_save_profile` saves it.
+
+Logins are encrypted. Without a server they are in `~/.belljar/profiles`, with their key beside them in `master.key`, both readable only by your user. **That protects a login someone copies, not a stolen laptop:** whoever has both has the login. Set `BELLJAR_PROFILE_KEY` (32 bytes, hex or base64) to keep the key elsewhere. A server keeps its logins itself ([how](docs/DEPLOYMENT.md#saved-logins)).
 
 ### What each client can do
 
@@ -369,36 +368,6 @@ Recording works the same on local, daemon, and routed sessions:
 - A session keeps up to 16 finished recordings, 64 MiB in total, and never drops one to make room. When it is full, the next recording is refused before it starts with `TraceRefusedError` (`reason: "trace_limit_exceeded"`). Reusing a `traceId` is refused too.
 - A recording stops growing at 16 MiB. `stop()` still returns it, signed, with `droppedEntries` set, and `compileTrace` refuses it as `incomplete_trace`.
 - `listTraces()` and `downloadTrace()` work until the session closes. After that, only a daemon with an artifact store still has the recordings, and the lease owner's API key reads them. Save local recordings before closing.
-
-### Stay signed in
-
-```ts
-import { createBrowser } from "@belljar/sdk";
-
-const site = "https://app.example.com";
-await using browser = createBrowser();
-await using session = await browser.open({ allow: [site], profile: "acct" });
-await session.goto(`${site}/account`);
-
-if (session.profile?.isNew) {
-  // Nothing was saved under this name yet, so the session began empty. Sign in here, then:
-  await session.saveProfile();
-}
-```
-
-The next session with `profile: "acct"` starts with the same cookies and storage. `saveProfile()` keeps those of every site in `allow` or, with `"*"`, of the site the session is on; `allowedOrigins` names others. What the login already had of other sites stays. It refuses when there is nothing to save, such as on a blank page. A site can sign you out at any time, so check the page rather than `isNew` when it matters.
-
-The name works the same everywhere. A login saved from the shell is there for an agent and for your code:
-
-```bash
-belljar browse open https://app.example.com/login --profile acct   # sign in, then:
-belljar browse save-profile
-belljar open https://app.example.com/account --profile acct        # read one page with it
-```
-
-Over MCP, `browser_open` takes `"profile": "acct"` and `browser_save_profile` saves it.
-
-Logins are encrypted. Without a server they are in `~/.belljar/profiles`, with their key beside them in `master.key`, both readable only by your user. **That protects a login someone copies, not a stolen laptop:** whoever has both has the login. Set `BELLJAR_PROFILE_KEY` (32 bytes, hex or base64) to keep the key elsewhere. A server keeps its logins itself ([how](docs/DEPLOYMENT.md#saved-logins)).
 
 ### Files, and what outlives a session
 

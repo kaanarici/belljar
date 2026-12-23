@@ -23,7 +23,7 @@ describe.each(["with", "without"])("%s session helpers", (mode) => {
       ...(mode === "with" ? ["--owner-dir", owners] : []),
     ];
     const daemon = Bun.spawn([process.execPath, cli, "daemon", ...args], {
-      env: { ...process.env, BELLJAR_DAEMON_API_KEY: apiKey, BELLJAR_HOME: join(dir, "h"), TMPDIR: dir },
+      env: { ...process.env, BELLJAR_API_KEY: apiKey, BELLJAR_HOME: join(dir, "h"), TMPDIR: dir },
       stdout: "pipe",
       stderr: "ignore",
     });

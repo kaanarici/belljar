@@ -158,7 +158,7 @@ test("a page's own polling is no proof of a step. What a person did in between i
   moved();
   expect(traffic.changesOwnAddress).toBe(true);
   // A new document has no habits yet.
-  chrome.say("Page.frameNavigated", { frame: { id: "frame-sess-A" } }, "sess-A");
+  chrome.say("Page.frameNavigated", { frame: { id: "frame-sess-A", url: `${ORIGIN}/` } }, "sess-A");
   expect(traffic.changesOwnAddress).toBe(false);
 });
 
