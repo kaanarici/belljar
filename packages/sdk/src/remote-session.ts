@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { debuglog } from "node:util";
 import type * as Contracts from "@belljar/contracts";
 import {
+  ActionRefusalError,
   ActionUnknownAfterDispatchError,
   ATTEMPT_HEADER,
   attachSnapshotHelpers,
@@ -262,8 +263,12 @@ export class RemoteSession implements Backend.SessionBackend {
     try {
       return await this.#call("tabOpen", { url });
     } catch (error) {
-      if (!url || !(error instanceof RemoteHttpError) || error.code !== "egress_refused") throw error;
-      throw new EgressRefusedError(url, error.reason ?? "origin_not_allowed");
+      if (!url || !(error instanceof RemoteHttpError)) throw error;
+      const { code, reason = "" } = error;
+      const [, unknown] = /\((dns_\w+)\)/.exec(reason) ?? [];
+      if (unknown) throw new ActionRefusalError(unknown, reason);
+      if (code !== "egress_refused") throw error;
+      throw new EgressRefusedError(url, reason || "origin_not_allowed");
     }
   }
   switchTab = (targetId: string): Promise<Contracts.TabInfo> => this.#call("tabSwitch", { targetId });

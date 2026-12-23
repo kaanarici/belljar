@@ -4,6 +4,8 @@ import { brotliDecompressSync, gunzipSync, inflateSync } from "node:zlib";
 import {
   BelljarError,
   type EgressMeteringStats,
+  isDnsFailure,
+  noSiteAt,
   type RemoteFetchFormat,
   type RemoteFetchReply,
 } from "@belljar/contracts";
@@ -66,7 +68,7 @@ export interface FetchPageOptions extends EgressOptions {
 export type FetchPageResult = RemoteFetchReply & { readonly egressMeteringStats: EgressMeteringStats };
 
 const CODES: ReadonlyArray<readonly [RegExp, FetchPolicyErrorCode]> = [
-  [/^dns_/, "fetch_failed"],
+  [/^(?:redirect_)?dns_/, "fetch_failed"],
   [/^(?:max_)?redirect/, "redirect_blocked"],
   [/^ssrf_/, "ssrf_blocked"],
   [/^origin_not_allowed$/, "origin_not_allowed"],
@@ -79,7 +81,8 @@ function asFetchError(rawUrl: string, error: unknown): FetchPolicyError {
   if (error instanceof FetchPolicyError) return error;
   const reason = error instanceof EgressStop ? error.reason : (error as Error).message;
   const code = CODES.find(([pattern]) => pattern.test(reason))?.[1] ?? "fetch_failed";
-  const message = `${code === "fetch_failed" ? "Could not fetch" : "Blocked"} ${redactUrl(rawUrl)} (${reason})`;
+  const why = isDnsFailure(reason) ? `: ${noSiteAt(rawUrl, reason)}` : ` (${reason})`;
+  const message = `${code === "fetch_failed" ? "Could not fetch" : "Blocked"} ${redactUrl(rawUrl)}${why}`;
   const detail = reason.replace(/^redirect_/, "");
   return new FetchPolicyError(code, message, detail, { cause: error, retryable: code === "fetch_failed" });
 }

@@ -13,6 +13,7 @@ import {
   inspectSandbox,
   launchFailure,
   leftOf,
+  slowLaunch,
   tryStateDir,
 } from "../src/doctor.ts";
 import { until } from "../src/lock.ts";
@@ -50,6 +51,12 @@ describe("a fault", () => {
     expect(await reason("Slot creation deadline expired")).toBe("chrome_launch_timeout");
     expect(await reason("exit 127: libnss3.so")).toBe("chrome_launch_crashed");
     expect((await wrong(() => `${assertSandboxAllowed(0)}`)).reason).toBe("running_as_root");
+    expect(launchFailure(new Error("timed out"), 20_000).message).toBe("timed out (after 20.0 s)");
+    // It started, but a session would not have waited for it.
+    expect([slowLaunch(15_000), slowLaunch(17_300)]).toEqual([
+      undefined,
+      expect.stringContaining("took 17.3 s to start, and a session waits 15.0 s"),
+    ]);
   });
 
   test("of the sandbox, also when a wrapper turned it off", async () => {
@@ -87,7 +94,7 @@ describe("belljar doctor", () => {
     const cli = resolve(import.meta.dir, "../src/cli.ts");
     const child = Bun.spawn([process.execPath, cli, "doctor", ...flags], {
       env: { ...env, ...more },
-      ...{ stdout: "pipe", stderr: "inherit", timeout: 25_000, killSignal: "SIGKILL" },
+      ...{ stdout: "pipe", stderr: "inherit", timeout: 60_000, killSignal: "SIGKILL" },
     });
     return { out: await new Response(child.stdout).text(), code: await child.exited };
   }
@@ -122,6 +129,18 @@ describe("belljar doctor", () => {
       warnings: [expect.stringContaining("not Google Chrome")],
     });
   }, 60_000);
+
+  test("waits for a Chrome that is slow to start, and says how long it took", async () => {
+    const { executablePath } = inspectChromeBinary();
+    const isAsked = `[ "$1" = "--version" ] || sleep 6`;
+    const slow = script("slow-chrome", isAsked, `exec "${executablePath}" "$@"`);
+    const { out, code } = await doctor({ BELLJAR_CHROME_PATH: slow });
+    expect([code, out]).toEqual([
+      0,
+      expect.stringMatching(/\[PASS\] cold_launch: Chrome was ready in \d+\.\d s/),
+    ]);
+    expect(Number(/ready in ([\d.]+) s/.exec(out)?.[1])).toBeGreaterThan(6);
+  }, 90_000);
 
   test("fails where it cannot keep its state", async () => {
     const home = join(dir, "read-only-home");
