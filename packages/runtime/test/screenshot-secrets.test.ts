@@ -2,9 +2,10 @@
 // Pictures of pages that show a registered secret. Secrets are written in red and nothing else is, so a red pixel
 // is a part of a secret somebody could read. Other text is blue: on Linux the edges of black letters are reddish.
 // The green square has to survive: a black picture protects nobody.
-import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { takeTurn } from "@belljar/contracts";
 import { LocalLeaseProvider, type QuietBrowserControl, type SecretVault } from "@belljar/engine";
 import { RuntimeSession } from "../src/session.ts";
 
@@ -60,6 +61,10 @@ describe("pictures of a page with a registered secret", () => {
       hostname: "::",
       fetch({ url }) {
         const nested = `<iframe src="${origin}/inner" height=100 style="margin: 11px"></iframe>`;
+        if (url.endsWith("/stuck"))
+          return new Response(`<body bgcolor=red><script>setTimeout(() => { for (;;); }, 200)</script>`, {
+            headers: { "content-type": "text/html" },
+          });
         const body = url.endsWith("/framed")
           ? `<p class=s>${CODE}</p>${nested}`
           : url.endsWith("/inner")
@@ -165,6 +170,14 @@ describe("pictures of a page with a registered secret", () => {
       await expectCovered();
     });
 
+  test("a frame that does not answer is covered whole", async () => {
+    await open(`<iframe src="http://localhost:${server.port}/stuck" width=300 height=200></iframe>`);
+    await Bun.sleep(400);
+    const { red, green, stripes } = await ink(await session.screenshot());
+    expect([red, green]).toEqual([0, 40 * 40]);
+    expect(stripes).toBeGreaterThan(300 * 200 * 0.9);
+  }, 30_000);
+
   test("scrolled, cut out, full-page, scaled and zoomed pictures", async () => {
     await open(`<div style="height: 1500px"></div><p style="margin-left: 200px"><span class=s id=low>${CODE}</span></p>
       <div style="position: fixed; right: 20px; bottom: 20px" class=s>${CODE}</div><div style="height: 1500px"></div>`);
@@ -253,11 +266,39 @@ describe("pictures of a page with a registered secret", () => {
     const during = (await session.recordingStatus()).frameCount;
     await js(`p.className = ""; p.textContent = "Done"; keep.style.width = "300px"; 0`);
     await Bun.sleep(400);
-    const { frames } = await session.stopRecording();
+    const { frames, gaps } = await session.stopRecording();
+    const [startOffsetMs, endOffsetMs] = [expect.any(Number), expect.any(Number)];
+    expect(gaps).toEqual([{ reason: "secret_shown", startOffsetMs, endOffsetMs }]);
     const inks = await Promise.all(frames.map(({ filePath }) => ink(readFileSync(filePath), "jpeg")));
     expect(before).toBeGreaterThan(0);
     expect(during).toBe(before);
     expect(inks.map(({ red }) => red)).toEqual(frames.map(() => 0));
     expect(inks.at(-1)?.green).toBeGreaterThan(10_000);
+  });
+
+  test("a recording ends although Chrome never takes the picture of a tab that left the front", async () => {
+    await open(`<p id=p class=s>${CODE}</p>`);
+    await session.startRecording();
+    await Bun.sleep(300);
+    const held = Promise.withResolvers<void>();
+    const real = control.cdp.send.bind(control.cdp);
+    const send = spyOn(control.cdp, "send").mockImplementation(((
+      method: string,
+      params: object,
+      to: { signal?: AbortSignal } = {},
+    ) => {
+      if (method !== "Page.captureScreenshot" || !to.signal) return real(method, params, to);
+      held.resolve();
+      return takeTurn(new Promise(() => {}), to.signal);
+    }) as never);
+    await js(`p.className = ""; p.textContent = "Done"; 0`);
+    await held.promise;
+    send.mockRestore();
+    const stopping = session.stopRecording();
+    const { targetId } = await control.openTab();
+    const { frames, gaps } = await stopping;
+    await control.closeTab(targetId);
+    expect(frames).toEqual([]);
+    expect(gaps).toMatchObject([{ reason: "page_unanswered" }]);
   });
 });

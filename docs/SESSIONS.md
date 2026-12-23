@@ -81,6 +81,8 @@ await controller.release();
 console.log((await session.goto(shop)).status); // 200
 ```
 
+`release()` returns the page as the other program left it. It also works when the connection of that program broke. When its time ran out first (`ttlMs`), steps stay refused until somebody has looked: read `session.snapshot()`, then take control back with `session.handoff().resume(undefined, { reviewed: true })`.
+
 `attach({ compatibility: "playwright" })` is for [Playwright](../README.md#9-use-your-playwright-code). A page can notice that mode, and the [self-check](BENCHMARKS.md#other-numbers-with-a-command) doesn't cover it.
 
 ## Bun and Node

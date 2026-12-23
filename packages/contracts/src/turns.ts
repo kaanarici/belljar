@@ -13,12 +13,18 @@ export function inTurn<T>(key: unknown, work: () => Promise<T>): Promise<T> {
 }
 
 /** Waits for `turn`, or throws as soon as `signal` says that nobody wants it any more. */
-export async function takeTurn(turn: Promise<unknown>, signal: AbortSignal): Promise<void> {
-  const { promise: off, resolve } = Promise.withResolvers<unknown>();
-  signal.addEventListener("abort", resolve, { once: true });
-  await Promise.race([turn, off]);
-  signal.removeEventListener("abort", resolve);
-  signal.throwIfAborted();
+export async function takeTurn<T>(turn: Promise<T>, signal: AbortSignal): Promise<T> {
+  const { promise: off, reject } = Promise.withResolvers<never>();
+  const abort = () => reject(signal.reason);
+  if (signal.aborted) abort();
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    const result = await Promise.race([off, turn]);
+    signal.throwIfAborted();
+    return result;
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
 }
 
 /** Whether `work` settled before `ms` passed. Its failure is not reported here. */

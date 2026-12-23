@@ -181,8 +181,18 @@ export class QuietBrowserControl {
 
   async send<T extends object = Params>(method: string, params?: object, to: CdpAddress = {}): Promise<T> {
     this.assertOpen(READS.has(method) ? undefined : method);
+    if (method === "Page.captureScreenshot" && this.#cover && this.hasSecrets && !to.isForPerson) {
+      const { sessionId = this.sessionId, signal: wanted } = to;
+      const ready = async () => {
+        if (this.#told < this.#wanted) await this.guarded();
+      };
+      const shoot = (signal: AbortSignal) =>
+        this.cdp.send<T & { data: string }>(method, params, { sessionId, signal });
+      const tab = this.targets.get(sessionId) ?? { sessionId, type: "page" };
+      return this.#cover.take(tab, { ...params }, ready, shoot, wanted);
+    }
     if (this.#told < this.#wanted) await this.guarded();
-    const { isForBrowser, sessionId = this.sessionId, allowRawRuntimeEnable, isForPerson } = to;
+    const { isForBrowser, sessionId = this.sessionId, allowRawRuntimeEnable, signal } = to;
     if (isForBrowser) {
       // Without its context Chrome changes its default one, and the lease never sees a download.
       const isOfContext = method === "Browser.setDownloadBehavior";
@@ -195,11 +205,11 @@ export class QuietBrowserControl {
       if (!target.network) this.log.forget(target);
       return {} as T;
     }
-    if (method === "Page.captureScreenshot" && this.#cover && this.hasSecrets && !isForPerson) {
-      const shoot = () => this.cdp.send<T & { data: string }>(method, params, { sessionId });
-      return this.#cover.take(target ?? { sessionId, type: "page" }, { ...params }, shoot);
+    if (target && /^Network\.emulateNetworkConditions(ByRule)?$/.test(method)) {
+      await this.targets.emulate(target, params as Params);
+      return {} as T;
     }
-    const reply = await this.cdp.send<T>(method, params, { sessionId, allowRawRuntimeEnable });
+    const reply = await this.cdp.send<T>(method, params, { sessionId, signal, allowRawRuntimeEnable });
     if (target && method === "Network.enable") target.network ??= Promise.resolve();
     return reply;
   }
@@ -409,12 +419,12 @@ export class QuietBrowserControl {
     return Boolean(this.options.secretVault?.size);
   }
   /** Whether somebody who sees the tab in front could read a secret now. */
-  async showsSecret(): Promise<boolean> {
+  async showsSecret(signal: AbortSignal): Promise<boolean> {
     this.assertOpen();
-    return Boolean(this.hasSecrets && (await this.#cover?.isShown(this.targets.active)));
+    return Boolean(this.hasSecrets && (await this.#cover?.isShown(this.targets.active, signal)));
   }
-  cleanFrame(): Promise<ScreencastFrame | undefined> {
-    return this.screencast.cleanFrame();
+  cleanFrame(signal: AbortSignal): Promise<ScreencastFrame> {
+    return this.screencast.cleanFrame(signal);
   }
   /**
    * A picture for whoever drives the session: registered secrets are covered. Its pixels are the points that steps

@@ -107,6 +107,29 @@ describe("WriterGate", () => {
     expect(() => held((g) => g.stop()).enter(fresh)).toThrow(/stopped/);
   });
 
+  test("whoever lent control to a driver takes it back without another review, and from nobody else", () => {
+    const gate = new WriterGate();
+    const driver = { kind: "driver", id: "grant-a", issuer: "session-1" } as const;
+    const ticket = gate.enter(driver);
+    ticket.wrote();
+    expect(gate.handBack("grant-b")).toBe(false);
+    expect(gate.handBack("grant-a")).toBe(true);
+    // Its last command is still on its way: it is cut off, and stands in nobody's way.
+    expect(ticket.live()).toBe(false);
+    expect(() => gate.enter(driver)).toThrow(/revoked/);
+    expect(gate.takeBack().interval).toEqual({ writer: "driver", writes: 1, outcome: "returned" });
+    gate.enter(AUTOMATION)[Symbol.dispose]();
+    ticket[Symbol.dispose]();
+    gate.enter({ kind: "human", id: "view-1" }).wrote();
+    expect(gate.handBack("view-1")).toBe(false);
+    expect(() => gate.takeBack()).toThrow(/interval_held/);
+    const stopped = new WriterGate();
+    stopped.enter(driver).wrote();
+    stopped.stop();
+    expect(stopped.handBack("grant-a")).toBe(false);
+    expect(() => stopped.takeBack()).toThrow();
+  });
+
   test("a driver that only read closes its interval cleanly when its last socket goes", () => {
     const gate = new WriterGate();
     const drop = gate.addChannel(driver.id, () => {});

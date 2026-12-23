@@ -164,9 +164,12 @@ const { wsEndpoint, headers, release } = await session.attach({ compatibility: "
 const remote = await chromium.connectOverCDP(wsEndpoint, { headers });
 const page = remote.contexts()[0]!.pages()[0]!;
 await page.goto(shop);
-console.log(await page.title()); // Practice shop
 await release();
+await session.act({ op: "click", target: { name: "Order" } });
+console.log((await session.act({ op: "extract", selector: "h1" })).value); // Order
 ```
+
+`release()` gives control back, and Belljar goes on where Playwright stopped. [When its time runs out first](docs/SESSIONS.md#other-programs-on-the-same-browser).
 
 ### 10. Run it on a server
 

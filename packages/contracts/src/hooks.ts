@@ -151,8 +151,8 @@ export const GATE_HOOK_MAX_TIMEOUT_MS = 300_000;
 
 export interface AttachControllerOptions {
   /**
-   * `exclusive` (default) holds the baton: `act`/`run`/`goto` refuse with `controller_busy` until release, and after
-   * a controller that did more than look until `handoff().resume(undefined, { reviewed: true })`.
+   * `exclusive` (default) holds the baton: `act`/`run`/`goto` refuse with `controller_busy` until `release()`. After a
+   * controller that acted and went away without it they do until `handoff().resume(undefined, { reviewed: true })`.
    */
   mode?: "exclusive" | "shared";
   ttlMs?: number;
@@ -163,6 +163,7 @@ export interface AttachControllerOptions {
 export interface AttachedController extends GateCdpEndpoint {
   readonly mode: "exclusive" | "shared";
   readonly released: boolean;
-  release(): Promise<void>;
+  /** Takes control back, whatever it did, and returns the page as it left it. */
+  release(): Promise<PageSnapshot>;
   [Symbol.asyncDispose](): Promise<void>;
 }

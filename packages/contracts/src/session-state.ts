@@ -249,6 +249,17 @@ export interface RecordingTabTimeline {
   closed?: boolean;
 }
 
+/**
+ * A stretch without pictures, in which the video holds the one before: a secret could be read, or nobody could say
+ * whether one could, because the page or Chrome did not answer in time.
+ */
+export interface RecordingGap {
+  reason: "secret_shown" | "page_unanswered";
+  startOffsetMs: number;
+  /** Absent while it lasts. */
+  endOffsetMs?: number;
+}
+
 export interface RecordingVideoOptions {
   /** One tab's video; omit for the whole session across tabs. */
   tabId?: string;
@@ -285,6 +296,8 @@ export interface RecordingManifest {
   manifestSha256: string;
   frames: ScreencastFrameMetadata[];
   tabs?: RecordingTabTimeline[];
+  /** Only with registered secrets, and only if something is missing. */
+  gaps?: RecordingGap[];
 }
 
 export interface ReceiptBackingFailure {

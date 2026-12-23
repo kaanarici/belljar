@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Every option there is, by name. One that is not here would do nothing, and nobody would hear of it.
-import type { EgressPolicy, RegisterSecretOptions } from "@belljar/contracts";
-import { BelljarError } from "@belljar/contracts";
+import type * as Contracts from "@belljar/contracts";
+import { BelljarError, PAGE_OPS } from "@belljar/contracts";
 import type { CreateBrowserOptions, OpenSessionOptions } from "./open-options.ts";
 
 /** The compiler holds each list to its type. */
@@ -48,7 +48,7 @@ export const SESSION_OPTIONS: Names<Required<OpenSessionOptions>> = {
   stealth: true,
   humanize: true,
 };
-export const EGRESS_OPTIONS: Names<Required<EgressPolicy>> = {
+export const EGRESS_OPTIONS: Names<Required<Contracts.EgressPolicy>> = {
   allowedOrigins: true,
   allowedHosts: true,
   allowPublicInternet: true,
@@ -60,11 +60,42 @@ export const EGRESS_OPTIONS: Names<Required<EgressPolicy>> = {
   followOffsiteRedirects: true,
   readOnly: true,
 };
-export const SECRET_OPTIONS: Names<Required<RegisterSecretOptions>> = {
+export const SECRET_OPTIONS: Names<Required<Contracts.RegisterSecretOptions>> = {
   allowedOrigins: true,
   minLength: true,
   type: true,
 };
+
+export const FORK_OPTIONS: Names<Contracts.ForkSessionOptions> = {
+  count: true,
+  ttlMs: true,
+  egressPolicy: true,
+};
+export const GOTO_OPTIONS: Names<Contracts.NavigateOptions> = {
+  waitUntil: true,
+  timeoutMs: true,
+  throwOnRefusal: true,
+  signal: true,
+};
+export const ACT_OPTIONS: Names<Contracts.ActOptions> = {
+  expect: true,
+  snapshotId: true,
+  settle: true,
+  settleQuietMs: true,
+  settleMaxMs: true,
+  checkHandoff: true,
+  expectedHumanInteractionSeq: true,
+  expectedTurn: true,
+  idempotencyKey: true,
+  throwOnRefusal: true,
+  returnSnapshot: true,
+  returnSnapshotOptions: true,
+  humanize: true,
+  signal: true,
+};
+const { expect: _ofOneStep, ...OF_ANY_STEP } = ACT_OPTIONS;
+export const RUN_OPTIONS: Names<Contracts.BatchRunOptions> = { ...OF_ANY_STEP, stopOnError: true };
+export const SNAPSHOT_OPTIONS = { ...PAGE_OPS.snapshot.fields, signal: true };
 
 class UnknownOptionError extends BelljarError {
   override readonly name = "UnknownOptionError";

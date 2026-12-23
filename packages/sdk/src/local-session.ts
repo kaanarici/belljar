@@ -133,7 +133,7 @@ export class LocalSession extends RuntimeSession implements Backend.SessionBacke
     role = "owner",
     ttlMs = Number.POSITIVE_INFINITY,
     compatibility = "quiet",
-  }: Backend.OpenCdpEndpointOptions): Promise<Backend.CdpBridgeEndpoint> {
+  }: Backend.OpenCdpEndpointOptions): Promise<Backend.LentCdpEndpoint> {
     const { lease, control, writers } = this;
     const writerId = `driver:${randomUUID()}`;
     const gateway = await CdpGateway.open({
@@ -164,10 +164,11 @@ export class LocalSession extends RuntimeSession implements Backend.SessionBacke
       get isClosed() {
         return gateway.isClosed;
       },
-      async close() {
-        // As on a server: a driver that only looked gives control back, and what one did has to be looked at first.
+      close: async ({ takeBack = false } = {}) => {
+        const isBack = takeBack && writers.handBack(writerId);
         writers.revoke(writerId);
         cut("endpoint_closed");
+        if (isBack) await this.takeBack();
       },
     };
   }
