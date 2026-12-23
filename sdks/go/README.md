@@ -110,4 +110,4 @@ _, _ = session.ResumeHandoff(ctx, belljar.HandoffResumeOptions{Reviewed: true})
 
 A session is yours until the server says it is gone. `Open` and `Close` ask again, under the same key, when an answer is lost. `browser.Close()` ends every session it opened and returns `*SessionsLeftOpenError` if one may still be open; call it again to try again. A session is ended even if its context is over.
 
-An action whose context is over before it is sent is not sent. One that was sent and not answered returns an `*HTTPError` with code `action_unknown_after_dispatch`: it may have happened, so look at the page before you repeat it.
+When the context of an action ends, or its answer is lost, the client asks the server whether it had begun. If not, it never will, and you get the context's error or a retryable `network_error`. If it had begun, or nobody can say, you get an `*HTTPError` with code `action_unknown_after_dispatch`: look at the page before you repeat it. `session.ProfileVersion` is the version of the saved profile it was opened with.

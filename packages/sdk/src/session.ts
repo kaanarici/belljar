@@ -94,14 +94,14 @@ export class BrowserSession {
       localBridgeAvailable: typeof Bun !== "undefined",
     });
   }
-  /** What was asked for when it was opened. A session from `attachSession` does not know, and says `{}`. */
+  /** What was asked for when it was opened. */
   get egressPolicy(): Contracts.EgressPolicy {
     return structuredClone(this.#origin.egressPolicy);
   }
   get forkMetadata(): Contracts.ForkSessionMetadata | undefined {
     return this.#origin.forkMetadata;
   }
-  /** Of the profile that was put into the browser from here. A server does not say which version it used. */
+  /** Of the profile the browser was given, or that was last saved from here. */
   get profileVersion(): number | undefined {
     return this.#profileVersion;
   }

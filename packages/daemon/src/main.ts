@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   encryptionKey,
+  HostAdmission,
   OptionError,
   openArtifacts,
   parsePemCertificates,
@@ -75,6 +76,9 @@ function readCaBundle(path: string | undefined): string | undefined {
   }
 }
 
+const admissionFor = ({ "max-memory-mib": maxMemoryMiB }: DaemonConfig) =>
+  maxMemoryMiB === 0 ? (false as const) : { maxMemoryMiB };
+
 function daemonOptions(config: DaemonConfig): DaemonOptions {
   const { "router-service-token": routerToken, "admin-token": adminToken } = config;
   return {
@@ -88,6 +92,7 @@ function daemonOptions(config: DaemonConfig): DaemonOptions {
       extraChromeArgs: config["chrome-arg"],
     },
     firecracker: config.backend === "firecracker" ? firecrackerOptions(config) : undefined,
+    admission: admissionFor(config),
     asyncReap: config["async-reap"],
     caBundlePem: readCaBundle(config["ca-bundle"]),
     apiKeys: [
@@ -126,6 +131,8 @@ async function startOwners(config: DaemonConfig, options: DaemonOptions) {
     host: "127.0.0.1",
     port: 0,
     "max-concurrent": 1,
+    // Only the one that starts them all can tell how many there may be.
+    "max-memory-mib": 0,
     "warm-pool": 0,
     "idle-shutdown-ms": 5_000,
   };
@@ -142,7 +149,7 @@ async function startOwners(config: DaemonConfig, options: DaemonOptions) {
       ...Object.entries({ ...own, ...databases }).map(([name, value]) => `--${name}=${value}`),
     ],
     env: { ...process.env, BELLJAR_DAEMON_API_KEY: apiKey },
-    max: config["max-concurrent"],
+    admission: new HostAdmission(admissionFor(config), config["max-concurrent"]),
     apiKey,
   });
   await owners.adopt();

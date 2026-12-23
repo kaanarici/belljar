@@ -80,21 +80,22 @@ const toStep = ({ step_key: key, arg, state, seq, detail }: Row) => ({
   ...(JSON.parse(detail) as Detail),
 });
 
-let opened: Promise<Db> | undefined;
+const stores = new Map<string, Promise<Db>>();
 /** One store per user of this machine, shared by its daemons: a run outlives the daemon that started it. */
 function effectsDb(): Promise<Db> {
   const home = process.env.BELLJAR_HOME?.trim() || join(homedir(), ".belljar");
   const dir = process.env.BELLJAR_EFFECTS_DIR?.trim() || join(home, "effects");
-  opened ??= (async () => {
+  const known = stores.get(dir);
+  if (known) return known;
+  const opened = (async () => {
     const db = await openDb(join(dir, "effects.sqlite"), EFFECT_TABLES);
     // A record must be on the disk itself before the action it announces is sent.
     await db.unsafe("PRAGMA synchronous = FULL");
     await db.unsafe("PRAGMA fullfsync = ON");
     return db;
   })();
-  opened.catch(() => {
-    opened = undefined;
-  });
+  stores.set(dir, opened);
+  opened.catch(() => stores.delete(dir));
   return opened;
 }
 const unavailable = (error: unknown) =>

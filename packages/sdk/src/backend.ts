@@ -104,6 +104,9 @@ export interface SessionBackend
     | "watchPoll"
   > {
   readonly isRemote: boolean;
+  /** As the server that has it says. */
+  readonly egressPolicy?: Contracts.EgressPolicy;
+  readonly profileVersion?: number;
   readonly lease: Contracts.ReadyLease;
   readonly readiness: Contracts.ReadinessReceipt;
   readonly persona?: Contracts.ResolvedPersona;

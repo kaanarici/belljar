@@ -13,6 +13,7 @@ export * from "./file-transfer.ts";
 export * from "./graduated-reads.ts";
 export * from "./hook-audit.ts";
 export * from "./hooks.ts";
+export * from "./host.ts";
 export * from "./http-security.ts";
 export * from "./http-server.ts";
 export * from "./http-types.ts";

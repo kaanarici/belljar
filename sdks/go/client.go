@@ -73,9 +73,11 @@ type BrowserSession struct {
 	LeaseID    string
 	Handle     string
 	Generation int
-	Transport  *HTTPSessionTransport
-	Catalog    *CatalogClient
-	closed     atomic.Bool
+	// ProfileVersion is that of the saved profile it was opened with, or 0.
+	ProfileVersion int
+	Transport      *HTTPSessionTransport
+	Catalog        *CatalogClient
+	closed         atomic.Bool
 }
 
 // Goto goes to a page. The error is an *ActionRefusalError when it did not load, or when the session may not reach it.
@@ -375,14 +377,16 @@ func attach(ctx context.Context, resolved *ResolvedEndpoint, httpClient *HTTPCli
 		kind = "local"
 	}
 	transport := NewHTTPSessionTransport(httpClient, handle, grantGen, grantToken, kind)
+	profileVersion, _ := statusObj["profileVersion"].(float64)
 	return &BrowserSession{
-		http:       httpClient,
-		held:       held,
-		LeaseID:    held.leaseID,
-		Handle:     handle,
-		Generation: grantGen,
-		Transport:  transport,
-		Catalog:    NewCatalogClient(transport),
+		http:           httpClient,
+		held:           held,
+		LeaseID:        held.leaseID,
+		Handle:         handle,
+		Generation:     grantGen,
+		ProfileVersion: int(profileVersion),
+		Transport:      transport,
+		Catalog:        NewCatalogClient(transport),
 	}, nil
 }
 

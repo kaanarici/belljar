@@ -134,12 +134,15 @@ class BrowserSession:
         handle: str,
         generation: int,
         transport: HttpSessionTransport,
+        profile_version: int | None = None,
     ) -> None:
         self._http = http
         self._held = held
         self.lease_id = lease_id
         self.handle = handle
         self.generation = generation
+        # Of the saved profile it was opened with.
+        self.profile_version = profile_version
         self.transport = transport
         self.catalog = CatalogClient(transport)
         self._closed = False
@@ -150,13 +153,15 @@ class BrowserSession:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
 
-    def goto(self, url: str, *, options: dict[str, Any] | None = None) -> dict[str, Any]:
+    def goto(
+        self, url: str, *, options: dict[str, Any] | None = None, timeout: float = 35.0
+    ) -> dict[str, Any]:
         """Goes to a page. Raises when it did not load, or when the session may not reach it."""
         args: dict[str, Any] = {"url": url}
         if options:
             args["options"] = options
         try:
-            result = self.transport.call_op("goto", args, idempotency_key=str(uuid.uuid4()))
+            result = self.transport.call_op("goto", args, idempotency_key=str(uuid.uuid4()), timeout=timeout)
         except BelljarHttpError as exc:
             kind, _, reason = (exc.reason or "").partition(":")
             if kind != "action_refused":
@@ -164,16 +169,21 @@ class BrowserSession:
             raise ActionRefusalError(reason, f"{url} was not opened ({reason})", {}) from exc
         return assert_arrived(result, url) if _throws(options) else result
 
-    def act(self, step: dict[str, Any], *, options: dict[str, Any] | None = None) -> dict[str, Any]:
+    def act(
+        self, step: dict[str, Any], *, options: dict[str, Any] | None = None, timeout: float = 35.0
+    ) -> dict[str, Any]:
         """Takes one step, such as ``{"op": "click", "target": {"role": "button", "name": "Send"}}``.
 
         Raises ``ActionRefusalError`` when it was refused or failed. A step that may have worked returns a receipt
         that says so. A loop that hands every receipt to a model passes ``options={"throwOnRefusal": False}``.
+
+        Gives up after ``timeout`` seconds: ``network_error`` when it did not happen and never will, or
+        ``action_unknown_after_dispatch`` when it may have.
         """
         args: dict[str, Any] = {"step": step}
         if options:
             args["options"] = options
-        receipt = self.transport.call_op("act", args, idempotency_key=str(uuid.uuid4()))
+        receipt = self.transport.call_op("act", args, idempotency_key=str(uuid.uuid4()), timeout=timeout)
         return assert_done(receipt, step) if _throws(options) else receipt
 
     def snapshot(self, **kwargs: Any) -> dict[str, Any]:
@@ -587,6 +597,7 @@ class Belljar:
             handle=handle,
             generation=grant_gen,
             transport=transport,
+            profile_version=status_obj.get("profileVersion"),
         )
 
     def close(self) -> None:

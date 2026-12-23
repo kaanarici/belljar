@@ -9,6 +9,7 @@ import {
   type CreateReply,
   decodeCreateLease,
   formatGenerationEtag,
+  type HostAdmission,
   HTTP_V1_ROUTES,
   HttpError,
   ignored,
@@ -16,7 +17,9 @@ import {
   isProcessAlive,
   type LeaseSummaryV1,
   type ListLeasesReplyV1,
+  type Place,
   type RelayData,
+  type RetirementReason,
   relayLease,
   sha256Hex,
   socketRelay,
@@ -33,6 +36,7 @@ interface Owner {
   readonly slot: string;
   readonly url: string;
   readonly pid: number;
+  readonly place: Place;
   leaseId?: string;
   isOver?: boolean;
 }
@@ -43,7 +47,7 @@ export interface OwnersOptions {
   /** Runs a daemon like this one, without its locator file. */
   readonly command: readonly string[];
   readonly env: Readonly<Record<string, string | undefined>>;
-  readonly max: number;
+  readonly admission: HostAdmission;
   /** The one API key owners take, as this daemon does. */
   readonly apiKey: string;
 }
@@ -70,17 +74,20 @@ export class Owners {
     return [...this.#owners.values()].filter((owner) => owner.leaseId && !owner.isOver).length;
   }
 
+  capacity = () => this.options.admission.capacity();
+
   #path = (slot: string, kind: "json" | "log") => join(this.options.dir, `${slot}.${kind}`);
   #headers = () => ({ authorization: `Bearer ${this.options.apiKey}` });
 
-  async #leasesOf({ url }: Owner, search = ""): Promise<LeaseSummaryV1[]> {
+  async #leasesOf({ url }: Pick<Owner, "url">, search = ""): Promise<LeaseSummaryV1[]> {
     const init = { headers: this.#headers(), signal: AbortSignal.timeout(ANSWER_MS) };
     const reply = await fetch(`${url}${HTTP_V1_ROUTES.leases}${search}`, init);
     if (!reply.ok) throw new Error(`owner answered ${reply.status}`);
     return ((await reply.json()) as ListLeasesReplyV1).leases;
   }
 
-  #forget({ slot }: Owner): void {
+  #forget({ slot, place }: Owner): void {
+    place.release();
     this.#owners.delete(slot);
     rmSync(this.#path(slot, "json"), { force: true });
   }
@@ -93,10 +100,13 @@ export class Owners {
   }
 
   /** The owner that wrote this slot's file. */
-  async #adopt(slot: string): Promise<Owner> {
+  async #adopt(slot: string, given?: Place): Promise<Owner> {
     const { url, pid } = JSON.parse(readFileSync(this.#path(slot, "json"), "utf8"));
-    const owner: Owner = { slot, url, pid };
-    owner.leaseId = (await this.#leasesOf(owner))[0]?.leaseId;
+    const leaseId = (await this.#leasesOf({ url }))[0]?.leaseId;
+    const place = given ?? this.options.admission.adopt();
+    const owner: Owner = { slot, url, pid, place, leaseId };
+    place.pid = () => pid;
+    place.evict = () => this.#end(owner, "engine_crash");
     this.#owners.set(slot, owner);
     return owner;
   }
@@ -109,9 +119,9 @@ export class Owners {
     }
   }
   /** Asks until it answers, while `isStarting` says that it may. */
-  async #reach(slot: string, isStarting: () => boolean): Promise<Owner | undefined> {
+  async #reach(slot: string, isStarting: () => boolean, place?: Place): Promise<Owner | undefined> {
     for (const end = Date.now() + START_MS; Date.now() < end && isStarting(); await delay(20)) {
-      const owner = await this.#adopt(slot).catch(log);
+      const owner = await this.#adopt(slot, place).catch(log);
       if (owner) return owner;
     }
     return undefined;
@@ -130,7 +140,8 @@ export class Owners {
     );
   }
 
-  async #start(slot: string): Promise<Owner> {
+  async #start(slot: string, place: Place): Promise<Owner> {
+    await place.turn;
     const { command, env } = this.options;
     const [file = "", ...args] = [...command, "--locator-file", this.#path(slot, "json")];
     rmSync(this.#path(slot, "json"), { force: true });
@@ -145,7 +156,7 @@ export class Owners {
         isStarting = false;
         if (owner) this.#check(owner);
       });
-    owner = await this.#reach(slot, () => isStarting);
+    owner = await this.#reach(slot, () => isStarting, place);
     if (owner) return owner;
     child.kill("SIGKILL");
     throw new HttpError(503, "service_unavailable", "owner_start_failed", 1_000, { retryable: true });
@@ -158,12 +169,18 @@ export class Owners {
       const body = JSON.stringify(await readBody(req, decodeCreateLease));
       let owner = this.#owners.get(slot);
       if (!owner && (await isKnown())) return undefined;
-      if (!owner && this.active >= this.options.max)
-        throw new HttpError(429, "capacity_refused", "max_active_slots_reached", 1_000);
-      owner ??= await this.#start(slot);
+      if (!owner) {
+        const place = this.options.admission.enter("active");
+        if ("reason" in place) throw new HttpError(429, "capacity_refused", place.reason, place.retryAfterMs);
+        owner = await this.#start(slot, place).catch((error) => {
+          place.release();
+          throw error;
+        });
+      }
       const headers = { ...this.#headers(), "idempotency-key": key, "content-type": "application/json" };
       const path = `${HTTP_V1_ROUTES.leases}${url.search}`;
       const reply = await fetch(`${owner.url}${path}`, { method: "POST", headers, body }).catch(log);
+      owner.place.started();
       if (!reply) {
         this.#check(owner);
         throw new HttpError(503, "service_unavailable", "owner_unreachable", 1_000, { retryable: true });
@@ -203,6 +220,7 @@ export class Owners {
       const answer = await relayLease(req, url, server, to);
       if (req.method === "DELETE" && answer?.ok && url.pathname === HTTP_V1_ROUTES.lease(leaseId)) {
         owner.isOver = true;
+        owner.place.release();
         rmSync(this.#path(owner.slot, "json"), { force: true });
       }
       return answer;
@@ -215,16 +233,22 @@ export class Owners {
     }
   }
 
+  async #end(owner: Owner, reason: RetirementReason): Promise<void> {
+    for (const { leaseId, generation } of await this.#leasesOf(owner))
+      await fetch(`${owner.url}${HTTP_V1_ROUTES.lease(leaseId)}?reason=${reason}`, {
+        method: "DELETE",
+        headers: { ...this.#headers(), "if-match": formatGenerationEtag(generation) },
+      });
+    owner.isOver = true;
+    owner.place.release();
+  }
+
   /** Ends every session. The processes go on their own once they have none. */
   async end(): Promise<void> {
     await Promise.all(
       [...this.#owners.values()].map(async (owner) => {
         try {
-          for (const { leaseId, generation } of await this.#leasesOf(owner))
-            await fetch(`${owner.url}${HTTP_V1_ROUTES.lease(leaseId)}?reason=pool_shutdown`, {
-              method: "DELETE",
-              headers: { ...this.#headers(), "if-match": formatGenerationEtag(generation) },
-            });
+          await this.#end(owner, "pool_shutdown");
         } catch (error) {
           log(error);
           if (isProcessAlive(owner.pid)) process.kill(owner.pid, "SIGTERM");

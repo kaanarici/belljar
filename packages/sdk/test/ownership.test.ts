@@ -1,106 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // Every client, on a network that really cuts connections: a session that was made is in the caller's hands or
 // gone, and what was asked for and not answered is never called a failure.
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { spawn, spawnSync } from "node:child_process";
-import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { createInterface } from "node:readline";
-import { messageOf } from "@belljar/contracts";
+import { beforeAll, describe, expect, test } from "bun:test";
 import { Daemon, KEY, until } from "../../daemon/test/harness.ts";
-import {
-  type BrowserSession,
-  createBrowser,
-  EncryptedProfileStore,
-  type OpenSessionOptions,
-} from "../src/index.ts";
+import { createBrowser, EncryptedProfileStore, type OpenSessionOptions } from "../src/index.ts";
+import { buildGo, CLIENTS, type Client, go, typescript } from "./clients.ts";
 import { type Asked, type Loss, LossyNetwork } from "./lossy-network.ts";
-
-type Word = "open" | "open-briefly" | "act" | "act-cancelled" | "end" | "end-cancelled" | "close";
-interface Said {
-  readonly ok?: boolean;
-  readonly error?: string;
-  readonly code?: string;
-  readonly retryable?: boolean;
-  readonly isCancelled?: boolean;
-}
-interface Client {
-  tell(word: Word): Promise<Said>;
-  stop(): Promise<void>;
-}
 
 const CREATE = "POST /v1/leases";
 const ATTACH = "POST /v1/leases/:id/control";
 const STATUS = "GET /v1/leases/:id";
 const END = "DELETE /v1/leases/:id";
 const ACT = "POST /v1/leases/:id/ops";
-const SDKS = resolve(import.meta.dir, "../../../sdks");
-const dir = mkdtempSync(join(tmpdir(), "belljar-ownership-"));
-const goDriver = join(dir, "driver");
-beforeAll(() => {
-  const args = ["build", "-o", goDriver, "./testdata/ownership"];
-  const built = spawnSync("go", args, { cwd: join(SDKS, "go"), encoding: "utf8" });
-  if (built.status !== 0) throw new Error(built.stderr);
-}, 300_000);
-afterAll(() => rmSync(dir, { recursive: true, force: true }));
-
-function typescript(endpoint: string): Client {
-  const browser = createBrowser({ endpoint, apiKey: KEY });
-  let session: BrowserSession | undefined;
-  const press = (signal?: AbortSignal) => session?.act({ op: "press", key: "Enter" }, { signal });
-  const does: Partial<Record<Word, () => Promise<unknown> | undefined>> = {
-    open: async () => {
-      session = await browser.open({ allow: [] });
-    },
-    act: () => press(),
-    "act-cancelled": () => press(AbortSignal.abort()),
-    end: () => session?.close(),
-    close: () => browser.close(),
-  };
-  return {
-    tell: async (word) => {
-      try {
-        await does[word]?.();
-        return { ok: true };
-      } catch (error) {
-        const { code, retryable = false } = error as { code?: string; retryable?: boolean };
-        return {
-          error: messageOf(error),
-          code: code?.toLowerCase(),
-          retryable,
-          isCancelled: code === "aborted",
-        };
-      }
-    },
-    stop: async () => {},
-  };
-}
-
-function driven(command: string, args: string[], env: Record<string, string> = {}): Client {
-  const stdio = ["pipe", "pipe", "inherit"] as const;
-  const process_ = spawn(command, args, { env: { ...process.env, ...env }, stdio: [...stdio] });
-  const { stdin, stdout } = process_;
-  if (!stdin || !stdout) throw new Error("no pipes");
-  const lines = createInterface({ input: stdout })[Symbol.asyncIterator]();
-  return {
-    tell: async (word) => {
-      stdin.write(`${word}\n`);
-      return JSON.parse((await lines.next()).value ?? "{}");
-    },
-    stop: async () => {
-      stdin.end();
-      if (process_.exitCode === null) await once(process_, "exit");
-    },
-  };
-}
-const python = (endpoint: string) =>
-  driven("python3", ["-B", join(SDKS, "python/tests/ownership_driver.py"), endpoint, KEY], {
-    PYTHONPATH: join(SDKS, "python/src"),
-  });
-const go = (endpoint: string) => driven(goDriver, [endpoint, KEY]);
-
 /** A daemon, a network in front of it and a client behind that. */
 async function setUp(connect: (endpoint: string) => Client) {
   const daemon = new Daemon();
@@ -123,11 +34,9 @@ async function setUp(connect: (endpoint: string) => Client) {
   };
 }
 
-describe.each([
-  ["TypeScript", typescript],
-  ["Python", python],
-  ["Go", go],
-] as const)("%s", (_name, connect) => {
+beforeAll(buildGo, 300_000);
+
+describe.each(CLIENTS)("%s", (_name, connect) => {
   test("a create whose first answer was cut off ends in the browser it made", async () => {
     await using it = await setUp(connect);
     it.lose("reply", CREATE);
@@ -252,6 +161,18 @@ describe("what a session on a server says of itself", () => {
   const on = (daemon: Daemon) =>
     createBrowser({ endpoint: `http://127.0.0.1:${daemon.server.port}`, apiKey: KEY });
 
+  test("whoever takes it up again knows what it may reach, and forks reach no more", async () => {
+    await using daemon = new Daemon();
+    await using first = on(daemon);
+    await using second = on(daemon);
+    const egressPolicy = { allowLoopbackOrigins: ["http://127.0.0.1:9"], readOnly: true, maxBytes: 5_000 };
+    const session = await first.open({ allow: ["https://a.example"], egressPolicy });
+    const again = await second.attachSession(session.lease.leaseId);
+    expect(again.egressPolicy).toEqual(session.egressPolicy);
+    expect(again.egressPolicy).toMatchObject({ allowedOrigins: ["https://a.example"], ...egressPolicy });
+    expect(again.capabilities()).toEqual(session.capabilities());
+  });
+
   test("what cannot be sent is refused, and a profile it has not got opens nothing", async () => {
     await using daemon = new Daemon({ encryptionKey });
     await using browser = on(daemon);
@@ -273,15 +194,14 @@ describe("what a session on a server says of itself", () => {
   });
 });
 
-test("TypeScript: an action that is cancelled once it was sent is said to be unknown", async () => {
+test("TypeScript: an action that is cancelled once it has begun is said to be unknown", async () => {
   await using daemon = new Daemon();
   const network = new LossyNetwork(`http://127.0.0.1:${daemon.server.port}`);
   const browser = createBrowser({ endpoint: await network.up(), apiKey: KEY });
   const session = await browser.open({ allow: [] });
   const stop = new AbortController();
-  network.lose = ({ route }) => {
+  network.onAnswer = ({ route }) => {
     if (route === ACT) stop.abort();
-    return undefined;
   };
   const { signal } = stop;
   await expect(session.act({ op: "press", key: "Enter" }, { signal })).rejects.toMatchObject({
