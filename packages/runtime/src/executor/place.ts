@@ -11,6 +11,7 @@ import {
 import type { QuietBrowserControl } from "@belljar/engine";
 import type { AnswerOf, ArgsOf } from "@belljar/engine/internal";
 import type { Before } from "../page/before.ts";
+import type { Expected } from "../page/ownership.ts";
 import type { Found } from "../page/ready.ts";
 import { lookUpControls, parseFrameRef } from "../snapshot.ts";
 import { pause } from "../waiting.ts";
@@ -198,7 +199,7 @@ export async function aimAt(
 /** Starts watching at a point, where the focus is or anywhere, and says how things are. */
 export async function observe(
   { place, point: at }: Aim,
-  more: { isFocus?: boolean; isPressed?: boolean } = {},
+  more: { isFocus?: boolean; isPressed?: boolean; expected?: Expected } = {},
 ): Promise<Before> {
   const before = await place.call("observe", { at, ...more });
   if ("refusal" in before) throw new ActionRefusalError(before.refusal.reason, before.refusal.detail);
@@ -219,6 +220,8 @@ export interface Needs {
   readonly isUncovered?: boolean;
   /** So often is the mouse pressed on it next. The page gets no press once another row has taken its place. */
   readonly presses?: number;
+  /** What the step sends next, to tell it from the input of others. */
+  readonly expected?: Expected;
   /** What to do with it at once, in the same call. */
   readonly also?: "focus" | "prepare";
   /** Something is to be dropped there. The page keeps it, and does not watch it. */

@@ -191,6 +191,10 @@ export class Traffic {
     const { sessionId } = frame;
     this.control.send("Network.disable", undefined, { sessionId }).catch(ignored("traffic: frame"));
   }
+  /** A socket said something since the step began, so the page can do things that no request shows. */
+  get hasTalked(): boolean {
+    return this.#hasTalked;
+  }
   /** Since the step began the page has asked nobody for anything, not even for a picture. */
   get isSilent(): boolean {
     return !this.#caused.length && !this.#hasTalked;

@@ -99,8 +99,8 @@ async function click(session: BrowserSession, code: string): Promise<void> {
   expect(await Promise.race([back, Bun.sleep(5_000).then(() => "still waiting")])).toBe("returned");
 }
 
-async function until(done: () => Promise<boolean>): Promise<void> {
-  for (let i = 0; i < 100 && !(await done()); i++) await Bun.sleep(50);
+async function until(done: () => Promise<boolean>, times = 100): Promise<void> {
+  for (let i = 0; i < times && !(await done()); i++) await Bun.sleep(50);
 }
 const titles = async (session: BrowserSession) => (await session.tabs()).map((tab) => tab.title).sort();
 const inBlank = (code: string) => `window.open("").eval(${js(code)});`;

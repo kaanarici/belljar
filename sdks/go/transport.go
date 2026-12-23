@@ -246,7 +246,8 @@ func (c *HTTPClient) RequestBytes(ctx context.Context, method, path string, opts
 			return 0, nil, nil, httpErr
 		}
 		message := ""
-		if !isSent.Load() && reqCtx.Err() == nil {
+		// Where nobody listens any more the server is gone, whatever became of a first try on a kept connection.
+		if reqCtx.Err() == nil && (!isSent.Load() || errors.Is(err, syscall.ECONNREFUSED)) {
 			message = "The Belljar server at " + c.Origin + " does not answer"
 		}
 		return 0, nil, nil, &HTTPError{
