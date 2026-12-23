@@ -66,7 +66,8 @@ async function firstPage(line: Line, targetId: string): Promise<{ url: string; t
 export async function openRoom(options: RoomOptions) {
   const { folder, home, minutes = 60, requests = Number.POSITIVE_INFINITY, mayBePrivate = false } = options;
   if (!(minutes > 0 && minutes <= MAX_MINUTES)) throw new Error(`minutes: from 1 to ${MAX_MINUTES}`);
-  const until = Date.now() + minutes * 60_000;
+  /** They count from when the room can be used. */
+  let until = Number.POSITIVE_INFINITY;
   const downloads = join(folder, "downloads");
   for (const path of [home, join(home, "staged"), downloads, join(folder, ".tmp")])
     mkdirSync(path, { recursive: true, mode: 0o700 });
@@ -138,6 +139,7 @@ export async function openRoom(options: RoomOptions) {
   const { targetId } = await line.send<{ targetId: string }>("Target.createTarget", { url: options.start });
   if (first) await line.send("Target.closeTarget", { targetId: first.targetId });
   const page = await firstPage(line, targetId);
+  until = Date.now() + minutes * 60_000;
 
   const close = () => {
     relay.close();

@@ -2,9 +2,11 @@
 // A secret never comes into the room. Inside there is a stand-in; the real value is put in on the way out, towards its
 // own site only, and taken out again of what comes back.
 import { randomInt } from "node:crypto";
+import { type Codes, codesOf } from "./codes.ts";
 
 export interface Secret {
   readonly name: string;
+  /** The password itself, or the otpauth:// address of an authenticator, for its codes. */
   readonly value: string;
   /** The only place it may go to: an origin, or all addresses that begin with this. */
   readonly site: string;
@@ -29,6 +31,7 @@ export class StandIns {
     readonly origin: string;
     readonly standIn: string;
     readonly forms: readonly string[];
+    readonly codes?: Codes;
   })[];
   /** Sites that got a real value: from then on what they answer is looked through. */
   readonly #told = new Set<string>();
@@ -36,6 +39,12 @@ export class StandIns {
   constructor(secrets: readonly Secret[]) {
     this.#all = secrets.map((secret) => {
       const { name, value } = secret;
+      const site = new URL(secret.site).href;
+      const { origin } = new URL(site);
+      const codes = codesOf(value);
+      // A code is worth nothing in a minute, and too short to be told from other numbers: it is put in, not hidden.
+      if (codes)
+        return { ...secret, site, origin, codes, standIn: some("123456789", codes.digits), forms: [value] };
       if (value.length < MIN_LENGTH)
         throw new Error(
           `${name} is shorter than ${MIN_LENGTH} characters: too short to be told from other text`,
@@ -45,13 +54,7 @@ export class StandIns {
       const forms = [value, inBytes(value), inForm(value), encodeURIComponent(value), inHtml(value)];
       forms.push(inBase64(value), inHex(value), inHex(value).toUpperCase());
       const all = [...new Set([...forms, ...forms.map(inJson)])].sort((a, b) => b.length - a.length);
-      return {
-        ...secret,
-        site: new URL(secret.site).href,
-        origin: new URL(secret.site).origin,
-        standIn,
-        forms: all,
-      };
+      return { ...secret, site, origin, standIn, forms: all };
     });
   }
 
@@ -71,8 +74,8 @@ export class StandIns {
   }
   #swap(url: URL, text: string, write: (value: string) => string): string | undefined {
     let filled = text;
-    for (const { site, standIn, value } of this.#all)
-      if (url.href.startsWith(site)) filled = filled.replaceAll(standIn, () => write(value));
+    for (const { site, standIn, value, codes } of this.#all)
+      if (url.href.startsWith(site)) filled = filled.replaceAll(standIn, () => write(codes?.now() ?? value));
     if (filled === text) return undefined;
     this.#told.add(url.origin);
     return filled;

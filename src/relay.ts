@@ -4,6 +4,7 @@
 import { randomBytes } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { sep } from "node:path";
+import { keepCookies } from "./cookies.ts";
 import type { Params } from "./line.ts";
 import type { StandIns } from "./secrets.ts";
 import type { ShellOptions } from "./shell.ts";
@@ -152,7 +153,7 @@ export function openRelay(options: RelayOptions, onLeft: () => void): Relay {
             const { id, result } = JSON.parse(text);
             if (client.opening.delete(id) && result) client.whole.add(result.sessionId);
           }
-          socket.send(options.secrets.hideInJson(text));
+          socket.send(keepCookies(options.secrets.hideInJson(text)));
         };
         chrome.onclose = () => socket.close(1001, "the room is closed");
       },

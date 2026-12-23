@@ -4,7 +4,9 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { codesOf } from "../src/codes.ts";
 
+const AUTHENTICATOR = "otpauth://totp/Shop:me?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
 const VALUE = 'Tr0ub4dor&3 "é"';
 const base = realpathSync(mkdtempSync(join(tmpdir(), "belljar-")));
 const folder = join(base, "room");
@@ -25,6 +27,12 @@ const serve = (at: "own" | "other") =>
           status: 307,
           headers: { ...headers, location: searchParams.get("to") ?? "" },
         });
+      if (pathname === "/sign-in") {
+        const signedIn = new Response("welcome", { headers });
+        signedIn.headers.append("set-cookie", "sid=session-of-kaan; Path=/; HttpOnly");
+        signedIn.headers.append("set-cookie", "theme=dark; Path=/");
+        return signedIn;
+      }
       if (pathname === "/echo")
         return new Response(body, {
           headers: { ...headers, "content-type": searchParams.get("type") ?? "text/plain" },
@@ -56,7 +64,7 @@ const cli = async (...args: string[]) => {
     env: {
       ...process.env,
       SITE_PASSWORD: VALUE,
-      OTHER_PASSWORD: "other-Value-99",
+      SITE_CODE: AUTHENTICATOR,
       BELLJAR_HOME: join(base, "home"),
     },
     stdout: "pipe",
@@ -89,7 +97,14 @@ beforeAll(async () => {
   await Bun.write(join(folder, "readme.txt"), "x");
   writeFileSync(hostFile, "PRIVATE");
   chmodSync(hostFile, 0o600);
-  const { code, err } = await cli("open", ownUrl, "--secret", `SITE_PASSWORD@${ownUrl}`);
+  const { code, err } = await cli(
+    "open",
+    ownUrl,
+    "--secret",
+    `SITE_PASSWORD@${ownUrl}`,
+    "--secret",
+    `SITE_CODE@${ownUrl}/code`,
+  );
   if (code) throw new Error(err);
 }, 30_000);
 afterAll(async () => {
@@ -174,6 +189,17 @@ await page.evaluate((s) => fetch("/header", { headers: { "x-key": s } }), secret
   expect(said + readFileSync(join(folder, "record.jsonl"), "utf8")).not.toMatch(/Tr0ub4dor/);
 }, 30_000);
 
+test("a one-time code is made as it leaves, for its address only, and its key is nowhere in the room", async () => {
+  const before = codesOf(AUTHENTICATOR)?.now();
+  const said = await script(`await page.goto(own); const code = process.env.SITE_CODE!; console.log(code);
+for (const path of ["/code", "/elsewhere"]) await page.evaluate(([path, code]) => fetch(path, { method: "POST", body: new URLSearchParams({ code }) }), [path, code]);`);
+  expect(said).toMatch(/^[1-9]{6}$/);
+  expect([before, codesOf(AUTHENTICATOR)?.now()].map((code) => `code=${code}`)).toContain(
+    arrived("own", "/code").at(-1)!.body,
+  );
+  expect(arrived("own", "/elsewhere").at(-1)?.body).toBe(`code=${said}`);
+}, 30_000);
+
 test("a secret goes to no other site, not even through a redirect of its own", async () => {
   const at = join(base, "two");
   await Bun.write(join(at, "x"), "");
@@ -231,6 +257,19 @@ await Bun.sleep(700); console.log(await page.evaluate(() => { let n = 0; const w
   }
   expect(stdout.toString().trim()).toBe("closed");
   expect(arrived("own", "/ws").filter(({ body }) => body.startsWith("many")).length).toBeLessThan(12);
+}, 30_000);
+
+test("whoever is signed in stays so, but the cookie that says it is not to be had", async () => {
+  const said = await script(`await page.goto(own);
+const seen: unknown[] = []; const tell = (name: string) => cdp.on(name as any, (event) => seen.push(event)); for (const name of ["Network.requestWillBeSentExtraInfo", "Network.responseReceivedExtraInfo", "Network.responseReceived", "Network.requestWillBeSent"]) tell(name);
+await cdp.send("Network.enable"); await cdp.send("Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Response" }] }); cdp.on("Fetch.requestPaused", (event) => { seen.push(event); void cdp.send("Fetch.continueRequest", { requestId: event.requestId }); });
+await page.evaluate(() => fetch("/sign-in").then((r) => r.text())); await page.evaluate(() => fetch("/me").then((r) => r.text())); await Bun.sleep(200); await cdp.send("Fetch.disable");
+console.log(JSON.stringify([seen, await context.cookies(), await context.storageState(), (await cdp.send("Network.getCookies")).cookies, (await whole.send("Storage.getCookies")).cookies, await page.evaluate(() => document.cookie)]));`);
+  expect(arrived("own", "/me").at(-1)?.headers.get("cookie")).toBe("sid=session-of-kaan; theme=dark");
+  expect(said).not.toContain("session-of-kaan");
+  // Each of these did tell of it.
+  expect(said.match(/HttpOnly: stays in the browser/g)?.length).toBeGreaterThanOrEqual(7);
+  expect(said).toContain("theme=dark");
 }, 30_000);
 
 test("an answer that never ends reaches the page as it comes", async () => {
