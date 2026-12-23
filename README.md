@@ -135,11 +135,11 @@ const { price } = await agent.extract<{ price: number }>("the price of the desk 
   required: ["price"],
 });
 console.log(price); // 49
-const result = await agent.run("Open the order page", { maxSteps: 5 });
-console.log(result.status); // completed
+await agent.run("Open the order page", { maxSteps: 5 });
+console.log((await session.act({ op: "extract", selector: "h1" })).value); // Order
 ```
 
-The answer matches your schema or is refused. Whether it is the right price, or the task is really done, is still the model's word: check what matters. [What small models manage](docs/AGENT-TOOLS.md#with-your-own-model).
+The answer matches your schema or is refused, and a task that isn't finished throws. Whether it is the right price, or the task is really done, is still the model's word: check what matters, as the last line does. [What small models manage](docs/AGENT-TOOLS.md#with-your-own-model).
 
 ### 8. Ask a person
 

@@ -100,7 +100,7 @@ const { receipt } = await agent.act("open the order page");
 console.log(receipt.effect); // confirmed
 ```
 
-The model proposes, and Belljar checks each step against the page and takes it. If several controls fit, the step is refused and not guessed. A task that says `completed` is the model's claim: look at the result when it matters.
+The model proposes, and Belljar checks each step against the page and takes it. If several controls fit, the step is refused and not guessed. A task that doesn't get to its goal throws an `AgentRunError`, whose `result` has every step. One that does is still the model's claim: look at the page when it matters.
 
 The shell has the same as `browse extract`, `task`, `do`, `observe` and `replay`:
 
