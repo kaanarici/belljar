@@ -102,6 +102,10 @@ const defaultAcceptLanguage = (locale: string): string => {
   return locale.toLowerCase() === base ? locale : `${locale},${base};q=0.9`;
 };
 const isMobile = ({ mobile, platform }: RenderProfile) => Boolean(mobile ?? platform?.mobile);
+/** One pixel for each point. */
+export const hasPlainScreen = (profile?: RenderProfile): boolean =>
+  !profile ||
+  (profile.mode === "headless-new" && !isMobile(profile) && (profile.viewport?.deviceScaleFactor ?? 1) === 1);
 
 export function buildCoherentIdentity(
   rawBrowserVersion: string,

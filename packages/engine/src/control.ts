@@ -2,12 +2,14 @@
 // The browser of one lease, as its session holds it. Every command goes through here: refused if the session may
 // only look, and held back while pages still have to be told about a new secret.
 import type * as Contracts from "@belljar/contracts";
-import { ControlAuthError, EgressRefusedError, ignored } from "@belljar/contracts";
+import { ActionRefusalError, ControlAuthError, EgressRefusedError, ignored } from "@belljar/contracts";
 import type { Params, QuietCdpClient } from "./cdp.ts";
 import { Dialogs } from "./dialogs.ts";
 import type { RawSnapshotResult, RefScope } from "./dom-snapshot.ts";
 import { MAX_RECEIPTS_PER_LEASE } from "./egress/lease-egress.ts";
 import { Ring } from "./egress/ring.ts";
+import { redactUrl } from "./egress.ts";
+import { hasPlainScreen } from "./identity.ts";
 import { navigate } from "./navigation.ts";
 import { printPdf } from "./pdf.ts";
 import { RequestGate } from "./request-gate.ts";
@@ -19,6 +21,7 @@ import { DOM, type PageModule, Worlds } from "./worlds.ts";
 import { WriterGate } from "./writer-gate.ts";
 
 const SELECTOR_POLL_MS = 25;
+const VIEW = `({ ratio: devicePixelRatio, x: visualViewport.pageLeft, y: visualViewport.pageTop, width: innerWidth, height: innerHeight })`;
 
 /** Commands that change nothing. A session that may only look can send these and no others. */
 const READS: ReadonlySet<string> = new Set([
@@ -317,6 +320,21 @@ export class QuietBrowserControl {
     return went;
   }
 
+  /** Loads the page again. One that answered a form is not: Chrome would send the form again without asking. */
+  async reload(options?: Contracts.NavigateOptions): Promise<Contracts.NavigateResult> {
+    this.assertOpen("reload");
+    const { url } = await this.location();
+    const { method = "GET" } = this.targets.active;
+    if (method !== "GET") {
+      const detail = `${redactUrl(url)} is the answer to a ${method}, which a reload would send again; use goto to open its address`;
+      throw new ActionRefusalError("would_repeat_request", detail);
+    }
+    if (this.#told < this.#wanted) await this.guarded();
+    const went = await navigate(this, url, options, true);
+    this.actions.push(went.receipt);
+    return went;
+  }
+
   async listTabs(): Promise<Contracts.TabInfo[]> {
     this.assertOpen();
     return this.targets.list();
@@ -374,9 +392,19 @@ export class QuietBrowserControl {
   cleanFrame(): Promise<ScreencastFrame | undefined> {
     return this.screencast.cleanFrame();
   }
-  /** A picture for whoever drives the session: registered secrets are covered. */
+  /**
+   * A picture for whoever drives the session: registered secrets are covered. Its pixels are the points that steps
+   * take, also on a screen with two for each.
+   */
   async screenshot(): Promise<Uint8Array> {
-    const { data } = await this.send<{ data: string }>("Page.captureScreenshot", { format: "png" });
+    type View = { ratio: number; x: number; y: number; width: number; height: number };
+    // A page that does not answer can still be pictured.
+    const view = hasPlainScreen(this.options.renderProfile)
+      ? undefined
+      : await this.worlds.evaluate<View>(this.targets.active, VIEW).catch(ignored("control: view"));
+    const { ratio = 1, ...window } = view ?? {};
+    const clip = ratio === 1 ? undefined : { ...window, scale: 1 / ratio };
+    const { data } = await this.send<{ data: string }>("Page.captureScreenshot", { format: "png", clip });
     return Buffer.from(data, "base64");
   }
   async printPdf(options?: Contracts.PdfOptions): Promise<Contracts.PdfResult> {

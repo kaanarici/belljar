@@ -44,7 +44,31 @@ const redraw = () => {
 };
 follow.onmouseenter = () => { follow.textContent = "Unfollow"; };
 follow.onclick = () => say(follow.textContent);
-if (how === "reuse") l.addEventListener("mousemove", redraw, { once: true });
+const rowOf = (e) => e.target.closest("li")?.firstChild.textContent;
+for (const type of ["dblclick", "auxclick", "contextmenu"]) l.addEventListener(type, (e) => say(type + " " + rowOf(e)));
+if (how === "sorting") l.addEventListener("click", () => add("New mail", true), { once: true });
+if (how === "cards") for (const li of l.children) li.draggable = true;
+if (how === "cards") l.addEventListener("dragstart", (e) => say("dragged " + rowOf(e)));
+if (how === "reuse" || how === "cards") l.addEventListener("mousemove", redraw, { once: true });
+if (how.startsWith("rows-")) {
+  // Rows of one kind that are clicked themselves, or that have a button. They are kept, or built anew.
+  const [, kind, change] = how.split("-");
+  const row = (name) => {
+    const one = document.createElement(kind === "button" ? "li" : kind);
+    one.innerHTML = "<span>" + name + "</span>" + (kind === "button" ? "<button>Delete</button>" : "");
+    one.onclick = () => say(one.firstChild.textContent);
+    one.style.cssText = "display:block;height:40px";
+    return one;
+  };
+  l.replaceChildren(...rows.map(row));
+  l.addEventListener("mousemove", () => {
+    if (change === "moved") return l.prepend(row("New mail"));
+    rows = ["New mail", ...rows];
+    if (change === "reused") [...l.children].forEach((one, i) => (one.firstChild.textContent = rows[i]));
+    if (change === "rebuilt") l.replaceChildren(...rows.map(row));
+    if (change === "replaced") l.outerHTML = "<ul></ul>", document.querySelector("ul").replaceChildren(...rows.map(row));
+  }, { once: true });
+}
 if (how === "ages") l.addEventListener("mousemove", () => {
   [...l.children].forEach((li, i) => (li.children[1].textContent = i + 1 + "m ago"));
 }, { once: true });
@@ -214,6 +238,61 @@ for (const humanize of [false, true]) {
         expect(clicked).toEqual([]);
       });
     }
+
+    for (const [how, more, logged] of [
+      ["right", { button: "right" }, ["contextmenu", "auxclick"]],
+      ["middle", { button: "middle" }, ["auxclick"]],
+      ["double", { count: 2 }, ["", "", "dblclick"]],
+    ] as const)
+      test(`a ${how} click reaches its own row, and no other`, async () => {
+        const click = async (page: string) => {
+          await open(page);
+          const target = await refFor("Bob invoice 1043", "button", "Delete");
+          const receipt = await session.act({ op: "click", target, ...more }, { humanize });
+          await Bun.sleep(50);
+          return receipt;
+        };
+        await click("still");
+        expect(clicked.toSorted()).toEqual(
+          logged.map((type) => `${type} Bob invoice 1043`.trim()).toSorted(),
+        );
+        clicked = [];
+        for (const page of ["reuse", "shift"]) expect(await click(page)).toMatchObject(WITHHELD);
+        expect(clicked).toEqual([]);
+      });
+
+    for (const kind of ["li", "div", "button"])
+      test(`sends nothing when its ${kind} is that of another row by then`, async () => {
+        for (const change of ["moved", "reused", "rebuilt", "replaced"]) {
+          await open(`rows-${kind}-${change}`);
+          const target = `ul > :nth-child(2)${kind === "button" ? " button" : ""}`;
+          const receipt = await session.act({ op: "click", target }, { humanize });
+          await Bun.sleep(50);
+          expect([change, clicked, receipt.outcome]).toEqual([change, [], WITHHELD.outcome]);
+        }
+        await open(`rows-${kind}-kept`);
+        await session.act({ op: "click", target: "ul > :nth-child(2)" }, { humanize });
+        await Bun.sleep(50);
+        expect(clicked).toEqual(["Bob invoice 1043"]);
+      });
+
+    test("the second half of a double click does not go to the row that took the place", async () => {
+      await open("sorting");
+      const target = await refFor("Bob invoice 1043", "button", "Delete");
+      expect(await session.act({ op: "click", target, count: 2 }, { humanize })).toMatchObject(WITHHELD);
+      await Bun.sleep(50);
+      expect(clicked).toEqual(["Bob invoice 1043"]);
+    });
+
+    test("a card that shows something else by then is not dragged", async () => {
+      await open("cards");
+      const drag = { op: "drag", target: "li:nth-child(2)", to: "#follow" } as const;
+      expect(await session.act(drag, { humanize })).toMatchObject(WITHHELD);
+      expect(clicked).toEqual([]);
+      clicked = [];
+      await session.act(drag, { humanize });
+      expect(clicked).toEqual(["dragged Ada lunch"]);
+    });
 
     for (const [page, what, logged] of [
       ["still", "nothing moves", "Bob invoice 1043"],

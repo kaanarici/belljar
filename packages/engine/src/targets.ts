@@ -25,6 +25,7 @@ export interface Target {
   /** A tab's last document. */
   status?: number;
   headers?: Record<string, string>;
+  method?: string;
   /** Why a redirect of the page it is loading was not followed. */
   refusedRedirect?: string;
   /** Where the document it is loading comes from: the end of its redirects so far. */

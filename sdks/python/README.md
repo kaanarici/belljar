@@ -24,6 +24,8 @@ with create_browser() as browser:
 
         # A step names its target as the page does. It raises when it was refused or failed.
         session.act({"op": "click", "target": {"role": "link", "name": "More"}})
+        # Also: {"op": "drag", "target": "#card", "to": "#done"}, {"op": "click", "target": {"x": 420, "y": 130}},
+        # "button": "right", "count": 2, "modifiers": ["Shift"], and "reload"
 
         # Tabs and screenshots
         tab2 = session.open_tab("https://news.ycombinator.com/newest")

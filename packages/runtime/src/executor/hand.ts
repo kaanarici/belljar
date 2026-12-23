@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Mouse and keyboard, sent to Chrome as real input. With `humanize` they move and type the way a person does.
 
-import type { HumanizeOptions } from "@belljar/contracts";
+import type { HumanizeOptions, KeyModifier } from "@belljar/contracts";
 import { ignored } from "@belljar/contracts";
-import { CDP_MODIFIER_SHIFT, resolveKeyDescriptor } from "@belljar/engine";
+import { CDP_MODIFIER_SHIFT, type HeldKey, heldKeys, resolveKeyDescriptor } from "@belljar/engine";
+import { BUTTONS } from "@belljar/engine/internal";
 
 import { pause } from "../waiting.ts";
 
@@ -31,6 +32,14 @@ export type Send = (method: string, params: object) => Promise<unknown>;
 /** Longer texts are pasted in one go unless a person is to be seen typing. */
 const MAX_TYPED = 32;
 const SHIFT = { key: "Shift", code: "ShiftLeft", windowsVirtualKeyCode: 16 };
+/** Some libraries take a press for a drag only when it has lasted this long, and none minds that it did. */
+const GRAB_MS = 260;
+/** Far enough for every library to see that it is no click. */
+const LIFT_PX = [3, 7, 12];
+const DRAG_STEP_PX = 40;
+const ARRIVE_TIMES = 4;
+const ARRIVE_MS = 60;
+const LEFT = { button: "left", buttons: BUTTONS.left, force: 0.5 } as const;
 
 const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
 const tenth = (value: number) => Math.round(value * 10) / 10;
@@ -154,7 +163,23 @@ export function planKeystroke(char: string, before: string | undefined, { rng, s
   };
 }
 
+/** What the browser itself carries, once a page has let it: files, links, `draggable` elements. */
+interface Cargo {
+  readonly data: object;
+}
+export interface Drag {
+  /** The browser stops there and says so instead of carrying it with the mouse of the machine. */
+  readonly onCarried: (listener: (cargo: Cargo) => void) => () => void;
+  /** It is held for a moment first, unless it is drawn on. */
+  readonly isHeld: boolean;
+  /** Where to, asked once it has been lifted: pages make room then. */
+  readonly to: () => Promise<Box>;
+}
+
 export class Hand {
+  /** Of the keys that are down. */
+  #modifiers = 0;
+
   constructor(
     private readonly send: Send,
     private readonly pointer: Pointer,
@@ -174,27 +199,29 @@ export class Hand {
 
   #mouse(type: string, more: object = {}): Promise<unknown> {
     const { x = 0, y = 0 } = this.pointer.at ?? {};
-    return this.send("Input.dispatchMouseEvent", { type, x, y, buttons: 0, pointerType: "mouse", ...more });
+    const held = this.#modifiers ? { modifiers: this.#modifiers } : undefined;
+    const params = { type, x, y, buttons: 0, pointerType: "mouse", ...held, ...more };
+    return this.send("Input.dispatchMouseEvent", params);
   }
-  async #moveTo({ x, y }: Point): Promise<void> {
+  #moveTo = async ({ x, y }: Point): Promise<void> => {
     this.check();
     this.pointer.at = { x, y };
     await this.#mouse("mouseMoved");
-  }
+  };
 
-  async point(target: Box): Promise<void> {
+  async point(target: Box, move = this.#moveTo): Promise<void> {
     const { pace } = this;
     if (!pace?.pointer)
-      return this.#moveTo({ x: Math.max(0, Math.round(target.x)), y: Math.max(0, Math.round(target.y)) });
+      return move({ x: Math.max(0, Math.round(target.x)), y: Math.max(0, Math.round(target.y)) });
     if (!this.pointer.at) {
       // A plausible resting place, away from the corner and from the target.
       const x = target.x > 480 ? between(pace.rng, 160, 420) : between(pace.rng, 480, 860);
       const y = target.y > 320 ? between(pace.rng, 110, 260) : between(pace.rng, 280, 460);
-      await this.#moveTo({ x: Math.round(x), y: Math.round(y) });
+      await move({ x: Math.round(x), y: Math.round(y) });
     }
     for (const { delayMs, ...at } of planMousePath(this.pointer.at ?? target, target, pace)) {
       await pause(delayMs);
-      await this.#moveTo(at);
+      await move(at);
     }
   }
 
@@ -204,20 +231,121 @@ export class Hand {
     if (pace?.pointer) await pause(Math.max(10, between(pace.rng, minMs, maxMs) / pace.speed));
   }
 
-  /** Clicks where the pointer is. `announce` hears where that is before the page does. */
-  async click(announce?: (at: Point) => Promise<unknown>): Promise<void> {
+  /** Clicks where the pointer is. */
+  async click(button: keyof typeof BUTTONS = "left", count = 1): Promise<void> {
     const { x, y } = this.pointer.at ?? { x: 0, y: 0 };
-    const at = { x: Math.round(x), y: Math.round(y) };
-    await announce?.(at);
-    this.check();
-    const press = { ...at, button: "left", clickCount: 1 };
-    const pressed = this.#mouse("mousePressed", { ...press, buttons: 1, force: 0.5 });
-    if (this.isHumanPointing) {
-      await pressed;
-      await this.dwell(44, 118);
+    for (let clickCount = 1; clickCount <= count; clickCount++) {
+      this.check();
+      const at = { x: Math.round(x), y: Math.round(y), button, clickCount };
+      const pressed = this.#mouse("mousePressed", { ...at, buttons: BUTTONS[button], force: 0.5 });
+      if (this.isHumanPointing) {
+        await pressed;
+        await this.dwell(44, 118);
+      }
+      // Chrome takes input in the order it was sent.
+      await Promise.all([pressed, this.#mouse("mouseReleased", { ...at, force: 0 })]);
+      if (clickCount < count) await this.dwell(50, 110);
     }
-    // Chrome takes input in the order it was sent.
-    await Promise.all([pressed, this.#mouse("mouseReleased", { ...press, force: 0 })]);
+  }
+
+  /** Holds keys down while `act` runs. They come up again whatever happens. */
+  async holding<T>(names: readonly KeyModifier[] | readonly HeldKey[], act: () => Promise<T>): Promise<T> {
+    const keys = names.flatMap((one) => (typeof one === "string" ? heldKeys([one]) : [one]));
+    const down: HeldKey[] = [];
+    const send = (type: string, { name }: HeldKey) => {
+      const { key, code, keyCode } = resolveKeyDescriptor(name);
+      const params = { type, key, code, windowsVirtualKeyCode: keyCode, modifiers: this.#modifiers };
+      return this.send("Input.dispatchKeyEvent", params);
+    };
+    try {
+      for (const key of keys) {
+        this.check();
+        this.#modifiers |= key.bit;
+        down.unshift(key);
+        await send("rawKeyDown", key);
+      }
+      return await act();
+    } finally {
+      for (const key of down) {
+        this.#modifiers &= ~key.bit;
+        await send("keyUp", key).catch(ignored("hand: held key"));
+      }
+    }
+  }
+
+  /** Drags what is under the pointer. If that is cut short it is put back, so that nothing stays in the hand. */
+  async drag({ onCarried, isHeld, to }: Drag): Promise<void> {
+    const start = this.pointer.at ?? { x: 0, y: 0 };
+    let cargo: Cargo | undefined;
+    let isOver = false;
+    const carry = (type: string) => {
+      const { x, y } = this.pointer.at ?? start;
+      return this.send("Input.dispatchDragEvent", { type, x, y, data: cargo?.data });
+    };
+    const move = async (at: Point) => {
+      this.check();
+      this.pointer.at = at;
+      if (!cargo) return void (await this.#mouse("mouseMoved", LEFT));
+      if (!isOver) await carry("dragEnter");
+      isOver = true;
+      await carry("dragOver");
+    };
+    const offCarried = onCarried((carried) => {
+      cargo = carried;
+    });
+    this.check();
+    try {
+      await this.send("Input.setInterceptDrags", { enabled: true });
+      await this.#mouse("mousePressed", { ...LEFT, clickCount: 1 });
+      let isDone = false;
+      try {
+        if (isHeld) await pause(GRAB_MS);
+        const target = await to();
+        const [dx, dy] = [target.x - start.x, target.y - start.y];
+        const distance = Math.hypot(dx, dy) || 1;
+        const along = (px: number) => ({
+          x: start.x + (dx / distance) * px,
+          y: start.y + (dy / distance) * px,
+        });
+        for (const px of LIFT_PX) if (px < distance) await move(along(px));
+        const box = isHeld ? await to() : target;
+        if (this.isHumanPointing) await this.point(box, move);
+        else {
+          const from = this.pointer.at ?? start;
+          const count = clamp(Math.ceil(Math.hypot(box.x - from.x, box.y - from.y) / DRAG_STEP_PX), 5, 25);
+          for (let i = 1; i <= count; i++) {
+            const part = i / count;
+            await move({
+              x: tenth(from.x + (box.x - from.x) * part),
+              y: tenth(from.y + (box.y - from.y) * part),
+            });
+          }
+        }
+        // A list that is still making room does not look, and Chrome tells it again and again where the mouse is.
+        for (let i = 0; i < (isHeld ? ARRIVE_TIMES : 1); i++) {
+          await move(this.pointer.at ?? box);
+          if (isHeld) await pause(ARRIVE_MS);
+        }
+        this.check();
+        isDone = true;
+      } finally {
+        if (cargo) await carry(isDone ? "drop" : "dragCancel");
+        else {
+          if (!isDone) this.pointer.at = start;
+          if (!isDone) await this.#mouse("mouseMoved", LEFT);
+          await this.#mouse("mouseReleased", { button: "left", clickCount: 1, force: 0 });
+        }
+      }
+    } finally {
+      offCarried();
+      await this.send("Input.setInterceptDrags", { enabled: false }).catch(ignored("hand: drags"));
+    }
+  }
+
+  /** Turns the wheel once, where the pointer is. */
+  async turn(deltaX: number, deltaY: number): Promise<void> {
+    this.check();
+    await this.#mouse("mouseWheel", { deltaX, deltaY });
   }
 
   /** Turns the wheel over a box, or wherever the pointer is. */
@@ -231,7 +359,7 @@ export class Hand {
   }
 
   /** Presses one key, with Shift when it takes one. Returns how long a person takes to the next. */
-  async press(rawKey: string, before?: string): Promise<number> {
+  async press(rawKey: string, before?: string, command?: string): Promise<number> {
     const plan = this.pace?.keyboard ? planKeystroke(rawKey, before, this.pace) : undefined;
     const wait = async (ms: number | undefined) => (ms === undefined ? undefined : pause(ms));
     const {
@@ -239,10 +367,13 @@ export class Hand {
       code,
       keyCode,
       shift,
-      text,
-      unmodifiedText = text,
+      text: ownText,
+      unmodifiedText = ownText,
       insertTextOnly,
     } = resolveKeyDescriptor(rawKey);
+    const isShifted = (this.#modifiers & CDP_MODIFIER_SHIFT) !== 0;
+    // With any other key held it is a shortcut and writes nothing.
+    const text = this.#modifiers & ~CDP_MODIFIER_SHIFT ? undefined : ownText;
     const send = (type: string, params: object) => this.send("Input.dispatchKeyEvent", { type, ...params });
     this.check();
     if (insertTextOnly && text) {
@@ -250,9 +381,9 @@ export class Hand {
       await this.send("Input.insertText", { text });
       return plan?.flightMs ?? 0;
     }
-    const modifiers = shift ? CDP_MODIFIER_SHIFT : 0;
+    const modifiers = this.#modifiers | (shift ? CDP_MODIFIER_SHIFT : 0);
     const pressed = { key, code, windowsVirtualKeyCode: keyCode, modifiers };
-    const takesShift = shift && key !== "Shift";
+    const takesShift = shift && key !== "Shift" && !isShifted;
     if (takesShift) {
       await send("rawKeyDown", { ...SHIFT, modifiers });
       await wait(plan?.shiftLeadMs);
@@ -261,6 +392,7 @@ export class Hand {
       const down = send(text ? "keyDown" : "rawKeyDown", {
         ...pressed,
         ...(text ? { text, unmodifiedText } : {}),
+        ...(command ? { commands: [command] } : {}),
       });
       if (plan || this.isCareful) {
         await down;
@@ -270,7 +402,7 @@ export class Hand {
     } finally {
       if (takesShift) {
         await wait(plan?.shiftTrailMs);
-        await send("keyUp", { ...SHIFT, modifiers: 0 }).catch(ignored("hand: Shift"));
+        await send("keyUp", { ...SHIFT, modifiers: this.#modifiers }).catch(ignored("hand: Shift"));
       }
     }
     return plan?.flightMs ?? 0;

@@ -5,6 +5,32 @@ import { ActionRefusalError } from "@belljar/contracts";
 /** Chrome's bit for Shift among the modifiers. */
 export const CDP_MODIFIER_SHIFT = 8;
 
+/** Chrome's bits for the keys that are held down with others. */
+const MODIFIERS: ReadonlyMap<string, number> = new Map([
+  ["Alt", 1],
+  ["Control", 2],
+  ["Meta", 4],
+  ["Shift", CDP_MODIFIER_SHIFT],
+]);
+/** Chrome on a Mac leaves these to the system, which never hears of keys that a program sends. */
+const MAC_COMMANDS: Readonly<Record<string, string>> = {
+  "Meta+a": "selectAll",
+  "Meta+c": "copy",
+  "Meta+x": "cut",
+  "Meta+v": "paste",
+  "Meta+z": "undo",
+  "Meta+Shift+z": "redo",
+  "Meta+ArrowLeft": "moveToLeftEndOfLine",
+  "Meta+ArrowRight": "moveToRightEndOfLine",
+  "Meta+ArrowUp": "moveToBeginningOfDocument",
+  "Meta+ArrowDown": "moveToEndOfDocument",
+  "Meta+Shift+ArrowLeft": "moveToLeftEndOfLineAndModifySelection",
+  "Meta+Shift+ArrowRight": "moveToRightEndOfLineAndModifySelection",
+  "Meta+Shift+ArrowUp": "moveToBeginningOfDocumentAndModifySelection",
+  "Meta+Shift+ArrowDown": "moveToEndOfDocumentAndModifySelection",
+  "Meta+Backspace": "deleteToBeginningOfLine",
+};
+
 export interface KeyDescriptor {
   key: string;
   code: string;
@@ -106,7 +132,11 @@ for (const [plain, shifted, code, keyCode] of [
   printable(shifted, code, keyCode, plain);
 }
 
-const COMBINATION = /^(?:ctrl|control|cmd|command|meta|alt|option|shift)\s*[+-]/i;
+const noSuchKey = (name: string) =>
+  new ActionRefusalError(
+    "unknown_key",
+    `Unknown key ${JSON.stringify(name)}: use one character, or a name such as Enter, Tab, Escape, Backspace, ArrowDown, PageDown, Home or F5. With Alt, Control, ControlOrMeta, Meta or Shift held it is written Control+a`,
+  );
 
 /** Refuses a name no key has, so that nobody takes a slip for a key that was pressed. */
 export function resolveKeyDescriptor(name: string): KeyDescriptor {
@@ -114,11 +144,33 @@ export function resolveKeyDescriptor(name: string): KeyDescriptor {
   if (known) return known;
   if ([...name].length === 1)
     return { key: name, code: "", keyCode: 0, shift: false, text: name, insertTextOnly: true };
-  const shown = JSON.stringify(name);
-  throw new ActionRefusalError(
-    "unknown_key",
-    COMBINATION.test(name)
-      ? `${shown} is a key combination, and press sends one key. To replace or clear a field use fill; for anything else use the page's own button or menu`
-      : `Unknown key ${shown}: use one character, or a name such as Enter, Tab, Escape, Backspace, ArrowDown, PageDown, Home or F5`,
+  throw noSuchKey(name);
+}
+
+export interface HeldKey {
+  readonly name: string;
+  readonly bit: number;
+}
+export const heldKeys = (names: readonly string[]): HeldKey[] => {
+  const own = names.map((name) =>
+    name !== "ControlOrMeta" ? name : process.platform === "darwin" ? "Meta" : "Control",
   );
+  return [...MODIFIERS].flatMap(([name, bit]) => (own.includes(name) ? [{ name, bit }] : []));
+};
+
+/** Takes `Control+Shift+a` apart. */
+export function readChord(chord: string): { held: HeldKey[]; key: string; command?: string } {
+  // The last plus may be the key itself.
+  const [, before = "", last = chord] = /^(.+)\+(.+)$/su.exec(chord) ?? [];
+  const names = before ? before.split("+") : [];
+  if (!names.every((name) => name === "ControlOrMeta" || MODIFIERS.has(name))) throw noSuchKey(chord);
+  const held = heldKeys(names);
+  const isShifted = held.some(({ name }) => name === "Shift");
+  // `Control+A` is how people write it. Nobody means Shift.
+  const plain = held.length && /^[A-Z]$/.test(last) ? last.toLowerCase() : last;
+  const { code } = resolveKeyDescriptor(plain);
+  const shifted = [...KEYS.values()].find((one) => one.shift && one.code === code && one.text);
+  const key = isShifted && shifted ? shifted.key : plain;
+  const command = MAC_COMMANDS[[...held.map(({ name }) => name), plain].join("+")];
+  return { held, key, command: process.platform === "darwin" ? command : undefined };
 }

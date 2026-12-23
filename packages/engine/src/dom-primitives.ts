@@ -499,13 +499,12 @@ const __pIsRepeatingCard = (el, targetTag, shapeCache) => {
   }
   return false;
 };
+const __pIsRow = (el) =>
+  __P_ROW_TAGS.has(__pTag(el)) || __P_ROW_ROLES.has((__pAttr(el, "role") || "").toLowerCase());
 /** The nearest semantic row or item across shadow boundaries, else the nearest repeating card, else null. */
 const __pRowContainer = (el, shapeCache) => {
   const targetTag = __pTag(el);
-  for (let cur = __pUp(el); cur && __pIsElement(cur); cur = __pUp(cur)) {
-    const role = (__pAttr(cur, "role") || "").toLowerCase();
-    if (__P_ROW_TAGS.has(__pTag(cur)) || __P_ROW_ROLES.has(role)) return cur;
-  }
+  for (let cur = __pUp(el); cur && __pIsElement(cur); cur = __pUp(cur)) if (__pIsRow(cur)) return cur;
   for (let cur = __pUp(el); cur && __pIsElement(cur); cur = __pUp(cur)) {
     if (__P_PAGE_TAGS.has(__pTag(cur))) return null;
     if (__pIsRepeatingCard(cur, targetTag, shapeCache)) return cur;

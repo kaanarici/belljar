@@ -16,7 +16,7 @@ export {
   resolveAndValidateTarget,
 } from "./egress/target-policy.ts";
 export { fileSha256 } from "./file-digest.ts";
-export { sendHumanInput } from "./human-input.ts";
+export { BUTTONS, sendHumanInput } from "./human-input.ts";
 export type { Bound, Machine } from "./lease.ts";
 export { type Kind, LeaseProvider, type LeaseProviderOptions } from "./lease-provider.ts";
 export { PAGE_FACTS, PAGE_READS } from "./page-reads.ts";

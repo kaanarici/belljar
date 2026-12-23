@@ -18,7 +18,7 @@ import { redactSecrets } from "../redaction.ts";
 import type { Traffic } from "../traffic.ts";
 import { pause } from "../waiting.ts";
 import { type Pointer, paceOf } from "./hand.ts";
-import { sendInput } from "./input.ts";
+import { findDrop, sendInput } from "./input.ts";
 import { type Aim, aimAt, type Before, describeTarget, Place } from "./place.ts";
 import { Departure, type Sent, Settlement, type SnapshotSlot, type StepResult } from "./settlement.ts";
 
@@ -33,7 +33,9 @@ const KINDS = {
   goto: "navigation",
   back: "navigation",
   forward: "navigation",
+  reload: "navigation",
   click: "input",
+  drag: "input",
   hover: "input",
   upload: "input",
   fill: "input",
@@ -76,7 +78,7 @@ export interface RunContext {
   /** To be taken with the last look at the page. */
   readonly snapshot?: SnapshotSlot;
   /** Hears which control a role and a name have found. */
-  readonly onFound?: (node: Contracts.SnapshotNode) => void;
+  readonly onFound?: (node: Contracts.SnapshotNode, as: "target" | "to") => void;
   readonly onStep?: (step: Contracts.ActionStep, receipt: Contracts.StepReceipt) => void;
 }
 
@@ -142,11 +144,14 @@ async function goThroughHistory(
 }
 
 async function goTo(
-  { url, waitUntil, timeoutMs }: StepOf<"goto">,
+  { waitUntil, timeoutMs, ...step }: StepOf<"goto" | "reload">,
   { control }: RunContext,
 ): Promise<StepResult> {
   const before = await control.location().catch(ignored("steps: goto"));
-  const { finalUrl, status, navMs, receipt } = await control.navigate(url, { waitUntil, timeoutMs });
+  const url = step.op === "goto" ? step.url : (before?.url ?? "The page");
+  const options = { waitUntil, timeoutMs };
+  const went = step.op === "goto" ? control.navigate(url, options) : control.reload(options);
+  const { finalUrl, status, navMs, receipt } = await went;
   const { outcome, detail = "" } = receipt;
   if (outcome === "ok")
     return {
@@ -194,6 +199,7 @@ async function perform(
   if (KINDS[step.op] !== "input") await run.isWatching;
   switch (step.op) {
     case "goto":
+    case "reload":
       attempt.isSent = true;
       return goTo(step, run).finally(run.onNavigation);
     case "back":
@@ -223,9 +229,16 @@ async function perform(
     receiptsBefore = control.log.receipts.total;
   };
   try {
-    aim = await aimAt(control, step, snapshotId);
+    const { timeoutMs } = step as { timeoutMs?: number };
+    // Where to comes first: the page keeps that, while names found later would take the place of these.
+    const drop =
+      step.op === "drag"
+        ? await findDrop(control, await aimAt(control, { target: step.to, timeoutMs }, snapshotId), timeoutMs)
+        : undefined;
+    if (drop?.node) run.onFound?.(drop.node, "to");
+    aim = await aimAt(control, "target" in step ? step : {}, snapshotId);
     const { place, node } = aim;
-    if (node) run.onFound?.(node);
+    if (node) run.onFound?.(node, "target");
     const expect = "expect" in step ? step.expect : undefined;
     // What the page shows already proves nothing when it shows it afterwards.
     const shown =
@@ -244,6 +257,7 @@ async function perform(
       sent = await sendInput(step, {
         ...run,
         aim,
+        drop,
         pace: paceOf(run.humanize, options.humanize),
         check,
         begin,
