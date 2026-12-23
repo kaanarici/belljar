@@ -126,8 +126,8 @@ const hintFor = (
 /** A receipt without what a model has no use for, or has just said itself. */
 export function compactRun(receipt: BatchActionReceipt): Record<string, unknown> {
   const { ok, outcome, url, title, detail, effect, evidence, handoff, dialogs } = receipt;
-  const refusalOf = (it: Pick<BatchActionReceipt, "effect" | "evidence">) =>
-    it.effect === "refused" ? it.evidence?.reason : undefined;
+  const refusalOf = (it: Pick<StepReceipt, "ok" | "outcome" | "effect" | "evidence">) =>
+    it.effect === "refused" || hasFailed(it) ? it.evidence?.reason : undefined;
   const steps = receipt.steps.map(({ index: _, op, target, value, error, openedTab, ...rest }) => ({
     op,
     ok: rest.ok,
@@ -150,7 +150,7 @@ export function compactRun(receipt: BatchActionReceipt): Record<string, unknown>
     url,
     title,
     detail: (!isTold && detail) || undefined,
-    refusalReason: isTold ? undefined : refusalOf({ effect, evidence }),
+    refusalReason: isTold ? undefined : refusalOf({ ok, outcome, effect, evidence }),
     hint: steps.length ? undefined : hintFor({ ok, outcome, effect, evidence, error: detail }),
     steps,
     handoff: handoff?.needed ? handoff : undefined,

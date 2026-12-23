@@ -11,13 +11,16 @@ import { type ActionStep, type BelljarBrowser, createBrowser, EgressRefusedError
 
 const ROOT = resolve(import.meta.dir, "../..");
 const KEY = "belljar_sk_mistakes_0123456789abcdef";
-const PAGE = (other: string) => `<!doctype html><title>Order</title>
+const PAGE = (other: string) => `<!doctype html><meta charset="utf-8"><title>Order</title>
 <form action="/sent"><label>Name <input name="n"></label><button>Send</button></form>
 <button>Twin</button><button>Twin</button>
 <a href="${other}/x">Elsewhere</a>
 <a href="/terms" target="_blank">Terms</a>
 <button onclick="window.open('/help')">Help</button>
-<button onclick="sessionStorage.quiet = 1">Quiet</button>`;
+<button onclick="sessionStorage.quiet = 1">Quiet</button>
+<button onclick="this.after('booked')">Book now</button>
+<button onclick="this.after('off')">İPTAL</button><button onclick="this.after('in')">Café</button>
+<button onclick="for(;;){}">Stuck</button>`;
 
 /** One step for each mistake, as JSON, which is how all clients take steps. */
 const STEPS = {
@@ -29,6 +32,23 @@ const STEPS = {
   quiet: { op: "click", target: { name: "Quiet" } },
   terms: { op: "click", target: { name: "Terms" } },
   help: { op: "click", target: { name: "Help" } },
+  // "Book now" has these letters, but not this word.
+  part: { op: "click", target: { name: "OK" }, timeoutMs: 100 },
+  dotted: { op: "click", target: { name: "iptal" } },
+  accented: { op: "click", target: { name: "Cafe\u0301" } },
+  button: { op: "fill", target: { name: "Send" }, value: "Ada" },
+  alias: { op: "press", key: "Return", target: { name: "Name" } },
+  key: { op: "press", key: "Retrun" },
+  bare: { op: "goto", url: "example.org" },
+  // An image that never comes, and a page that never does.
+  get half() {
+    return { op: "goto", url: `${site.url.origin}/half`, timeoutMs: 1_500 };
+  },
+  get never() {
+    return { op: "goto", url: `${site.url.origin}/never`, timeoutMs: 1_500 };
+  },
+  // Whatever comes next has to work again.
+  stuck: { op: "click", target: { name: "Stuck" }, timeoutMs: 3_000 },
   paused: { op: "click", target: { name: "Send" } },
 } as const;
 type Mistake = keyof typeof STEPS;
@@ -64,8 +84,11 @@ beforeAll(async () => {
   site = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
+    idleTimeout: 0,
     fetch(req) {
       const { pathname, search } = new URL(req.url);
+      if (pathname === "/never") return new Promise<Response>(() => {});
+      if (pathname === "/half") return html('<title>Half</title><h1>Half</h1><img src="/never">');
       if (pathname === "/sent") sent.push(search);
       return html(
         pathname === "/" ? PAGE(other.url.origin) : `<title>${pathname}</title><h1>${pathname}</h1>`,
@@ -136,7 +159,17 @@ function check(
       "target_not_found",
       ['There is no button "Sent" on the page; there is button "Send"', say.look],
     ],
-    ["twins", "ambiguous_ref", ['2 controls fit "Twin": button "Twin"', 'button "Twin"', say.look]],
+    ["twins", "ambiguous_ref", ['2 controls fit "Twin": button "Twin" @e', ', button "Twin" @e', say.look]],
+    ["part", "target_not_found", ['There is no control named "OK"', say.look]],
+    ["button", "not_a_text_field", ["That is a button, not a text field"]],
+    ["key", "unknown_key", ['There is no key "Retrun"', "Escape", "Enter"]],
+    ["bare", "invalid_url", ['"example.org" is not a full address. Did you mean https://example.org?']],
+    ["never", "navigation_failed", ["/never did not load: the server did not answer within 1500 ms"]],
+    [
+      "stuck",
+      "page_not_responding",
+      ["The page is not responding", "The click was sent, so it may have worked"],
+    ],
     ["word", "target_not_found", ["Nothing on the page matches the CSS selector Send", say.name]],
     ["blocked", "ssrf_private_ip_blocked", ["not in this session's allow list", say.allow]],
     ["elsewhere", "ssrf_private_ip_blocked", ["not in this session's allow list", say.allow]],
@@ -153,6 +186,8 @@ function check(
   }
   // It was sent, and may have worked: no error, but nobody can take it for a success either.
   expect(told.quiet).toEqual({ effect: "unverifiable" });
+  for (const right of ["dotted", "accented", "alias", "half"] as const)
+    expect([right, told[right]]).toEqual([right, { effect: "confirmed" }]);
   expect(told.terms).toEqual({ effect: "confirmed", openedUrl: `${site.url.origin}/terms` });
   expect(told.help).toEqual({ effect: "confirmed", openedUrl: `${site.url.origin}/help` });
 }
@@ -381,12 +416,11 @@ test("the command line", async () => {
     expect([click.out.split(" (")[0], click.code]).toEqual(['Clicked button "Send"', 0]);
     expect(sent.at(-1)).toBe("?n=Ada");
 
+    const asJson = Object.entries(STEPS).map(([name, step]) => [name, ["act", JSON.stringify(step)]]);
     const args: Record<Mistake, string[]> = {
-      missing: ["act", JSON.stringify(STEPS.missing)],
+      ...(Object.fromEntries(asJson) as Record<Mistake, string[]>),
       twins: ["click", "--name", "Twin"],
-      word: ["act", JSON.stringify(STEPS.word)],
       blocked: ["click", "--name", "Elsewhere"],
-      field: ["act", JSON.stringify(STEPS.field)],
       quiet: ["click", "--name", "Quiet"],
       terms: ["click", "--name", "Terms"],
       help: ["click", "--name", "Help"],
@@ -467,7 +501,8 @@ test("MCP", async () => {
         said.error ?? {};
       const hint = done.hint ?? said.hint;
       const reason = code === "invalid_arguments" ? "invalid_step" : code;
-      expect([name, isError]).toEqual([name, message !== undefined && done.effect !== "unverifiable"]);
+      const isDoubt = done.effect === "unverifiable" && name !== "stuck";
+      expect([name, isError]).toEqual([name, message !== undefined && !isDoubt]);
       told[name as Mistake] = isError
         ? { error: `${message}. ${hint}`, reason }
         : { effect: done.effect, openedUrl: done.openedTab?.url };

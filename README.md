@@ -92,7 +92,7 @@ await session.act({ op: "click", target: { role: "link", name: "More" } });
 console.log((await session.snapshot()).tree);
 ```
 
-A step names its target as the page does: `{ role: "button", name: "Send" }`, or just `{ name: "Email" }`. A part of the name is enough, in any case. The page is looked at when the step runs, for up to 3 seconds if the control is not there yet, so no snapshot is needed first. When several fit, the step is refused and lists them; `exact: true` asks for the whole name. `snapshot().find({ role, name })` follows the same rule.
+A step names its target as the page does: `{ role: "button", name: "Send" }`, or just `{ name: "Email" }`. Some whole words of the name are enough, in any case: "Delete" finds "Delete account", but "OK" does not find "Book now". A control with exactly that name wins, and is waited for briefly before a partial match is taken. The page is looked at when the step runs, for up to 3 seconds if the control is not there yet, so no snapshot is needed first. When several fit, the step is refused and lists them; `exact: true` asks for the whole name. `snapshot().find({ role, name })` follows the same rule.
 
 Steps do what a person does with mouse and keyboard:
 
@@ -137,7 +137,8 @@ EgressRefusedError: https://example.org is not in this session's allow list (ori
 - `error.reason` is a code such as `target_not_found`, `ambiguous_ref`, `invalid_step` or `controller_busy`. `error.receipt` is the receipt. An `EgressRefusedError` is an `ActionRefusalError` too, so one `catch` gets both.
 - **What may have worked does not throw.** If a click was sent and nothing shows what it did, the receipt says so: `effect` is `unverifiable` or `suspected_noop`, not `confirmed`. Look at the page before you repeat it. To be told when an outcome is missing, name it: `act(step, { expect: { textContains: "Thank you" } })`.
 - **A loop that hands results to a model** passes `{ throwOnRefusal: false }` and gets every receipt back.
-- `goto()` returns for a page that answers 404 or 403. It is a page; `status` tells.
+- `goto()` returns for a page that answers 404 or 403. It is a page; `status` tells. It also returns when a page can be used but has not finished loading in time (15 s, or `timeoutMs`), and then has `isLoading: true`. It throws when nothing came.
+- **No call waits for ever.** When a script holds the page, a step ends after 10 s, or its own `timeoutMs` if that is longer than 3 s, with the reason `page_not_responding`. The next `goto()` stops that script. A script that only takes long, while the page still answers, is waited for.
 - A click that opens a tab is `confirmed`, and `receipt.openedTab` names the tab. The session stays where it is until `session.switchTab(receipt.openedTab.targetId)`.
 
 Python raises the same errors by the same names, and Go returns an `*ActionRefusalError`. `belljar browse` exits with 1, and MCP tools answer `isError`.

@@ -198,8 +198,11 @@ export class OpenSession {
     durable?: Durable,
   ): Promise<Contracts.ActReceipt> {
     const { latestSnapshotId, humanInteractionSeq, turn } = this.state.seen;
+    // Only a ref is of a snapshot. A name or a selector is looked for on the page as it is now.
+    const { target, to } = step as { target?: unknown; to?: unknown };
+    const isByRef = [target, to].some((aim) => typeof aim === "string" && aim.startsWith("@"));
     const since = {
-      snapshotId: latestSnapshotId || undefined,
+      snapshotId: isByRef ? latestSnapshotId || undefined : undefined,
       expectedHumanInteractionSeq: humanInteractionSeq,
       expectedTurn: turn,
     };
