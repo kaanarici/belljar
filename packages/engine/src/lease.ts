@@ -2,7 +2,14 @@
 // A browser on loan, from the place found for it on the host to the confirmed end of its process.
 import { randomUUID } from "node:crypto";
 import type * as Contracts from "@belljar/contracts";
-import { ignored, LeaseExpiredError, type Place, ReviewTooLongError, WIRE_LIMITS } from "@belljar/contracts";
+import {
+  clockSays,
+  ignored,
+  LeaseExpiredError,
+  type Place,
+  ReviewTooLongError,
+  WIRE_LIMITS,
+} from "@belljar/contracts";
 
 import { QuietBrowserControl } from "./control.ts";
 import type { HostEgressBroker, SecretVault } from "./egress.ts";
@@ -10,6 +17,8 @@ import type { ControlOptions } from "./targets.ts";
 
 const RETRY_MIN_MS = 250;
 const RETRY_MAX_MS = 30_000;
+/** `BELLJAR_TEST_IDLE_MS` is for tests, which cannot wait that long, also for a daemon they start. */
+const idleLimitMs = () => Number(process.env.BELLJAR_TEST_IDLE_MS) || WIRE_LIMITS.SESSION_IDLE_MS;
 
 /** What somebody wants to borrow. */
 export interface LeaseSpec {
@@ -73,8 +82,8 @@ export class BrowserLease<M extends Machine = Machine> {
   /** Settles when its process is gone. */
   readonly gone: Promise<Contracts.RetirementReceipt>;
   retirement?: Contracts.RetirementReceipt;
-  /** What happens when its time is up, for owners who have more to do than to end it. */
-  onExpire: () => Promise<unknown> = () => this.end("deadline_expired");
+  /** What happens when its time is up or nobody uses it, for owners who have more to do than to end it. */
+  onExpire: (reason: Contracts.RetirementReason) => Promise<unknown> = (reason) => this.end(reason);
   /** The same for when it has to go because the machine runs out of memory. */
   onEvict: () => Promise<unknown> = () => this.end("engine_crash");
   readonly #gone = Promise.withResolvers<Contracts.RetirementReceipt>();
@@ -85,6 +94,9 @@ export class BrowserLease<M extends Machine = Machine> {
   #ending?: Promise<Contracts.RetirementReceipt>;
   #failures = 0;
   #timer?: ReturnType<typeof setTimeout>;
+  readonly #idleMs = idleLimitMs();
+  #users = 0;
+  #usedAtMs = Date.now();
 
   constructor(
     readonly spec: LeaseSpec,
@@ -96,15 +108,42 @@ export class BrowserLease<M extends Machine = Machine> {
     private readonly onExfilAttempt?: ControlOptions["onExfilAttempt"],
   ) {
     this.gone = this.#gone.promise;
-    this.#expireLater();
+    this.#watchClock();
     this.ready = this.#start();
     this.ready.catch(ignored("lease: start"));
   }
 
-  #expireLater(): void {
-    clearTimeout(this.#timer);
-    const expire = () => void this.onExpire().catch(ignored("lease: deadline"));
-    this.#timer = setTimeout(expire, Math.max(1, this.spec.deadlineMs - Date.now()));
+  /**
+   * Somebody uses it until they call what this returns: a call, a driver, a viewer, a link a person may act with.
+   * A lease without any is taken back, because its client may be gone and its place is wanted.
+   */
+  readonly use = (): (() => void) => {
+    this.#users += 1;
+    let isOver = false;
+    return () => {
+      if (isOver) return;
+      isOver = true;
+      this.#users -= 1;
+      this.#usedAtMs = Date.now();
+    };
+  };
+
+  /** Ends it when it is due, and otherwise looks again when it could be. */
+  #watchClock(): void {
+    const { deadlineMs } = this.spec;
+    const now = Date.now();
+    const idleAtMs = (this.#users ? now : this.#usedAtMs) + this.#idleMs;
+    const dueMs = Math.min(deadlineMs, idleAtMs);
+    if (dueMs > now) this.#timer = setTimeout(() => this.#watchClock(), dueMs - now);
+    else
+      this.onExpire(dueMs === deadlineMs ? "deadline_expired" : "idle_expired").catch(
+        ignored("lease: clock"),
+      );
+  }
+
+  /** Why it is over or ending, once it is. */
+  get endedBy(): Contracts.RetirementReason | undefined {
+    return this.#reason;
   }
 
   /**
@@ -122,7 +161,8 @@ export class BrowserLease<M extends Machine = Machine> {
     if (untilMs > latest) throw new ReviewTooLongError(most, latest - Date.now());
     for (const known of [this.spec, this.#control?.options, this.#lease])
       if (known) known.deadlineMs = untilMs;
-    this.#expireLater();
+    clearTimeout(this.#timer);
+    this.#watchClock();
   }
 
   /** Throws once the lease is over. */
@@ -174,6 +214,7 @@ export class BrowserLease<M extends Machine = Machine> {
         secretVault: vault,
         onExfilAttempt,
         assertActive: this.assertActive,
+        use: this.use,
         hasExtensions: Boolean(spec.stagedExtensionDirs?.length),
       });
       this.#control = control;
@@ -222,8 +263,7 @@ export class BrowserLease<M extends Machine = Machine> {
     const reapedPid = await this.machine.destroy();
     this.vault?.clear();
     const reapedAtMs = Date.now();
-    const terminalOutcome =
-      reason === "deadline_expired" ? "lease_expired" : (trace?.terminalOutcome ?? "ok");
+    const terminalOutcome = clockSays(reason) ? "lease_expired" : (trace?.terminalOutcome ?? "ok");
     this.retirement = {
       leaseId: this.leaseId,
       generation: this.generation,

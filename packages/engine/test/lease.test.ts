@@ -7,6 +7,7 @@ import {
   LeaseExpiredError,
   LeaseRefusedError,
   type RetirementReason,
+  WIRE_LIMITS,
 } from "@belljar/contracts";
 import type { LeaseSpec } from "../src/lease.ts";
 import { FakeBrowsers } from "./fake-browsers.ts";
@@ -99,10 +100,11 @@ describe("a lease", () => {
       "at most 10 minutes",
     );
     const usual = open();
-    usual.lease.extendForReview(usual.at + 31 * minute, 30 * minute);
-    expect(usual.lease.spec.deadlineMs).toBe(usual.at + 31 * minute);
-    expect(() => usual.lease.extendForReview(usual.at + 31 * minute + 1, 30 * minute)).toThrow(
-      "at most 31 minutes",
+    const most = WIRE_LIMITS.MAX_TTL_MS + minute;
+    usual.lease.extendForReview(usual.at + most, WIRE_LIMITS.MAX_TTL_MS);
+    expect(usual.lease.spec.deadlineMs).toBe(usual.at + most);
+    expect(() => usual.lease.extendForReview(usual.at + most + 1, WIRE_LIMITS.MAX_TTL_MS)).toThrow(
+      "at most 24 hours and 1 minute",
     );
     for (const ms of [Number.NaN, Number.POSITIVE_INFINITY, 0])
       expect(() => usual.lease.extendForReview(ms)).toThrow("positive finite");
@@ -173,6 +175,37 @@ describe("a lease", () => {
     await lease.ready;
     await lease.cut();
     expect((await lease.gone).reason).toBe("deadline_expired");
+  });
+
+  test("ends once nobody has used it for a while, and not while somebody does", async () => {
+    process.env.BELLJAR_TEST_IDLE_MS = "60";
+    try {
+      await using browsers = new FakeBrowsers();
+      const [unused, called, held] = [spec(), spec(), spec()].map((one) => browsers.acquire(one));
+      const leave = [held?.use(), held?.use()];
+      const until = Date.now() + 200;
+      while (Date.now() < until) {
+        called?.use()();
+        await Bun.sleep(15);
+      }
+      expect(unused?.retirement).toMatchObject({ reason: "idle_expired", outcome: "lease_expired" });
+      expect(unused?.endedBy).toBe("idle_expired");
+      expect([called?.retirement, held?.retirement]).toEqual([undefined, undefined]);
+      // Leaving twice does not count for two.
+      leave[0]?.();
+      leave[0]?.();
+      await Bun.sleep(120);
+      expect(held?.retirement).toBeUndefined();
+      const leftAtMs = Date.now();
+      leave[1]?.();
+      const { revokedAtMs, reason } = (await held?.gone) ?? {};
+      expect(reason).toBe("idle_expired");
+      expect((revokedAtMs ?? 0) - leftAtMs).toBeGreaterThanOrEqual(55);
+      expect((await called?.gone)?.reason).toBe("idle_expired");
+      expect(used(browsers)).toBe(0);
+    } finally {
+      delete process.env.BELLJAR_TEST_IDLE_MS;
+    }
   });
 
   test("an owner with more to do hears of the deadline instead", async () => {

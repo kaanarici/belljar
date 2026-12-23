@@ -5,6 +5,7 @@ import {
   decodeHumanizeInput,
   decodePersonaInput,
   decodeStealthInput,
+  durationText,
   type HandoffReason,
   hasFailed,
   ignored,
@@ -16,6 +17,7 @@ import {
   type SnapshotCatalogInput,
   summarizeSessionCapabilities,
   type WatchCatalogInput,
+  WIRE_LIMITS,
 } from "@belljar/contracts";
 
 import {
@@ -32,7 +34,6 @@ import {
   assertWebUrl,
   DEFAULT_TTL_MS,
   isFreed,
-  MAX_TTL_MS,
   type McpSession,
   type McpSessions,
   type Review,
@@ -89,7 +90,11 @@ function openTool(sessions: McpSessions, ceiling: readonly string[]): Tool {
         "Optional subset of operator-preloaded secret handle names to bind to this session; defaults to secrets overlapping allow",
       ),
       maxBytes: whole(1, undefined, "Egress byte budget for the session"),
-      ttlMs: whole(1_000, MAX_TTL_MS, `Session lifetime (default ${DEFAULT_TTL_MS})`),
+      ttlMs: whole(
+        1_000,
+        WIRE_LIMITS.MAX_TTL_MS,
+        `Session lifetime in ms (default ${DEFAULT_TTL_MS}). It ends sooner after ${durationText(WIRE_LIMITS.SESSION_IDLE_MS)} without use`,
+      ),
       stealth: loose(
         "Enable host-coherent persona ('auto') plus humanized input physics (true, false, or { persona, humanize })",
         ...["boolean", "object"],
@@ -272,7 +277,7 @@ const yieldTool = (sessions: McpSessions): Tool =>
     fields: {
       action: oneOf(["start", "status", "resume", "cancel"], 'Handoff action (default: "start")'),
       reason: oneOf(REASONS, 'Pause reason for start (default: "manual")'),
-      ttlMs: whole(1_000, MAX_TTL_MS, "Viewer URL lifetime in ms"),
+      ttlMs: whole(1_000, WIRE_LIMITS.MAX_TTL_MS, "Viewer URL lifetime in ms"),
     },
     hints: { title: "Human handoff", destructiveHint: false, openWorldHint: false },
     async run(on, { action = "start", reason = "manual", ttlMs }) {
@@ -368,8 +373,9 @@ export const pageTools = (
     name: "browser_sessions",
     description: "List active browser sessions with the features each one cannot use.",
     hints: looking("List sessions"),
-    run: async () =>
-      answer(
+    run: async () => {
+      await sessions.sweep();
+      return answer(
         sessions.all.map(({ id: sessionId, url, createdAtMs, expiresInMs, capabilities }) => ({
           sessionId,
           url,
@@ -377,7 +383,8 @@ export const pageTools = (
           expiresInMs,
           capabilities: summarizeSessionCapabilities(capabilities),
         })),
-      ),
+      );
+    },
   }),
   sessions.tool({
     name: "browser_capabilities",

@@ -8,6 +8,7 @@ import {
   BelljarError,
   CatalogOpError,
   ControlAuthError,
+  clockSays,
   formatGenerationEtag,
   isLoopbackHost,
   isTraceRefusal,
@@ -27,6 +28,7 @@ export interface RemoteRefusal {
   readonly status: number;
   readonly code: WireErrorCode;
   readonly reason?: string;
+  /** What the server has to say about it. */
   readonly message?: string;
   readonly retryAfterMs?: number;
   readonly requestId?: string;
@@ -44,8 +46,9 @@ export class RemoteHttpError extends BelljarError implements RemoteRefusal {
   readonly result?: unknown;
 
   constructor({ retryable, ...refusal }: RemoteRefusal & { readonly retryable?: boolean }) {
-    const { status, code, reason, retryAfterMs, requestId, result } = refusal;
-    super(refusal.message ?? `${code}${reason ? `: ${reason}` : ""} (HTTP ${status})`, { retryable });
+    const { status, code, reason, message, retryAfterMs, requestId, result } = refusal;
+    const name = `${code}${reason ? `: ${reason}` : ""}`;
+    super(`${message ? `${message} (${name})` : name} (HTTP ${status})`, { retryable });
     this.name = "RemoteHttpError";
     this.status = status;
     this.code = code;
@@ -122,7 +125,11 @@ function sessionError(refusal: RemoteHttpError, { leaseId, generation }: LeaseRe
     case "stale_generation":
       return new StaleGenerationError(leaseId, generation, -1);
     case "lease_expired":
-      return new LeaseExpiredError(leaseId, Date.now(), reason.startsWith("host_") ? reason : undefined);
+      return new LeaseExpiredError(
+        leaseId,
+        Date.now(),
+        clockSays(reason) || reason.startsWith("host_") ? reason : undefined,
+      );
     case "forbidden":
       // Other reasons are about what was asked for, not about who may ask.
       if (/capability|grant|interact/.test(reason))

@@ -234,7 +234,7 @@ export function startRouter(options: RouterOptions): RouterServer {
     const wait = url.searchParams.get("waitMs") || `${WIRE_LIMITS.DEFAULT_CREATE_WAIT_MS}`;
     if (!/^\d+$/.test(wait)) throw badRequest("invalid_waitMs");
     const asked = decodeCreateLease(await readJson(req, WIRE_LIMITS.MAX_JSON_INPUT_BYTES));
-    if (!asked.ok) throw badRequest(asked.reason);
+    if (!asked.ok) throw badRequest(asked.reason, asked.message);
     if (isDraining) throw placement.refused("host_draining");
     const key = { tenantId: principalId, credentialId, idempotencyKey };
     const waitMs = Math.min(WIRE_LIMITS.MAX_CREATE_WAIT_MS, Number(wait));

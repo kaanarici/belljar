@@ -34,7 +34,7 @@ export interface OpenLiveViewOptions {
   mode?: Contracts.LiveViewMode;
   /**
    * How long the link works. An `interactive` one gets 5 minutes unless this says otherwise and keeps the session alive
-   * for as long, up to 31 minutes from when that opened. A longer one is refused.
+   * for as long, up to 24 hours from when that opened. A longer one is refused.
    */
   ttlMs?: number;
   /** The most pictures a second a viewer gets. */
@@ -108,6 +108,12 @@ export interface SessionBackend
     | "watchPoll"
   > {
   readonly isRemote: boolean;
+  /** Why a local session is over, once it is. A server says so in its answers. */
+  readonly endedBy?: Contracts.RetirementReason;
+  /** Counts as use of a local session. A server counts for itself. */
+  touch?(): void;
+  /** Asks without using it. */
+  isOver(): Promise<boolean>;
   /** As the server that has it says. */
   readonly egressPolicy?: Contracts.EgressPolicy;
   readonly profileVersion?: number;

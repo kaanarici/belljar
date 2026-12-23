@@ -137,6 +137,11 @@ function issue(
       capability,
       expiresAtMs: Math.min(by.expiresAtMs, untilMs),
       fps: request.scope === "live_view" ? request.fps : undefined,
+      // The person was asked, and may still come.
+      onOver:
+        request.scope === "live_view" && request.mode === "interactive"
+          ? lease.running?.control.use()
+          : undefined,
       ...(request.scope === "cdp_owner"
         ? { compatibility: request.compatibility ?? "quiet", issuerGrantId: by.grantId }
         : {}),

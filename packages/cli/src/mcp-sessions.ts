@@ -3,10 +3,12 @@
 import { randomBytes } from "node:crypto";
 import {
   ActionRefusalError,
+  clockSays,
   describeSessionCapabilities,
   type EgressPolicy,
   type HandoffReason,
   ignored,
+  LeaseExpiredError,
   type NavigateResult,
   normalizeSessionStealth,
   type RegisterLeaseSecretRequest,
@@ -21,6 +23,7 @@ import {
   createBrowser,
   type LiveViewEndpoint,
   type PageSnapshot,
+  SessionClosedError,
   type SessionTraceHandle,
 } from "@belljar/sdk";
 import { covers, originOf, parseAllow, policyFor } from "./allow.ts";
@@ -39,7 +42,6 @@ import {
 
 export const DEFAULT_MAX_SESSIONS = 8;
 export const DEFAULT_TTL_MS = 5 * 60_000;
-export const MAX_TTL_MS = 60 * 60_000;
 
 export interface SessionLimits {
   /** Opens the browsers (default: local Chrome). Called when the first is wanted. */
@@ -193,9 +195,19 @@ export class McpSessions {
   async find(id: string): Promise<McpSession> {
     const found = this.#open.get(id);
     if (!found) throw new CliError("unknown_session", `Unknown sessionId "${id}" (see browser_sessions)`);
-    if (found.expiresInMs) return found;
+    return found.expiresInMs ? found : this.#expired(id, clockSays("deadline_expired"));
+  }
+  async #expired(id: string, why = "Open a new one"): Promise<never> {
     await this.close(id).catch(ignored("mcp: expired session"));
-    throw new CliError("session_expired", `Session "${id}" expired; open a new one`);
+    throw new CliError("session_expired", `Session "${id}" expired. ${why}`);
+  }
+  /** Lets go of those that ended while nobody called. */
+  async sweep(): Promise<void> {
+    const over = this.all.map(async ({ id, expiresInMs, session }) => {
+      if (!expiresInMs || (await session.isOver()))
+        await this.close(id).catch(ignored("mcp: expired session"));
+    });
+    await Promise.all(over);
   }
 
   /** A tool that is about one of them. */
@@ -209,8 +221,15 @@ export class McpSessions {
       ...about,
       fields: { sessionId: SESSION_ID, ...fields } as Fields & { sessionId: typeof SESSION_ID },
       needs: ["sessionId", ...needs],
-      run: async ({ sessionId, ...args }, signal) =>
-        run(await this.find(sessionId), args as Parameters<typeof run>[1], signal),
+      run: async ({ sessionId, ...args }, signal) => {
+        const on = await this.find(sessionId);
+        try {
+          return await run(on, args as Parameters<typeof run>[1], signal);
+        } catch (error) {
+          const isOver = error instanceof LeaseExpiredError || error instanceof SessionClosedError;
+          throw isOver ? await this.#expired(sessionId, clockSays(error.reason) ?? error.message) : error;
+        }
+      },
     });
   }
 
@@ -251,8 +270,7 @@ export class McpSessions {
     assertWebUrl(request.url);
     const allow = this.allow(request.allow);
     const secrets = this.#secretsFor(allow, request.secrets);
-    for (const { id, expiresInMs } of this.all)
-      if (!expiresInMs) await this.close(id).catch(ignored("mcp: expired session"));
+    await this.sweep();
     const { maxSessions = DEFAULT_MAX_SESSIONS } = this.limits;
     if (this.size + this.#opening.size >= maxSessions)
       throw new CliError(

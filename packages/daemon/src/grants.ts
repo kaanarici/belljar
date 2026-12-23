@@ -26,8 +26,11 @@ export interface Grant {
   readonly issuerGrantId?: string;
   /** The most frames a second a live view gets. */
   readonly fps?: number;
+  /** Called once it is over, however it ends. */
+  readonly onOver?: () => void;
   ended?: "revoked" | "expired";
-  lostTo?: string;
+  endedAtMs?: number;
+  expiry?: ReturnType<typeof setTimeout>;
 }
 
 interface Ticket {
@@ -35,7 +38,7 @@ interface Ticket {
   readonly expiresAtMs: number;
 }
 
-/** An ended grant answers "expired" or "revoked" this long after it would have ended anyway. */
+/** An ended grant answers "expired" or "revoked" for this long. */
 const REMEMBER_MS = 10 * 60_000;
 const GRANT = /^belljar_g1_(gr_[0-9a-f]{20})_/;
 const TICKET = /^belljar_t1_(tk_[0-9a-f]{20})_/;
@@ -73,7 +76,7 @@ export class Grants {
       if (Date.now() < grant.expiresAtMs) this.#expireLater(grant);
       else this.#end(grant, "expired");
     };
-    setTimeout(expire, Math.max(0, grant.expiresAtMs - Date.now())).unref();
+    grant.expiry = setTimeout(expire, Math.max(0, grant.expiresAtMs - Date.now())).unref();
   }
 
   toWire({ grantId, generation, scope, capability, expiresAtMs }: Grant): GrantWire {
@@ -94,7 +97,6 @@ export class Grants {
   }
 
   #check(grant: Grant, leaseId: string, scopes: readonly GrantScope[]): Grant {
-    if (grant.lostTo) throw refusal(410, grant.lostTo, grant);
     if (grant.ended === "revoked") throw refusal(403, "grant_revoked", grant);
     if (!this.live(grant.grantId)) throw refusal(410, "grant_expired", grant);
     if (grant.leaseId !== leaseId) throw refusal(403, "grant_lease_mismatch", grant);
@@ -138,6 +140,9 @@ export class Grants {
   #end(grant: Grant, how: "revoked" | "expired"): void {
     if (grant.ended) return;
     grant.ended = how;
+    grant.endedAtMs = Date.now();
+    clearTimeout(grant.expiry);
+    grant.onOver?.();
     this.onEnd(grant);
   }
 
@@ -149,18 +154,13 @@ export class Grants {
     return true;
   }
 
-  /** `lostTo` is for whoever still uses them: why the session is gone though nobody ended it. */
-  revokeAll(leaseId: string, lostTo?: string): void {
-    for (const grant of this.#grants.values()) {
-      if (grant.leaseId !== leaseId) continue;
-      grant.lostTo = lostTo;
-      this.#end(grant, "revoked");
-    }
+  revokeAll(leaseId: string): void {
+    for (const grant of this.#grants.values()) if (grant.leaseId === leaseId) this.#end(grant, "revoked");
   }
 
   sweep(now = Date.now()): void {
     for (const [id, { expiresAtMs }] of this.#tickets) if (now > expiresAtMs) this.#tickets.delete(id);
-    for (const [id, { expiresAtMs }] of this.#grants)
-      if (now > expiresAtMs + REMEMBER_MS) this.#grants.delete(id);
+    for (const [id, { endedAtMs = now }] of this.#grants)
+      if (now > endedAtMs + REMEMBER_MS) this.#grants.delete(id);
   }
 }

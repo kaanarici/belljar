@@ -8,6 +8,7 @@ import {
   type AuditLog,
   badRequest,
   canonicalWireJson,
+  clockSays,
   HttpError,
   inTurn,
   LeaseExpiredError,
@@ -15,8 +16,8 @@ import {
   sanitizeRetirementReceipt,
   settlesWithin,
   sha256Hex,
+  tooLong,
   type Webhooks,
-  WIRE_LIMITS,
   WS_CLOSE_CODES,
 } from "@belljar/contracts";
 import type { BrowserLease, LeaseSpec } from "@belljar/engine";
@@ -36,6 +37,16 @@ const log = debuglog("belljar");
 const KEEP_ENDED_MS = 15 * 60_000;
 /** A slow artifact store may not keep a browser alive longer than this. */
 const ARCHIVE_MS = 10_000;
+
+/** What somebody is told whose session may be over. */
+const MAY_BE_OVER: ReadonlySet<string> = new Set([
+  "unknown_grant",
+  "unknown_ticket",
+  "grant_revoked",
+  "grant_expired",
+  "lease_ended",
+  "lease_deadline_expired",
+]);
 
 /** What runs the browsers: local Chrome or Firecracker. */
 export type DaemonBackend = Pick<
@@ -184,7 +195,8 @@ export class LeaseManager {
     if (this.nodeState !== "healthy") throw this.#refused("host_draining");
     // Everything that can be refused before a browser is asked for, so the same key may be used again.
     const { ttlMs, workspaceId, extensionIds = [], profileId } = asked;
-    if (ttlMs > (actor.maxTtlMs ?? WIRE_LIMITS.MAX_TTL_MS)) throw badRequest("ttl_exceeds_policy_ceiling");
+    const why = tooLong(ttlMs, actor.maxTtlMs);
+    if (why) throw badRequest("ttl_exceeds_policy_ceiling", why);
     if ((workspaceId || extensionIds.length) && !artifacts) throw badRequest("artifact_store_unavailable");
     const egressPolicy = egressFor(asked.egress ?? {}, actor);
     const { engineDigest, renderModes, isolation } = backend.about;
@@ -217,7 +229,7 @@ export class LeaseManager {
       const { leaseId, keyId, acquired } = lease;
       this.leases.set(leaseId, lease);
       this.#keys.set(lease, key);
-      browser.onExpire = () => this.end(lease, "deadline_expired");
+      browser.onExpire = (reason) => this.end(lease, reason);
       browser.onEvict = () => {
         this.evicted += 1;
         lease.failureCode ??= "host_memory_exhausted";
@@ -401,7 +413,26 @@ export class LeaseManager {
     if (!managed.running) throw new HttpError(409, "lease_not_ready", "lease_still_starting");
     if (needsFull && grant.capability !== "full")
       throw new HttpError(403, "forbidden", "capability_requires_full", undefined, who);
+    managed.running.control.use()();
     return { managed, ...managed.running };
+  }
+
+  /**
+   * A session's tokens go with it, so one that is no good may only mean that the session is over. Says that, and
+   * why, if nobody ended it. It takes no more than the session's id, and opens nothing.
+   */
+  async explain(leaseId: string, error: unknown): Promise<unknown> {
+    if (!(error instanceof HttpError) || !MAY_BE_OVER.has(error.reason ?? "")) return error;
+    const found = this.leases.get(leaseId) ?? (await this.options.journal.byLease(leaseId));
+    const ending = found instanceof Lease ? found.ending : undefined;
+    const reason = found?.failureCode ?? found?.retirement?.reason ?? ending?.reason;
+    const message = clockSays(reason);
+    if (!message && !reason?.startsWith("host_")) return error;
+    return new HttpError(410, "lease_expired", reason, undefined, {
+      ...error.extra,
+      retryable: false,
+      message,
+    });
   }
 
   // Ending
@@ -447,7 +478,7 @@ export class LeaseManager {
         () => {},
       );
     lease.gateways.clear();
-    this.grants.revokeAll(leaseId, lease.failureCode);
+    this.grants.revokeAll(leaseId);
     lease.ops.close();
     vault?.seal();
     const fence = async (): Promise<Contracts.RetirementReceipt> => {
@@ -462,7 +493,7 @@ export class LeaseManager {
         leaseId,
         generation,
         reason,
-        outcome: reason === "deadline_expired" ? "lease_expired" : "ok",
+        outcome: clockSays(reason) ? "lease_expired" : "ok",
         revokedAtMs: now,
         reapedAtMs: now,
         idempotentReplay: false,
@@ -486,7 +517,7 @@ export class LeaseManager {
     );
     // Nobody may be waiting for a background end.
     for (const work of [fenced, confirmed]) work.catch(() => {});
-    return { fenced, confirmed };
+    return { reason, fenced, confirmed };
   }
 
   /** Its browser is gone, whoever ended it. */

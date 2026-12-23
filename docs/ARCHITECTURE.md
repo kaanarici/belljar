@@ -103,12 +103,14 @@ Rules:
 
 Source of truth: [packages/engine/src/lease.ts](../packages/engine/src/lease.ts).
 
+A lease lasts at most 24 hours (`WIRE_LIMITS.MAX_TTL_MS`, the one limit every client and server reads), or an API key's lower `maxTtlMs`. It also ends once nobody has used it for 30 minutes (`WIRE_LIMITS.SESSION_IDLE_MS`), with the reason `idle_expired`, so a client that dies holds its place no longer than that. Use is counted where the browser is held: a call on the session, an attached CDP socket, a live viewer, and an interactive link until it expires or is revoked. Status requests and a running recording are not use.
+
 | State       | Entered by                                                               | Allowed next           | Fails closed when                                                                                     |
 | ----------- | ------------------------------------------------------------------------ | ---------------------- | ----------------------------------------------------------------------------------------------------- |
 | `allocated` | `acquire()`: a browser that waited, or room on the host for a new one    | `rebinding`, `revoked` | no room -> `capacity_refused` (with `retryAfterMs`); the browser does not start; deadline passes      |
 | `rebinding` | egress policy, secrets and identity bound to the browser (generation +1) | `leased`, `revoked`    | the browser is not what it should be; deadline passes                                                 |
 | `leased`    | readiness receipt issued, session attached                               | `revoked`              | stale generation, revoked grant, deadline                                                             |
-| `revoked`   | `end()`, deadline, failed start, shutdown, host out of memory            | `reaped`               | the process does not exit: the lease keeps its place on the host, and it is tried again until it does |
+| `revoked`   | `end()`, deadline, no use, failed start, shutdown, host out of memory    | `reaped`               | the process does not exit: the lease keeps its place on the host, and it is tried again until it does |
 | `reaped`    | process/VM confirmed gone, temp dirs removed                             | terminal               | n/a. `end()` is idempotent on a matching generation. Leaked PIDs fail tests, oracle, and bench.       |
 
 ## Daemon node lifecycle

@@ -80,6 +80,8 @@ export interface ControlOptions {
   readonly takeEarlyTargets?: () => Attached[];
   /** Throws once the lease is over. */
   readonly assertActive: () => void;
+  /** Counts as use of the lease until what it returns is called. */
+  readonly use?: () => () => void;
 }
 
 /** Where a command goes: to the tab in front, unless it names another session or the browser. */

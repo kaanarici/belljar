@@ -17,6 +17,7 @@ export interface RunningLease {
 
 /** A lease being ended: cut off from everything first, then confirmed gone. */
 export interface Ending {
+  readonly reason: Contracts.RetirementReason;
   readonly fenced: Promise<Contracts.RetirementReceipt>;
   readonly confirmed: Promise<Contracts.RetirementReceipt>;
 }
