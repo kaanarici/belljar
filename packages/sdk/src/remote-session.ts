@@ -371,8 +371,8 @@ export class RemoteSession implements Backend.SessionBackend {
         ? Extract<Contracts.ControlEndpoint, LiveScope>
         : Exclude<Contracts.ControlEndpoint, LiveScope>,
       isClosed: () => isClosed,
-      close: async () => {
-        const json: Contracts.ControlRequest = { op: "revoke", grantId: grant.grantId };
+      close: async ({ takeBack }: { readonly takeBack?: boolean } = {}) => {
+        const json: Contracts.ControlRequest = { op: "revoke", grantId: grant.grantId, takeBack };
         if (!isClosed) await this.#send("/control", { method: "POST", json });
         isClosed = true;
       },
@@ -383,7 +383,7 @@ export class RemoteSession implements Backend.SessionBackend {
     role = "owner",
     ttlMs,
     compatibility = "quiet",
-  }: Backend.OpenCdpEndpointOptions): Promise<Backend.CdpBridgeEndpoint> {
+  }: Backend.OpenCdpEndpointOptions): Promise<Backend.LentCdpEndpoint> {
     const { grant, endpoint, isClosed, close } = await this.#issue(
       role === "owner"
         ? { op: "issue", scope: "cdp_owner", ttlMs, compatibility }
