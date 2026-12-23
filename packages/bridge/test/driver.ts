@@ -90,6 +90,7 @@ export async function withLease<T>(
     const { lease, control } = await acquired.ready;
     for (const [name, value] of Object.entries(secrets))
       acquired.vault?.register(name, value, { allowedOrigins: origins });
+    await control.guarded();
     const end = () => acquired.end("completed");
     return await use({
       control,
