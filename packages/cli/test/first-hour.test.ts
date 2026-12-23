@@ -11,8 +11,7 @@ import { type FakeControl, harness } from "./mcp-harness.ts";
 const dir = scratch();
 const README = readFileSync(resolve(import.meta.dir, "../../../README.md"), "utf8");
 const SKILL = readFileSync(resolve(import.meta.dir, "../../../skills/belljar/SKILL.md"), "utf8");
-/** The MCP part of the README. */
-const README_MCP = README.slice(README.indexOf("\n### MCP\n"), README.indexOf("\n## Scope and limits"));
+const TOOLS = readFileSync(resolve(import.meta.dir, "../../../docs/AGENT-TOOLS.md"), "utf8");
 
 const PASSWORD = "correct horse 9";
 const received: string[] = [];
@@ -278,8 +277,8 @@ describe("18. a login without the password", () => {
     expect(browse.relay.passed).toHaveLength(0);
   });
 
-  test("the README and the skill show the file, the flag and the tool, and the file is a good one", async () => {
-    for (const [name, text] of Object.entries({ "README.md": README, "SKILL.md": SKILL })) {
+  test("the guide and the skill show the file, the flag and the tool, and the file is a good one", async () => {
+    for (const [name, text] of Object.entries({ "AGENT-TOOLS.md": TOOLS, "SKILL.md": SKILL })) {
       const [shown = ""] = /^\{ "secrets": .*$/m.exec(text) ?? [];
       const path = join(dir, name);
       writeFileSync(path, shown, { mode: 0o600 });
@@ -287,15 +286,15 @@ describe("18. a login without the password", () => {
       expect(secrets).toHaveLength(1);
       expect(text).toContain("fill --name Password --secret");
     }
-    for (const text of [README_MCP, SKILL])
+    for (const text of [TOOLS, SKILL])
       for (const word of ["--secrets-file", "browser_fill_secret"]) expect(text).toContain(word);
   });
 });
 
 describe("19. an agent is connected with one line", () => {
-  test("which the README and the skill have, and the server answers to it", async () => {
+  test("which the README, the guide and the skill have, and the server answers to it", async () => {
     const line = 'claude mcp add belljar -- bun "$PWD/packages/cli/src/cli.ts" mcp';
-    for (const text of [README_MCP, SKILL]) expect(text).toContain(line);
+    for (const text of [README, TOOLS, SKILL]) expect(text).toContain(line);
     const root = resolve(import.meta.dir, "../../..");
     const command = line.split(" -- ")[1] ?? "";
     const request = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" });
