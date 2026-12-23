@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: Apache-2.0
+// Every client, told what to do in one word at a time. Python and Go run as programs of their own.
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { messageOf } from "@belljar/contracts";
+import { KEY } from "../../daemon/test/harness.ts";
+import { type BrowserSession, createBrowser } from "../src/index.ts";
+
+type Word =
+  | "open"
+  | "open-briefly"
+  | "act"
+  | "act-cancelled"
+  | "click"
+  | "click-briefly"
+  | "open-with-profile"
+  | "end"
+  | "end-cancelled"
+  | "close";
+export interface Said {
+  readonly ok?: boolean;
+  readonly error?: string;
+  readonly code?: string;
+  readonly retryable?: boolean;
+  readonly isCancelled?: boolean;
+  readonly profileVersion?: number;
+}
+export interface Client {
+  tell(word: Word): Promise<Said>;
+  stop(): Promise<void>;
+}
+
+const SDKS = resolve(import.meta.dir, "../../../sdks");
+let goDriver = "";
+/** For `beforeAll`: the first build on a machine takes minutes. */
+export function buildGo(): void {
+  if (goDriver) return;
+  const dir = mkdtempSync(join(tmpdir(), "belljar-ownership-"));
+  process.once("exit", () => rmSync(dir, { recursive: true, force: true }));
+  const args = ["build", "-o", join(dir, "driver"), "./testdata/ownership"];
+  const built = spawnSync("go", args, { cwd: join(SDKS, "go"), encoding: "utf8" });
+  if (built.status !== 0) throw new Error(built.stderr);
+  goDriver = join(dir, "driver");
+}
+
+export function typescript(endpoint: string, ...allow: string[]): Client {
+  const browser = createBrowser({ endpoint, apiKey: KEY });
+  let session: BrowserSession | undefined;
+  const press = (signal?: AbortSignal) => session?.act({ op: "press", key: "Enter" }, { signal });
+  const does: Partial<Record<Word, () => Promise<unknown> | undefined>> = {
+    open: async () => {
+      session = await browser.open({ allow });
+    },
+    "open-with-profile": async () => {
+      session = await browser.open({ allow, profile: { profileId: "work" } });
+    },
+    click: () => session?.act({ op: "click", target: "#go" }),
+    "click-briefly": () => session?.act({ op: "click", target: "#go" }, { signal: AbortSignal.timeout(500) }),
+    act: () => press(),
+    "act-cancelled": () => press(AbortSignal.abort()),
+    end: () => session?.close(),
+    close: () => browser.close(),
+  };
+  return {
+    tell: async (word) => {
+      try {
+        await does[word]?.();
+        return { ok: true, profileVersion: session?.profileVersion };
+      } catch (error) {
+        const { code, retryable = false } = error as { code?: string; retryable?: boolean };
+        return {
+          error: messageOf(error),
+          code: code?.toLowerCase(),
+          retryable,
+          isCancelled: code === "aborted",
+        };
+      }
+    },
+    stop: async () => {},
+  };
+}
+
+function driven(command: string, args: string[], env: Record<string, string> = {}): Client {
+  const stdio = ["pipe", "pipe", "inherit"] as const;
+  const process_ = spawn(command, args, { env: { ...process.env, ...env }, stdio: [...stdio] });
+  const { stdin, stdout } = process_;
+  if (!stdin || !stdout) throw new Error("no pipes");
+  const lines = createInterface({ input: stdout })[Symbol.asyncIterator]();
+  return {
+    tell: async (word) => {
+      stdin.write(`${word}\n`);
+      return JSON.parse((await lines.next()).value ?? "{}");
+    },
+    stop: async () => {
+      stdin.end();
+      if (process_.exitCode === null) await once(process_, "exit");
+    },
+  };
+}
+const python = (endpoint: string, ...allow: string[]) =>
+  driven("python3", ["-B", join(SDKS, "python/tests/ownership_driver.py"), endpoint, KEY, ...allow], {
+    PYTHONPATH: join(SDKS, "python/src"),
+  });
+export const go = (endpoint: string, ...allow: string[]) => driven(goDriver, [endpoint, KEY, ...allow]);
+export const CLIENTS = [
+  ["TypeScript", typescript],
+  ["Python", python],
+  ["Go", go],
+] as const;

@@ -250,7 +250,7 @@ describe("RemoteLeaseProvider SDK parity & 1-RTT budget", () => {
       const next = await browser.open({ allow: [origin], profile: { profileId: "work" } });
       await next.goto(origin);
       expect(cookies.at(-1) ?? cookies.at(-2)).toBe("theme=dark");
-      expect(next.profileVersion).toBeUndefined();
+      expect(next.profileVersion).toBe(saved.body.version);
     } finally {
       await browser.close();
       site.close();

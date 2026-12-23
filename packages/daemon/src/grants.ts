@@ -27,6 +27,7 @@ export interface Grant {
   /** The most frames a second a live view gets. */
   readonly fps?: number;
   ended?: "revoked" | "expired";
+  lostTo?: string;
 }
 
 interface Ticket {
@@ -84,6 +85,7 @@ export class Grants {
   }
 
   #check(grant: Grant, leaseId: string, scopes: readonly GrantScope[]): Grant {
+    if (grant.lostTo) throw refusal(410, grant.lostTo, grant);
     if (grant.ended === "revoked") throw refusal(403, "grant_revoked", grant);
     if (!this.live(grant.grantId)) throw refusal(410, "grant_expired", grant);
     if (grant.leaseId !== leaseId) throw refusal(403, "grant_lease_mismatch", grant);
@@ -138,8 +140,13 @@ export class Grants {
     return true;
   }
 
-  revokeAll(leaseId: string): void {
-    for (const grant of this.#grants.values()) if (grant.leaseId === leaseId) this.#end(grant, "revoked");
+  /** `lostTo` is for whoever still uses them: why the session is gone though nobody ended it. */
+  revokeAll(leaseId: string, lostTo?: string): void {
+    for (const grant of this.#grants.values()) {
+      if (grant.leaseId !== leaseId) continue;
+      grant.lostTo = lostTo;
+      this.#end(grant, "revoked");
+    }
   }
 
   sweep(now = Date.now()): void {
