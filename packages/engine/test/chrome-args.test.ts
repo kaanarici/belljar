@@ -27,6 +27,12 @@ function rejected(extraArgs: string[]): string | null {
   }
 }
 
+/** Every Chrome gets these. */
+const STOCK = {
+  webrtc: { ip_handling_policy: "disable_non_proxied_udp" },
+  net: { network_prediction_options: 2 },
+  profile: { default_content_setting_values: { webid_api: 2 } },
+};
 /** What Chrome finds in the profile folder it is started with. */
 function preferences(profile: Partial<RenderProfile>): unknown {
   const dir = mkdtempSync(join(tmpdir(), "belljar-prefs-"));
@@ -126,7 +132,7 @@ describe("Chrome extraArgs guard", () => {
     expect(buildChromeArgs(base, "/tmp/profile", "linux")).not.toContain("--use-mock-keychain");
 
     expect(preferences({ acceptLanguage: "de-DE,de;q=0.9,en-US;q=0.8" })).toEqual({
-      webrtc: { ip_handling_policy: "disable_non_proxied_udp" },
+      ...STOCK,
       intl: { accept_languages: "de-DE,de,en-US" },
     });
 
@@ -140,11 +146,10 @@ describe("Chrome extraArgs guard", () => {
   });
 
   test("PDFs are downloaded instead of shown only when asked for", () => {
-    const stock = { webrtc: { ip_handling_policy: "disable_non_proxied_udp" } };
-    expect(preferences({})).toEqual(stock);
-    expect(preferences({ enablePdfViewer: true })).toEqual(stock);
+    expect(preferences({})).toEqual(STOCK);
+    expect(preferences({ enablePdfViewer: true })).toEqual(STOCK);
     expect(preferences({ enablePdfViewer: false })).toEqual({
-      ...stock,
+      ...STOCK,
       plugins: { always_open_pdf_externally: true },
     });
   });
