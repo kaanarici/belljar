@@ -80,6 +80,18 @@ export class Journal {
     return this.#record(refusal);
   }
 
+  /** Sessions an earlier boot had and never saw end, until somebody was told. */
+  async lost(): Promise<{ lease_id: string; principal_id: string }[]> {
+    const db = await this.db;
+    return db`SELECT lease_id, principal_id FROM belljar_creates WHERE boot_id <> ${this.bootId}
+      AND lease_id IS NOT NULL AND json_extract(entry, '$.retirement') IS NULL
+      AND json_extract(entry, '$.isLossTold') IS NULL`;
+  }
+  async lossTold(leaseId: string): Promise<void> {
+    const db = await this.db;
+    await db`UPDATE belljar_creates SET entry = json_set(entry, '$.isLossTold', 1) WHERE lease_id = ${leaseId}`;
+  }
+
   /** Whoever's it is, without a `principalId`. */
   async byLease(leaseId: string, principalId?: string): Promise<JournalRecord | undefined> {
     const db = await this.db;

@@ -83,7 +83,7 @@ When PostgreSQL stops, freezes or refuses connections, routers answer creates an
 
 Each lease has one `lease.created` and at most one terminal event (`lease.ended` or `lease.lost`) in the audit log, whichever replica reports it. The daemon decides when a lease is over and why. Routers ask it every 2 seconds (`POST /v1/lease-ends`) about the leases it has not said are over, so a lease that expires, crashes or ends while a router is down is reported too. A lease on a daemon that never comes back gets its terminal event only once another daemon answers at that address, or once someone asks for the lease after its daemon was removed from `--nodes`. An event names the lease by its lease ID, the same one that receipts carry; `/v1/leases/<leaseId>` works as well as the handle, but needs the database. Webhooks are at least once: replicas can send the same event again with the same `deliveryId`, so receivers must deduplicate on it.
 
-`BELLJAR_TEST_POSTGRES16=1 bun test tests/integration/postgres16-two-routers.test.ts` checks this with two router processes, two daemons with Chrome and a disposable PostgreSQL 16 container.
+`scripts/self-host/storm.ts` checks this and more, on Linux with Docker: agents send forms through two routers on one PostgreSQL 16 and three daemons with Chrome, while routers, daemons, browsers and clients are killed, the database is stopped, a daemon freezes and connections are cut. No form may arrive twice, nobody may be told something untrue, every lease must end in the audit log once, and nothing may be left behind. `--seed` repeats the order of the faults.
 
 On Postgres, every create takes one fleet-wide advisory lock and counts rows under it. That is fine at the default caps; measure before raising them by orders of magnitude.
 

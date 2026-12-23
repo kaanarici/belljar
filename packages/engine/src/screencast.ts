@@ -55,6 +55,8 @@ export class Screencast {
   #latest?: ScreencastFrame;
   #count = 0;
   #size = { width: 1280, height: 720 };
+  /** When Chrome took the newest film picture, in seconds. */
+  #takenAt = 0;
   #tail: Promise<void> = Promise.resolve();
   #settled?: ReturnType<typeof setTimeout>;
   #isClosed = false;
@@ -82,7 +84,12 @@ export class Screencast {
   #onFilm({ sessionId, data, metadata }: Readonly<Record<string, unknown>>): void {
     this.#send("Page.screencastFrameAck", { sessionId }, this.browser.sessionId).catch(ignore);
     if (typeof data !== "string" || !this.#watchers.size) return;
-    const { deviceWidth, deviceHeight } = metadata as { deviceWidth: number; deviceHeight: number };
+    const about = metadata as { deviceWidth: number; deviceHeight: number; timestamp?: number };
+    const { deviceWidth, deviceHeight, timestamp = 0 } = about;
+    // Chrome can send two in the wrong order. Much older means that the clock was set back.
+    const lateBy = this.#takenAt - timestamp;
+    if (lateBy > 0 && lateBy < 1) return;
+    this.#takenAt = timestamp;
     this.#size = { width: Math.round(deviceWidth), height: Math.round(deviceHeight) };
     this.#deliver(data);
     clearTimeout(this.#settled);

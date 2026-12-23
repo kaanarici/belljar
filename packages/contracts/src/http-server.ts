@@ -63,6 +63,8 @@ export function errorReply(
 /** The answer to whatever a handler threw. A surprise is logged in full, and only its id is sent. */
 export function replyToError(error: unknown, req: Request, requestId: string): Response {
   if (error instanceof HttpError) return errorReply(error, requestId);
+  // Its caller hung up. That is not a fault of anyone's, and nobody reads this.
+  if (req.signal.aborted) return new Response(null, { status: 499 });
   const entry = {
     ts: new Date().toISOString(),
     level: "error",

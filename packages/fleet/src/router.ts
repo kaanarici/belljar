@@ -6,7 +6,6 @@ import { randomUUID } from "node:crypto";
 import {
   type ArtifactStore,
   AUDIT_TABLES,
-  type AuditEventType,
   AuditLog,
   assertSameOrigin,
   badRequest,
@@ -27,12 +26,13 @@ import {
   HttpError,
   ignored,
   isLoopbackHost,
+  isUnsent,
   jsonReply,
   type LeaseEnd,
   type LeaseSummaryV1,
   type ListLeasesReplyV1,
   metricsReply,
-  openDb,
+  openDbOnceUp,
   PROTOCOL_VERSION,
   READ_TABLES,
   type RelayData,
@@ -122,6 +122,9 @@ const noDurableActions = () =>
   new HttpError(501, "unsupported_remote_operation", "durable_actions_unsupported_by_router", undefined, {
     retryable: false,
   });
+/** It was sent to the daemon that has the session, and nothing came back. */
+const unreachable = () =>
+  new HttpError(503, "owner_unreachable", "owner_node_unreachable", 1_000, { retryable: false });
 const LIST_MS = 3_000;
 /** A read that failed is not begun again after this long, or at more daemons than this. */
 const FAILOVER_MS = 10_000;
@@ -142,8 +145,9 @@ export function startRouter(options: RouterOptions): RouterServer {
   const { capacityKey } = options;
   const nodes = new Nodes(options.nodes, { capacityKey, fetch, onAnswer: learnEnds });
   const databases: Promise<Db>[] = [];
+  const closing = new AbortController();
   const open = (location: string, tables: readonly string[]) => {
-    const db = openDb(location, tables);
+    const db = openDbOnceUp(location, tables, closing.signal);
     db.catch(log);
     databases.push(db);
     return db;
@@ -159,7 +163,7 @@ export function startRouter(options: RouterOptions): RouterServer {
     perTenant: options.maxIntentsPerTenant ?? 10_000,
   });
   const sessions = new Sessions(intentsReady);
-  const placement = new Placement(nodes, intents, sessions, fetch);
+  const placement = new Placement(nodes, intents, (route, createdAtMs) => begin(route, createdAtMs), fetch);
   const audit = new AuditLog(open(options.auditDb ?? beside, AUDIT_TABLES), routerId);
   const control = open(options.controlDb ?? beside, [...WEBHOOK_TABLES, ...READ_TABLES]);
   const reads = new GraduatedReads(new SqlReads(control));
@@ -173,27 +177,38 @@ export function startRouter(options: RouterOptions): RouterServer {
   const reconciler = reconcileMs > 0 && setInterval(() => void intents.reconcile().catch(log), reconcileMs);
   if (reconciler) reconciler.unref();
   let isDraining = false;
-  /** Settles once it is written down. */
-  function report(
-    event: AuditEventType & WebhookEvent,
-    { leaseId, principalId }: Route,
-    reason?: string,
-  ): Promise<unknown> {
-    // A session starts once and ends once, whoever notices.
-    const id = `${event === "lease.created" ? "created" : "ended"}:${leaseId}`;
-    audit.record({
-      id,
-      event,
+  // What is told of a session has an id of its own, so telling it again changes nothing. It fails when it could
+  // not be written down, and is then told again.
+  const logBegin = ({ leaseId, principalId }: Route, tsMs: number) =>
+    audit.write({
+      id: `created:${leaseId}`,
+      tsMs,
+      event: "lease.created",
       principalId,
       leaseId,
-      outcome: event === "lease.lost" ? "error" : "ok",
-      reason,
+      outcome: "ok",
     });
-    return Promise.all([audit.flush(), webhooks.emit(principalId, event, leaseId, id)]);
+  async function sendHook(event: WebhookEvent, { leaseId, principalId }: Route, id: string): Promise<void> {
+    if (!(await webhooks.emit(principalId, event, leaseId, `${id}:${leaseId}`)))
+      throw new Error("the webhook was not queued");
   }
-
-  const end = (route: Route, { event, reason }: Omit<LeaseEnd, "leaseId">): void =>
-    void sessions.over(route.leaseId, () => report(event, route, reason)).catch(log);
+  const begin = (route: Route, createdAtMs: number) =>
+    Promise.all([
+      sessions.add(route, createdAtMs),
+      logBegin(route, createdAtMs),
+      sendHook("lease.created", route, "created"),
+    ]);
+  function end(route: Route, { event, reason }: Omit<LeaseEnd, "leaseId">): void {
+    const { leaseId, principalId } = route;
+    const outcome = event === "lease.lost" ? "error" : "ok";
+    const tell = async (createdAtMs: number) => {
+      // The router that placed it may have died before it had written this down.
+      await logBegin(route, createdAtMs);
+      await audit.write({ id: `ended:${leaseId}`, event, principalId, leaseId, outcome, reason });
+      await sendHook(event, route, "ended");
+    };
+    void sessions.over(leaseId, tell).catch(log);
+  }
 
   /** Asks a daemon which of its sessions are over. Nobody else can say, and it may not have been asked in time. */
   async function learnEnds(node: Node, about?: readonly Route[]): Promise<void> {
@@ -239,10 +254,9 @@ export function startRouter(options: RouterOptions): RouterServer {
     const key = { tenantId: principalId, credentialId, idempotencyKey };
     const waitMs = Math.min(WIRE_LIMITS.MAX_CREATE_WAIT_MS, Number(wait));
     const placed = await placement.create(key, asked.value, waitMs, asCaller(caller));
-    const { node, bootId, reply, status, isNew } = placed;
+    const { node, bootId, reply, status } = placed;
     const { leaseId, deadlineMs } = reply.acquired;
     const route = { nodeId: node.nodeId, bootId, leaseId, principalId, deadlineMs };
-    if (isNew) void report("lease.created", route);
     const handle = handles.seal(route);
     return jsonReply(status, { ...reply, handle }, requestId, { location: HTTP_V1_ROUTES.lease(handle) });
   }
@@ -311,6 +325,8 @@ export function startRouter(options: RouterOptions): RouterServer {
       (await relayLease(req, url, server, to).catch((error: unknown) => {
         if (error instanceof HttpError || req.signal.aborted) throw error;
         node.capacity = undefined;
+        // It may have been done: whatever is found out about the session now does not change that.
+        if (req.method === "POST" && !isUnsent(error)) throw unreachable();
         return null;
       }));
     if (answer === undefined && node) return undefined;
@@ -335,8 +351,7 @@ export function startRouter(options: RouterOptions): RouterServer {
         throw leaseLost();
       }
     }
-    if (!answer)
-      throw new HttpError(503, "owner_unreachable", "owner_node_unreachable", 1_000, { retryable: false });
+    if (!answer) throw req.method === "POST" ? unavailable("owner_node_down") : unreachable();
     return answer;
   }
 
@@ -543,8 +558,6 @@ export function startRouter(options: RouterOptions): RouterServer {
             meta,
           });
         }
-        // Its caller hung up. That is not a fault of anyone's, and nobody reads this.
-        if (req.signal.aborted) return new Response(null, { status: 499 });
         return replyToError(error, req, requestId);
       }
     },
@@ -559,6 +572,7 @@ export function startRouter(options: RouterOptions): RouterServer {
     audit,
     ready: intentsReady.then(() => Promise.all([...databases, nodes.poll()])).then(() => {}),
     async close() {
+      closing.abort();
       nodes.close();
       if (reconciler) clearInterval(reconciler);
       server.stop(true);

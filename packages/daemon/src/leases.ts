@@ -6,6 +6,7 @@ import type * as Contracts from "@belljar/contracts";
 import {
   type ArtifactStore,
   type AuditLog,
+  type AuditRecord,
   badRequest,
   canonicalWireJson,
   clockSays,
@@ -33,8 +34,8 @@ import { type Ending, egressBytes, Lease, type RunningLease } from "./lease.ts";
 import { loadProfile } from "./profiles.ts";
 
 const log = debuglog("belljar");
-/** How long an ended lease stays in memory; the journal knows it for longer. */
-const KEEP_ENDED_MS = 15 * 60_000;
+/** How long an ended lease stays in memory, with all its browser saw. The journal knows how it ended for longer. */
+const KEEP_ENDED_MS = 60_000;
 /** A slow artifact store may not keep a browser alive longer than this. */
 const ARCHIVE_MS = 10_000;
 
@@ -250,7 +251,7 @@ export class LeaseManager {
         throw error;
       });
       this.creates.accepted += 1;
-      audit.record({ event: "lease.created", principalId, credentialId: keyId, leaseId, outcome: "ok" });
+      audit.record(begun(acquired, keyId));
       webhooks.emit(principalId, "lease.created", leaseId);
       return lease;
     } catch (error) {
@@ -529,9 +530,14 @@ export class LeaseManager {
     for (const extension of lease.extensions) extension.cleanup();
     const { event, reason } = endOf(lease);
     const outcome = event === "lease.lost" ? "error" : "ok";
-    audit.record({ event, principalId, credentialId, leaseId, outcome, reason });
-    webhooks.emit(principalId, event, leaseId);
     setTimeout(() => this.leases.delete(leaseId), KEEP_ENDED_MS).unref();
+    // Before the journal has it: until then whoever starts after a crash still tells of it.
+    await Promise.all([
+      audit
+        .write({ id: endId(leaseId), event, principalId, credentialId, leaseId, outcome, reason })
+        .catch((error: unknown) => log(`lease: the end of ${leaseId} is not in the audit log: ${error}`)),
+      webhooks.emit(principalId, event, leaseId, endId(leaseId)),
+    ]);
     const key = this.#keys.get(lease);
     if (key) await journal.settle(key, { acquired, retirement, failureCode });
     return retirement;
@@ -549,10 +555,18 @@ export class LeaseManager {
   /** The process that had the session is gone. Nobody else can say what became of it. */
   async reportLost(leaseId: string, principalId: string): Promise<void> {
     const { journal, audit, webhooks } = this.options;
-    if (!(await journal.byLease(leaseId, principalId))?.isLost) return;
-    const reason = "owner_boot_lost";
-    audit.record({ event: "lease.lost", principalId, leaseId, outcome: "error", reason });
-    webhooks.emit(principalId, "lease.lost", leaseId);
+    const known = await journal.byLease(leaseId, principalId);
+    if (!known?.isLost || !known.acquired) return;
+    const { event, reason } = endOf();
+    // It may have died before it had written down that this one began.
+    await audit.write({ ...begun(known.acquired), tsMs: known.acquired.acquiredAtMs });
+    await audit.write({ id: endId(leaseId), event, principalId, leaseId, outcome: "error", reason });
+    if (await webhooks.emit(principalId, event, leaseId, endId(leaseId))) await journal.lossTold(leaseId);
+  }
+  /** What an earlier boot of this daemon had when it died. */
+  async reportAllLost(): Promise<void> {
+    for (const { lease_id, principal_id } of await this.options.journal.lost())
+      await this.reportLost(lease_id, principal_id);
   }
 
   async remove(
@@ -599,6 +613,17 @@ export class LeaseManager {
     return { ok: !timedOut && unreapedCount === 0, timedOut, unreapedCount };
   }
 }
+
+const begun = ({ leaseId, principalId }: Contracts.PendingLease, credentialId?: string): AuditRecord => ({
+  id: `created:${leaseId}`,
+  event: "lease.created",
+  principalId,
+  credentialId,
+  leaseId,
+  outcome: "ok",
+});
+/** A session ends once, whoever tells of it: this boot, or the next one after a crash in between. */
+const endId = (leaseId: string) => `ended:${leaseId}`;
 
 /** What the end of a session is called, wherever it is told. */
 function endOf(

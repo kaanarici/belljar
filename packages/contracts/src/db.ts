@@ -3,8 +3,13 @@
 // DOUBLE PRECISION because Postgres hands BIGINT back as text.
 import { closeSync, mkdirSync, openSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { ignored } from "./process.ts";
 
 export type Db = Bun.SQL;
+
+const log = ignored("db");
+const RETRY_MS = 1_000;
 
 const isPostgres = (db: Db) => db.options.adapter === "postgres";
 
@@ -54,14 +59,35 @@ function connect(location: string): Db {
 /** Opens `:memory:`, a file only its owner can read, or a `postgres://` URL, and makes sure `tables` exist. */
 export async function openDb(location: string, tables: readonly string[]): Promise<Db> {
   const db = connect(location);
-  if (!isPostgres(db)) {
-    await db.unsafe("PRAGMA busy_timeout = 5000");
-    await db.unsafe("PRAGMA journal_mode = WAL");
+  try {
+    if (!isPostgres(db)) {
+      await db.unsafe("PRAGMA busy_timeout = 5000");
+      await db.unsafe("PRAGMA journal_mode = WAL");
+    }
+    await exclusively(db, async (tx) => {
+      for (const table of tables) await tx.unsafe(table);
+    });
+    return db;
+  } catch (error) {
+    await closeDb(db).catch(log);
+    throw error;
   }
-  await exclusively(db, async (tx) => {
-    for (const table of tables) await tx.unsafe(table);
-  });
-  return db;
+}
+
+/** Wrong tables, a wrong password or no such database: waiting does not help. */
+const isFinal = (error: unknown) => /^(?:42|28|3D)/.test(String((error as { errno?: unknown }).errno));
+
+/** As `openDb`, but a Postgres that does not answer yet is asked again until it does, or until `signal`. */
+export async function openDbOnceUp(location: string, tables: readonly string[], signal: AbortSignal) {
+  for (;;) {
+    try {
+      return await openDb(location, tables);
+    } catch (error) {
+      if (!/^postgres(ql)?:/.test(location) || isFinal(error) || signal.aborted) throw error;
+      log(error);
+      await delay(RETRY_MS, undefined, { signal });
+    }
+  }
 }
 
 /** Closes what `openDb` gave, once nobody else in this process uses it. */

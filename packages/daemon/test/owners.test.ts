@@ -133,6 +133,26 @@ test("there is room for as many sessions as the daemon was told", async () => {
   await until(() => owners().length === 0, 15_000);
 }, 60_000);
 
+test("nothing stays of a session that ended, nor of a process that came and went while the daemon was frozen", async () => {
+  const slots = () => readdirSync(ownerDir).filter((name) => /^[0-9a-f]{16}\./.test(name));
+  const before = new Set(slots());
+  const fresh = (kind: string) => slots().find((name) => name.endsWith(kind) && !before.has(name));
+  await (await open("ended")).end();
+  await until(() => !fresh("json") && !fresh("log"), 20_000);
+  const asked = create("frozen");
+  await until(() => fresh("log"), 10_000);
+  front.kill("SIGSTOP");
+  try {
+    await until(() => fresh("json"), 15_000);
+    // It goes after five seconds without a session. Until its parent wakes, its id stays taken.
+    await Bun.sleep(8_000);
+  } finally {
+    front.kill("SIGCONT");
+  }
+  expect((await asked).status).toBe(503);
+  expect(fresh("json")).toBeUndefined();
+}, 60_000);
+
 test("one whose process dies is reported lost, once, and makes room", async () => {
   const session = await open("doomed");
   const [pid = 0] = owners();
@@ -140,7 +160,7 @@ test("one whose process dies is reported lost, once, and makes room", async () =
   await until(async () => (await events("lease.lost")).includes(session.handle), 10_000);
   expect(refusal(await call(session.path))).toEqual([410, "lease_lost", "owner_boot_lost"]);
   expect((await call("/v1/leases")).body.leases).toEqual([]);
-  expect(await events("lease.lost")).toEqual([session.handle]);
+  expect((await events("lease.lost")).filter((id: string) => id === session.handle)).toHaveLength(1);
   await (await open("next")).end();
 }, 60_000);
 

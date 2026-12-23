@@ -65,6 +65,8 @@ export interface DaemonOptions
   readonly allowLoopbackWebhooks?: boolean;
   readonly webhookTimeoutMs?: number;
   readonly asyncReap?: boolean;
+  /** Other daemons write to its journal too, so sessions it does not know may be theirs. */
+  readonly isJournalShared?: boolean;
 }
 
 /** Never falls back to plain processes: whoever asked for virtual machines counts on them. */
@@ -133,6 +135,7 @@ export function startDaemon(options: DaemonOptions): DaemonServer & { readonly r
     upstreamProxy,
     asyncReap: options.asyncReap,
   });
+  if (!options.isJournalShared) manager.reportAllLost().catch(log);
   const server = serveDaemon({
     ...options,
     credentials: options,
