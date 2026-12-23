@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { ActionStep, ActReceipt, SnapshotNode } from "@belljar/contracts";
+import { deadAddress } from "../../contracts/test/dead-address.ts";
 import {
   AgentError,
   createAgentOn,
@@ -312,10 +313,8 @@ describe("OpenAI-compatible model adapter", () => {
     });
   });
 
-  test("a stopped server is model_unavailable; plain http off loopback is refused", async () => {
-    const dead = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("") });
-    const url = `http://127.0.0.1:${dead.port}/v1`;
-    dead.stop(true);
+  test("a server that is not there is model_unavailable; plain http off loopback is refused", async () => {
+    const url = `${await deadAddress()}/v1`;
     const err = await createOpenAICompatibleModel({ baseUrl: url, model: "m" })
       .complete([{ role: "user", content: "x" }])
       .catch((e: unknown) => e);
