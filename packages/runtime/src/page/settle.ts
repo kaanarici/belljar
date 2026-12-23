@@ -64,6 +64,9 @@ export interface Doing {
   readonly spans: readonly (readonly [from: number, to: number])[];
   /** When everything was over that can come of our input without a trace. Undefined if it is not yet. */
   readonly overAt?: number;
+  /** When something in the page asked for another document, if anything did. */
+  readonly leftAt?: number;
+  readonly hasSubmitted: boolean;
   /** What anybody else did meanwhile. */
   readonly others: readonly Other[];
   /** Our press came, but no click of it, and somebody else pressed too: Chrome has only one mouse. */
@@ -74,6 +77,8 @@ export interface Doing {
 const doingOf = (watched: Watched): Doing => ({
   spans: watched.inputSpans,
   overAt: watched.turnOverAt,
+  leftAt: watched.leftAt,
+  hasSubmitted: watched.submitEventFired,
   others: watched.others,
   isCutShort:
     watched.owner?.isPressed === true &&
@@ -81,14 +86,13 @@ const doingOf = (watched: Watched): Doing => ({
     watched.others.some(({ isPress }) => isPress),
   mayFollow: mayFollow(watched),
 });
-/** Nothing shows that a page waits for its database, so what comes later on one that has any can be ours. */
-export async function doing(): Promise<Doing | null> {
+/** Answered at once: a page on its way elsewhere has no time for more. */
+export function doing(): Doing | null {
   const watched = current();
-  if (!watched) return null;
-  const own = doingOf(watched);
-  return own.mayFollow ? own : { ...own, mayFollow: await hasDatabase() };
+  return watched && doingOf(watched);
 }
-async function hasDatabase(): Promise<boolean> {
+/** Nothing shows that a page waits for its database, so what comes later on one that has any can be ours. */
+export async function hasDatabase(): Promise<boolean> {
   try {
     return (await indexedDB.databases()).length > 0;
   } catch {

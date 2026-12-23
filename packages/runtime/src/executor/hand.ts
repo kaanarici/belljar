@@ -232,7 +232,7 @@ export class Hand {
   }
 
   /** Clicks where the pointer is. */
-  async click(button: keyof typeof BUTTONS = "left", count = 1): Promise<void> {
+  async click(button: keyof typeof BUTTONS = "left", count = 1, onRelease = () => {}): Promise<void> {
     const { x, y } = this.pointer.at ?? { x: 0, y: 0 };
     for (let clickCount = 1; clickCount <= count; clickCount++) {
       this.check();
@@ -242,6 +242,7 @@ export class Hand {
         await pressed;
         await this.dwell(44, 118);
       }
+      onRelease();
       // Chrome takes input in the order it was sent.
       await Promise.all([pressed, this.#mouse("mouseReleased", { ...at, force: 0 })]);
       if (clickCount < count) await this.dwell(50, 110);

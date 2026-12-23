@@ -31,6 +31,8 @@ export interface Watched extends ChangeLog, Pending {
   readonly inputSpans: [from: number, to: number][];
   /** Its text is to be replaced as a whole, so that is what gets looked at. */
   isEditor?: boolean;
+  /** When something in the page asked for another document, as a time of day. */
+  leftAt?: number;
   /** When all was over that came of our last input without a trace, as a time of day. */
   turnOverAt?: number;
   /** What canvases showed before. */
@@ -145,9 +147,15 @@ function followInput(state: Watched, observer: MutationObserver, docs: ReadonlyS
     for (const view of views)
       for (const type of PRESS_EVENTS) if (press) view[change](type, press.handle, true);
   };
+  /** Told in the page the moment that it happens. The request may go out a good while later. */
+  const onLeave = ({ destination }: NavigateEvent) => {
+    if (!destination.sameDocument) state.leftAt ??= timeOfDay();
+  };
+  window.navigation?.addEventListener("navigate", onLeave);
   listen("addEventListener");
   const stop = () => {
     echoes += 1;
+    window.navigation?.removeEventListener("navigate", onLeave);
     for (const forget of endMarks.splice(0)) forget();
     listen("removeEventListener");
     clearTimeout(turnTimer);

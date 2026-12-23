@@ -18,6 +18,7 @@ import { pause, until } from "../waiting.ts";
 import { describeExpectation, findExpected, type Match, observed } from "./expectations.ts";
 import type { Point } from "./hand.ts";
 import { isHeard } from "./listeners.ts";
+import { describeMissing } from "./missing-text.ts";
 import { describeTarget, type Place } from "./place.ts";
 
 const DEFAULT_MAX_MS = 2_000;
@@ -31,6 +32,8 @@ const SAME_TURN_MS = 25;
 /** So much may the clocks of the page and of Chrome be apart. */
 const CLOCK_MS = 1;
 const LATE_DOCUMENT_MS = 100;
+/** Chrome may confirm an input before it reports what that did. Only counts when the page could not be asked. */
+const REPORT_MS = 50;
 const ARRIVAL_MS = 2_500;
 /** Most pages have loaded so soon after their DOM is there that it is worth the wait. */
 const LOAD_GRACE_MS = 120;
@@ -96,6 +99,14 @@ export class Departure {
   isReady = false;
   isLoaded = false;
   hasNewAddress = false;
+  /** Before our input went out the page was on its way already, so where it ends up is not our doing. */
+  isEarly = false;
+  /**
+   * It asked to leave before Chrome said that our input is done. So does a handler of ours, and the page can no longer
+   * be asked about it then.
+   */
+  isByInput = false;
+  #inputUntilMs = 0;
   /** Chrome's word for what in the page asked for another document. */
   reason?: string;
   /** The tab the page opened, and where Chrome said it would go. */
@@ -137,6 +148,7 @@ export class Departure {
         changed();
       }),
       on("frameRequestedNavigation", ({ reason, ...to }) => {
+        this.isByInput ||= Date.now() <= this.#inputUntilMs;
         this.reason ??= reason;
         leave(to);
       }),
@@ -174,11 +186,22 @@ export class Departure {
     this.#mayOpen = true;
     this.opened ??= this.#stray;
   }
+  /** The key or the button goes down now, or for a click comes up: only then does it happen. */
+  noteInput(): void {
+    this.isEarly ||= this.isLeaving;
+    this.#inputUntilMs = Number.POSITIVE_INFINITY;
+  }
+  noteInputDone(): void {
+    this.#inputUntilMs = Date.now() + REPORT_MS;
+  }
   /** What happened so far had nothing to do with the input. */
   reset(): void {
+    this.noteInput();
     this.isLeaving = this.isGone = this.isReady = this.isLoaded = this.hasNewAddress = false;
     this.url = "";
     this.reason = undefined;
+    this.isByInput = false;
+    this.#inputUntilMs = 0;
     this.opened = this.#openedUrl = this.#stray = undefined;
     this.#mayOpen = false;
   }
@@ -323,8 +346,11 @@ export class Settlement {
     return { effect: "unverifiable", evidence: { reason }, outcome, failure: reason, page: result.page };
   }
 
-  #judge(): Promise<StepResult> {
-    const { step } = this.on;
+  async #judge(): Promise<StepResult> {
+    const { departure, sent, step } = this.on;
+    // If the page goes elsewhere there may be no time to ask it later.
+    const mayAsk = !sent.isUnheard && !sent.before.targetHasNativeAction && !departure.isGone;
+    if (mayAsk && (step.op === "click" || step.op === "press")) await this.#ask();
     if ("expect" in step && step.expect) return this.#settleExpected(step.expect);
     if (step.op === "drag") return this.#settleDrop();
     return step.op === "click" || step.op === "press" ? this.#settleActivation() : this.#settleChange();
@@ -338,6 +364,7 @@ export class Settlement {
     const [own, their] = this.#msFromTurns(request);
     if (!others || own === undefined || their === undefined) return true;
     if (this.#isInTurn(request)) return true;
+    if (this.#isBeforeInput(request)) return false;
     if (their <= CLOCK_MS) return false;
     // Chrome sends for a new document a little later than the page asks.
     const isDocument = request.type === "document";
@@ -351,21 +378,48 @@ export class Settlement {
     const msFrom = ([from, to]: readonly [number, number]) => Math.max(0, from - at, at - to);
     return [spans, others.map(({ span }) => span)].map((all) => Math.min(...all.map(msFrom)));
   }
+  /** The page had asked for it before our input reached it. */
+  #isBeforeInput({ sentAtMs: at }: Call["request"]): boolean {
+    const [first] = this.#doing?.spans[0] ?? [];
+    return at !== undefined && first !== undefined && at < first - CLOCK_MS;
+  }
+  /** The page went elsewhere, and our input neither asked for that nor set anything in motion that could have. */
+  get #isGoneByItself(): boolean {
+    const { departure, frameId, sent } = this.on;
+    if (!departure.isGone) return false;
+    if (departure.isEarly) return true;
+    // Whoever navigates from inside a frame of another site is not seen in the page around it.
+    if (frameId !== undefined || sent.before.targetHasNativeAction) return false;
+    // It was gone before it could be asked.
+    if (!this.#doing) return !departure.isByInput;
+    const { spans, leftAt, hasSubmitted } = this.#doing;
+    if (!spans.length || (leftAt !== undefined && this.#isInTime({ sentAtMs: leftAt }))) return false;
+    return !hasSubmitted && !this.#canFollow;
+  }
+  #leftByItself(after: After): StepResult {
+    const detail = `the page went elsewhere, and nothing shows that the ${this.on.step.op} made it`;
+    return this.#unknown("left_by_itself", detail, after);
+  }
   /** Sent while the page dealt with our own input, and not with that of others. */
   #isInTurn(request: Call["request"]): boolean {
     const [own = Number.POSITIVE_INFINITY, their = 0] = this.#msFromTurns(request);
     return own <= CLOCK_MS && own < their;
   }
   /** Before all was over that comes of our input without a trace. */
-  #isInTime({ sentAtMs: at = 0 }: Call["request"]): boolean {
-    const { spans = [], overAt = Number.POSITIVE_INFINITY } = this.#doing ?? {};
+  #isInTime({ sentAtMs: at = 0 }: Pick<Call["request"], "sentAtMs">): boolean {
+    const { spans = [], overAt } = this.#doing ?? {};
     const [first] = spans[0] ?? [];
-    return first !== undefined && at >= first - CLOCK_MS && at <= overAt + CLOCK_MS;
+    const [, last = Number.POSITIVE_INFINITY] = spans.at(-1) ?? [];
+    return (
+      first !== undefined && at >= first - CLOCK_MS && at <= (overAt ?? last + LATE_DOCUMENT_MS) + CLOCK_MS
+    );
   }
   /** Our input has set something in motion, so that what comes later can be of it. */
   get #canFollow(): boolean {
     const { control, traffic } = this.on;
-    const isAsking = ({ request }: Call) => this.#isInTime(request);
+    // What the next document asks for says nothing about how it came to be there.
+    const { sentAtMs: end = Number.POSITIVE_INFINITY } = this.#pageRequest?.request ?? {};
+    const isAsking = ({ request }: Call) => (request.sentAtMs ?? 0) < end && this.#isInTime(request);
     return (
       this.#isStirred || control.targets.hasCompany || traffic.hasTalked || traffic.caused.some(isAsking)
     );
@@ -706,11 +760,13 @@ export class Settlement {
   /** Asks the page whose doing things can be, before it is gone. */
   async #ask(): Promise<void> {
     const { departure, place } = this.on;
-    const asked = place.call("doing").catch(ignored("settlement: doing"));
     const gone = until(() => (departure.isGone ? 0 : Number.POSITIVE_INFINITY), this.#deadline, [
       departure.onChange,
-    ]);
-    this.#learn(await Promise.race([asked, gone.then(() => undefined)]));
+    ]).then(() => undefined);
+    const ask = <T>(asked: Promise<T>) => Promise.race([asked.catch(ignored("settlement: doing")), gone]);
+    this.#learn(await ask(place.call("doing")));
+    if (this.#doing && !this.#canFollow && !departure.isLeaving)
+      this.#isStirred ||= (await ask(place.call("hasDatabase"))) === true;
   }
   /** Something that can only have come of our own input. */
   #isShown(after: After, answered?: Call): boolean {
@@ -749,6 +805,7 @@ export class Settlement {
       return { ...kept, outcome: "egress_refused", failure };
     }
     if (rejected) return this.#refused(after, "server_rejected", rejected);
+    if (this.#isGoneByItself && !answered) return this.#leftByItself(after);
     const page = this.#pageRequest;
     const isReplaced = departure.isGone || this.#isFrameReplaced(after);
     if (this.#meddling && (isReplaced ? !page || !this.#isOurs(page) : !this.#isShown(after, answered)))
@@ -829,7 +886,7 @@ export class Settlement {
           isDone(call) &&
           (call.request.type === "document" || (step.op === "eval" && isData(call))),
       );
-    const isMoved = after.url !== "" && after.url !== sent.before.url;
+    const isMoved = after.url !== "" && after.url !== sent.before.url && !this.#isGoneByItself;
     const isRedrawn =
       after.domDigest !== "" && sent.before.domDigest !== "" && after.domDigest !== sent.before.domDigest;
     const domMutated =
@@ -887,6 +944,15 @@ export class Settlement {
             reason: "value_unchanged",
             failure: "The field took nothing and is empty",
           };
+        if (sent.isInEditor && text && value && this.#isValueChanged(after)) {
+          const { reason, isCut } = describeMissing(text, value);
+          const detail =
+            "secret" in step && step.secret ? "the editor does not show all of the secret" : reason;
+          // Nobody can say more of what is out of view.
+          return isCut
+            ? { effect: "unverifiable", reason: `text_out_of_view: ${detail}` }
+            : { effect: "partial", reason: `text_missing: ${detail}` };
+        }
         const isSelect = op === "select";
         if (this.#isValueChanged(after))
           return { effect: "partial", reason: isSelect ? "selection_partial" : "value_transformed" };
@@ -951,6 +1017,7 @@ export class Settlement {
     }
     const after = await this.#read();
     if (this.#doing?.isCutShort) return this.#cutShort(after);
+    if (this.#isGoneByItself && !answered) return this.#leftByItself(after);
     if (this.#meddling && !this.#isShown(after, answered)) return this.#meddled(after);
     const domMutated = answered !== undefined || after.totalMutations > 0 || after.url !== sent.before.url;
     const requestMatched = answered && observed(answered);

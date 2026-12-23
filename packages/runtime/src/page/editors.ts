@@ -16,15 +16,9 @@ export function focusEditor(el: Element): void {
 }
 
 const inLine = (text: string) => text.replace(/\s+/g, " ").trim();
-/** An editor may show line breaks its own way, and of a long text only what is in view. */
-export function holds(el: Element, wanted: string): boolean {
-  const shown = shownTextOf(el as HTMLElement);
-  if (inLine(shown) === inLine(wanted)) return true;
-  const [lines, known] = [shown, wanted].map((text) => text.split("\n").map(inLine).filter(Boolean));
-  if (!lines?.length || !known || lines.length >= known.length) return false;
-  const all = new Set(known);
-  return lines.every((line) => all.has(line));
-}
+/** All of it, and nothing else. An editor may show line breaks and spaces its own way. */
+export const holds = (el: Element, wanted: string): boolean =>
+  inLine(shownTextOf(el as HTMLElement)) === inLine(wanted);
 
 const textIn = (root: Node, from: "firstChild" | "lastChild"): Node => {
   let at = root;

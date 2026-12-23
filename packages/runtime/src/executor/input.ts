@@ -53,6 +53,8 @@ export interface InputContext {
   readonly beforeEffect?: unknown;
   /** From here on the page may notice. */
   readonly begin: () => Promise<void>;
+  /** A key goes down right after this, or the button of a click comes up. */
+  readonly notePress: () => void;
 }
 
 /** Sends one step's input, and returns what is needed to find out what it did. */
@@ -101,10 +103,10 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
     return found;
   };
   /** Without `humanize` the press lands in the middle, where the page expects it. */
-  const click = async (...how: Parameters<Hand["click"]>) => {
+  const click = async (button?: Parameters<Hand["click"]>[0], count?: number) => {
     const { x, y } = on.pointer.at ?? { x: 0, y: 0 };
     if (hand.isHumanPointing) await place.call("aimPress", { x: x - place.offset.x, y: y - place.offset.y });
-    await hand.click(...how);
+    await hand.click(button, count, on.notePress);
   };
   const gone = () => new ActionRefusalError("node_detached", `${step.op} target disappeared: ${target}`);
 
@@ -157,6 +159,7 @@ export async function sendInput(step: InputStep, on: InputContext): Promise<Sent
           : await ready({ isUncovered: false, also: "focus", expected });
       if (target !== undefined && !done) await place.call("focus", pinned);
       if (!done) await on.begin();
+      on.notePress();
       await hand.holding(held, () => hand.press(key, undefined, command));
       return { before, rerenderSurvived, endedAtMs: Date.now() };
     }
@@ -413,6 +416,7 @@ async function drag(on: InputContext, hand: Hand, { before, rerenderSurvived }: 
   };
   const isCanvas = await reach();
   await on.begin();
+  on.notePress();
   await hand.drag({
     onCarried: (listener) =>
       control.on("Input.dragIntercepted", (params) => listener(params as { data: object })),
