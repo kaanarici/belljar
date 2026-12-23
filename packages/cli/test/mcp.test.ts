@@ -154,7 +154,6 @@ describe("MCP handler protocol", () => {
         "browser_trace",
         "browser_fill_secret",
       ]);
-      expect(hinted("idempotentHint", true)).toEqual(["browser_close"]);
     } finally {
       await handler.close();
     }

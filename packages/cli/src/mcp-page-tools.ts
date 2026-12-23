@@ -87,10 +87,7 @@ function openTool(sessions: McpSessions, ceiling: readonly string[]): Tool {
       extensionIds: texts("", { maxItems: MAX_EXTENSIONS_PER_LEASE }),
       maxBytes: whole(1),
       stealth: loose("Look and move like a person", "boolean", "object"),
-      persona: loose(
-        "A preset such as macos-desktop or mobile, or { preset, geo, locale, timeZone, ... }",
-        ...["string", "object"],
-      ),
+      persona: loose("A preset such as mobile, or { preset, geo, locale, ... }", ...["string", "object"]),
       humanize: HUMANIZE,
     },
     needs: ceiling.length ? ["url"] : ["url", "allow"],
@@ -112,13 +109,14 @@ function openTool(sessions: McpSessions, ceiling: readonly string[]): Tool {
  */
 const WORDS: Readonly<Record<string, string>> = {
   maxNodes: "Default 500",
+  maxTextLength: "Default 3000",
   interactive: "Only controls",
   diffOnly: "Only what changed",
   search: "Only lines with this text",
   contextLines: "",
   after: "Last cursor",
   waitMs: "",
-  query: "Only what has this text",
+  query: "",
 };
 const FOR_PROGRAMS = ["limit", "pollIntervalMs", "debounceMs", "budgetTokens"];
 /** Its fields are those of the HTTP and CLI forms. */
@@ -336,7 +334,7 @@ export const pageTools = (
   readTool<SnapshotCatalogInput & { diffOnly?: boolean }>(
     sessions,
     "snapshot",
-    "Read the page: JSON about it, then its text with @eN refs. On a long page use search, interactive or diffOnly.",
+    "Read the page: JSON about it, then its text. A control in a sentence is [its words @eN /address]. On a long page use search, interactive or diffOnly.",
     async (on, { diffOnly = false, ...options }) => {
       const diff = diffOnly && (options.interactive === true || !on.hasUnread);
       const page = await on.session.snapshot({ ...options, diff });
@@ -414,7 +412,7 @@ export const pageTools = (
     description: "End a session and its Chrome.",
     fields: { sessionId: text() },
     needs: ["sessionId"],
-    hints: { ...ADDING, idempotentHint: true },
+    hints: ADDING,
     async run({ sessionId }) {
       const closed = await sessions.close(sessionId);
       return closed
@@ -439,7 +437,7 @@ export const fetchTool = (sessions: McpSessions, ceiling: readonly string[], isR
       format: oneOf(FORMATS),
       maxChars: whole(1, undefined, `Default ${FETCHED_CHARS}`),
       from: whole(0, undefined, "Skip so many characters"),
-      profileId: text("Saved login, remote server only"),
+      profileId: text("Remote server only"),
       maxBytes: whole(1, MAX_FETCH_MAX_BYTES),
       timeoutMs: whole(1, 120_000),
     },

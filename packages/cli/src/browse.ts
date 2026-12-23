@@ -288,10 +288,14 @@ const PAGE_VERBS: Readonly<Record<string, SessionVerb>> = {
       };
     },
   },
-  snapshot: reading("snapshot", snapshotInput, async (session, args) => {
-    const { value: snapshot } = await session.call("snapshot", args);
-    return { payload: { snapshot }, text: snapshot.searchMatch?.matchText ?? snapshot.tree };
-  }),
+  snapshot: reading(
+    "snapshot",
+    snapshotInput,
+    async (session, { diffOnly = false, diff = diffOnly, ...args }) => {
+      const { value: snapshot } = await session.call("snapshot", { ...args, diff });
+      return { payload: { snapshot }, text: snapshot.searchMatch?.matchText ?? snapshot.tree };
+    },
+  ),
   watch: reading("watch", watchInput, async (session, args) => {
     const { value: watch } = await session.call("watch", args);
     const { cursor, events, reset, resetReason = "cursor_reset" } = watch;

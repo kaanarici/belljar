@@ -44,7 +44,7 @@ const SECRET_OPTIONS = {
 };
 
 const driverOf = (session: OpenSession): AgentDriver => ({
-  snapshot: async () => (await session.call("snapshot", { diff: false })).value,
+  snapshot: async () => (await session.call("snapshot", { diff: false, resetDiff: true })).value,
   act: (step) => session.act(step),
   detectHandoff: async () => (await session.call("handoffDetect", {})).value,
 });

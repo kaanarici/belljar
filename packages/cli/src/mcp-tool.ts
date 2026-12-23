@@ -69,7 +69,6 @@ export interface Hints {
   readonly title?: string;
   readonly readOnlyHint?: boolean;
   readonly destructiveHint?: boolean;
-  readonly idempotentHint?: boolean;
 }
 export const LOOKING: Hints = { readOnlyHint: true };
 /** Does something, but takes nothing away. */

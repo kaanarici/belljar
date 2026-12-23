@@ -28,14 +28,16 @@ From the clone, use `bun run belljar` wherever this guide says `belljar`. Each c
 ## Core loop: observe, act, read the diff
 
 1. Open with an explicit allow-list. Nothing else is reachable.
-2. Snapshot. Every interactive node gets a ref: `@e7` in the page, `@f1e3` inside cross-origin iframe 1.
+2. Snapshot: the page as text, in reading order. Every control has a ref, `@e7` in the page, `@f1e3` inside cross-origin iframe 1. In a sentence it reads `[its words @e7 /address]`, on a line of its own `button @e7 "its words"`. An address without a site is on this one. Open popups come first. `\@e7` is text of the page, not a ref.
+   A line `... (cut at 500 nodes. Not shown: ...)` or `[+900 characters]` means there is more: search for it, or raise `maxNodes` or `maxTextLength`.
 3. Act on a ref, or on a name you know: `{ role: "button", name: "Send" }`, in the shell `--name Send --role button`. A name is looked up on the page as it is now, so it needs no snapshot. Ask for `returnSnapshot: "diff"`, and read only what changed.
 4. Re-snapshot after navigation, or when an action is refused with `stale_snapshot`, `ambiguous_ref` or `target_not_found`.
 
 ```bash
 belljar open https://news.ycombinator.com             # one page, in one go
 belljar browse open https://news.ycombinator.com      # keep it open; --read-only lets no write out
-belljar browse snapshot                 # full tree with @eN refs
+belljar browse snapshot                 # the whole page with @eN refs
+belljar browse snapshot --search refund # only lines with this text, from the whole page
 belljar browse snapshot --interactive   # controls with context on long pages
 belljar browse click @e12               # prints the effect, and the tab if it opened one
 belljar browse click --name Send --role button   # by what the page calls it; no snapshot needed

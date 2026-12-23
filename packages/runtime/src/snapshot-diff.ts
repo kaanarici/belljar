@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // What changed between two pages, in as few lines as possible.
-import { lineRef } from "./snapshot-tree.ts";
+import { lineRefs } from "./snapshot-tree.ts";
 
 const MIN_EDITS = 32;
 const MAX_EDITS = 256;
@@ -71,7 +71,7 @@ function* changesIn(edits: readonly Edit[]) {
 /** What makes two lines the same element: its ref, or else its role and how deep it is. */
 function identityOf(line: string): string | undefined {
   const [, indent = "", head] = /^(\s*)(\S+)/.exec(line) ?? [];
-  return lineRef(line) ?? (head && head !== "page" ? `${indent.length}:${head}` : head);
+  return lineRefs(line)[0] ?? (head && head !== "page" ? `${indent.length}:${head}` : head);
 }
 
 /** For a model: `-` is gone, `+` is new, `~` is an element that changed. Undefined when little is the same. */

@@ -65,7 +65,7 @@ const FIELDS: Readonly<Record<string, JsonSchema>> = {
   networkIdle: bool(),
   idleMs: whole(0),
   all: bool(),
-  fn: text("JavaScript"),
+  fn: text(),
   snapshotId: whole(0),
   timeoutMs: whole(0),
 };

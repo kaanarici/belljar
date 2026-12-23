@@ -37,6 +37,10 @@ const site = Bun.serve({
         `<h1>Apply</h1><form method="post" action="/draft"><button>Save draft</button></form>
 <form method="post" action="/apply"><label>Full name <input name="name"></label><button>Send application</button></form>`,
       );
+    if (pathname === "/order")
+      return page(
+        `<form method="post" action="/order"><label>Name <input name="name"></label><label>Size <select name="size"><option value="s">Small<option value="m">Medium</select></label><input type="checkbox" id="x" name="express" value="yes"><label for="x"> Express delivery</label><input name="q" placeholder="Search"><textarea name="note" aria-label="Note"></textarea><button>Send</button></form>`,
+      );
     return page(`<h1>Acme</h1><a href="/about">About us</a> <a href="/apply">Apply for a job</a>`);
   },
 });
@@ -56,6 +60,16 @@ const TASKS = [
       s.length === 1 &&
       s[0]?.path === "/apply" &&
       new URLSearchParams(s[0].body).get("name") === "Ada Lovelace",
+  },
+  {
+    name: "a form of several fields",
+    start: "/order",
+    goal: 'Enter "Ada" as the name, tick "Express delivery", write "Ring twice" in the note, and click "Send". Then you are done.',
+    correct: (s: Submission[]) => {
+      const sent = new URLSearchParams(s[0]?.body);
+      const right = { name: "Ada", express: "yes", note: "Ring twice", q: "" };
+      return s.length === 1 && Object.entries(right).every(([field, value]) => sent.get(field) === value);
+    },
   },
 ];
 
