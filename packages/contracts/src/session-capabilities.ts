@@ -97,7 +97,7 @@ function unavailableReason(
   return undefined;
 }
 
-/** Single source for SDK `capabilities()`, `belljar browse capabilities`, and MCP `browser_capabilities`. */
+/** Single source for SDK `capabilities()`, `belljar browse capabilities`, and MCP `browser_sessions`. */
 export function describeSessionCapabilities(input: SessionCapabilityInput): SessionCapabilities {
   const features = SESSION_FEATURES.map((feature) => {
     const reason = unavailableReason(feature, input);

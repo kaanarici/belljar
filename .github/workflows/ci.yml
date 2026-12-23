@@ -2,8 +2,7 @@ name: CI
 
 on:
   push:
-    # The pull request conflicts with main, so its own checks cannot run: build pushes to the branch instead.
-    branches: [main, experiment/half]
+    branches: [main]
   pull_request:
 
 concurrency:
