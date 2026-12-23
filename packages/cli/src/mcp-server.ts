@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Belljar as an MCP server: answers one JSON-RPC message after the other, however they arrive.
-import { isPlainObject } from "@belljar/contracts";
+import { isPlainObject, WIRE_LIMITS } from "@belljar/contracts";
 import type { ModelPort } from "@belljar/sdk";
 import { fileTools, OutputDir } from "./mcp-files.ts";
 import { modelTools } from "./mcp-model.ts";
 import { fetchTool, pageTools } from "./mcp-page-tools.ts";
-import { secretTools } from "./mcp-secrets.ts";
+import { secretTool } from "./mcp-secrets.ts";
 import { DEFAULT_TTL_MS, McpSessions, type SessionLimits } from "./mcp-sessions.ts";
 import { SiteTools } from "./mcp-site-tools.ts";
-import { failure, type Tool } from "./mcp-tool.ts";
+import { briefly, failure, type Tool } from "./mcp-tool.ts";
 import type { Env } from "./model-costs.ts";
 
 export const MCP_PROTOCOL_VERSION = "2025-03-26";
@@ -68,7 +68,7 @@ export class McpServer {
     this.#tools = [
       ...pageTools(sessions, { ceiling, allowEval }),
       ...fileTools(sessions, new OutputDir(options.outputDir)),
-      ...secretTools(sessions),
+      secretTool(sessions),
       fetchTool(sessions, ceiling, isRemote),
       ...(model ? modelTools(sessions, model, env) : []),
     ];
@@ -132,11 +132,16 @@ export class McpServer {
           protocolVersion: version ?? MCP_PROTOCOL_VERSION,
           capabilities: { tools: onNotification ? { listChanged: true } : {} },
           serverInfo: { name: "belljar", version: "0.1.0" },
-          instructions: `Start with browser_open (${allow}). Use browser_snapshot with search to find @eN refs, then browser_act. Snapshots arrive as a metadata JSON block followed by the raw tree. Sessions expire after ${DEFAULT_TTL_MS / 60_000} minutes by default; close them with browser_close.`,
+          instructions: `browser_open starts a session (${allow}). browser_snapshot reads its page; search and interactive keep that short. browser_act takes steps by @eN ref or by name and tells what changed. Never type a password: browser_fill_secret knows it by name. Sessions end after ${DEFAULT_TTL_MS / 60_000} minutes unless ttlMs says otherwise, after ${WIRE_LIMITS.SESSION_IDLE_MS / 60_000} without use, or with browser_close.`,
         };
       }
       case "tools/list":
-        return { tools: [...this.#tools, ...this.#sessions.siteTools].map(({ call: _, ...tool }) => tool) };
+        return {
+          tools: [...this.#tools, ...this.#sessions.siteTools].map(({ call: _, inputSchema, ...tool }) => ({
+            ...tool,
+            inputSchema: briefly(inputSchema),
+          })),
+        };
       case "tools/call":
         return this.#call(String(params.name), params.arguments, signal);
       default:

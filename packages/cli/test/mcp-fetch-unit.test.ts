@@ -263,12 +263,7 @@ describe("CLI fetch --proxy/--ca-bundle and MCP browser_fetch (zero-Chrome)", ()
       }>;
       const fetchDef = tools.find((t) => t.name === "browser_fetch");
       expect(fetchDef).toBeDefined();
-      expect(fetchDef?.annotations).toEqual({
-        title: "Fetch URL without browser",
-        readOnlyHint: true,
-        destructiveHint: false,
-        openWorldHint: true,
-      });
+      expect(fetchDef?.annotations).toEqual({ readOnlyHint: true });
       expect(fetchDef?.inputSchema.required).toEqual(["url"]);
 
       // Refuses widening beyond ceiling
@@ -377,7 +372,6 @@ describe("CLI fetch --proxy/--ca-bundle and MCP browser_fetch (zero-Chrome)", ()
           arguments: {
             url: "https://api.example.test/doc",
             format: "markdown",
-            readOnly: true,
             profileId: "corp-id",
             maxBytes: 2048,
             timeoutMs: 4000,

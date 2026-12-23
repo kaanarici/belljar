@@ -11,8 +11,8 @@ import {
   tooLong,
   WIRE_LIMITS,
 } from "@belljar/contracts";
-import { RemoteHttpError, RemoteServer } from "@belljar/sdk";
-import { parseAllow, policyFor } from "./allow.ts";
+import { loadSecretManifest, RemoteHttpError, RemoteServer } from "@belljar/sdk";
+import { isOfUse, pageUrl, parseAllow, policyFor } from "./allow.ts";
 import { assertArrived, closeSession, endSession, isOver, OpenSession, refusalOf } from "./browse-session.ts";
 import {
   type Answer,
@@ -31,25 +31,39 @@ import type { SavedSessions } from "./saved-sessions.ts";
 const DEFAULT_TTL_MS = 5 * 60_000;
 
 export const OPEN_OPTIONS = {
-  allow: repeated(),
-  "ttl-ms": option(),
-  replace: flag(),
-  "read-only": flag(),
-  "no-pdf-viewer": flag(),
-  workspace: option(),
-  "extension-id": repeated(),
+  allow: repeated(
+    "<origin>",
+    "Site it may reach (repeatable; default: the one of <url>; '*' = all public sites)",
+  ),
+  replace: flag("End the session of this name first, if there is one"),
+  "secrets-file": option("<path>", "Secrets that fill --secret may use, by name"),
+  "read-only": flag("Only GET, HEAD and OPTIONS leave the browser"),
+  "ttl-ms": option("<ms>", `Lifetime (default: ${DEFAULT_TTL_MS}; at most a day, or 30 minutes without use)`),
+  "no-pdf-viewer": flag("Download PDFs instead of showing them"),
+  workspace: option("<id>", "Have a workspace's files where upload steps can read them"),
+  "extension-id": repeated("<id>", "Load an uploaded extension (repeatable, at most 8)"),
   ...STEALTH_OPTIONS,
 };
 
 /** Without `--allow`, the site itself. */
 function allowedBy(flags: Flags, url: string): string[] {
   const given = flags.list("allow");
-  const name = given.length ? "--allow" : "<url>";
   try {
-    return parseAllow(given.length ? given : [url], { name, isLoopbackAllowed: true });
+    return parseAllow(given.length ? given : [pageUrl(url)], { isLoopbackAllowed: true });
   } catch (error) {
     throw badRequest(messageOf(error));
   }
+}
+
+/** Those of `--secrets-file` that are for a site the session may reach. */
+async function secretsFor(flags: Flags, allow: readonly string[]) {
+  const path = flags.text("secrets-file");
+  if (!path) return [];
+  const all = await loadSecretManifest(path);
+  const usable = all.filter((secret) => isOfUse(allow, secret));
+  if (usable.length) return usable;
+  const sites = all.map(({ name, allowedOrigins }) => `${name} is for ${allowedOrigins.join(", ")}`);
+  throw badRequest(`No secret in ${path} is for ${allow.join(", ")}: ${sites.join("; ") || "it has none"}`);
 }
 
 /** Waits until the browser is up, and takes it over. */
@@ -65,7 +79,7 @@ async function attach(server: RemoteServer, { handle, status: first }: Contracts
     status = await server.json(`${HTTP_V1_ROUTES.lease(handle)}?waitMs=2000&include=owner`);
   }
   const { ready, owner, leaseId, generation, deadlineMs } = status;
-  const { grant, meta } = await server.json<Contracts.ControlAttachReply>(
+  const { grant, meta, secretsSupported } = await server.json<Contracts.ControlAttachReply>(
     HTTP_V1_ROUTES.leaseControl(handle),
     {
       method: "POST",
@@ -74,7 +88,8 @@ async function attach(server: RemoteServer, { handle, status: first }: Contracts
       json: { op: "attach", capability: "full" },
     },
   );
-  return { ready, lease: { handle, leaseId, generation, deadlineMs, token: grant.token, seen: meta } };
+  const lease = { handle, leaseId, generation, deadlineMs, token: grant.token, seen: meta };
+  return { ready, lease: { ...lease, hasSecrets: secretsSupported } };
 }
 
 export async function openSession(
@@ -86,25 +101,31 @@ export async function openSession(
   const extensionIds = flags.list("extension-id");
   const readOnly = flags.on("read-only");
   const workspaceId = flags.text("workspace");
+  const allow = allowedBy(flags, url);
   const ttlMs = flags.whole("ttl-ms", 1_000) ?? DEFAULT_TTL_MS;
   const why = tooLong(ttlMs);
   if (why) throw badRequest(`--ttl-ms: ${why}`);
+  const secrets = await secretsFor(flags, allow);
   const body: Contracts.CreateLease = {
     ttlMs,
-    egress: { ...policyFor(allowedBy(flags, url)), readOnly: readOnly || undefined },
+    egress: { ...policyFor(allow), readOnly: readOnly || undefined },
     ...looksFrom(flags),
     enablePdfViewer: flags.on("no-pdf-viewer") ? false : undefined,
     workspaceId,
     extensionIds: extensionIds.length ? extensionIds : undefined,
   };
   const { session: before, opening } = saved.read(name);
-  if (before && before.deadlineMs > Date.now() && !(await isOver(name, saved, flags))) {
+  if (before && before.deadlineMs > Date.now() && !(await isOver(before, flags))) {
     if (!flags.on("replace"))
       throw new CliError(
         "session_already_open",
-        `Session "${name}" already has a live lease (${before.leaseId}). Run "belljar browse close --session ${name}" first, or pass --replace.`,
+        `Session "${name}" is open already. Use it, end it with --replace, or open another with --session <name>`,
       );
-    await closeSession(saved, name, before, flags);
+    // One that nobody can reach is left to its deadline.
+    await closeSession(saved, name, before, flags).catch((error: unknown) => {
+      if ((error as CliError).code !== "endpoint_unavailable") throw error;
+      saved.forget(name);
+    });
   }
 
   const { endpoint, apiKey, isLocal } = await serverFor(flags);
@@ -134,6 +155,8 @@ export async function openSession(
   try {
     const { ready, lease } = await attach(server, created);
     const session = new OpenSession(name, { ...lease, endpoint, isLocal, readOnly }, saved);
+    // Before the page is there, so that nothing of it is shown that has one in it.
+    for (const secret of secrets) await session.post("/secrets", secret);
     const { value: nav } = await session.call(
       "goto",
       { url, options: { waitUntil: "load" } },
@@ -142,13 +165,14 @@ export async function openSession(
     assertArrived(url, nav);
     const { leaseId, generation } = lease;
     const { persona, humanize } = ready;
+    const names = secrets.length ? secrets.map(({ name }) => name) : undefined;
     const { finalUrl, status: httpStatus, navMs } = nav;
     const about = { leaseId, generation, url: finalUrl, status: httpStatus, navMs, readOnly };
     // Where `upload` steps find them.
     const workspaceFiles = workspaceId && (await session.files.uploads());
     return {
-      payload: { ...about, persona, humanize, ...(workspaceFiles && { workspaceFiles }) },
-      text: `Opened ${finalUrl} (session=${name}, lease=${leaseId}, status=${httpStatus ?? "n/a"})`,
+      payload: { ...about, persona, humanize, secrets: names, ...(workspaceFiles && { workspaceFiles }) },
+      text: `Opened ${finalUrl} (session=${name}, status=${httpStatus ?? "n/a"}${names ? `, secrets=${names.join(",")}` : ""})`,
     };
   } catch (error) {
     const lease = { handle, generation: status.generation };

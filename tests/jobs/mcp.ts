@@ -76,7 +76,7 @@ async function client(tmp: string, args: string[] = [], env: Record<string, stri
     };
   };
   const open = async (url: string, more: Json = {}) => {
-    const r = await call("browser_open", { url, allow: [new URL(url).origin], ...more });
+    const r = await call("browser_open", { url, allow: [new URL(url).origin], snapshot: true, ...more });
     if (r.error) throw new Error(r.text.slice(0, 400));
     return { ...r, id: r.data.sessionId as string };
   };
@@ -112,20 +112,15 @@ job("mcp: documented tools are listed", async ({ tmp }) => {
       "screenshot",
       "tabs",
       "network_requests",
-      "network_request",
-      "detect_handoff",
       "yield",
       "call",
       "sessions",
-      "capabilities",
       "close",
       "fetch",
-      "downloads",
       "download",
       "upload",
       "fill_secret",
       "trace",
-      "trace_replay",
     ])
       ok(names.includes(`browser_${n}`), `browser_${n}`);
   } finally {
@@ -164,17 +159,17 @@ job("mcp: open, act by ref, dialogs, tabs, network, close", async ({ origin, tmp
     const rq = n.data.find((x: Json) => x.url.endsWith("/about"));
     eq([rq?.method, rq?.status, rq?.allowed], ["GET", 200, true], "request listed");
     has(
-      (await c.call("browser_network_request", { sessionId, requestId: rq.id, part: "response_headers" }))
+      (await c.call("browser_network_requests", { sessionId, requestId: rq.id, part: "response_headers" }))
         .text,
       "text/html",
     );
     has(
-      (await c.call("browser_network_request", { sessionId, requestId: rq.id, part: "summary" })).text,
+      (await c.call("browser_network_requests", { sessionId, requestId: rq.id, part: "summary" })).text,
       "/about",
     );
     eq((await c.call("browser_screenshot", { sessionId })).content[0].type, "image", "image");
     ok((await c.call("browser_sessions")).text.includes(sessionId), "sessions");
-    ok(!(await c.call("browser_capabilities", { sessionId })).error, "caps");
+    ok(!(await c.call("browser_sessions", { sessionId })).error, "caps");
     eq((await c.call("browser_close", { sessionId })).data.closed, true, "closed");
     ok((await c.call("browser_snapshot", { sessionId })).error, "closed session");
   } finally {
@@ -259,7 +254,7 @@ job("mcp: secrets by handle only, never shown", async ({ origin, other, tmp, sit
   try {
     const o = await c.open(`${origin}/login`, { allow: [origin, other.origin] });
     const sessionId = o.id;
-    const l = await c.call("browser_list_secrets", { sessionId });
+    const l = await c.call("browser_sessions", { sessionId });
     has(l.text, "app_pw");
     has(l.text, "from_env");
     hasNot(l.text, pw);
@@ -289,7 +284,7 @@ job("mcp: files, recording and replay stay in the output directory", async ({ or
     const sessionId = o.id;
     await c.call("browser_act", { sessionId, steps: [{ op: "click", target: "a" }] });
     await until(
-      async () => (await c.call("browser_downloads", { sessionId })).data.downloads.length,
+      async () => (await c.call("browser_download", { sessionId })).data.downloads.length,
       "download",
     );
     const d = await c.call("browser_download", { sessionId, filename: "report.csv" });
@@ -323,8 +318,16 @@ job("mcp: files, recording and replay stay in the output directory", async ({ or
     const t = await c.call("browser_trace", { sessionId, action: "stop" });
     ok(existsSync(t.data.path), "trace");
     const n = site.posts("/submit").length;
-    ok((await c.call("browser_trace_replay", { sessionId, traceId: "t" })).error, "unpinned replay refused");
-    const rp = await c.call("browser_trace_replay", { sessionId, traceId: "t", allowUnpinned: true });
+    ok(
+      (await c.call("browser_trace", { sessionId, action: "replay", traceId: "t" })).error,
+      "unpinned replay refused",
+    );
+    const rp = await c.call("browser_trace", {
+      sessionId,
+      action: "replay",
+      traceId: "t",
+      allowUnpinned: true,
+    });
     ok(!rp.error, rp.text.slice(0, 300));
     await until(() => site.posts("/submit").length > n, "replayed");
   } finally {
@@ -416,7 +419,7 @@ job("mcp: HTTP needs its token and a loopback host", async ({ origin, tmp }) => 
         jsonrpc: "2.0",
         id: 2,
         method: "tools/call",
-        params: { name: "browser_open", arguments: { url: `${origin}/`, allow: [origin] } },
+        params: { name: "browser_open", arguments: { url: `${origin}/`, allow: [origin], snapshot: true } },
       },
     });
     has(JSON.stringify(parse(o)), "Press me");

@@ -145,11 +145,8 @@ describe("Phase 3 MCP handle-only secret tools (unit)", () => {
         result: { tools: Array<{ name: string; inputSchema: { properties: Record<string, unknown> } }> };
       };
       const byName = new Map(listed.result.tools.map((t) => [t.name, t]));
-      expect(byName.has("browser_list_secrets")).toBe(true);
       expect(byName.has("browser_fill_secret")).toBe(true);
-      expect(byName.has("browser_totp")).toBe(true);
       expect(byName.get("browser_fill_secret")?.inputSchema.properties).not.toHaveProperty("value");
-      expect(byName.get("browser_totp")?.inputSchema.properties).not.toHaveProperty("value");
 
       const opened = (await handler.handle({
         jsonrpc: "2.0",
@@ -163,9 +160,9 @@ describe("Phase 3 MCP handle-only secret tools (unit)", () => {
       expect(opened.result.isError).toBeUndefined();
       const openMeta = JSON.parse(opened.result.content[0]?.text ?? "{}") as {
         sessionId: string;
-        capabilities: { unsupported: Record<string, string> };
+        secrets: string[];
       };
-      expect(openMeta.capabilities.unsupported.secrets).toBeUndefined();
+      expect(openMeta.secrets).toEqual(["login_pass", "mfa_totp", "api_bearer"]);
       // Operator secrets were registered onto the session before navigation.
       expect(fake.registered.map((r) => r.name)).toEqual(["login_pass", "mfa_totp", "api_bearer"]);
 
@@ -173,7 +170,7 @@ describe("Phase 3 MCP handle-only secret tools (unit)", () => {
         jsonrpc: "2.0",
         id: 3,
         method: "tools/call",
-        params: { name: "browser_list_secrets", arguments: { sessionId: openMeta.sessionId } },
+        params: { name: "browser_sessions", arguments: { sessionId: openMeta.sessionId } },
       })) as { result: { content: Array<{ text: string }> } };
       const secretsText = secretsReply.result.content[0]?.text ?? "";
       expect(secretsText).not.toContain("Sup3rS3cretPassword!");
@@ -213,37 +210,36 @@ describe("Phase 3 MCP handle-only secret tools (unit)", () => {
       expect(filled.result.isError).toBeUndefined();
       const fillMeta = JSON.parse(filled.result.content[0]?.text ?? "{}") as {
         ok: boolean;
-        submitted?: boolean;
         fill?: { ok: boolean };
         submit?: { ok: boolean };
       };
       expect(fillMeta.ok).toBe(true);
-      expect(fillMeta.submitted).toBe(true);
       expect(fillMeta.fill?.ok).toBe(true);
       expect(fillMeta.submit?.ok).toBe(true);
       expect(fake.fills[0]).toMatchObject({ kind: "secret", target: "@e1", name: "login_pass" });
       expect(fake.acts).toEqual([{ op: "press", target: "@e1", key: "Enter" }]);
 
-      // browser_totp refuses a literal secret handle.
-      const badTotp = (await handler.handle({
+      // One that is not there is not guessed at, and those that are there are named.
+      const unknown = (await handler.handle({
         jsonrpc: "2.0",
         id: 6,
         method: "tools/call",
         params: {
-          name: "browser_totp",
-          arguments: { sessionId: openMeta.sessionId, target: "@e1", secret: "login_pass" },
+          name: "browser_fill_secret",
+          arguments: { sessionId: openMeta.sessionId, target: "@e1", secret: "password" },
         },
       })) as { result: { isError?: boolean; content: Array<{ text: string }> } };
-      expect(badTotp.result.isError).toBe(true);
-      expect(badTotp.result.content[0]?.text).toContain("invalid_secret");
+      expect(unknown.result.isError).toBe(true);
+      expect(unknown.result.content[0]?.text).toContain("login_pass, mfa_totp, api_bearer");
+      expect(fake.fills).toHaveLength(1);
 
-      // browser_totp succeeds on type: "totp" handle without returning any code.
+      // A TOTP secret is filled by the same tool, and its code is not told.
       const okTotp = (await handler.handle({
         jsonrpc: "2.0",
         id: 7,
         method: "tools/call",
         params: {
-          name: "browser_totp",
+          name: "browser_fill_secret",
           arguments: { sessionId: openMeta.sessionId, target: "@e1", secret: "mfa_totp" },
         },
       })) as { result: { isError?: boolean; content: Array<{ text: string }> } };
@@ -393,19 +389,17 @@ describe("Phase 3 MCP handle-only secret tools (unit)", () => {
         id: 2,
         method: "tools/call",
         params: {
-          name: "browser_totp",
+          name: "browser_fill_secret",
           arguments: { sessionId, target: "@e1", secret: "otp", submit: true },
         },
       })) as { result: { isError?: boolean; content: Array<{ text: string }> } };
       expect(res.result.isError).toBeUndefined();
       const meta = JSON.parse(res.result.content[0]?.text ?? "{}") as {
         ok: boolean;
-        submitted?: boolean;
         fill?: { ok: boolean };
         submit?: { ok: boolean; alreadySubmitted?: boolean };
       };
       expect(meta.ok).toBe(true);
-      expect(meta.submitted).toBe(true);
       expect(meta.fill?.ok).toBe(true);
       expect(meta.submit).toMatchObject({ ok: true, alreadySubmitted: true });
       expect(fake.getSnapshotsTaken()).toBe(snapsBefore + 1);

@@ -32,7 +32,7 @@ const FEATURE_RULES = {
   fork: "m",
   humanize: "mbt",
   requestHook: "lm",
-  secrets: "mft",
+  secrets: "mfbt",
 } as const;
 export type SessionFeature = keyof typeof FEATURE_RULES;
 export const SESSION_FEATURES = Object.keys(FEATURE_RULES) as readonly SessionFeature[];

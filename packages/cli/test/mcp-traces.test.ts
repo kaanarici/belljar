@@ -206,7 +206,7 @@ describe("traces over MCP", () => {
       const escaped = await callTool(3, "browser_trace", {
         sessionId,
         action: "stop",
-        out: "../escape.belljartrace",
+        outPath: "../escape.belljartrace",
       });
       expect(escaped.isError).toBe(true);
       expect(escaped.content[0]?.text).toContain("out_path_outside_root");
@@ -216,7 +216,7 @@ describe("traces over MCP", () => {
       const danglingStop = await callTool(31, "browser_trace", {
         sessionId,
         action: "stop",
-        out: "dangling-stop.belljartrace",
+        outPath: "dangling-stop.belljartrace",
       });
       expect(danglingStop.isError).toBe(true);
       expect(danglingStop.content[0]?.text).toContain("out_path_outside_root");
@@ -224,7 +224,7 @@ describe("traces over MCP", () => {
       const stopped = await callTool(4, "browser_trace", {
         sessionId,
         action: "stop",
-        out: "saved.belljartrace",
+        outPath: "saved.belljartrace",
       });
       expect(stopped.isError).toBeUndefined();
       const stopMeta = JSON.parse(stopped.content[0]?.text ?? "{}") as {
@@ -246,7 +246,7 @@ describe("traces over MCP", () => {
         sessionId,
         action: "download",
         traceId: "trace-mcp-1",
-        out: "dl.belljartrace",
+        outPath: "dl.belljartrace",
       });
       expect(downloaded.isError).toBeUndefined();
       expect(JSON.parse(downloaded.content[0]?.text ?? "{}").sha256).toBe(stopMeta.sha256);
@@ -257,7 +257,7 @@ describe("traces over MCP", () => {
         sessionId,
         action: "download",
         traceId: "trace-mcp-1",
-        out: "dl.belljartrace",
+        outPath: "dl.belljartrace",
       });
       expect(overwriteDl.isError).toBe(true);
       expect(overwriteDl.content[0]?.text).toContain("out_path_exists");
@@ -265,20 +265,22 @@ describe("traces over MCP", () => {
         sessionId,
         action: "download",
         traceId: "trace-mcp-1",
-        out: "dangling-stop.belljartrace",
+        outPath: "dangling-stop.belljartrace",
       });
       expect(danglingDl.isError).toBe(true);
       expect(danglingDl.content[0]?.text).toContain("out_path_outside_root");
 
       // Unpinned tracePath AND unpinned traceId replays both fail closed.
-      const unpinnedReplay = await callTool(7, "browser_trace_replay", {
+      const unpinnedReplay = await callTool(7, "browser_trace", {
+        action: "replay",
         sessionId,
         tracePath: "saved.belljartrace",
       });
       expect(unpinnedReplay.isError).toBe(true);
       expect(unpinnedReplay.content[0]?.text).toContain("unpinned_trace_key");
 
-      const unpinnedTraceIdReplay = await callTool(71, "browser_trace_replay", {
+      const unpinnedTraceIdReplay = await callTool(71, "browser_trace", {
+        action: "replay",
         sessionId,
         traceId: "trace-mcp-1",
       });
@@ -286,7 +288,8 @@ describe("traces over MCP", () => {
       expect(unpinnedTraceIdReplay.content[0]?.text).toContain("unpinned_trace_key");
 
       // Traversal in tracePath fails closed.
-      const traversalReplay = await callTool(8, "browser_trace_replay", {
+      const traversalReplay = await callTool(8, "browser_trace", {
+        action: "replay",
         sessionId,
         tracePath: "../secret.belljartrace",
         allowUnpinned: true,
@@ -298,7 +301,8 @@ describe("traces over MCP", () => {
 
       // Compiled replay by traceId with pinned publicKeyPath drives session.goto.
       const gotosBefore = fake.getGotoCalls();
-      const compiledReplay = await callTool(10, "browser_trace_replay", {
+      const compiledReplay = await callTool(10, "browser_trace", {
+        action: "replay",
         sessionId,
         traceId: "trace-mcp-1",
         publicKeyPath: "pub.pem",
@@ -349,7 +353,8 @@ describe("traces over MCP", () => {
       const { sessionId } = JSON.parse(opened.content[0]?.text ?? "{}") as { sessionId: string };
       const gotosBefore = fake.getGotoCalls();
 
-      const refused = await callTool(2, "browser_trace_replay", {
+      const refused = await callTool(2, "browser_trace", {
+        action: "replay",
         sessionId,
         tracePath: "secret.belljartrace",
         publicKeyPath: "pub.pem",

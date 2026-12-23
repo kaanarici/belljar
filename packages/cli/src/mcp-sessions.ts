@@ -13,7 +13,6 @@ import {
   type RegisterLeaseSecretRequest,
   type RetirementReceipt,
   type SessionStealthOptions,
-  summarizeSessionCapabilities,
 } from "@belljar/contracts";
 
 import {
@@ -25,11 +24,12 @@ import {
   SessionClosedError,
   type SessionTraceHandle,
 } from "@belljar/sdk";
-import { covers, originOf, parseAllow, policyFor } from "./allow.ts";
-import { CliError } from "./command.ts";
+import { isOfUse, parseAllow, policyFor } from "./allow.ts";
+import { CliError, isRefused } from "./command.ts";
 import { SiteTools } from "./mcp-site-tools.ts";
 import {
   answer,
+  bool,
   type Fields,
   invalid,
   type Tool,
@@ -42,6 +42,8 @@ import {
 export const DEFAULT_MAX_SESSIONS = 8;
 export const DEFAULT_TTL_MS = 5 * 60_000;
 const PAGE_LIMIT_MS = 30_000;
+/** How much of a page an answer brings that nobody asked for. */
+const UNASKED_CHARS = 2_000;
 
 export interface SessionLimits {
   /** Opens the browsers (default: local Chrome). Called when the first is wanted. */
@@ -61,6 +63,8 @@ export interface SessionLimits {
 export interface OpenRequest {
   readonly url: string;
   readonly allow?: readonly string[];
+  /** The page is wanted with the answer: all of it, or its controls. */
+  readonly snapshot?: boolean;
   readonly interactive?: boolean;
   readonly stripResources?: boolean;
   readonly readOnly?: boolean;
@@ -85,6 +89,8 @@ export class McpSession {
   url = "";
   /** The next dialog will be accepted, and only that one. */
   hasOneShotDialog = false;
+  /** Part of the page was left out of an answer, so what changed since would not tell all that is new. */
+  hasUnread = false;
   trace?: SessionTraceHandle;
   /** Two who ask for one at the same time get the same. */
   review?: Promise<Review>;
@@ -106,12 +112,25 @@ export class McpSession {
     return describeSessionCapabilities({ ...this.session.capabilities(), surface: "mcp" });
   }
 
-  /** What there is to know of a page, and then the page itself. */
-  async show(about: object, page?: PageSnapshot): Promise<ToolResult> {
+  /** What there is to know of a page, and then the page itself. Unasked, no more of it than is short. */
+  async show(about: object, page?: PageSnapshot, isAsked = true): Promise<ToolResult> {
     this.url = page?.url ?? this.url;
     await this.site.refresh(page?.webMcpTools);
+    const { tree = "", diffMode } = page ?? {};
+    const isWhole = isAsked || tree.length <= UNASKED_CHARS;
+    const isDiff = diffMode === "diff";
+    if (page) this.hasUnread = !isWhole || (isDiff && this.hasUnread);
+    // At the end of a line, if there is one.
+    const end = tree.lastIndexOf("\n", UNASKED_CHARS);
+    const cut = isDiff && !isWhole ? tree.slice(0, end > 0 ? end : UNASKED_CHARS) : undefined;
+    const note = isWhole
+      ? undefined
+      : `${isDiff ? "Only the first changes are" : "A long page, not"} shown. browser_snapshot reads it`;
     const { expiresInMs } = this;
-    return answer({ ...about, ...this.site.summary, expiresInMs, treeChars: page?.tree.length }, page?.tree);
+    return answer(
+      { ...about, ...this.site.news(), expiresInMs, treeChars: page && tree.length, note },
+      page && (isWhole ? tree : cut),
+    );
   }
 
   async startReview(reason: HandoffReason, ttlMs?: number): Promise<Review> {
@@ -159,7 +178,17 @@ export function assertWebUrl(raw: string): void {
     throw invalid(`url must be an absolute http(s) URL: ${raw}`);
 }
 
-const SESSION_ID = text("Session id from browser_open");
+/** What a session says when its browser, or its lease, is over. */
+const ENDED = ["CDP_CONNECTION_CLOSED", "LEASE_EXPIRED", "session_closed", "lease_lost", "not_found"];
+const SESSION_ID = text();
+
+/** For tools that change the page. Left out, they show what changed, as far as that is short. */
+export const SNAPSHOT = bool("true: whole page, false: none, default: short changes");
+export const LOOKS: Readonly<Record<string, "none" | "diff" | "full">> = {
+  true: "full",
+  false: "none",
+  undefined: "diff",
+};
 
 export class McpSessions {
   readonly #open = new Map<string, McpSession>();
@@ -195,7 +224,11 @@ export class McpSessions {
 
   async find(id: string): Promise<McpSession> {
     const found = this.#open.get(id);
-    if (!found) throw new CliError("unknown_session", `Unknown sessionId "${id}" (see browser_sessions)`);
+    if (!found)
+      throw new CliError(
+        "unknown_session",
+        `Unknown sessionId "${id}". browser_sessions lists those that are open`,
+      );
     return found.expiresInMs ? found : this.#expired(id, clockSays("deadline_expired"));
   }
   async #expired(id: string, why = "Open a new one"): Promise<never> {
@@ -225,13 +258,41 @@ export class McpSessions {
       run: async ({ sessionId, ...args }, signal) => {
         const on = await this.find(sessionId);
         try {
-          return await run(on, args as Parameters<typeof run>[1], signal);
+          const result = await run(on, args as Parameters<typeof run>[1], signal);
+          if (result.isError) await this.#assertThere(on);
+          return result;
         } catch (error) {
-          const isOver = error instanceof LeaseExpiredError || error instanceof SessionClosedError;
-          throw isOver ? await this.#expired(sessionId, clockSays(error.reason) ?? error.message) : error;
+          await this.#assertOpen(on, error);
+          await this.#assertThere(on);
+          throw error;
         }
       },
     });
+  }
+  /** Throws if the clock has ended the session. */
+  async #assertOpen({ id }: McpSession, error: unknown): Promise<void> {
+    const isOver = error instanceof LeaseExpiredError || error instanceof SessionClosedError;
+    const why = isOver ? clockSays(error.reason) : undefined;
+    if (why) await this.#expired(id, why);
+  }
+  /** After a failure: what else it says does not matter when the browser is gone. */
+  async #assertThere(on: McpSession): Promise<void> {
+    try {
+      await on.session.tabs();
+    } catch (error) {
+      await this.#assertOpen(on, error);
+      if (isRefused(error))
+        throw new CliError(
+          "endpoint_unavailable",
+          `The Belljar server does not answer, so nobody can say whether session "${on.id}" is still there. Try again, or start a new one with browser_open`,
+        );
+      if (!ENDED.includes(String((error as { code?: unknown }).code))) return;
+      await this.close(on.id).catch(ignored("mcp: lost session"));
+      throw new CliError(
+        "session_lost",
+        `Its browser is gone, so session "${on.id}" ended. Start a new one with browser_open`,
+      );
+    }
   }
 
   allow(given: readonly string[] = []): string[] {
@@ -247,19 +308,16 @@ export class McpSessions {
   /** Without a wish, all that belong to a site the session may reach. */
   #secretsFor(allow: readonly string[], wanted?: readonly string[]): readonly RegisterLeaseSecretRequest[] {
     const { secrets = [] } = this.limits;
-    const isOfUse = ({ allowedOrigins }: RegisterLeaseSecretRequest) =>
-      allowedOrigins.some((raw) => covers(allow, originOf(raw) ?? "*"));
-    if (!wanted) return secrets.filter(isOfUse);
+    if (!wanted) return secrets.filter((secret) => isOfUse(allow, secret));
     return [...new Set(wanted)].map((name) => {
       const secret = secrets.find((one) => one.name === name);
       if (!secret) {
-        const hint = secrets.length ? "" : " (server has no --secrets-file)";
-        throw new CliError(
-          "unknown_secret",
-          `Unknown preloaded secret handle ${JSON.stringify(name)}${hint}`,
+        throw unknownSecret(
+          name,
+          secrets.map((one) => one.name),
         );
       }
-      if (isOfUse(secret)) return secret;
+      if (isOfUse(allow, secret)) return secret;
       throw new CliError(
         "secret_origin_refused",
         `Secret handle "${name}" has no origin overlapping this session's allow-list`,
@@ -291,6 +349,7 @@ export class McpSessions {
     {
       url,
       interactive,
+      snapshot: isWanted = interactive,
       stripResources,
       readOnly,
       maxBytes,
@@ -321,21 +380,32 @@ export class McpSessions {
     try {
       for (const { name, value, ...scope } of secrets) await session.registerSecret(name, value, scope);
       const { status } = await session.goto(url, { waitUntil: "load", timeoutMs: PAGE_LIMIT_MS });
+      // Also when nobody wants to read it: it has the title, and later answers tell what changed since.
       const page = await session.snapshot({ diff: false, interactive });
       const policy = { ...policyFor(allow), ...egressPolicy };
       const opened = new McpSession(session, policy, allowDynamicMutations, this.onToolsChange);
-      const { id: sessionId, capabilities } = opened;
+      const { id: sessionId } = opened;
       const { id, preset, geo } = session.persona ?? {};
+      const { url: arrived, title } = page;
       const about = {
         sessionId,
-        ...aboutPage(page),
+        url: arrived,
+        title,
         status,
+        readOnly,
         persona: id && { id, preset, geo },
-        capabilities: summarizeSessionCapabilities(capabilities),
+        secrets: secrets.length ? secrets.map(({ name }) => name) : undefined,
       };
-      const shown = await opened.show(about, page);
+      if (isWanted) {
+        const shown = await opened.show({ ...about, ...aboutPage(page) }, page);
+        this.#open.set(sessionId, opened);
+        return shown;
+      }
+      opened.url = arrived;
+      opened.hasUnread = true;
+      await opened.site.refresh(page.webMcpTools);
       this.#open.set(sessionId, opened);
-      return shown;
+      return answer({ ...about, treeChars: page.tree.length, expiresInMs: opened.expiresInMs });
     } catch (error) {
       await session.close().catch(ignored("mcp: failed open"));
       throw error;
@@ -359,6 +429,14 @@ export class McpSessions {
     })();
     return this.#closing;
   }
+}
+
+/** A secret goes by its name, and the names are no secret. */
+export function unknownSecret(name: string, known: readonly string[]): CliError {
+  const hint = known.length
+    ? `This session has ${known.join(", ")}`
+    : "It has none: the operator lists them in a file for belljar mcp --secrets-file";
+  return new CliError("unknown_secret", `No secret ${JSON.stringify(name)} for this session. ${hint}`);
 }
 
 export const aboutPage = ({ url, title, snapshotId, nodes }: PageSnapshot) => ({

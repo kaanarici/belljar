@@ -103,6 +103,10 @@ export function evaluateTargetPolicy(
 
 export type CheckedAddress = { readonly allowed: true; readonly ip: string; readonly family: 4 | 6 };
 
+/** The name is not there, or whoever should know did not answer. */
+const whyUnknown = ({ code }: NodeJS.ErrnoException) =>
+  /NOTFOUND|NODATA|NONAME/.test(`${code}`) ? "dns_resolution_failed" : "dns_unavailable";
+
 /** Looks the destination up and checks every address it has; the one returned is the one to dial. */
 export async function resolveAndValidateTarget(
   target: ParsedTarget,
@@ -115,7 +119,8 @@ export async function resolveAndValidateTarget(
   const literal = ipBytes(target.hostname);
   const addresses = literal
     ? [{ address: target.hostname, family: literal.length === 4 ? 4 : 6 }]
-    : await dns.lookup(target.hostname, { all: true, verbatim: true }).catch(() => []);
+    : await dns.lookup(target.hostname, { all: true, verbatim: true }).catch(whyUnknown);
+  if (typeof addresses === "string") return refuse(addresses);
   const [first] = addresses;
   if (!first) return refuse("dns_resolution_failed");
   for (const { address } of addresses) {

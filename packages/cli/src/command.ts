@@ -30,12 +30,19 @@ export class CliError extends Error {
     super(message);
   }
 }
+/** A site that only sends its visitors on, as many do to their `www`. No flag helps, but the other address does. */
+function whereItLeads(why: string): string | undefined {
+  if (!why.includes("offsite_redirect_blocked")) return undefined;
+  const { protocol, host = "" } = URL.parse(/https?:\/\/\S+/.exec(why)?.[0] ?? "") ?? {};
+  const guess = host && !host.startsWith("www.") ? `, often ${protocol}//www.${host}` : "";
+  return `It leads to another site. Open that address itself${guess}`;
+}
 /** A refusal with its advice. */
 export function refusal(
   { reason, detail, ...about }: { reason: string; detail: string; target?: unknown; url?: string },
   say: AdviceWords,
 ): CliError {
-  const advice = adviceFor({ reason, detail, ...about }, say);
+  const advice = whereItLeads(detail) ?? adviceFor({ reason, detail, ...about }, say);
   return new CliError(reason, advice ? `${detail}. ${advice}` : detail);
 }
 export const badRequest = (message: string) => new CliError("bad_request", message);
@@ -79,8 +86,14 @@ export function endOf(error: unknown, otherwise: string, say: AdviceWords = FLAG
   const refs = candidates.length ? ` (candidates: ${candidates.join(", ")})` : "";
   const name = [reason, code].find(isOurs) ?? otherwise;
   const exitCode = isOurs(code) ? exitCodeOf({ code, status }) : EXIT_ERROR;
-  return new CliError(name, messageOf(error) + refs, exitCode);
+  const said = messageOf(error) + refs;
+  const advice = whereItLeads(said);
+  return new CliError(name, advice ? `${said}. ${advice}` : said, exitCode);
 }
+
+/** Nothing listens at the address. */
+export const isRefused = (error: unknown): boolean =>
+  /^(?:ECONNREFUSED|ConnectionRefused)$/.test(String((error as { code?: unknown }).code));
 
 export interface Option {
   readonly type: "string" | "boolean";
@@ -150,7 +163,7 @@ export interface Command {
   run(args: readonly string[], flags: Flags): Promise<Answer | undefined>;
 }
 
-export function helpOf({ usage, summary, options }: Command): string {
+export function helpOf({ usage, summary, options }: Pick<Command, "usage" | "summary" | "options">): string {
   // An option without help is not offered.
   const rows = Object.entries({ ...options, help: flag("Show this help text and exit") }).flatMap(
     ([name, { value, help }]) => {
@@ -181,7 +194,12 @@ export async function runCommand(
       const config = options as ParseArgsOptionsConfig;
       parsed = parseArgs({ args: [...argv], strict: true, allowPositionals: max > 0, options: config });
     } catch (error) {
-      throw badRequest(`${messageOf(error)}\n\n${help}`);
+      const [why] = messageOf(error).split(". ");
+      const words = usage
+        .split(" ")
+        .slice(0, name === "browse" ? 2 : 1)
+        .join(" ");
+      throw badRequest(`${why}. "belljar ${words} --help" lists its options`);
     }
     const { values, positionals } = parsed;
     if (positionals.length < min || positionals.length > max) throw badRequest(`Usage: belljar ${usage}`);

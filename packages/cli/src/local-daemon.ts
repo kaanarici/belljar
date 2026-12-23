@@ -77,6 +77,15 @@ export class LocalDaemon {
     return health?.ok ? last : undefined;
   }
 
+  /** Sessions with processes of their own, which the next daemon takes over. */
+  get #hasOwners(): boolean {
+    return existsSync(this.#owners) && readdirSync(this.#owners).some((name) => name.endsWith(".json"));
+  }
+  /** Whether there is anything left that could know a session. */
+  async isGone(): Promise<boolean> {
+    return !this.#hasOwners && !(await this.running());
+  }
+
   #alone<T>(work: () => Promise<T>): Promise<T> {
     mkdirSync(this.#dir, { recursive: true, mode: 0o700 });
     chmodSync(this.#dir, 0o700);
@@ -96,9 +105,7 @@ export class LocalDaemon {
 
   async #start(): Promise<Locator> {
     const idleMs = Number(process.env.BELLJAR_DAEMON_IDLE_MS);
-    const hasOwners =
-      process.env.BELLJAR_SESSION_OWNERS === "1" ||
-      (existsSync(this.#owners) && readdirSync(this.#owners).some((name) => name.endsWith(".json")));
+    const hasOwners = process.env.BELLJAR_SESSION_OWNERS === "1" || this.#hasOwners;
     const flags = {
       host: "127.0.0.1",
       port: 0,

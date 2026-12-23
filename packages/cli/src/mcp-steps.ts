@@ -23,105 +23,77 @@ import {
 } from "./mcp-tool.ts";
 
 interface StepKind extends StepShape {
-  /** As the model reads it. */
-  readonly doc: string;
+  /** What it takes, where `needs` does not say. */
+  readonly note?: string;
 }
-const step = (doc: string, needs: string[], ...takes: string[]): StepKind => ({ doc, needs, takes });
-const onTarget = (doc: string, needs: string[], ...takes: string[]) =>
-  step(doc, needs, ...takes, "snapshotId", "timeoutMs");
+const step = (needs: string[], takes: string[] = [], note?: string): StepKind => ({ needs, takes, note });
+const onTarget = (needs: string[], takes: string[] = [], note?: string) =>
+  step(needs, [...takes, "snapshotId", "timeoutMs"], note);
 const STEPS = {
-  goto: step("url (required), waitUntil?", ["url"], "waitUntil", "timeoutMs"),
-  reload: step("waitUntil?", [], "waitUntil", "timeoutMs"),
-  click: onTarget(
-    'target, button? ("right" opens the page\'s menu), count? (2 is a double click), modifiers?',
-    ["target"],
-    ...["button", "count", "modifiers"],
-  ),
-  drag: onTarget("target + to (where to drop it)", ["target", "to"]),
-  hover: onTarget("target", ["target"]),
-  fill: onTarget("target + value", ["target", "value"]),
-  type: onTarget("text, target? (default: what has the focus), delayMs?", ["text"], "target", "delayMs"),
-  press: onTarget('key (e.g. "Enter", "Control+a"), target?', ["key"], "target"),
-  select: onTarget("target + value (option value or label; a list for several)", ["target", "value"]),
-  scroll: onTarget(
-    "deltaY or deltaX (relative px) or y (absolute), target?",
-    [],
-    ...["target", "y", "deltaY", "deltaX"],
-  ),
-  back: step("no fields (history back)", [], "timeoutMs"),
-  forward: step("no fields (history forward)", [], "timeoutMs"),
-  upload: onTarget("target (file input) + files (paths that browser_upload returned)", [
-    ...["target", "files"],
-  ]),
+  goto: step(["url"], ["waitUntil", "timeoutMs"]),
+  reload: step([], ["waitUntil", "timeoutMs"]),
+  click: onTarget(["target"], ["button", "count", "modifiers"], "target, button?, count?, modifiers?"),
+  drag: onTarget(["target", "to"]),
+  hover: onTarget(["target"]),
+  fill: onTarget(["target", "value"]),
+  select: onTarget(["target", "value"], [], "target, value (or a list)"),
+  type: onTarget(["text"], ["target", "delayMs"], "text, target?"),
+  press: onTarget(["key"], ["target"], "key such as Control+a"),
+  scroll: onTarget([], ["target", "y", "deltaY", "deltaX"], "deltaY, deltaX or y"),
+  back: step([], ["timeoutMs"]),
+  forward: step([], ["timeoutMs"]),
+  upload: onTarget(["target", "files"]),
   waitFor: step(
-    "one of selector, text, networkIdle; idleMs?",
     [],
-    ...["selector", "text", "networkIdle", "idleMs", "timeoutMs"],
+    ["selector", "text", "networkIdle", "idleMs", "timeoutMs"],
+    "selector, text or networkIdle",
   ),
-  extract: step("selector?, all? (text of matching nodes)", [], "selector", "all"),
-  eval: step("fn (JS function source; needs --allow-eval)", ["fn"]),
+  extract: step([], ["selector", "all"], "selector?, all?"),
+  eval: step(["fn"], []),
 } satisfies Record<ActionStep["op"], StepKind>;
 
-const usedBy = (field: string) => {
-  const ops = Object.entries<StepKind>(STEPS).filter(([, kind]) =>
-    [...kind.needs, ...kind.takes].includes(field),
-  );
-  return `Used by ${ops.map(([op]) => op).join(", ")}.`;
-};
-const pixels = (what: string, field: string): JsonSchema => ({
-  type: "number",
-  description: `${what} ${usedBy(field)}`,
-});
 const FIELDS: Readonly<Record<string, JsonSchema>> = {
-  target: loose(
-    `@eN ref, or { role?, name?, exact? } to find a control on the page as it is now, or a CSS selector; for click, hover, drag and scroll also { x, y }, a point in the screenshot. ${usedBy("target")}`,
-    ...["string", "object"],
-  ),
-  to: loose(`Where to drop it, named like target. ${usedBy("to")}`, "string", "object"),
-  button: oneOf(["left", "right", "middle"], usedBy("button")),
-  count: whole(1, 3, `Clicks in a row. ${usedBy("count")}`),
-  modifiers: {
-    type: "array",
-    items: oneOf(["Alt", "Control", "ControlOrMeta", "Meta", "Shift"]),
-    description: `Keys held down; ControlOrMeta is Cmd on a Mac. ${usedBy("modifiers")}`,
-  },
-  value: {
-    type: ["string", "array"],
-    items: { type: "string" },
-    description: `Literal value; for select also a list of them. ${usedBy("value")}`,
-  },
-  text: text(`Text to type, or text to wait for. ${usedBy("text")}`),
-  key: text(`Key name such as Enter, Tab, ArrowDown, or keys together such as Control+a. ${usedBy("key")}`),
-  url: text(`Absolute URL. ${usedBy("url")}`),
-  waitUntil: oneOf(["commit", "domcontentloaded", "load"], usedBy("waitUntil")),
-  selector: text(`CSS selector. ${usedBy("selector")}`),
-  files: texts(`Paths that browser_upload returned, or of the session's downloads. ${usedBy("files")}`, {
-    minItems: 1,
-  }),
-  deltaY: pixels("Relative scroll in px (negative scrolls up).", "deltaY"),
-  deltaX: pixels("Relative sideways scroll in px.", "deltaX"),
-  y: pixels("Absolute scroll position in px.", "y"),
-  delayMs: whole(0, undefined, `Per-key delay. ${usedBy("delayMs")}`),
-  networkIdle: bool(usedBy("networkIdle")),
-  idleMs: whole(0, undefined, usedBy("idleMs")),
-  all: bool(`Return every match. ${usedBy("all")}`),
-  fn: text(`JS function source. ${usedBy("fn")}`),
-  snapshotId: whole(0, undefined, "Snapshot the @eN refs came from"),
+  target: loose("@eN ref, { role?, name?, exact? }, CSS selector or point { x, y }", ...["string", "object"]),
+  to: loose("", "string", "object"),
+  button: oneOf(["left", "right", "middle"]),
+  count: whole(1, 3),
+  modifiers: { type: "array", items: oneOf(["Alt", "Control", "ControlOrMeta", "Meta", "Shift"]) },
+  value: { type: ["string", "array"], items: text() },
+  text: text(),
+  key: text(),
+  url: text(),
+  waitUntil: oneOf(["commit", "domcontentloaded", "load"]),
+  selector: text(),
+  files: texts("", { minItems: 1 }),
+  deltaY: { type: "number" },
+  deltaX: { type: "number" },
+  y: { type: "number" },
+  delayMs: whole(0),
+  networkIdle: bool(),
+  idleMs: whole(0),
+  all: bool(),
+  fn: text(),
+  snapshotId: whole(0),
   timeoutMs: whole(0),
 };
 
 export function stepsSchema(allowEval: boolean): JsonSchema {
   const { fn, ...fields } = FIELDS;
+  // Which words a field takes is said when it gets another one.
+  const bare = ({ enum: _, items, ...field }: JsonSchema): JsonSchema => ({
+    ...field,
+    items: items && bare(items),
+  });
+  const named = Object.fromEntries(Object.entries(fields).map(([name, field]) => [name, bare(field)]));
   const kinds = Object.entries<StepKind>(STEPS).filter(([op]) => allowEval || op !== "eval");
-  const guide = kinds.map(([op, { doc }]) => `${op}: ${doc}`).join("; ");
+  const guide = kinds.map(([op, { needs, note = needs.join(", ") }]) => `${op} ${note}`.trim());
   return {
     type: "array",
     items: {
       type: "object",
-      description: `One action; set op plus only that op's fields. ${guide}. Targets are @eN refs from browser_snapshot, { "role": "button", "name": "Send" }, or CSS selectors. snapshotId and timeoutMs are optional on every targeted op.`,
-      properties: { op: oneOf(kinds.map(([op]) => op)), ...fields, ...(fn && allowEval && { fn }) },
+      description: guide.join("; "),
+      properties: { op: text(), ...named, ...(fn && allowEval && { fn }) },
       required: ["op"],
-      additionalProperties: false,
     },
   };
 }
@@ -151,35 +123,35 @@ const hintFor = (
 ) =>
   hasFailed(done) ? adviceFor({ reason: evidence?.reason, detail, target, url }, FIELDS_OF_TOOLS) : undefined;
 
-/** A receipt without what a model has no use for. */
+/** A receipt without what a model has no use for, or has just said itself. */
 export function compactRun(receipt: BatchActionReceipt): Record<string, unknown> {
-  const { ok, outcome, url, title, detail, effect, evidence, extracted, handoff, dialogs } = receipt;
+  const { ok, outcome, url, title, detail, effect, evidence, handoff, dialogs } = receipt;
   const refusalOf = (it: Pick<BatchActionReceipt, "effect" | "evidence">) =>
     it.effect === "refused" ? it.evidence?.reason : undefined;
+  const steps = receipt.steps.map(({ index: _, op, target, value, error, openedTab, ...rest }) => ({
+    op,
+    ok: rest.ok,
+    effect: rest.effect,
+    outcome: rest.outcome === "ok" ? undefined : rest.outcome,
+    target: rest.ok ? undefined : target,
+    hit: rest.evidence?.hit,
+    refusalReason: refusalOf(rest),
+    error,
+    hint: hintFor({ ...rest, error }, target, op === "goto" ? target : rest.url),
+    openedTab,
+    value,
+  }));
+  // A step that failed says why itself.
+  const isTold = steps.some(({ error }) => error !== undefined && error === detail);
   return {
     ok,
     outcome,
     url,
     title,
-    detail: detail || undefined,
-    refusalReason: refusalOf({ effect, evidence }),
-    // Its steps say what to do about them.
-    hint: receipt.steps.length ? undefined : hintFor({ ok, outcome, effect, evidence, error: detail }),
-    steps: receipt.steps.map(({ index, op, target, value, error, openedTab, ...rest }) => ({
-      index,
-      op,
-      ok: rest.ok,
-      target,
-      hit: rest.evidence?.hit,
-      effect: rest.effect,
-      outcome: rest.outcome,
-      refusalReason: refusalOf(rest),
-      error,
-      hint: hintFor({ ...rest, error }, target, op === "goto" ? target : rest.url),
-      openedTab,
-      value,
-    })),
-    extracted,
+    detail: (!isTold && detail) || undefined,
+    refusalReason: isTold ? undefined : refusalOf({ effect, evidence }),
+    hint: steps.length ? undefined : hintFor({ ok, outcome, effect, evidence, error: detail }),
+    steps,
     handoff: handoff?.needed ? handoff : undefined,
     dialogs,
   };

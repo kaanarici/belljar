@@ -264,7 +264,7 @@ describe("sessions on the CLI's own daemon", () => {
         "pdf",
         "dialogs",
       ] as const),
-      ...(["handoff", "tabs", "humanize"] as const),
+      ...(["handoff", "tabs", "humanize", "secrets"] as const),
     ]);
   }, 30_000);
 
@@ -343,10 +343,7 @@ describe("sessions on the CLI's own daemon", () => {
     expect((await own("status")).code).toBe(1);
     expect(JSON.parse((await own("stop")).stdout)).toMatchObject({ stopped: false });
 
-    const why = [
-      2,
-      expect.stringContaining('Session "v" ended because its server stopped. Open a new one with'),
-    ];
+    const why = [2, 'The Belljar server is gone, so session "v" ended. Run: belljar browse open <url>\n'];
     const stopped = await browse(["snapshot", "--session", "v"]);
     expect([stopped.code, stopped.stderr]).toEqual(why);
     await v("open", home);

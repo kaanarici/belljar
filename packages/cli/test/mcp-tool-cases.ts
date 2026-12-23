@@ -70,30 +70,19 @@ describe("MCP step ops (fake browser)", () => {
       const h = harness({ allowEval });
       const act = (await h.tools()).find((t) => t.name === "browser_act");
       if (!act) throw new Error("browser_act missing");
-      const item = (act.inputSchema.properties as { steps: { items: Record<string, unknown> } }).steps.items;
-      const ops = (item.properties as { op: { enum: string[] } }).op.enum;
-      expect(ops).toEqual(
-        expect.arrayContaining([
-          "click",
-          "hover",
-          "fill",
-          "type",
-          "press",
-          "select",
-          "scroll",
-          "back",
-          "forward",
-          "upload",
-          "waitFor",
-          "extract",
-          "goto",
-        ]),
+      const { items: item } = (
+        act.inputSchema.properties as { steps: { items: { description: string; properties: object } } }
+      ).steps;
+      const ops = item.description.split("; ").map((one) => one.split(" ")[0] ?? "");
+      expect(ops.toSorted()).toEqual(
+        [
+          ...["back", "click", "drag", "extract", "fill", "forward", "goto", "hover", "press", "reload"],
+          ...["scroll", "select", "type", "upload", "waitFor", ...(allowEval ? ["eval"] : [])],
+        ].toSorted(),
       );
-      expect(ops.includes("eval")).toBe(allowEval);
-      expect(Object.keys(item.properties as object)).not.toContain("secret");
-      expect(Object.keys(item.properties as object).includes("fn")).toBe(allowEval);
-      expect(String(item.description)).toContain("upload: target (file input) + files");
-      expect(item.additionalProperties).toBe(false);
+      expect(Object.keys(item.properties)).not.toContain("secret");
+      expect(Object.keys(item.properties).includes("fn")).toBe(allowEval);
+      expect(item.description).toContain("upload target, files");
       await h.handler.close();
     }
   });
@@ -103,7 +92,11 @@ describe("MCP results (fake browser)", () => {
   test("snapshot tree is a raw text block after compact metadata; TTL defaults to 5 minutes", async () => {
     const h = harness();
     try {
-      const openReply = await h.call("browser_open", { url: "https://a.test/", allow: ["https://a.test"] });
+      const openReply = await h.call("browser_open", {
+        url: "https://a.test/",
+        allow: ["https://a.test"],
+        snapshot: true,
+      });
       expect(h.log.opens[0]?.ttlMs).toBe(DEFAULT_MCP_TTL_MS);
       expect(DEFAULT_MCP_TTL_MS).toBe(300_000);
       expect(openReply.result?.content).toHaveLength(2);

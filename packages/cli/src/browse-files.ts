@@ -7,11 +7,13 @@ import type * as Contracts from "@belljar/contracts";
 import { MAX_TRACE_BYTES, saveAtomically, WIRE_LIMITS } from "@belljar/contracts";
 import type { OpenSession, SessionVerb } from "./browse-session.ts";
 import { type Answer, badRequest, type Flags, flag, option } from "./command.ts";
+import { arriving } from "./downloads.ts";
 
 const filePart = (name: string) => name.replace(/[^\w.-]/g, "_").slice(0, 64);
 /** Where `--out` says, or a private folder of its own. */
 const placeFor = (flags: Flags, kind: string, filename: string) =>
   flags.text("out") ?? join(mkdtempSync(join(tmpdir(), `belljar-${kind}-`)), filename);
+const OUT = option("<path>", "Where to save it (default: a new private folder)");
 const noneOr = (lines: readonly string[], none: string) => lines.join("\n") || none;
 
 async function record(session: OpenSession, [action]: readonly string[], flags: Flags): Promise<Answer> {
@@ -96,11 +98,12 @@ export const FILE_VERBS: Readonly<Record<string, SessionVerb>> = {
   download: {
     usage: "download <filename> [--out <path>]",
     takes: [1, 1],
-    options: { out: option() },
+    options: { out: OUT },
     async run({ files }, [filename = ""], flags) {
-      const { bytes, sha256, path } = await files.download(
+      const { bytes, sha256, path } = await arriving(
         filename,
-        placeFor(flags, "download", basename(filename)),
+        () => files.download(filename, placeFor(flags, "download", basename(filename))),
+        () => files.downloads(),
       );
       return { payload: { download: { filename, path, bytes, sha256 } }, text: path };
     },
@@ -108,7 +111,7 @@ export const FILE_VERBS: Readonly<Record<string, SessionVerb>> = {
   upload: {
     usage: "upload <localPath> [--name <filename>]",
     takes: [1, 1],
-    options: { name: option() },
+    options: { name: option("<file>", "What the page will see it called") },
     async run({ files }, [path = ""], flags) {
       if (!existsSync(path)) throw badRequest(`Cannot read ${path}: no such file`);
       const upload = await files.upload(flags.text("name") ?? basename(path), path);
@@ -117,7 +120,7 @@ export const FILE_VERBS: Readonly<Record<string, SessionVerb>> = {
   },
   pdf: {
     usage: "pdf [--out <path>] [--landscape] [--background]",
-    options: { out: option(), landscape: flag(), background: flag() },
+    options: { out: OUT, landscape: flag("Sideways"), background: flag("With the backgrounds of the page") },
     async run(session, _args, flags) {
       const { value } = await session.call("controlPdf", {
         landscape: flags.on("landscape"),
@@ -134,7 +137,7 @@ export const FILE_VERBS: Readonly<Record<string, SessionVerb>> = {
   },
   screenshot: {
     usage: "screenshot [--out <path>]",
-    options: { out: option() },
+    options: { out: OUT },
     async run(session, _args, flags) {
       const { value } = await session.call("controlScreenshot", {});
       const outPath = placeFor(flags, "screenshot", `${filePart(session.name)}.png`);
@@ -145,7 +148,7 @@ export const FILE_VERBS: Readonly<Record<string, SessionVerb>> = {
   },
   "export-api": {
     usage: "export-api --out <path>",
-    options: { out: option() },
+    options: { out: OUT },
     async run(session, _args, flags) {
       const outPath = flags.text("out");
       if (!outPath) throw badRequest("Usage: belljar browse export-api --out <path>");
@@ -162,13 +165,21 @@ export const FILE_VERBS: Readonly<Record<string, SessionVerb>> = {
   recording: {
     usage: RECORDING,
     takes: [1, 1],
-    options: { tab: option(), out: option(), "max-frames": option() },
+    options: {
+      tab: option("<targetId>", "export: only this tab"),
+      out: OUT,
+      "max-frames": option("<n>", "start: stop after so many pictures"),
+    },
     run: record,
   },
   trace: {
     usage: TRACE,
     takes: [1, 2],
-    options: { id: option(), "credentialed-gets": flag(), out: option() },
+    options: {
+      id: option("<id>", "start: what to call it"),
+      "credentialed-gets": flag("start: also what JSON GETs with a login answered"),
+      out: OUT,
+    },
     run: trace,
   },
 };

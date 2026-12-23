@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // `belljar mcp`: browsers as tools for a model, over the Model Context Protocol.
+import { resolve } from "node:path";
 import { type RegisterLeaseSecretRequest, readSecretFile, selfCommand } from "@belljar/contracts";
 import { createBrowser, loadSecretManifest, modelFromEnv } from "@belljar/sdk";
 import { isLoopbackName, parseAllow } from "./allow.ts";
@@ -19,6 +20,7 @@ const NOT_IN_ARGV: Readonly<Record<string, string>> = {
   "api-key": "--api-key-file or BELLJAR_API_KEY_FILE",
   secret: "--secrets-file or BELLJAR_MCP_SECRETS_FILE",
 };
+const PATHS = ["secrets-file", "api-key-file", "output-dir"];
 const HTTP_OPTIONS = {
   host: option("<host>", "HTTP bind host (default: 127.0.0.1)"),
   port: option("<n>", `HTTP port (default: ${DEFAULT_HTTP_PORT}; 0 = a free port)`),
@@ -96,7 +98,7 @@ export const MCP: Command = {
     "api-key-file": option("<path>", "API key for --endpoint (or BELLJAR_API_KEY_FILE / BELLJAR_API_KEY)"),
     "secrets-file": option(
       "<path>",
-      "0600 JSON secret manifest (env, literal) preloaded onto opened sessions (or BELLJAR_MCP_SECRETS_FILE)",
+      "Secrets that browser_fill_secret may use, by name: a 0600 JSON file (or BELLJAR_MCP_SECRETS_FILE)",
     ),
     "max-sessions": option("<n>", `Concurrent session cap (default: ${DEFAULT_MAX_SESSIONS})`),
     "output-dir": option(
@@ -121,7 +123,9 @@ export const MCP: Command = {
       "<name>",
       "Model name for --model-url (or BELLJAR_MODEL; key via BELLJAR_MODEL_API_KEY_FILE)",
     ),
-    "print-config": flag("Print a Claude Desktop / Cursor mcpServers JSON snippet for these flags and exit"),
+    "print-config": flag(
+      "Print these flags as mcpServers JSON, for Cursor, Claude Desktop and others, and exit",
+    ),
     ...Object.fromEntries(Object.keys(NOT_IN_ARGV).map((name) => [name, option()])),
   },
   async run(_args, flags) {
@@ -134,7 +138,15 @@ export const MCP: Command = {
       throw badRequest("--host, --port, --auth-token-file, and --allowed-hosts require --http");
     if (!flags.on("print-config")) return serve(flags, allow).then(() => undefined);
     if (isHttp) throw badRequest("--print-config describes the stdio server; drop --http");
-    const given = process.argv.slice(process.argv.indexOf("mcp")).filter((arg) => arg !== "--print-config");
+    // A client starts it in a folder of its own, where a relative path leads nowhere.
+    const paths = PATHS.flatMap((name) => flags.text(name) ?? []);
+    const given = process.argv
+      .slice(process.argv.indexOf("mcp"))
+      .filter((arg) => arg !== "--print-config")
+      .map((arg) => {
+        const [, name = "", value = arg] = /^(--[\w-]+=)(.*)$/s.exec(arg) ?? [];
+        return paths.includes(value) ? name + resolve(value) : arg;
+      });
     const [command, ...args] = [...selfCommand(), ...given];
     return { text: JSON.stringify({ mcpServers: { belljar: { command, args } } }, null, 2) };
   },

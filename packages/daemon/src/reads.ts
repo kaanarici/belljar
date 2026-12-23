@@ -12,7 +12,9 @@ import {
   type GraduatedReads,
   graduatedReadUsesLoopback,
   HttpError,
+  isDnsFailure,
   jsonReply,
+  noSiteAt,
   readJson,
   type UpstreamProxyConfig,
   WIRE_LIMITS,
@@ -118,7 +120,12 @@ export function fetchRoute(options: ReadOptions) {
       return jsonReply(200, reply, requestId);
     } catch (error) {
       const refusal =
-        error instanceof FetchPolicyError ? new HttpError(...FETCH_ERRORS[error.code], error.code) : error;
+        error instanceof FetchPolicyError
+          ? new HttpError(
+              ...FETCH_ERRORS[error.code],
+              isDnsFailure(error.detail) ? noSiteAt(asked.value.url, `${error.detail}`) : error.code,
+            )
+          : error;
       if (!(refusal instanceof HttpError)) {
         debuglog("belljar")(`fetch: ${error}`);
         record("error", {}, "unexpected_error");
