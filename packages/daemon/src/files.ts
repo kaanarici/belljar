@@ -119,15 +119,12 @@ export async function archiveLease(
   for (const trace of runtime.tracer.finished) await attempt("a trace", archiveTrace(store, lease, trace));
   const prefix = artifactKeys.archive(lease.principalId, lease.leaseId, "downloads");
   let room = MAX_LEASE_UPLOAD_TOTAL_BYTES;
-  const downloads = (await runtime.listDownloads()).slice(0, MAX_LEASE_UPLOAD_FILES);
-  for (const entry of downloads) {
-    const file = runtime.resolveDownload(entry.filename);
-    if (!file.ok || file.bytes > Math.min(MAX_UPLOAD_BYTES, room)) continue;
-    room -= file.bytes;
-    const about = { ...entry, archivedAtMs: Date.now() };
-    await attempt(
-      "a download",
-      store.put(artifactKeys.in(prefix, entry.filename), readFileSync(file.path), { about }),
-    );
+  const downloads = (await runtime.finishedDownloads()).slice(0, MAX_LEASE_UPLOAD_FILES);
+  for (const { id, path, entry } of downloads) {
+    if (entry.bytes > Math.min(MAX_UPLOAD_BYTES, room)) continue;
+    room -= entry.bytes;
+    // Not under its name: two may be one to a disk that ignores case, and a long one is too long once it is encoded.
+    const about = { ...entry, id, archivedAtMs: Date.now() };
+    await attempt("a download", store.put(artifactKeys.in(prefix, id), readFileSync(path), { about }));
   }
 }

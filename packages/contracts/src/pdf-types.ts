@@ -29,6 +29,12 @@ export interface PdfResult {
   mimeType: "application/pdf";
 }
 
+/** How a download is saved on the caller's machine. */
+export interface SaveOptions {
+  /** Without it, a file that is there already is an error, since a website may have chosen the name. */
+  readonly replace?: boolean;
+}
+
 /** One file in a lease's download directories. */
 export interface LeaseDownloadEntry {
   /** What the site called it. A second file of that name is "name (1).ext". `downloadFile` takes it. */

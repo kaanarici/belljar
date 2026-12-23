@@ -4,7 +4,10 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Downloads } from "../src/downloads.ts";
-import { listDownloads, readDownload } from "../src/session-files.ts";
+import { finishedDownloads, readDownload } from "../src/session-files.ts";
+
+const listDownloads = async (downloads: Downloads) =>
+  (await finishedDownloads(downloads)).map(({ entry }) => entry);
 
 const guid = "3f0c1a52-0000-4000-8000-000000000001";
 let tracker: Downloads;
@@ -102,4 +105,44 @@ test("a closed tracker rejects who waits", async () => {
   const pending = tracker.next(1_000);
   tracker.close();
   await expect(pending).rejects.toThrow("closed while waiting");
+});
+
+test("thousands of downloads of one name cost about what as many different names do", () => {
+  const many = (nameOf: (n: number) => string): number => {
+    const downloads = new Downloads();
+    const startedAt = performance.now();
+    for (let n = 0; n < 2_000; n++) {
+      downloads.onBegin({ guid: `${n}`, suggestedFilename: nameOf(n) });
+      downloads.onProgress({ guid: `${n}`, state: "completed" });
+    }
+    expect(new Set(downloads.receipts().map(({ filename }) => filename)).size).toBe(2_000);
+    return performance.now() - startedAt;
+  };
+  const long = "a".repeat(230);
+  const different = many((n) => `${n}.txt`);
+  // One name, and names that are one as soon as they are cut to make room for a number.
+  for (const nameOf of [
+    () => `${long}.txt`,
+    (n: number) => `${long}${n % 1_000}`.padEnd(251, "b").concat(".txt"),
+  ])
+    expect(many(nameOf)).toBeLessThan(different * 10 + 250);
+});
+
+test("a name is cut between characters, and half of one is not kept", () => {
+  const smile = "\u{1F600}".repeat(62);
+  for (const suggestedFilename of [`${smile}.txt`, `a${smile}.tx`, "half \ud83d.txt", `x.${"é".repeat(120)}`])
+    for (const id of ["one", "two", "three"]) {
+      tracker.onBegin({ guid: `${id} ${suggestedFilename}`, suggestedFilename });
+      tracker.onProgress({ guid: `${id} ${suggestedFilename}`, state: "completed" });
+    }
+  const names = tracker.receipts().map(({ filename }) => filename);
+  expect(new Set(names).size).toBe(12);
+  for (const name of names) {
+    expect([name, name.isWellFormed(), name.includes("\ufffd")]).toEqual([
+      name,
+      true,
+      name.startsWith("half"),
+    ]);
+    expect(Buffer.byteLength(name)).toBeLessThanOrEqual(255);
+  }
 });

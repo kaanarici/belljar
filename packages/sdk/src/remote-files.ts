@@ -3,6 +3,7 @@
 import { openAsBlob } from "node:fs";
 import type * as Contracts from "@belljar/contracts";
 import {
+  assertFree,
   CatalogOpError,
   HTTP_V1_ROUTES,
   isSafeBasename,
@@ -119,14 +120,14 @@ export class RemoteFiles {
     return (await this.server.json<Reply>(this.#path("/downloads"), this.access)).downloads;
   }
 
-  /** With `isNew`, fails with `EEXIST` where a file is already. */
   async download(
     filename: string,
     destPath?: string,
-    how?: { readonly isNew?: boolean },
+    { replace = false }: Contracts.SaveOptions = {},
   ): Promise<Contracts.DownloadedFile> {
+    if (destPath && !replace) assertFree(destPath);
     const path = this.#path(`/downloads/${fileSegment(filename)}`);
-    return fileOf(await this.server.send(path, this.access), filename, destPath, how);
+    return fileOf(await this.server.send(path, this.access), filename, destPath, { isNew: !replace });
   }
 
   async uploads(): Promise<StagedLeaseUpload[]> {

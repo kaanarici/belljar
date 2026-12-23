@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -213,9 +214,15 @@ func (s *BrowserSession) WaitForDownload(ctx context.Context, timeout time.Durat
 	return entry, nil
 }
 
-// DownloadFile fetches a download by its own name or the site's: into Data, or to destPath, however large. It lasts as
-// long as ctx allows.
-func (s *BrowserSession) DownloadFile(ctx context.Context, filename, destPath string) (DownloadedFile, error) {
+// SaveOptions says how DownloadFile saves.
+type SaveOptions struct {
+	// Replace a file that is there already. Without it that is an error, since a website may have chosen the name.
+	Replace bool
+}
+
+// DownloadFile fetches a download by its name: into Data, or to destPath, however large. Where a file is already the
+// error is fs.ErrExist, unless SaveOptions say to replace it. It lasts as long as ctx allows.
+func (s *BrowserSession) DownloadFile(ctx context.Context, filename, destPath string, how ...SaveOptions) (DownloadedFile, error) {
 	path := "/downloads/" + url.PathEscape(filename)
 	opts := RequestOptions{Timeout: noTimeout}
 	digest := sha256.New()
@@ -227,7 +234,17 @@ func (s *BrowserSession) DownloadFile(ctx context.Context, filename, destPath st
 		}
 		return DownloadedFile{Filename: filename, Bytes: int64(data.Len()), SHA256: hex.EncodeToString(digest.Sum(nil)), Data: data.Bytes()}, nil
 	}
-	draft, err := os.CreateTemp(filepath.Dir(destPath), "."+filepath.Base(destPath)+".*")
+	mayReplace := len(how) > 0 && how[0].Replace
+	taken := fmt.Errorf("%s already exists and was left as it is. To replace it, pass belljar.SaveOptions{Replace: true}: %w", destPath, fs.ErrExist)
+	isTaken := func() bool {
+		_, err := os.Lstat(destPath)
+		return !mayReplace && err == nil
+	}
+	if isTaken() {
+		return DownloadedFile{}, taken
+	}
+	// Not named after the file, whose name may be as long as names can be.
+	draft, err := os.CreateTemp(filepath.Dir(destPath), ".*.partial")
 	if err != nil {
 		return DownloadedFile{}, err
 	}
@@ -241,7 +258,11 @@ func (s *BrowserSession) DownloadFile(ctx context.Context, filename, destPath st
 	if err == nil {
 		err = draft.Close()
 	}
-	if err == nil {
+	if err == nil && (mayReplace || os.Link(draft.Name(), destPath) != nil) {
+		// Taken meanwhile, or a drive without links.
+		if isTaken() {
+			return DownloadedFile{}, taken
+		}
 		err = os.Rename(draft.Name(), destPath)
 	}
 	if err != nil {

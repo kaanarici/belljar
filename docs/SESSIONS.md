@@ -30,7 +30,7 @@ A session on a server is yours until the server says it is gone.
 
 ## Files
 
-[The sample](../README.md#5-upload-and-download) sends one and gets one. `waitForDownload()` returns the next download each time, and `listDownloads()` all of them. `filename` is the site's own name for it; a second `report.csv` is `report (1).csv`. An `upload` step sends only files the session was given with `uploadFile()`, and its own downloads.
+[The sample](../README.md#5-upload-and-download) sends one and gets one. `waitForDownload()` returns the next download each time, and `listDownloads()` all of them. `filename` is the site's own name for it; a second `report.csv` is `report (1).csv`. As the site chooses it, `downloadFile(name, path)` never replaces a file of yours unless you add `{ replace: true }`. An `upload` step sends only files the session was given with `uploadFile()`, and its own downloads.
 
 ## Copies
 

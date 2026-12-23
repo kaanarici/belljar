@@ -81,7 +81,7 @@ resume = session.upload_file("resume.txt")
 session.act({"op": "upload", "target": {"name": "Resume"}, "files": [resume.path]})
 session.act({"op": "click", "target": {"name": "Get CSV"}})
 file = session.wait_for_download()  # each call returns the next one
-print(file.filename, session.download_file(file.filename, "./report.csv").bytes)  # report.csv 17
+print(file.filename, session.download_file(file.filename, "./report.csv", replace=True).bytes)  # report.csv 17
 ```
 
 `upload_file(name, content)` takes bytes or an open file. Both directions stream, up to 100 MiB.

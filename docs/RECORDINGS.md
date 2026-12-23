@@ -32,7 +32,7 @@ In the shell: `belljar browse trace start` and `stop --out run.belljartrace`, th
 
 ## Read it after the session
 
-`listTraces()` and `downloadTrace()` work until the session closes. On a server that has storage, the recording and the downloads stay readable with the API key. Start every daemon and router with the same `--artifact-store-dir <dir>`, or `--artifact-store-s3-bucket <name>` for S3, R2 or MinIO. This program needs `BELLJAR_ENDPOINT` and `BELLJAR_API_KEY`:
+`listTraces()` and `downloadTrace()` work until the session closes. On a server that has storage, the recording and the first 16 downloads stay readable with the API key. Start every daemon and router with the same `--artifact-store-dir <dir>`, or `--artifact-store-s3-bucket <name>` for S3, R2 or MinIO. This program needs `BELLJAR_ENDPOINT` and `BELLJAR_API_KEY`:
 
 ```ts
 import { createBrowser } from "@belljar/sdk";

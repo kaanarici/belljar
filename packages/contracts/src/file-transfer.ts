@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { createReadStream, linkSync, lstatSync, mkdirSync, renameSync, rmSync } from "node:fs";
 import { type FileHandle, open } from "node:fs/promises";
 import { dirname, join, parse } from "node:path";
+import { CatalogOpError } from "./op-error.ts";
 import { ignored } from "./process.ts";
 
 /** Header naming a streamed upload when the `filename` query parameter is absent. */
@@ -14,17 +15,32 @@ export function isSafeBasename(name: string): boolean {
   return bytes > 0 && bytes <= 255 && name !== "." && !/[/\\\p{Cc}]|\.\./u.test(name);
 }
 
-/** `name`, or "name (1).ext" as a browser has it when that is taken, and still short enough for a name. */
-export function freeName(name: string, isTaken: (name: string) => boolean): string {
-  const { name: stem, ext } = parse(name);
-  let free = name;
-  for (let count = 1; isTaken(free); count += 1) {
-    const end = ` (${count})${ext}`;
-    let start = stem;
-    while (start && Buffer.byteLength(start + end) > 255) start = start.slice(0, -1);
-    free = start + end;
+const MAX_NAME_BYTES = 255;
+/** Longer than " (9999999)". */
+const MARK_BYTES = 12;
+/** The names of one folder: a second "a.txt" is "a (1).txt", as a browser has it, and still short enough for a name. */
+export class FreeNames {
+  readonly #taken = new Set<string>();
+  /** The next number to try, so that the thousandth file of a name costs what the second does. */
+  readonly #next = new Map<string, number>();
+
+  take(name: string): string {
+    const { ext } = parse(name);
+    const end = Buffer.byteLength(ext) > MAX_NAME_BYTES / 2 ? "" : ext;
+    const stem = Buffer.from(name.slice(0, name.length - end.length));
+    const room = MAX_NAME_BYTES - MARK_BYTES - Buffer.byteLength(end);
+    // As a stream, the decoder keeps back a character that was cut in two.
+    const start = new TextDecoder("utf-8", { ignoreBOM: true }).decode(stem.subarray(0, room), {
+      stream: true,
+    });
+    const key = JSON.stringify([start, end]);
+    let free = name;
+    let count = this.#next.get(key) ?? 1;
+    while (this.#taken.has(free)) free = `${start} (${count++})${end}`;
+    this.#next.set(key, count);
+    this.#taken.add(free);
+    return free;
   }
-  return free;
 }
 
 /** A streamed body passed `limit` bytes; the partial file is already gone. */
@@ -93,12 +109,23 @@ export function moveToFree(path: string, destPath: string): void {
   }
 }
 
+/** Throws where a file is already. Nothing a website names may replace one of the caller's. */
+export function assertFree(destPath: string): void {
+  if (lstatSync(destPath, { throwIfNoEntry: false })) throw taken(destPath);
+}
+const taken = (destPath: string) =>
+  new CatalogOpError(
+    "invalid_argument",
+    "file_exists",
+    `${destPath} already exists and was left as it is. To replace it, pass { replace: true } after the path`,
+  );
+
 /** Streams `source` to a private file beside `destPath`, then moves it into place. */
 export async function saveAtomically(
   destPath: string,
   source: AsyncIterable<Uint8Array> | Uint8Array,
   maxBytes: number,
-  /** Fails with `EEXIST` instead of replacing a file. */
+  /** Fails with `file_exists` instead of replacing a file. */
   { isNew = false } = {},
 ): Promise<WrittenFile> {
   const dir = dirname(destPath);
@@ -109,6 +136,8 @@ export async function saveAtomically(
   try {
     if (isNew) moveToFree(partial, destPath);
     else renameSync(partial, destPath);
+  } catch (error) {
+    throw (error as NodeJS.ErrnoException).code === "EEXIST" ? taken(destPath) : error;
   } finally {
     rmSync(partial, { force: true });
   }

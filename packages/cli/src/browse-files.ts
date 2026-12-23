@@ -110,10 +110,10 @@ export const FILE_VERBS: Readonly<Record<string, SessionVerb>> = {
         const exists = () => new CliError("file_exists", `${path} already exists; choose another --out`);
         if (existsSync(path)) throw exists();
         try {
-          const { bytes, sha256 } = await files.download(filename, path, { isNew: true });
+          const { bytes, sha256 } = await files.download(filename, path);
           return { payload: { download: { filename, path, bytes, sha256 } }, text: path };
         } catch (error) {
-          throw (error as NodeJS.ErrnoException).code === "EEXIST" ? exists() : error;
+          throw (error as { reason?: unknown }).reason === "file_exists" ? exists() : error;
         }
       };
       return arriving(filename, save, list);
