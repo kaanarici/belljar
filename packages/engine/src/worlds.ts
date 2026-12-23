@@ -16,10 +16,13 @@ export interface PageModule {
   readonly isReadOnly?: boolean;
 }
 
+/** Without what only people read: the page gets all of it once per document. */
+const lean = (source: string) => source.replace(/^\s+(?:\/\/.*|\/\*\*.*\*\/)?$|^\s+/gm, "");
+
 /** Ways to read a page that scripts of the page cannot bend, and the snapshot. */
 export const DOM: PageModule = {
   name: "dom",
-  source: `(() => {
+  source: lean(`(() => {
 ${ISOLATED_PRISTINE_DOM_HELPERS}
 ${SNAPSHOT_SOURCE}
   return Object.freeze({
@@ -31,7 +34,7 @@ ${SNAPSHOT_SOURCE}
     __belljarProbeTarget, __belljarResolveAll, __belljarTextIncludes, __belljarWalkVisible,
     snapshot: __belljarSnapshot,
   });
-})()`,
+})()`),
 };
 
 interface World {

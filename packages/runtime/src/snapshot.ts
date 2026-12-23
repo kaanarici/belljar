@@ -13,15 +13,18 @@ import {
 } from "@belljar/contracts";
 import type { QuietBrowserControl } from "@belljar/engine";
 import type { CrossOriginFramePlaceholder, RawSnapshotResult, RefScope } from "@belljar/engine/internal";
-import {
-  assertSnapshotBudget,
-  cutNotice,
-  estimateTokens,
-  LEAST_TOKENS,
-  trimTree,
-} from "./snapshot-budget.ts";
+import { assertSnapshotBudget, estimateTokens, trimTree } from "./snapshot-budget.ts";
 import { snapshotDiff } from "./snapshot-diff.ts";
-import { interactiveTree, projectSnapshotQuery, REF_SLOT } from "./snapshot-tree.ts";
+import { type Lengths, REF, shorten, writeLine } from "./snapshot-lines.ts";
+import { scanSnapshot } from "./snapshot-search.ts";
+import { interactiveTree, nodesOn, projectSnapshotQuery } from "./snapshot-tree.ts";
+
+/** What was read of a page, its lines written. Text is whole in them. */
+type ReadPage = Omit<RawSnapshotResult, "lines" | "documentId"> & {
+  readonly lines: readonly string[];
+  readonly documentId?: number;
+};
+type Mutable<T> = { -readonly [K in keyof T]: T[K] };
 
 /** `@fKeN` -> frame `K` and its in-frame ref `@eN`. */
 export function parseFrameRef(ref: string): { frameIndex: number; ref: string } | undefined {
@@ -34,10 +37,11 @@ const MAX_FRAME_NESTING = 3;
 /** So close must a frame be to its `<iframe>` to be taken for the one in it. */
 const SAME_PLACE_PX = 4;
 
-type Limited = SnapshotOptions & { readonly maxNodes: number };
+type LookOptions = SnapshotOptions & { readonly search?: string; readonly contextLines?: number };
+type Limited = LookOptions & { readonly maxNodes: number };
 /** Whoever asks for something is told about the whole page, and so the answer gets a limit instead. */
-export function withLimits(options: SnapshotOptions): Limited {
-  const isAsking = Boolean(options.query?.trim());
+export function withLimits(options: LookOptions): Limited {
+  const isAsking = options.search !== undefined || Boolean(options.query?.trim());
   const { maxNodes, budgetTokens = isAsking && maxNodes === undefined ? MAX_SEARCH_TOKENS : undefined } =
     options;
   return { ...options, maxNodes: maxNodes ?? (isAsking ? MAX_SNAPSHOT_NODES : SNAPSHOT_NODES), budgetTokens };
@@ -69,10 +73,10 @@ function matchFrames(places: readonly CrossOriginFramePlaceholder[], frames: rea
 
 /** A frame as a part of the page around it: indented, its refs named after it, its places seen from outside. */
 function embed(
-  frame: RawSnapshotResult,
+  frame: ReadPage,
   index: number,
   { depth, content, framePath }: CrossOriginFramePlaceholder,
-): RawSnapshotResult {
+): ReadPage {
   const named = (ref: string) => ref.replace("@e", `@f${index}e`);
   const pad = "  ".repeat(depth);
   const [title = "", ...rest] = frame.lines;
@@ -89,7 +93,7 @@ function embed(
   });
   return {
     ...frame,
-    lines: lines.map((line) => pad + line.replace(REF_SLOT, (_, role, ref) => role + named(ref))),
+    lines: lines.map((line) => pad + line.replace(REF, named)),
     nodes: Object.fromEntries(nodes),
   };
 }
@@ -97,23 +101,29 @@ function embed(
 /** Puts what is in frames of other sites where the page only says that there is one. Never fails for a frame. */
 async function withFrames(
   control: QuietBrowserControl,
-  page: RawSnapshotResult,
+  page: ReadPage,
   options: Limited,
   scope: RefScope,
-): Promise<RawSnapshotResult> {
+  write: (raw: RawSnapshotResult, maxNodes?: number) => ReadPage,
+): Promise<ReadPage> {
   if (!page.crossOriginFrames?.length) return page;
   const frames = (await control.targets.listFrames().catch(ignored("snapshot: frames"))) ?? [];
-  const fill = async (doc: RawSnapshotResult, index?: number, level = 1): Promise<RawSnapshotResult> => {
-    const { crossOriginFrames: places = [], ...whole } = doc;
+  const fill = async (doc: ReadPage, index?: number, level = 1): Promise<ReadPage> => {
+    const { crossOriginFrames: places = [], ...rest } = doc;
+    const whole: Mutable<ReadPage> = rest;
     if (level > MAX_FRAME_NESTING) return doc;
     const children = frames.filter(({ parentFrameIndex }) => parentFrameIndex === index);
     const maxNodes = Math.max(LEAST_NODES_IN_FRAME, options.maxNodes - doc.nodeCount);
-    const inner = new Map<number, RawSnapshotResult>();
+    const inner = new Map<number, ReadPage>();
     const read = async ([place, frameIndex]: [CrossOriginFramePlaceholder, number]) => {
       const frame = await control
         .walk({ ...options, maxNodes }, scope, frameIndex)
         .catch(ignored("snapshot: frame"));
-      if (frame) inner.set(place.line, embed(await fill(frame, frameIndex, level + 1), frameIndex, place));
+      if (frame)
+        inner.set(
+          place.line,
+          embed(await fill(write(frame, maxNodes), frameIndex, level + 1), frameIndex, place),
+        );
     };
     await Promise.all([...matchFrames(places, children)].map(read));
     whole.lines = doc.lines.flatMap((line, i) => inner.get(i)?.lines ?? line);
@@ -129,16 +139,30 @@ async function withFrames(
 }
 
 /** Every control on the page and in its frames as they are now, for a step that names its target. */
-export async function lookUpControls(control: QuietBrowserControl): Promise<RawSnapshotResult["nodes"]> {
+export async function lookUpControls(control: QuietBrowserControl): Promise<ReadPage["nodes"]> {
   const options = { interactive: true, maxNodes: Number.MAX_SAFE_INTEGER };
   const scope = { refs: "named" } as const;
-  return (await withFrames(control, await control.walk(options, scope), options, scope)).nodes;
+  const unwritten = (raw: RawSnapshotResult): ReadPage => ({ ...raw, lines: raw.lines.map(() => "") });
+  return (await withFrames(control, unwritten(await control.walk(options, scope)), options, scope, unwritten))
+    .nodes;
 }
 
-/** The numbers of the snapshots of a page, and what each kind of look saw last. */
+const DEFAULT_LENGTHS: Lengths = { text: 3_000, address: 200 };
+
+/** A page somebody was given, whole or as what had changed since the one before. */
+interface Given {
+  readonly snapshotId: number;
+  readonly documentId?: number;
+  readonly lines: readonly string[];
+}
+
+/**
+ * The numbers of the snapshots of a page, and what the caller was given last by each kind of look. Only that can be
+ * the base of a difference, and only while the document is still the same.
+ */
 export class SnapshotTracker {
   #latest = 0;
-  readonly #seen = new Map<string, { readonly snapshotId: number; readonly lines: readonly string[] }>();
+  readonly #given = new Map<string, { readonly last: Given; readonly asked?: Given }>();
 
   get latestSnapshotId(): number {
     return this.#latest;
@@ -147,44 +171,63 @@ export class SnapshotTracker {
     return ++this.#latest;
   }
   resetBaselines(): void {
-    this.#seen.clear();
+    this.#given.clear();
   }
 
+  /**
+   * `isAttached`: the page comes along with something else, such as the receipt of an action. A caller may not have
+   * looked at it, so a later look builds on it only when it asks for a difference.
+   */
   finalize(
-    raw: RawSnapshotResult,
+    raw: ReadPage,
     targetId: string,
-    { budgetTokens, diff: wantsDiff = true, resetDiff, ...options }: SnapshotOptions,
+    { budgetTokens, diff: wantsDiff, resetDiff, search, contextLines, ...options }: LookOptions,
     snapshotId: number,
     snapshotMs: number,
     capturedAtMs: number,
+    isAttached = false,
   ): PageSnapshot {
     const query = options.query?.trim().toLowerCase() ?? "";
     const found = query ? projectSnapshotQuery(raw, query) : raw;
-    const view = options.interactive ? interactiveTree(found) : found;
+    const wanted = options.interactive ? interactiveTree(found) : found;
+    const searchMatch =
+      search === undefined ? undefined : scanSnapshot(wanted.lines, search, { contextLines, budgetTokens });
+    const matches = searchMatch?.matchText.split("\n");
+    const view = matches ? { lines: matches, nodes: nodesOn(matches, wanted.nodes) } : wanted;
     const { maxNodes = SNAPSHOT_NODES, maxTextLength, includeText, interactive = false } = options;
-    const notice = raw.truncated ? cutNotice(maxNodes) : "";
+    const lengths = maxTextLength
+      ? { text: maxTextLength, address: Math.max(maxTextLength, DEFAULT_LENGTHS.address) }
+      : DEFAULT_LENGTHS;
+    const short = view.lines.map((line) => shorten(line, lengths));
+    if (short.some((line, i) => line !== view.lines[i]))
+      short.push(
+        "  ... (+N characters: so much was cut there. To read it, search for it or raise maxTextLength)",
+      );
     // Before the difference is taken, so that it is one to what the caller has seen.
-    const room = budgetTokens && Math.max(LEAST_TOKENS, budgetTokens - estimateTokens(notice));
-    const { lines, nodes, kept } = trimTree(view.lines, view.nodes, room);
+    const { lines, nodes, kept } = trimTree(short, view.nodes, budgetTokens);
+    const isCut = raw.truncated || searchMatch?.truncated || kept < short.length;
     const kind = JSON.stringify([
       targetId,
       maxNodes,
-      maxTextLength ?? 120,
+      maxTextLength,
       includeText ?? !interactive,
       interactive,
       query,
       budgetTokens,
     ]);
-    const before = this.#seen.get(kind);
-    this.#seen.set(kind, { snapshotId, lines });
+    const before = this.#given.get(kind);
+    const base = isAttached || wantsDiff ? before?.last : before?.asked;
+    const isUnseen = search !== undefined || (resetDiff && wantsDiff === false);
+    const now = { snapshotId, documentId: raw.documentId, lines };
+    if (!isUnseen) this.#given.set(kind, { last: now, asked: isAttached ? before?.asked : now });
 
     const whole = lines.join("\n");
     const diff =
-      before && wantsDiff && !resetDiff
-        ? snapshotDiff(before.lines, lines, snapshotId, before.snapshotId)
+      base && base.documentId === raw.documentId && wantsDiff !== false && !resetDiff && !isUnseen
+        ? snapshotDiff(base.lines, lines, snapshotId, base.snapshotId)
         : undefined;
     const isShorter = diff !== undefined && diff.length < whole.length;
-    const tree = [isShorter ? diff : whole, notice || []].flat().join("\n");
+    const tree = isShorter ? diff : whole;
     const estimatedTokens = estimateTokens(tree);
     return attachSnapshotHelpers(
       defined({
@@ -201,7 +244,8 @@ export class SnapshotTracker {
         webMcpTools: raw.webMcpTools ?? [],
         snapshotMs,
         capturedAtMs,
-        truncated: notice || kept < view.lines.length ? true : undefined,
+        truncated: isCut || undefined,
+        searchMatch,
       }),
     );
   }
@@ -210,27 +254,36 @@ export class SnapshotTracker {
 /** Walks the page and its frames. `isReadOnly` leaves the refs that actions resolve against alone. */
 export async function captureSnapshot(
   control: QuietBrowserControl,
-  { signal: _, ...wanted }: SnapshotOptions,
+  { signal: _, ...asked }: LookOptions,
   tracker: SnapshotTracker,
   {
     isReadOnly = control.capability === "read",
     taken,
+    isAttached,
+    redact = (raw) => raw,
   }: {
     isReadOnly?: boolean;
     /** A walk that came along with something else, stamped with the tracker's next id. */
     taken?: { readonly raw: RawSnapshotResult; readonly ms: number };
+    isAttached?: boolean;
+    /** Takes secrets out, while everything is still as the page had it. */
+    redact?: (raw: RawSnapshotResult) => RawSnapshotResult;
   } = {},
 ): Promise<PageSnapshot> {
-  const options = withLimits(wanted);
+  const options = withLimits(asked);
   if (options.budgetTokens !== undefined) assertSnapshotBudget(options.budgetTokens);
   const start = performance.now();
   const capturedAtMs = Date.now();
   const snapshotId = tracker.nextSnapshotId();
   const scope: RefScope = isReadOnly ? { refs: "read_only" } : { refs: "owner", snapshotId };
-  const top = taken?.raw ?? (await control.walk(options, scope));
-  const raw = await withFrames(control, top, options, scope);
+  const write = (raw: RawSnapshotResult, maxNodes = options.maxNodes): ReadPage => {
+    const page = redact(raw);
+    return { ...page, lines: page.lines.map((line) => writeLine(line, page.nodes, maxNodes)) };
+  };
+  const top = write(taken?.raw ?? (await control.walk(options, scope)));
+  const raw = await withFrames(control, top, options, scope, write);
   const ms = Math.max(1, Math.round(taken?.ms ?? performance.now() - start));
-  return tracker.finalize(raw, control.sessionId, options, snapshotId, ms, capturedAtMs);
+  return tracker.finalize(raw, control.sessionId, options, snapshotId, ms, capturedAtMs, isAttached);
 }
 
 /** Where a snapshot came from, in numbers. */

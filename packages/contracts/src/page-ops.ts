@@ -13,18 +13,25 @@ export interface PageOpField {
 /** What one snapshot reads of a page. A `query` or a `search` reads as far as anything may. */
 export const SNAPSHOT_NODES = 500;
 export const MAX_SNAPSHOT_NODES = 10_000;
+/** The longest piece of text that is not cut. */
+export const MAX_SNAPSHOT_TEXT = 100_000;
 /** The longest answer to a `query` or a `search`. */
 export const MAX_SEARCH_TOKENS = 25_000;
-
 const SNAPSHOT_FIELDS = {
   maxNodes: {
     type: "integer",
     min: 1,
     max: MAX_SNAPSHOT_NODES,
     mcp: true,
-    description: "Maximum DOM nodes to collect",
+    description: "Maximum lines and controls to read (default 500). What is on the screen is read first.",
   },
-  maxTextLength: { type: "integer", min: 1, max: 10_000, description: "Maximum text characters per node" },
+  maxTextLength: {
+    type: "integer",
+    min: 1,
+    max: MAX_SNAPSHOT_TEXT,
+    mcp: true,
+    description: "Maximum characters of one piece of text (default 3000). What is cut is counted.",
+  },
   includeText: { type: "boolean", description: "Include non-interactive text nodes" },
   interactive: {
     type: "boolean",
@@ -120,7 +127,7 @@ export const PAGE_OPS = {
     fields: SNAPSHOT_FIELDS,
     title: "Snapshot page",
     description:
-      "Return metadata JSON, then the page's accessibility tree (stable @eN refs) as a raw text block. With search, the second block holds only matching lines plus their ancestors (refs are not renumbered).",
+      "Return metadata JSON, then the page as text in reading order, as a raw text block. A control in a sentence is [its words @eN address]; other text holds no refs. Open popups come first. With search, the second block holds only matching lines plus their ancestors, from the whole page (refs are not renumbered).",
   },
   watch: {
     fields: WATCH_FIELDS,

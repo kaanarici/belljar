@@ -10,6 +10,7 @@ import type {
 import { SnapshotTracker } from "./snapshot.ts";
 import { assertSnapshotBudget, estimateTokens, trimTree } from "./snapshot-budget.ts";
 import { unifiedLineDiff } from "./snapshot-diff.ts";
+import { REF } from "./snapshot-lines.ts";
 import { pause } from "./waiting.ts";
 
 const MAX_STREAMS = 8;
@@ -60,7 +61,7 @@ class WatchStream {
     const wanted = { diff: false, readOnly: true, query, interactive };
     const page = await this.source.captureReadOnlySnapshot(this.#tracker, wanted);
     // Refs of another kind: nobody can click what was only watched.
-    const all = page.tree.replace(/@(f\d+)?e(\d+)/g, "@$1w$2").split("\n");
+    const all = page.tree.replace(REF, (ref) => ref.replace("e", "w")).split("\n");
     const { lines, kept } = trimTree(all, page.nodes, budgetTokens);
     const { url, snapshotId, truncated = kept < all.length } = page;
     return { url, snapshotId, tree: lines.join("\n"), truncated };

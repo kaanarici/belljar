@@ -218,26 +218,49 @@ export class RemoteSession implements Backend.SessionBackend {
   async snapshot(
     options: Contracts.SnapshotOptions & Contracts.SnapshotCatalogInput = {},
   ): Promise<Contracts.PageSnapshot> {
-    return attachSnapshotHelpers(
-      await this.#call("snapshot", wireOptions(options) ?? {}, { signal: options.signal }),
-    );
+    const page = await this.#call("snapshot", wireOptions(options) ?? {}, { signal: options.signal });
+    return this.#hasBase(page)
+      ? attachSnapshotHelpers(page)
+      : this.snapshot({ ...options, diff: false, resetDiff: undefined });
+  }
+  /** The pages this program was given. Another one with the same session may have been given others. */
+  readonly #given = new Set<number>();
+  #hasBase({ snapshotId, diffMode, tree }: Contracts.SnapshotCatalogResult): boolean {
+    const [, base] = /^# diff snap=\d+ base=(\d+)/.exec(diffMode === "diff" ? tree : "") ?? [];
+    const isGiven = base === undefined || this.#given.has(Number(base));
+    if (isGiven) this.#given.add(snapshotId);
+    return isGiven;
+  }
+  /** The action is done, so its receipt comes back whatever becomes of the page. */
+  async #withPage<R extends Contracts.ActReceipt | Contracts.BatchActionReceipt>(
+    receipt: R,
+    options?: Contracts.SnapshotOptions,
+  ): Promise<R> {
+    const { snapshot } = receipt;
+    if (snapshot)
+      receipt.snapshot = this.#hasBase(snapshot)
+        ? attachSnapshotHelpers(snapshot)
+        : await this.snapshot({ ...options, diff: false }).catch(ignored("remote: page after an action"));
+    return receipt;
   }
   watchPoll = (options: Contracts.WatchCatalogInput = {}): Promise<Contracts.WatchCatalogResult> =>
     this.#call("watch", options);
   watch = (options?: Contracts.WatchOptions): AsyncGenerator<Contracts.WatchEvent, void, void> =>
     streamWatch(this.watchPoll, options);
   async act(step: Contracts.ActionStep, options?: Contracts.ActOptions): Promise<Contracts.ActReceipt> {
-    const receipt = await this.#call("act", { step, options: wireOptions(options) }, options);
-    if (receipt.snapshot) receipt.snapshot = attachSnapshotHelpers(receipt.snapshot);
-    return receipt;
+    return this.#withPage(
+      await this.#call("act", { step, options: wireOptions(options) }, options),
+      options?.returnSnapshotOptions,
+    );
   }
   async run(
     steps: readonly Contracts.ActionStep[],
     options?: Contracts.BatchRunOptions,
   ): Promise<Contracts.BatchActionReceipt> {
-    const receipt = await this.#call("run", { steps, options: wireOptions(options) }, options);
-    if (receipt.snapshot) receipt.snapshot = attachSnapshotHelpers(receipt.snapshot);
-    return receipt;
+    return this.#withPage(
+      await this.#call("run", { steps, options: wireOptions(options) }, options),
+      options?.returnSnapshotOptions,
+    );
   }
   async screenshot(): Promise<Uint8Array> {
     return new Uint8Array(Buffer.from((await this.#call("controlScreenshot", {})).base64, "base64"));

@@ -78,8 +78,16 @@ console.log((await session.snapshot()).tree);
 A step names its target as the page does: `{ role: "button", name: "Send" }`, or just `{ name: "Email" }`. A part of the name is enough, in any case. The page is looked at when the step runs, for up to 3 seconds if the control is not there yet, so no snapshot is needed first. When several fit, the step is refused and lists them; `exact: true` asks for the whole name. `snapshot().find({ role, name })` follows the same rule.
 
 - `allow` is the egress allow-list. Leave it out and `goto()` fails closed. `allow: ["*"]` opens the public web but still blocks private, loopback, link-local and cloud-metadata addresses. `http://shop.com` and `https://shop.com` are two addresses: list both when the site sends http visitors to https. A redirect is followed to any address the list allows, so list `https://www.shop.com` too if `https://shop.com` sends visitors there. `egressPolicy: { followOffsiteRedirects: false }` (`egress` in Python, `Egress` in Go) refuses redirects to another origin, except from a site's http address to its own https one.
-- `snapshot()` returns the page's accessibility tree. Each interactive node gets a ref such as `@e7`, which is what a model passes as `target`. CSS selectors work too.
-- One snapshot reads 500 nodes. When the page goes on, the snapshot has `truncated: true` and its last line says so. `browse snapshot --search "text"`, `session.searchSnapshot("text")` and MCP `search` look through up to 10,000 nodes.
+- `snapshot()` returns the page as text, in the order a person reads it. Links, buttons and fields stay in their sentences, each with a ref, which is what a model passes as `target`. CSS selectors work too.
+
+  ```text
+  text "The first web browser, called [WorldWideWeb @e99 /wiki/WorldWideWeb], was created in 1990."
+  button @e7 "Sign in"
+  ```
+
+  Addresses on the page's own site leave the site out. Text of the page can't pass for a ref: there, `@e7` is written `\@e7`.
+- An open dialog, menu, list, calendar or alert comes first. A long page is read from the screen on, up to 500 lines and controls. Whatever is cut, there or in a long text, says so and how to get it, and a page that goes on has `truncated: true`. `snapshot({ search: "refund" })`, `searchSnapshot(/refund/)`, `browse snapshot --search` and MCP `search` look through up to 10,000, and `maxNodes` and `maxTextLength` raise the limits.
+- A second `snapshot()` tells only what changed since the one before, if the page is still the same document. `diff: false` always returns all of it.
 - To find controls on a long page, use `session.snapshot({ interactive: true, diff: false })`, `browse snapshot --interactive` or `interactive: true` on MCP `browser_open` and `browser_snapshot`. The view keeps the page header and each control's ancestors. Use a full snapshot to read status messages. Each view tracks its own diffs.
 - `goto()` waits up to 30 s for a page on every client; `timeoutMs` changes that. A page that takes longer returns the outcome `action_unknown_after_dispatch` with "navigation timed out after 30 s", so check `receipt.outcome`. A site the session may not reach throws.
 - To use a daemon or router instead of local Chrome, pass `createBrowser({ endpoint, apiKey })`. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). When every browser is busy, `open()` throws `LeaseRefusedError`; `open({ waitMs: 60_000 })` waits for one instead.

@@ -5,6 +5,7 @@ import {
   describeSessionCapabilities,
   ignored,
   MAX_SNAPSHOT_NODES,
+  MAX_SNAPSHOT_TEXT,
 } from "@belljar/contracts";
 import type * as Runtime from "@belljar/runtime";
 import {
@@ -276,7 +277,7 @@ export class BrowserSession {
         reason,
         receipt,
         screenshot: () => this.screenshot(),
-        snapshot: () => this.snapshot(),
+        snapshot: () => this.snapshot({ diff: false, resetDiff: true }),
       };
       const target = await this.#hooks.onRefusal(refusal, audit);
       const elsewhere = target && withTarget(step, target);
@@ -360,7 +361,12 @@ export class BrowserSession {
       const { snapshotId, searchMatch } = await this.snapshot({ ...look, ...wanted, search: pattern });
       if (searchMatch) return { snapshotId, ...searchMatch };
     }
-    const whole = { maxNodes: MAX_SNAPSHOT_NODES, ...look, budgetTokens: undefined };
+    const whole = {
+      maxNodes: MAX_SNAPSHOT_NODES,
+      maxTextLength: MAX_SNAPSHOT_TEXT,
+      ...look,
+      budgetTokens: undefined,
+    };
     const page =
       snapshot ??
       (await this.snapshot(whole).catch((error: { code?: string }) => {

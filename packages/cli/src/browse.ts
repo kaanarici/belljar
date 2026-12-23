@@ -50,8 +50,9 @@ const HELP = [
   "      [--workspace ID]               Stage a persistent workspace's files where upload steps can read them",
   "      [--extension-id ID]...         Load an uploaded confined MV3 extension (repeatable, max 8; see belljar extension)",
   "  goto <url>                         Navigate the open session (a page gets 30 s to load)",
-  "  snapshot [--diff] [--query TEXT] [--search TEXT] [--interactive] [--max-nodes N] [--read-only]  Show the page tree",
-  "      Reads 500 nodes and says so when the page goes on; --query, --search and --max-nodes read up to 10000",
+  "  snapshot [--diff] [--search TEXT] [--query TEXT] [--interactive] [--max-nodes N] [--max-text-length N] [--read-only]",
+  "                                     Show the page as text with @eN refs (--diff: only what changed)",
+  "      Reads 500 nodes and says what it left out; --search, --query and --max-nodes read up to 10000",
   "  watch [--after N] [--limit N] [--wait-ms MS] [--query TEXT] [--interactive]     Read changed events from cursor",
   "  click <target>                     Click a control. A target is --name N [--role R] [--exact], such as",
   "                                     --name Send --role button, or an @eN ref, or a CSS selector",
@@ -324,10 +325,14 @@ const PAGE_VERBS: Readonly<Record<string, SessionVerb>> = {
       };
     },
   },
-  snapshot: reading("snapshot", snapshotInput, async (session, args) => {
-    const { value: snapshot } = await session.call("snapshot", args);
-    return { payload: { snapshot }, text: snapshot.tree };
-  }),
+  snapshot: reading(
+    "snapshot",
+    snapshotInput,
+    async (session, { diffOnly = false, diff = diffOnly, ...args }) => {
+      const { value: snapshot } = await session.call("snapshot", { ...args, diff });
+      return { payload: { snapshot }, text: snapshot.tree };
+    },
+  ),
   watch: reading("watch", watchInput, async (session, args) => {
     const { value: watch } = await session.call("watch", args);
     const { cursor, events, reset, resetReason = "cursor_reset" } = watch;

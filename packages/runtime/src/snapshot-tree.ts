@@ -2,12 +2,12 @@
 // The lines of a snapshot: which element each one is, what it is inside of, and which of them to show.
 import type { PageSnapshot } from "@belljar/contracts";
 
+import { isCut, REF } from "./snapshot-lines.ts";
+
 type View = { readonly lines: readonly string[]; readonly nodes: PageSnapshot["nodes"] };
 
-/** Only the place after the role holds a ref: `@eN`, or `@fKeN` in frame `K`. The text of a page may look like one. */
-export const REF_SLOT = /^(\s*(?:[-+~] )?[\w-]+(?: [\w-]+)* )(@(?:f\d+)?e\d+)(?= |$)/;
-
-export const lineRef = (line: string): string | undefined => REF_SLOT.exec(line)?.[2];
+/** The controls on a line: one of its own, or those in its text. */
+export const lineRefs = (line: string): string[] => line.match(REF) ?? [];
 
 export function treeLayout(lines: readonly string[]) {
   const depths = lines.map((line) => (line.length - line.trimStart().length) / 2);
@@ -30,19 +30,19 @@ export function withAncestors(lines: readonly string[], wanted: readonly number[
 }
 
 export function nodesOn(lines: readonly string[], nodes: View["nodes"]): View["nodes"] {
-  const refs = lines.map(lineRef).filter((ref) => ref !== undefined);
+  const refs = lines.flatMap(lineRefs);
   return Object.fromEntries(refs.flatMap((ref) => (nodes[ref] ? [[ref, nodes[ref]]] : [])));
 }
 
 function only({ lines, nodes }: View, wanted: readonly number[]) {
-  const kept = withAncestors(lines, wanted);
+  const kept = withAncestors(lines, [...wanted, ...lines.flatMap((line, i) => (isCut(line) ? i : []))]);
   const shown = lines.filter((_, i) => kept.has(i));
   return { lines: shown, nodes: nodesOn(shown, nodes) };
 }
 
 /** What one can click or fill in, and where it is. */
 export function interactiveTree(view: View) {
-  const isInteractive = (line: string) => view.nodes[lineRef(line) ?? ""] !== undefined;
+  const isInteractive = (line: string) => lineRefs(line).some((ref) => view.nodes[ref]);
   return only(view, [0, ...view.lines.flatMap((line, i) => (isInteractive(line) ? i : []))]);
 }
 
@@ -55,8 +55,11 @@ export function projectSnapshotQuery(view: View, query: string) {
   const { depths } = treeLayout(view.lines);
   const wanted = [0];
   for (const [i, line] of view.lines.entries()) {
-    const { name, role, placeholder, href, value } = view.nodes[lineRef(line) ?? ""] ?? {};
-    const text = [line, name, role, placeholder, href, value].join(" ").toLowerCase();
+    const about = lineRefs(line).flatMap((ref) => {
+      const { name, label, role, placeholder, href, value } = view.nodes[ref] ?? {};
+      return [name, label, role, placeholder, href, value];
+    });
+    const text = [line, ...about].join(" ").toLowerCase();
     if (!words.every((word) => text.includes(word))) continue;
     const isInside = (at: number) => (depths[at] ?? 0) > (depths[i] ?? 0);
     const inner: number[] = [];

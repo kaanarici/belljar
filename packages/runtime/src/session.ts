@@ -8,7 +8,6 @@ import {
   canonicalWireJson,
   defined,
   ignored,
-  MAX_SNAPSHOT_NODES,
   sha256Hex,
   streamWatch,
   toDialogPolicy,
@@ -41,8 +40,6 @@ import { Recorder, type RecordingVideoExportOptions } from "./recorder.ts";
 import { redactSecrets } from "./redaction.ts";
 import * as SessionFiles from "./session-files.ts";
 import { captureSnapshot, describeSource, SnapshotTracker, withLimits } from "./snapshot.ts";
-import { scanSnapshot } from "./snapshot-search.ts";
-import { nodesOn } from "./snapshot-tree.ts";
 import {
   type FinishedTrace,
   type SessionTraceHandle,
@@ -286,25 +283,11 @@ export class RuntimeSession {
   ): Promise<Contracts.PageSnapshot> {
     return this.#inTurn(async () => {
       const { search, contextLines, includeProvenance, diffOnly, diff = diffOnly, ...rest } = options;
-      const { maxNodes = MAX_SNAPSHOT_NODES, budgetTokens } = rest;
-      const isSearch = search !== undefined;
-      // A search is for the whole page. Only its answer has to be short.
-      const page = await this.#look(
-        isSearch ? { ...rest, diff: false, maxNodes, budgetTokens: undefined } : { ...rest, diff },
-      );
-      const searchMatch = isSearch
-        ? scanSnapshot(page.tree, search, { contextLines, budgetTokens })
-        : undefined;
-      const { matchText: tree = page.tree } = searchMatch ?? {};
+      const page = await this.#look({ ...rest, diff, search, contextLines }, { isAttached: false });
       return attachSnapshotHelpers(
         defined({
           ...page,
-          // A long page may be more than a reply can hold.
-          tree,
-          nodes: isSearch ? nodesOn(tree.split("\n"), page.nodes) : page.nodes,
-          truncated: page.truncated || searchMatch?.truncated || undefined,
           cursor: this.watchCursor(),
-          searchMatch,
           provenance: includeProvenance ? describeSource(page) : undefined,
         }),
       );
@@ -312,24 +295,26 @@ export class RuntimeSession {
   }
 
   /** Field values that came from a secret must not reach the caller either. */
-  #redacted({ find: _, findAll: __, ...page }: Contracts.PageSnapshot): Contracts.PageSnapshot {
-    return attachSnapshotHelpers(redactSecrets(page, this.#vault));
-  }
+  readonly #redact = <T>(raw: T): T => redactSecrets(raw, this.#vault);
   /** A look that leaves the refs of the session alone. */
   async #watch(
     options: Contracts.SnapshotOptions,
     tracker = new SnapshotTracker(),
   ): Promise<Contracts.PageSnapshot> {
-    return this.#redacted(await captureSnapshot(this.control, options, tracker, { isReadOnly: true }));
+    return captureSnapshot(this.control, options, tracker, { isReadOnly: true, redact: this.#redact });
   }
   async #look(
-    options: Contracts.SnapshotOptions = {},
-    taken?: SnapshotSlot["taken"],
+    options: Contracts.SnapshotOptions & Contracts.SnapshotCatalogInput = {},
+    { taken, isAttached = true }: { taken?: SnapshotSlot["taken"]; isAttached?: boolean } = {},
   ): Promise<Contracts.PageSnapshot> {
     assertWanted(options.signal, "snapshot_aborted");
     if (options.readOnly) return this.#watch(options);
     if (!taken) this.tracer.flush();
-    const page = this.#redacted(await captureSnapshot(this.control, options, this.#snapshots, { taken }));
+    const page = await captureSnapshot(this.control, options, this.#snapshots, {
+      taken,
+      isAttached,
+      redact: this.#redact,
+    });
     this.#url = page.url;
     this.#last = page;
     this.tracer.saw(page);
@@ -532,7 +517,7 @@ export class RuntimeSession {
     }
     const wanted = { ...snapshotOptions(options), signal: options.signal };
     const taken = isNext ? slot.taken : undefined;
-    const page = taken && (await this.#look(wanted, taken).catch(ignored("session: snapshot")));
+    const page = taken && (await this.#look(wanted, { taken }).catch(ignored("session: snapshot")));
     return page ?? (await this.#look(wanted).catch(ignored("session: snapshot")));
   }
 

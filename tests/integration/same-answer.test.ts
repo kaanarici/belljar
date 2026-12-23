@@ -151,19 +151,19 @@ describe("a page longer than one snapshot", () => {
     for (const view of [["snapshot"], ["snapshot", "--interactive"]]) {
       const { out } = await browse(...view);
       expect(out).not.toContain("link 2999");
-      expect(out.trimEnd().split("\n").at(-1)).toMatch(/^\.\.\. \(page cut at 500 nodes/);
+      expect(out.trimEnd().split("\n").at(-1)).toMatch(/^ {2}\.\.\. \(cut at 500 nodes\. Not shown: /);
       expect(JSON.parse((await browse(...view, "--json")).out).snapshot.truncated).toBe(true);
     }
     // A page that fits exactly is not reported as cut.
     await browse("goto", `${origin}/exact`);
     const whole = JSON.parse((await browse("snapshot", "--json")).out).snapshot;
     expect(whole.nodeCount).toBe(500);
-    expect(whole.tree).not.toContain("page cut");
+    expect(whole.tree).not.toContain("(cut");
     expect(whole.truncated).toBeUndefined();
     // Past the hard limit a search that finds nothing says it did not read everything.
     await browse("goto", `${origin}/huge`);
     for (const flag of ["--query", "--search"])
-      expect((await browse("snapshot", flag, "link 5999")).out).toContain("page cut at 10000 nodes");
+      expect((await browse("snapshot", flag, "link 5999")).out).toContain("cut at 10000 nodes");
     await browse("close");
   }, 60_000);
 
@@ -177,7 +177,7 @@ describe("a page longer than one snapshot", () => {
     expect(found.page).toContain('"link 2999"');
     // The cut notice is not page text, so a search never matches it.
     expect(
-      (await call("browser_snapshot", { sessionId, search: "page cut", maxNodes: 50 })).data,
+      (await call("browser_snapshot", { sessionId, search: "cut at", maxNodes: 50 })).data,
     ).toMatchObject({
       matchedLines: 0,
       truncated: true,

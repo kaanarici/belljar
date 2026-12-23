@@ -100,6 +100,26 @@ describe("RemoteLeaseProvider SDK parity & 1-RTT budget", () => {
     expect(() => createBrowser({ endpoint: "http://remote.example.com", apiKey })).toThrow(/HTTPS/);
   });
 
+  test("two programs with one session are each told only what changed since their own last page", async () => {
+    await using browser = createBrowser({ endpoint: daemon.origin, apiKey });
+    await using other = createBrowser({ endpoint: daemon.origin, apiKey });
+    await using ours = await browser.open({ allow: [fixtureOrigin], ttlMs: 30_000 });
+    await ours.goto(`${fixtureOrigin}/`, { waitUntil: "load" });
+    expect((await ours.snapshot()).diffMode).toBe("full");
+    expect((await ours.snapshot()).tree).toContain("(unchanged)");
+    const theirs = await other.attachSession(ours.lease.leaseId);
+    expect(await theirs.snapshot()).toMatchObject({
+      diffMode: "full",
+      tree: expect.stringContaining("count=0"),
+    });
+    expect((await theirs.snapshot()).tree).toContain("(unchanged)");
+    // Ours never saw the page that this would be a difference to.
+    expect((await ours.snapshot()).diffMode).toBe("full");
+    const { snapshot } = await theirs.act({ op: "click", target: "#inc" }, { returnSnapshot: "diff" });
+    expect(snapshot?.diffMode).toBe("full");
+    expect(snapshot?.tree).toContain("count=1");
+  }, 30_000);
+
   test("1 HTTP exchange per snapshot / diff / act / 5-step run, RegExp find, client-side Ed25519 receipt, handoff, and exportApiSpec", async () => {
     const wireLog: Array<{ method: string; url: string; body?: string }> = [];
     const countingFetch: typeof globalThis.fetch = (async (input, init) => {
