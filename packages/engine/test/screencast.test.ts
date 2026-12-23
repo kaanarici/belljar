@@ -31,8 +31,8 @@ async function fakePage() {
     writers: page.writers,
     calls: chrome.asked,
     replies,
-    async film(data: string, deviceWidth = 800, deviceHeight = 600) {
-      const metadata = { deviceWidth, deviceHeight };
+    async film(data: string, deviceWidth = 800, deviceHeight = 600, timestamp?: number) {
+      const metadata = { deviceWidth, deviceHeight, timestamp };
       chrome.say("Page.screencastFrame", { sessionId: 7, data, metadata }, page.sessionId);
       await settle();
     },
@@ -96,6 +96,23 @@ describe("the shared screencast", () => {
     expect(early.data()).toEqual(["live"]);
     expect(late.data()).toEqual(["live"]);
     expect((await screencast.frame()).data).toBe("live");
+  });
+
+  test("a picture that Chrome sends late never replaces a newer one", async () => {
+    const { screencast, film, asked } = await fakePage();
+    const viewer = watcher();
+    await screencast.watch(viewer);
+    await settle();
+    for (const [name, takenAt] of [
+      ["before", 100],
+      ["after the click", 100.05],
+      ["during the click", 100.02],
+      ["the clock was set back", 40],
+    ] as const)
+      await film(name, 800, 600, takenAt);
+    expect(viewer.data()).toEqual(["still", "before", "after the click", "the clock was set back"]);
+    // Chrome waits for an answer to each before it sends more.
+    expect(asked("Page.screencastFrameAck")).toHaveLength(4);
   });
 
   test("one look at the page needs no film", async () => {
