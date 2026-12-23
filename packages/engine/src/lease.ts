@@ -85,7 +85,7 @@ export class BrowserLease<M extends Machine = Machine> {
   /** What happens when its time is up or nobody uses it, for owners who have more to do than to end it. */
   onExpire: (reason: Contracts.RetirementReason) => Promise<unknown> = (reason) => this.end(reason);
   /** The same for when it has to go because the machine runs out of memory. */
-  onEvict: () => Promise<unknown> = () => this.end("engine_crash");
+  onEvict: () => Promise<unknown> = () => this.end("host_memory_exhausted");
   readonly #gone = Promise.withResolvers<Contracts.RetirementReceipt>();
   #control?: QuietBrowserControl;
   #lease?: Contracts.ReadyLease;

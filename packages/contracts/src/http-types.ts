@@ -298,7 +298,8 @@ export type ControlRequest =
     }
   | { op: "issue"; scope: "cdp_observer"; ttlMs?: number; ticketTtlMs?: number }
   | { op: "issue"; scope: "live_view"; mode?: LiveViewMode; ttlMs?: number; fps?: number }
-  | { op: "revoke"; grantId: string };
+  /** With `takeBack`, a driver that had it gives control back to the session, which looks at the page again. */
+  | { op: "revoke"; grantId: string; takeBack?: boolean };
 
 export type ControlEndpoint =
   | {

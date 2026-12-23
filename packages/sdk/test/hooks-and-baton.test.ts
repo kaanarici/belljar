@@ -436,9 +436,6 @@ describe("session.use() hooks + session.attach() baton (real Chrome)", () => {
     await expect(
       cdp(controller.wsUrl, controller.token, "Runtime.evaluate", { expression: "1" }),
     ).rejects.toThrow();
-    // It ran a script there, which may have changed anything.
-    await expect(session.act({ op: "eval", fn: "() => 7" })).rejects.toThrow("{ reviewed: true }");
-    await session.handoff().resume(undefined, { reviewed: true });
     const resumed = await session.act({ op: "eval", fn: "() => 7" });
     expect(resumed.ok).toBe(true);
     expect(resumed.value).toBe(7);

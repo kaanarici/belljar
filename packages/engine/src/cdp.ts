@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // The Chrome DevTools Protocol, spoken quietly: nothing a page could notice is ever switched on.
 import { AsyncLocalStorage } from "node:async_hooks";
+import { availableParallelism, loadavg } from "node:os";
 import type { Readable, Writable } from "node:stream";
 import { BelljarError, ignored, PageNotRespondingError, settlesWithin } from "@belljar/contracts";
 import { assertBoundWriterLive } from "./writer-gate.ts";
 
 /** Half of this without an answer, and a page is asked whether it still runs; the other half is for saying so. */
 const PATIENCE_MS = 15_000;
+/** With more than twice as much work as processors, everything takes longer, and so may a page. */
+const strainNow = (): number => Math.max(1, (loadavg()[0] ?? 0) / availableParallelism() / 2);
 /** For one that was silent the last time. */
 const AGAIN_MS = 500;
 /** A page that draws nothing yet takes no mouse and no keys, but it answers. */
@@ -169,7 +172,10 @@ export class QuietCdpClient {
   /** When a page last opened a dialog that is still there. */
   readonly #dialogs = new Map<string, number>();
 
-  constructor(private readonly transport: CdpTransport) {
+  constructor(
+    private readonly transport: CdpTransport,
+    private readonly strain = strainNow,
+  ) {
     transport.onMessage((raw) => this.#onMessage(raw));
     transport.onClose(() => this.#onClosed());
     this.on("Page.javascriptDialogOpening", (_, id = "") => void this.#dialogs.set(id, Date.now()));
@@ -215,7 +221,14 @@ export class QuietCdpClient {
     const isInput = method.startsWith("Input.");
     const look = async () => {
       const asked = this.#ask(sessionId);
-      await settlesWithin(asked.heard, asked.isLost ? AGAIN_MS : limitMs / 2);
+      if (asked.isLost) await settlesWithin(asked.heard, AGAIN_MS);
+      else
+        for (const askedAtMs = Date.now(); !asked.isHeard; ) {
+          const leftMs = askedAtMs + (limitMs / 2) * this.strain() - Date.now();
+          if (leftMs <= 0) break;
+          // Not all at once: how busy the machine is shows only after a while.
+          await settlesWithin(asked.heard, Math.min(leftMs, 1_000));
+        }
       const call = this.#calls.get(id);
       if (!call) return;
       const isTalking = Date.now() - (this.#dialogs.get(sessionId) ?? 0) < DIALOG_MS;

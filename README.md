@@ -164,9 +164,12 @@ const { wsEndpoint, headers, release } = await session.attach({ compatibility: "
 const remote = await chromium.connectOverCDP(wsEndpoint, { headers });
 const page = remote.contexts()[0]!.pages()[0]!;
 await page.goto(shop);
-console.log(await page.title()); // Practice shop
 await release();
+await session.act({ op: "click", target: { name: "Order" } });
+console.log((await session.act({ op: "extract", selector: "h1" })).value); // Order
 ```
+
+`release()` gives control back, and Belljar goes on where Playwright stopped. [When its time runs out first](docs/SESSIONS.md#other-programs-on-the-same-browser).
 
 ### 10. Run it on a server
 
@@ -204,11 +207,11 @@ origin_not_allowed https://example.com is not in this session's allow list (orig
 
 ## Where it is weaker
 
-The first three are measured against Playwright on one machine, [with commands to repeat them](docs/BENCHMARKS.md):
+Speed isn't on this list: a whole order with a browser started for it takes 556 ms, and Playwright 811. That and the first three are measured on one machine, [with commands to repeat them](docs/BENCHMARKS.md):
 
-- **A new browser for every job is slower:** 945 ms for a whole order, Playwright 795. When it is kept running it is faster, 415 ms against 531.
-- **It needs more memory.** Each session has a browser of its own: 157 to 228 MB for each further one, against 77 for a Playwright that shares one.
-- **Long pages are cut** at 500 lines and controls, and say so. On a long Wikipedia article 13% of the words were missing until `maxNodes` was raised.
+- **It needs more memory.** Each session has a browser of its own: about 230 MB for each further one, against 77 for a Playwright that shares one.
+- **Fewer sessions fit on a machine:** 74, where Playwright has 78 with a browser for each and at least 200 with a shared one.
+- **Long pages are cut** at 500 lines and controls, and say so. On a long Wikipedia article 13% of the words were missing, footnotes and lists of links, until `maxNodes` was raised.
 - **It is Chrome only,** and Windows is untested.
 - **Sessions on one machine are no wall between customers** who don't trust each other. The [microVM sandbox](docs/SANDBOX.md) is meant for that, and still experimental.
 - **Python and Go can't** record runs or work with a model.
