@@ -192,14 +192,24 @@ type Found =
       width: number;
       height: number;
       pre: Before;
+      done?: Field;
     }
   | { ok: false; reason: ActionRefusalReason; detail: string; immediateRefusal?: boolean };
+
+/** A field that has the focus, with what was in it selected. */
+export interface Field {
+  readonly ok: boolean;
+  readonly isTextControl: boolean;
+  readonly hasValue: boolean;
+}
 
 export interface Ready {
   readonly before: Before;
   readonly rerenderSurvived: boolean;
   /** Where it is in the tab's window. */
   readonly box: Box;
+  /** What came of `also`. */
+  readonly done?: Field;
 }
 
 /** Waits until the element can take input: there, visible, enabled, holding still, and not covered. */
@@ -209,7 +219,16 @@ export async function makeReady(
     timeoutMs,
     isEnabled = true,
     isUncovered = true,
-  }: { timeoutMs: number; isEnabled?: boolean; isUncovered?: boolean },
+    also,
+    beforeTry,
+  }: {
+    timeoutMs: number;
+    isEnabled?: boolean;
+    isUncovered?: boolean;
+    /** What to do with it at once, in the same call. `beforeTry` runs before each. */
+    also?: "focus" | "prepare";
+    beforeTry?: () => Promise<void>;
+  },
 ): Promise<Ready> {
   const { control, offset, frameIndex } = place;
   const args = {
@@ -218,16 +237,18 @@ export async function makeReady(
     stabilityMs: STILL_MS,
     requireEnabled: isEnabled,
     requireHitTest: isUncovered,
+    also,
   };
   const deadline = Date.now() + timeoutMs;
   for (let wasCovered = false; ; ) {
+    await beforeTry?.();
     let found = await place.call<Found>("target", args);
     if (found.ok) {
-      const { rerenderSurvived, width, height, pre: before } = found;
+      const { rerenderSurvived, width, height, pre: before, done } = found;
       const box = { x: found.cx + offset.x, y: found.cy + offset.y, width, height };
       const isHit =
         frameIndex === undefined || !isUncovered || (await new Place(control).call("frameHit", { ...box }));
-      if (isHit) return { before, rerenderSurvived, box };
+      if (isHit) return { before, rerenderSurvived, box, done };
       const detail = `Frame of ${target} is occluded in the top page`;
       found = { ok: false, reason: "target_occluded", detail };
     }
