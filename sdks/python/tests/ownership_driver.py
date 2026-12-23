@@ -11,12 +11,15 @@ from belljar import create_browser
 browser = create_browser(endpoint=sys.argv[1], api_key=sys.argv[2])
 session = None
 for line in sys.stdin:
-    word = line.strip()
+    word, _, given = line.strip().partition(" ")
+    receipt = None
     try:
         if word == "open":
             session = browser.open(allow=sys.argv[3:])
         elif word == "open-with-profile":
             session = browser.open(profile="work")
+        elif word == "step":
+            receipt = session.act(json.loads(given))
         elif word == "act":
             session.act({"op": "press", "key": "Enter"})
         elif word == "click":
@@ -27,7 +30,7 @@ for line in sys.stdin:
             session.close()
         elif word == "close":
             browser.close()
-        said = {"ok": True, "profileVersion": getattr(session, "profile_version", None)}
+        said = {"ok": True, "profileVersion": getattr(session, "profile_version", None), "receipt": receipt}
     except Exception as error:
         said = {
             "error": str(error),

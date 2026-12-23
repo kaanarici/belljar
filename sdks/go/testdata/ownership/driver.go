@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	belljar "github.com/kaanarici/belljar/sdks/go"
@@ -26,7 +27,14 @@ func main() {
 	for lines.Scan() {
 		ctx, cancel := context.WithCancel(context.Background())
 		var err error
-		switch lines.Text() {
+		var receipt map[string]any
+		word, given, _ := strings.Cut(lines.Text(), " ")
+		switch word {
+		case "step":
+			var step map[string]any
+			if err = json.Unmarshal([]byte(given), &step); err == nil {
+				receipt, err = session.Act(ctx, step, nil)
+			}
 		case "open":
 			session, err = browser.Open(ctx, belljar.OpenOptions{Allow: os.Args[3:]})
 		case "open-with-profile":
@@ -58,7 +66,7 @@ func main() {
 			err = browser.Close()
 		}
 		cancel()
-		said := map[string]any{"ok": err == nil, "profileVersion": profileVersion}
+		said := map[string]any{"ok": err == nil, "profileVersion": profileVersion, "receipt": receipt}
 		if err != nil {
 			said["error"] = err.Error()
 			said["isCancelled"] = errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)

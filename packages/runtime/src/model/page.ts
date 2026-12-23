@@ -231,7 +231,7 @@ export function assertSecretAuthorized(
   authorizeSecrets: Readonly<Record<string, SecretAuthorization>> = {},
 ): void {
   if ((step.op !== "fill" && step.op !== "type") || step.secret === undefined) return;
-  const { secret, target } = step;
+  const { secret, target = "" } = step;
   const refuse = (why: string) =>
     new SemanticError("secret_not_authorized", `secret ${JSON.stringify(secret)} is not authorized ${why}`);
   const given = Object.hasOwn(authorizeSecrets, secret) ? authorizeSecrets[secret] : undefined;

@@ -65,6 +65,8 @@ type Entry =
       readonly urlAfter: string;
       readonly requestMatched?: ObservedActionRequest;
       readonly targetDescriptor?: TraceTargetDescriptor;
+      /** Where a drag ended. */
+      readonly toDescriptor?: TraceTargetDescriptor;
     }
   | {
       readonly kind: "http";
@@ -323,7 +325,7 @@ export interface FinishedTrace {
 export class SessionTracer {
   #running?: Recording;
   #finished: FinishedTrace[] = [];
-  #found?: SnapshotNode;
+  #found: { target?: SnapshotNode; to?: SnapshotNode } = {};
 
   constructor(private readonly traffic: Pick<Traffic, "cursor" | "exchangesSince" | "settleCalls">) {}
 
@@ -384,18 +386,22 @@ export class SessionTracer {
   }
 
   /** The control that the step under way has named. */
-  found(node: SnapshotNode): void {
-    this.#found = node;
+  found(node: SnapshotNode, as: "target" | "to" = "target"): void {
+    this.#found[as] = node;
   }
 
   acted(step: ActionStep, { effect, url, evidence }: Pick<ActReceipt, "effect" | "url" | "evidence">): void {
     const found = this.#found;
-    this.#found = undefined;
+    this.#found = {};
+    const { page } = this.#running ?? {};
     if (!this.#running) return;
-    const target = "target" in step ? step.target : undefined;
-    const node = found ?? targetNode(target, this.#running.page);
+    const describe = (as: "target" | "to") => {
+      const target = (step as Partial<Record<typeof as, ActionTarget>>)[as];
+      const { role, name } = found[as] ?? targetNode(target, page) ?? {};
+      return role === undefined ? undefined : { role, name: name || undefined };
+    };
     const asJson = (key: string, value: unknown) => {
-      if (key === "target") return refOf(value as ActionTarget) ?? value;
+      if (key === "target" || key === "to") return refOf(value as ActionTarget) ?? value;
       return value instanceof RegExp ? String(value) : value;
     };
     this.#running.add({
@@ -405,7 +411,8 @@ export class SessionTracer {
       refusalReason: effect === "refused" ? evidence.reason : undefined,
       urlAfter: url,
       requestMatched: evidence.requestMatched,
-      targetDescriptor: node && { role: node.role, name: node.name || undefined },
+      targetDescriptor: describe("target"),
+      toDescriptor: describe("to"),
     });
     if (step.op === "goto") this.#running.page = undefined;
   }

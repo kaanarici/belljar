@@ -77,6 +77,20 @@ console.log((await session.snapshot()).tree);
 
 A step names its target as the page does: `{ role: "button", name: "Send" }`, or just `{ name: "Email" }`. A part of the name is enough, in any case. The page is looked at when the step runs, for up to 3 seconds if the control is not there yet, so no snapshot is needed first. When several fit, the step is refused and lists them; `exact: true` asks for the whole name. `snapshot().find({ role, name })` follows the same rule.
 
+Steps do what a person does with mouse and keyboard:
+
+```ts
+await session.act({ op: "drag", target: { name: "Write tests" }, to: "#done" });
+await session.act({ op: "click", target: "@e7", button: "right" }); // or count: 2 for a double click
+await session.act({ op: "click", target: { name: "Row 9" }, modifiers: ["Shift"] });
+await session.act({ op: "click", target: { x: 420, y: 130 } }); // a point in session.screenshot()
+await session.act({ op: "select", target: { name: "Toppings" }, value: ["Ham", "Cheese"] });
+await session.act({ op: "press", key: "ControlOrMeta+a" });
+await session.act({ op: "reload" });
+```
+
+`drag` works for what the browser drags (HTML5 drag and drop) and for libraries that follow the mouse, such as dnd-kit. Either end can be a point. A place that is covered or gone is refused before anything is touched, and a card that glides back is not `confirmed`. For a point, `receipt.evidence.hit` says what was there, such as `button "Send"`. `reload` is refused on a page that answered a form, since Chrome would send the form again. Python, Go, `browse act` and MCP take the same steps as JSON.
+
 - `allow` is the egress allow-list. Leave it out and `goto()` fails closed. `allow: ["*"]` opens the public web but still blocks private, loopback, link-local and cloud-metadata addresses.
 - `snapshot()` returns the page's accessibility tree. Each interactive node gets a ref such as `@e7`, which is what a model passes as `target`. CSS selectors work too.
 - To find controls on a long page, use `session.snapshot({ interactive: true, diff: false })`, `browse snapshot --interactive` or `interactive: true` on MCP `browser_open` and `browser_snapshot`. The view keeps the page header and each control's ancestors. Use a full snapshot to read status messages. Each view tracks its own diffs.

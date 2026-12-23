@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { messageOf } from "@belljar/contracts";
+import { type ActionStep, type ActReceipt, messageOf } from "@belljar/contracts";
 import { KEY } from "../../daemon/test/harness.ts";
 import { type BrowserSession, createBrowser } from "../src/index.ts";
 
@@ -31,6 +31,8 @@ export interface Said {
 }
 export interface Client {
   tell(word: Word): Promise<Said>;
+  /** Takes a step, written as this client's own maps and lists. */
+  step(step: ActionStep): Promise<ActReceipt>;
   stop(): Promise<void>;
 }
 
@@ -80,6 +82,10 @@ export function typescript(endpoint: string, ...allow: string[]): Client {
         };
       }
     },
+    step: async (step) => {
+      if (!session) throw new Error("no session");
+      return session.act(step);
+    },
     stop: async () => {},
   };
 }
@@ -90,10 +96,16 @@ function driven(command: string, args: string[], env: Record<string, string> = {
   const { stdin, stdout } = process_;
   if (!stdin || !stdout) throw new Error("no pipes");
   const lines = createInterface({ input: stdout })[Symbol.asyncIterator]();
+  const ask = async (line: string) => {
+    stdin.write(`${line}\n`);
+    return JSON.parse((await lines.next()).value ?? "{}");
+  };
   return {
-    tell: async (word) => {
-      stdin.write(`${word}\n`);
-      return JSON.parse((await lines.next()).value ?? "{}");
+    tell: ask,
+    step: async (step) => {
+      const { receipt, error } = await ask(`step ${JSON.stringify(step)}`);
+      if (error) throw new Error(error);
+      return receipt;
     },
     stop: async () => {
       stdin.end();
