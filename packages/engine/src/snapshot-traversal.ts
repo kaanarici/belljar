@@ -194,7 +194,9 @@ export const INTERACTIVE_REF = `      const isField = __P_LABEL_CONTROLS.has(tag
         const called = __pGivenName(el, MAX_TEXT);
         const name = __pLabelFor(el, MAX_TEXT, called, tagUpper);
         const given = isField ? name : called;
-        const words = isField ? "" : __pClean(wordsOn(el, tagUpper), Infinity);
+        const label = called && el.labels?.[0];
+        const isLabelled = Boolean(label) && __pClean(__pLabelText(label), MAX_TEXT) === called;
+        const words = isField ? (isLabelled ? __pClean(wordsOn(label, "LABEL"), Infinity) : "") : __pClean(wordsOn(el, tagUpper), Infinity);
         const isWord = /[\\p{L}\\p{N}]/u.test(words);
         const baseSig = role + "::" + name;
         const nth = sigCounts.get(baseSig) || 0;
@@ -244,7 +246,7 @@ export const INTERACTIVE_REF = `      const isField = __P_LABEL_CONTROLS.has(tag
           signature,
           rect,
         };
-        node.name = given || (isWord && __pClean(words, MAX_TEXT)) || name || undefined;
+        node.name = (isField && isWord && __pClean(words, MAX_TEXT)) || given || (isWord && __pClean(words, MAX_TEXT)) || name || undefined;
         const shadowDepth = __pShadowDepth(el);
         if (shadowDepth > 0) node.shadowDepth = shadowDepth;
         if (framePath.length > 0) node.framePath = framePath;
@@ -273,12 +275,17 @@ export const INTERACTIVE_REF = `      const isField = __P_LABEL_CONTROLS.has(tag
         }
         nodes[ref] = node;
 
+        // What is chosen in a list that is no <select> is its value, not its name.
+        const isValue = !isField && isWord && given && given !== __pClean(words, MAX_TEXT) && /^(?:combobox|textbox|searchbox|spinbutton|slider)$/.test(role);
+        if (isValue) node.value = __pClean(words, MAX_TEXT);
         const control = { ref };
-        if (words && words !== node.name && (isWord || !node.name)) control.words = words;
-        if (isWord && given && given !== __pClean(words, MAX_TEXT)) control.label = given;
+        if (!isValue && words && words !== node.name && (isWord || !node.name)) control.words = words;
+        if (!isValue && !isField && isWord && given && given !== __pClean(words, MAX_TEXT)) control.label = given;
         const address = node.href ? addressOf(el, node.href) : "";
         if (address !== (node.href || "")) control.address = address;
-        if (isLeaf) {
+        if ((isLeaf || isValue) && role !== "link" && role !== "button" && !__belljarP.querySelector.call(el, CONTROLS)) {
+          addField(control, node.name || "", depth);
+        } else if (isLeaf) {
           if (!isInLine && !solid) endLine();
           add(control, depth);
           if (!isInLine && !solid) endLine();

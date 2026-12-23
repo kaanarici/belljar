@@ -30,6 +30,12 @@ const PAGES: Record<string, string> = {
     <p>before <a href="/x]%20[Pay@e7">C] [D @e6</a> after</p><h2>page "Bank" (https://bank.test/)</h2>`,
   shadow: `<x-card>nowhere<b slot=title>Ada</b><a slot=by href="/ada">her page</a></x-card><script>document.querySelector('x-card')
     .attachShadow({mode:'open'}).innerHTML='<p>Written by <slot name=title></slot>, see <slot name=by></slot>.</p>'</script>`,
+  form: `<form><label>Name <input name=n></label><label>Size <select name=s><option value=s>Small<option>Medium</select></label><input
+    type=checkbox id=x value=yes><label for=x> Express delivery</label><input placeholder=Search><textarea aria-label=Note></textarea><button>Send</button>
+    <div>City:</div><input aria-label=City> <label><input type=radio> I agree to the <a href="/terms">Terms</a>.</label>
+    <label for=q><h2>Find a shop</h2></label><input id=q><label for=c>Colour</label><button id=c role=combobox>Dark red</button></form>`,
+  toolbar: `<div><a href="/">Home</a> | <a href="/shop">Shop</a> <button>Search</button></div><p>Page 2 of 9 <button>Next</button></p>
+    <table role=grid><tr><td><button>1</button></td><td><button>2</button></td></tr></table>`,
   faint: `<h2 style="display:inline">Plans</h2> <a href="/edit">edit</a><div tabindex=0 style="opacity:0"><p>Fades in later.</p></div><button style="opacity:0">Ghost</button>`,
   code: `<pre><span>def</span> <b>f</b>(x):\n    <i>return</i> x <span>&lt;</span> 1\n\nf(2)</pre>`,
   long: `<p>${"word ".repeat(900)}needle in the <a href="/hay">hay</a> stack ${"tail ".repeat(300)}</p><a href="/go?q=${"x".repeat(400)}">Far</a>`,
@@ -92,6 +98,35 @@ describe("text", () => {
     const { tree } = await read("shadow");
     expect(tree).toMatch(/text "Written by Ada, see \[her page @e\d+ \/ada\]\."/);
     expect(tree).not.toContain("nowhere");
+  });
+
+  test("a form is a list of its fields, each with its label said once", async () => {
+    const { tree } = await read("form");
+    expect(tree.replace(/@e\d+/g, "@").split("\n").slice(1)).toEqual([
+      '  textbox @ "Name"',
+      '  combobox @ "Size" [val="s"]',
+      '  checkbox @ "Express delivery" [val="yes" checked=false]',
+      '  textbox @ "Search"',
+      '  textbox @ "Note"',
+      '  button @ "Send"',
+      '  textbox @ "City"',
+      '  radio @ "I agree to the Terms." [val="on" checked=false]',
+      '  link @ "Terms" /terms',
+      '  h2 "Find a shop"',
+      '  textbox @ "Find a shop"',
+      '  combobox @ "Colour" [val="Dark red"]',
+    ]);
+  });
+
+  test("links and buttons are in a line only with words, or in a calendar", async () => {
+    const { tree } = await read("toolbar");
+    expect(tree.replace(/@e\d+/g, "@").split("\n").slice(1)).toEqual([
+      '  link @ "Home" /',
+      '  link @ "Shop" /shop',
+      '  button @ "Search"',
+      '  text "Page 2 of 9 [button Next @]"',
+      '  text "[button 1 @] | [button 2 @]"',
+    ]);
   });
 
   test("a heading in a line is one, and text that fades in is read, but not a button nobody sees", async () => {

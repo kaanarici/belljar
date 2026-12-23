@@ -87,12 +87,36 @@ export const LINES = String.raw`  const CELL = {};
     if (typeof parts.at(-1) === "string") parts.push(parts.pop().replace(/[\s\ue000\ue001]+$/, ""));
     const controls = parts.filter((part) => typeof part !== "string");
     const hasText = parts.some((part) => typeof part === "string" && part.trim());
-    if (!INCLUDE_TEXT || (controls.length === 1 && !hasText && head === "text")) {
+    // Links and buttons with no word between them are a menu, not a sentence. Only a calendar is read by its rows.
+    const isSentence = parts.some((part) => typeof part === "string" && /[\p{L}\p{N}]/u.test(part));
+    if (!INCLUDE_TEXT || (controls.length && !isSentence && head === "text" && !isGridRow)) {
       for (const control of controls) lines.push({ depth: runDepth, control });
     } else if ((controls.length || hasText) && take()) {
       lines.push({ depth: runDepth, ...(head === "text" ? {} : { head }), parts: parts.filter(Boolean), ...(unread ? { unread } : {}) });
     }
     head = "text";
+  };
+  const isSame = (one, other) => one.replace(/[\s:*]+$/, "") === other.replace(/[\s:*]+$/, "");
+  /** A field has a line of its own, and its label is not said again before it. */
+  const addField = (control, name, depth) => {
+    const kind = head;
+    endLine();
+    const { head: lastHead, parts } = lines.at(-1) ?? {};
+    if (parts?.length === 1 && !lastHead && typeof parts[0] === "string" && isSame(parts[0], name)) {
+      lines.pop();
+      visited--;
+    }
+    head = "text";
+    add(control, depth);
+    endLine();
+    head = kind;
+  };
+  /** Whether the line of a field says all of this label. A heading stays one, whatever it labels. */
+  const isSaidByField = (label) => {
+    const field = label.control;
+    if (!field || head !== "text" || __belljarP.querySelector.call(label, "h1,h2,h3,h4,h5,h6") || !__pStrictlyVisible(field) || isTransparent(field, __pStyle(field))) return false;
+    const said = __pClean(__pLabelText(label), MAX_TEXT);
+    return said !== "" && __pIsInteractive(field, __pInferRole(field)) && __pGivenName(field, MAX_TEXT) === said;
   };
   /** A line for an element, and what is inside of it below. A single line of text goes on the same one. */
   const around = (line, readInside) => {

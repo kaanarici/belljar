@@ -151,14 +151,19 @@ ${SnapshotLines.OPEN_POPUPS}
   let solid = 0;
   const ROLE_TAGS = new Set([...__BELLJAR_INTERACTIVE_TAGS, ...__P_LABEL_CONTROLS]);
   let isCode = false;
+  let isGridRow = false;
+  /** Above 0, the text is that of a label that its field says. */
+  let silent = 0;
   const inOnePiece = (el, depth, place, hidden, style, tag) => {
     endLine();
     solid++;
     isCode = tag === "PRE";
+    isGridRow = style?.display === "table-row" && el.closest("[role=grid]") !== null;
     walk(el, depth, place, hidden, style, tag);
     isCode = false;
     solid--;
     endLine();
+    isGridRow = false;
   };
   const addGap = (depth) => {
     if (!isCode) add(" ", depth);
@@ -184,7 +189,7 @@ ${SnapshotLines.OPEN_POPUPS}
           visit(node, depth, place, hiddenAbove, nodeTag);
         } else if (++breaks > 1 && !solid) endLine();
         else addGap(depth);
-      } else if (type === 3 && INCLUDE_TEXT) {
+      } else if (type === 3 && INCLUDE_TEXT && !silent) {
         const text = __belljarP.nodeValue.call(node);
         // An empty line ends a paragraph, whether it is written with tags or not.
         const isPre = !solid && /\\n[^\\S\\n]*\\n/.test(text) && text.trim() && /^(?:pre|break-spaces)/.test(style?.whiteSpace);
@@ -226,7 +231,13 @@ ${SnapshotTraversal.INTERACTIVE_REF}
       LANDMARK_TAGS.has(tagUpper) && !solid && !isInLine
         ? __pClean(__pAttr(el, "aria-label") || (tagUpper === "FORM" && (__pId(el) || __pAttr(el, "name"))) || "", MAX_TEXT)
         : "";
-    if (label) {
+    if (tagUpper === "LABEL" && INCLUDE_TEXT && isSaidByField(el)) {
+      if (!isInLine && !solid) endLine();
+      silent++;
+      walk(el, depth, place, hidden, style, tagUpper);
+      silent--;
+      if (!isInLine && !solid) endLine();
+    } else if (label) {
       endLine();
       if (!take()) return leaveOut(el);
       around({ depth, head: role, name: label }, () => walk(el, depth + 1, place, hidden, style, tagUpper));
