@@ -12,6 +12,8 @@ export interface PageOpField {
 
 /** What one snapshot reads of a page. A `query` or a `search` reads as far as anything may. */
 export const SNAPSHOT_NODES = 500;
+/** A page that is hardly longer than that is read to its end: the rest costs less than another look at it. */
+export const WHOLE_PAGE_NODES = 750;
 export const MAX_SNAPSHOT_NODES = 10_000;
 /** The longest piece of text that is not cut. */
 export const MAX_SNAPSHOT_TEXT = 100_000;
@@ -23,7 +25,8 @@ const SNAPSHOT_FIELDS = {
     min: 1,
     max: MAX_SNAPSHOT_NODES,
     mcp: true,
-    description: "Maximum lines and controls to read (default 500). What is on the screen is read first.",
+    description:
+      "Maximum lines and controls to read (default 500, or the whole page up to 750). What is on the screen is read first.",
   },
   maxTextLength: {
     type: "integer",

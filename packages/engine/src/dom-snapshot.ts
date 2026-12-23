@@ -5,6 +5,7 @@ import {
   SNAPSHOT_NODES,
   type SnapshotNode,
   type WebMcpToolDescriptor,
+  WHOLE_PAGE_NODES,
 } from "@belljar/contracts";
 import { DOM_PRIMITIVES } from "./dom-primitives.ts";
 import { DOM_TARGETS } from "./dom-targets.ts";
@@ -69,12 +70,12 @@ export interface CrossOriginFramePlaceholder {
  * style once, carries strict-hidden state down instead of re-walking ancestors, and memoizes row-card shapes and
  * form indices per walk.
  */
-export const SNAPSHOT_SOURCE = `const __belljarRead = ({ options, scope }, isLongPage) => {
+export const SNAPSHOT_SOURCE = `const __belljarRead = ({ options, scope }, isLongPage, wholeNodes) => {
   const opts = options || {};
   const SLOT = __belljarSnapshotSlot(scope.refs);
   // Read-only snapshots number themselves in-page; owner snapshots carry the session tracker's id.
   const SNAPSHOT_ID = scope.refs === "owner" ? (scope.snapshotId ?? 1) : (globalThis[SLOT.key]?.snapshotId ?? 0) + 1;
-  const MAX_NODES = opts.maxNodes ?? ${SNAPSHOT_NODES};
+  const MAX_NODES = wholeNodes ?? opts.maxNodes ?? ${SNAPSHOT_NODES};
   const MAX_TEXT = opts.maxTextLength ?? 120;
   const MAX_PROSE = opts.maxTextLength ?? 500;
   const INCLUDE_TEXT = opts.includeText ?? !opts.interactive;
@@ -291,7 +292,7 @@ ${SnapshotTraversal.INTERACTIVE_REF}
   const isMissed = () =>
     lines.some((line) => line.left?.some((node) => isOnScreen(node, top))) ||
     shadowTrees(document).some((tree) => findPopups(tree).some((el) => !popups.has(el)));
-  if (truncated && !isLongPage && isMissed()) return null;
+  if (truncated && (wholeNodes || (!isLongPage && isMissed()))) return null;
 
   for (const rec of refs.values()) {
     rec.expectedCount = sigCounts.get(rec.baseSig) || 1;
@@ -324,5 +325,8 @@ ${SnapshotTraversal.MODEL_CONTEXT_TOOLS}
     ...(crossOriginFrames.length > 0 ? { crossOriginFrames: crossOriginFrames.map((frame) => ({ ...frame, line: all.indexOf(frame.line) })) } : {}),
   };
 };
-const __belljarSnapshot = (wanted) => __belljarRead(wanted, false) ?? __belljarRead(wanted, true);
+const __belljarSnapshot = (wanted) =>
+  (wanted.options?.maxNodes === undefined ? __belljarRead(wanted, false, ${WHOLE_PAGE_NODES}) : null) ??
+  __belljarRead(wanted, false) ??
+  __belljarRead(wanted, true);
 `;

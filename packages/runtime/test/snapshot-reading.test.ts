@@ -5,7 +5,7 @@ import { LocalLeaseProvider, SecretVault } from "@belljar/engine";
 import { RuntimeSession } from "../src/index.ts";
 import { lineRefs } from "../src/snapshot-tree.ts";
 
-const LONG = Array.from({ length: 700 }, (_, i) => `<p>Filler paragraph ${i}.</p>`).join("");
+const LONG = Array.from({ length: 900 }, (_, i) => `<p>Filler paragraph ${i}.</p>`).join("");
 const LAYER = "position:fixed;top:40px;left:40px;width:300px;background:#fff;z-index:9";
 const pick = `onclick="document.title='picked'"`;
 
@@ -46,6 +46,7 @@ const PAGES: Record<string, string> = {
   code: `<pre><span>def</span> <b>f</b>(x):\n    <i>return</i> x <span>&lt;</span> 1\n\nf(2)</pre>`,
   long: `<p>${"word ".repeat(900)}needle in the <a href="/hay">hay</a> stack ${"tail ".repeat(300)}</p><a href="/go?q=${"x".repeat(400)}">Far</a>`,
   far: `<h1>Top</h1>${LONG}<h2>Chapter nine</h2><p>The treasure is <b>under the oak</b>.</p>`,
+  nearly: `${"<p>One more line of it.</p>".repeat(700)}<p>The last word.</p>`,
   login: `<h1>Sign in</h1><button onclick="location.href='/inside'">Enter</button><input type=password aria-label=Password>`,
   inside: `<h1>Welcome back</h1><p>You are in.</p>`,
 };
@@ -245,6 +246,18 @@ describe("what is cut", () => {
     expect(searchMatch?.matchText.length).toBeLessThan(800);
     const far = await read("far", { search: "under the oak", contextLines: 0 });
     expect(far.searchMatch?.matchText).toContain('text "The treasure is under the oak."');
+  });
+
+  test("a page a little longer than the limit is given whole, unless a limit was named", async () => {
+    const whole = await read("nearly");
+    expect([whole.nodeCount, whole.truncated]).toEqual([701, undefined]);
+    expect(whole.tree).toContain("The last word.");
+    const cut = await read("nearly", { maxNodes: 500 });
+    expect([cut.nodeCount, cut.truncated]).toEqual([500, true]);
+    expect(cut.tree).toContain("(cut at 500 nodes");
+    // The same page that comes with a receipt is as long.
+    const receipt = await session.act({ op: "press", key: "Shift" }, { returnSnapshot: "full" });
+    expect(receipt.snapshot?.tree).toContain("The last word.");
   });
 
   test("a page past the limit says what is missing, from the screen on", async () => {

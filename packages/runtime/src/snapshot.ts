@@ -46,6 +46,12 @@ export function withLimits(options: LookOptions): Limited {
     options;
   return { ...options, maxNodes: maxNodes ?? (isAsking ? MAX_SNAPSHOT_NODES : SNAPSHOT_NODES), budgetTokens };
 }
+/** What the page is asked for. Where nobody named a limit, it may go a little beyond ours to its end. */
+export function toWalk(asked: LookOptions): LookOptions {
+  const options = withLimits(asked);
+  const isOurs = asked.maxNodes === undefined && options.maxNodes === SNAPSHOT_NODES;
+  return isOurs ? { ...options, maxNodes: undefined } : options;
+}
 
 type Frame = Awaited<ReturnType<QuietBrowserControl["targets"]["listFrames"]>>[number];
 
@@ -280,7 +286,7 @@ export async function captureSnapshot(
     const page = redact(raw);
     return { ...page, lines: page.lines.map((line) => writeLine(line, page.nodes, maxNodes)) };
   };
-  const top = write(taken?.raw ?? (await control.walk(options, scope)));
+  const top = write(taken?.raw ?? (await control.walk(toWalk(asked), scope)));
   const raw = await withFrames(control, top, options, scope, write);
   const ms = Math.max(1, Math.round(taken?.ms ?? performance.now() - start));
   return tracker.finalize(raw, control.sessionId, options, snapshotId, ms, capturedAtMs, isAttached);
