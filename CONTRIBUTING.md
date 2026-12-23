@@ -18,6 +18,12 @@ Belljar is 11 workspace packages in a strict acyclic graph. The graph and its ru
 - Keep `packages/*/src/index.ts` as explicit named exports. Don't use `export *`.
 - Never commit Google Chrome binaries, rootfs images built with `--chrome-deb`, or proprietary fonts ([THIRD_PARTY.md](THIRD_PARTY.md)).
 
+## Code that runs in pages
+
+What Belljar runs inside a page is ordinary TypeScript in `packages/engine/src/page` (reading a page, the snapshot) and `packages/runtime/src/page` (what steps ask of it). A clone bundles it when a process first uses a page, so there is nothing to build and an edit is always what gets sent. Releases carry the finished text (`scripts/page-code.ts`). `Worlds.call` checks names, arguments and answers against the module's exports.
+
+These modules see only the page: no Node or Bun, and values from other packages only through `@belljar/engine/page`. Read nodes with the helpers in `pristine.ts`, which scripts of the page cannot replace.
+
 ## Checks
 
 Before opening a pull request, run:

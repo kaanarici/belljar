@@ -1,15 +1,30 @@
 // SPDX-License-Identifier: Apache-2.0
 // Belljar's code inside pages: sent once per document, run where the page cannot see it.
 import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import vm from "node:vm";
-import { PAGE_FACTS, PAGE_READS } from "../src/page-reads.ts";
-import type { PageLine } from "../src/snapshot-lines.ts";
+import {
+  type ArgsOf,
+  bundlePageCode,
+  type OpOf,
+  type PageModule,
+  pageCode,
+  placeOf,
+} from "../src/page-code.ts";
+import type { PageLine } from "../src/snapshot-result.ts";
 import type { Target } from "../src/targets.ts";
-import { DOM, type PageModule, Worlds } from "../src/worlds.ts";
+import { DOM, PAGE_FACTS, PAGE_READS, Worlds } from "../src/worlds.ts";
 import { FakeChrome } from "./fake-chrome.ts";
 
-const ACTION: PageModule = { name: "action", needs: [DOM], source: "({go(a){return {went:a}}, quiet(){}})" };
-const LOOK = { options: {}, scope: { refs: "read_only" } };
+const ACTION: PageModule<typeof import("./page-action.ts")> = {
+  name: "action",
+  entry: new URL("./page-action.ts", import.meta.url),
+  needs: DOM,
+};
+const LOOK = { options: { maxNodes: 50 }, scope: { refs: "read_only" } } as const;
 
 /** One page whose worlds really run what they are sent. */
 function runningPage() {
@@ -39,11 +54,13 @@ function runningPage() {
   const tab: Target = { sessionId: "sess-A", type: "page", mainFrameId: "F1" };
   return {
     ...{ chrome, worlds, tab, failures },
-    call: <T>(module: PageModule, op: string, args?: unknown, frameId?: string) =>
-      worlds.call<T>(tab, module, op, args, frameId),
+    call: <F, K extends OpOf<F>>(module: PageModule<F>, op: K, args?: ArgsOf<F, K>) =>
+      worlds.call(tab, module, op, args),
     sent: () => chrome.of("Runtime.evaluate").map(({ params }) => params.expression as string),
-    carries: (module: PageModule) =>
-      chrome.of("Runtime.evaluate").filter(({ params }) => params.expression.includes(module.source)).length,
+    carries: async (module: PageModule) => {
+      const code = await pageCode(module);
+      return chrome.of("Runtime.evaluate").filter(({ params }) => params.expression.includes(code)).length;
+    },
     /** The page is replaced, and nothing says so: same context, empty world. */
     reload: () => {
       for (const id of realms.keys()) realms.set(id, newRealm());
@@ -56,12 +73,12 @@ function runningPage() {
 describe("page code", () => {
   test("travels with the first call; every later one is small", async () => {
     const { call, sent, carries, chrome } = runningPage();
-    const { lines } = await call<{ lines: PageLine[] }>(DOM, "snapshot", LOOK);
+    const { lines } = await call(DOM, "snapshot", LOOK);
     expect(lines[0]).toMatchObject({ head: "page", name: "Fake" });
-    expect(await call<object>(ACTION, "go", 1)).toEqual({ went: 1 });
-    expect(await call<object>(ACTION, "go", 2)).toEqual({ went: 2 });
-    expect((await call<{ lines: string[] }>(DOM, "snapshot", LOOK)).lines).toEqual(lines as never);
-    expect([carries(DOM), carries(ACTION)]).toEqual([1, 1]);
+    expect(await call(ACTION, "go", 1)).toEqual({ went: 1 });
+    expect(await call(ACTION, "go", 2)).toEqual({ went: 2 });
+    expect((await call(DOM, "snapshot", LOOK)).lines).toEqual(lines);
+    expect(await Promise.all([DOM, ACTION].map(carries))).toEqual([1, 1]);
     for (const expression of sent().slice(2)) expect(expression.length).toBeLessThan(250);
     expect(chrome.of("Page.createIsolatedWorld")).toHaveLength(1);
     expect(chrome.of("Runtime.enable")).toEqual([]);
@@ -76,19 +93,19 @@ describe("page code", () => {
 
   test("first calls at once share one world", async () => {
     const { call, chrome } = runningPage();
-    const all = await Promise.all([1, 2, 3].map((i) => call<object>(ACTION, "go", i)));
+    const all = await Promise.all([1, 2, 3].map((i) => call(ACTION, "go", i)));
     expect(all).toEqual([{ went: 1 }, { went: 2 }, { went: 3 }]);
     expect(chrome.of("Page.createIsolatedWorld")).toHaveLength(1);
   });
 
   test("facts about a page come without the code for its elements", async () => {
     const { call, carries } = runningPage();
-    expect(await call<object>(PAGE_FACTS, "handoffSignals", null)).toMatchObject({ challengeSignal: null });
-    expect(await call<object>(PAGE_FACTS, "storage")).toMatchObject({ url: "https://fake.test/" });
-    expect([carries(DOM), carries(PAGE_FACTS)]).toEqual([0, 1]);
-    const scope = { refs: "read_only" };
-    expect(await call<object>(PAGE_READS, "exists", { selector: "@e9", scope })).toMatchObject({ ok: false });
-    expect([carries(DOM), carries(PAGE_READS)]).toEqual([1, 1]);
+    expect(await call(PAGE_FACTS, "handoffSignals", null)).toMatchObject({ challengeSignal: null });
+    expect(await call(PAGE_FACTS, "storage")).toMatchObject({ url: "https://fake.test/" });
+    expect(await Promise.all([DOM, PAGE_FACTS].map(carries))).toEqual([0, 1]);
+    const scope = { refs: "read_only" } as const;
+    expect(await call(PAGE_READS, "exists", { selector: "@e9", scope })).toMatchObject({ ok: false });
+    expect(await Promise.all([DOM, PAGE_READS].map(carries))).toEqual([1, 1]);
   });
 
   test("each new document gets it again, and a frame's navigation is not the page's", async () => {
@@ -96,17 +113,17 @@ describe("page code", () => {
     await call(ACTION, "go", 1);
     chrome.say("Page.frameNavigated", { frame: { id: "F2", parentId: "F1" } }, "sess-A");
     await call(ACTION, "go", 1);
-    expect(carries(ACTION)).toBe(1);
+    expect(await carries(ACTION)).toBe(1);
     chrome.say("Page.frameNavigated", { frame: { id: "F1" } }, "sess-A");
     await call(ACTION, "go", 1);
-    expect(carries(ACTION)).toBe(2);
+    expect(await carries(ACTION)).toBe(2);
   });
 
   test("a document that changed unnoticed gets it with one more message", async () => {
     const { call, sent, reload } = runningPage();
     await call(ACTION, "go", 1);
     reload();
-    expect(await call<object>(ACTION, "go", 2)).toEqual({ went: 2 });
+    expect(await call(ACTION, "go", 2)).toEqual({ went: 2 });
     expect(sent()).toHaveLength(3);
   });
 
@@ -114,7 +131,7 @@ describe("page code", () => {
     const { call, lose, chrome, failures } = runningPage();
     await call(ACTION, "go", 1);
     lose();
-    expect(await call<object>(ACTION, "go", 2)).toEqual({ went: 2 });
+    expect(await call(ACTION, "go", 2)).toEqual({ went: 2 });
     expect(chrome.of("Page.createIsolatedWorld")).toHaveLength(2);
     failures.push("Cannot find context 1", "Cannot find context 2");
     await expect(call(ACTION, "go", 3)).rejects.toThrow("Cannot find context 2");
@@ -124,14 +141,14 @@ describe("page code", () => {
     const { call, sent, failures } = runningPage();
     failures.push("Some other failure");
     await expect(call(ACTION, "go", 1)).rejects.toThrow("Some other failure");
-    await expect(call(ACTION, "missing", 1)).rejects.toThrow("is not a function");
+    await expect(call(ACTION, "missing" as "go", 1)).rejects.toThrow("is not a function");
     expect(sent()).toHaveLength(2);
   });
 
   test("what a caller passes is data and never code", async () => {
     const { call } = runningPage();
     const tricky = { s: 'a\u2028b\u2029"); throw 1; ("</script>`$' + "{1}" };
-    expect(await call<object>(ACTION, "go", tricky)).toEqual({ went: tricky });
+    expect(await call(ACTION, "go", tricky)).toEqual({ went: tricky });
   });
 });
 
@@ -249,8 +266,46 @@ function fakeDom(bodyHtml: Array<[string, Record<string, string>, string?, Recor
   return (code: string) => vm.runInContext(code, sandbox);
 }
 
+describe("bundling", () => {
+  test("a module gets what it needs from the one that is there, and sends none of it again", async () => {
+    const code = await bundlePageCode(PAGE_READS);
+    expect(code).toContain(`=${placeOf("dom")}`);
+    expect(code.length).toBeLessThan(4_000);
+  });
+
+  test("a clone sends what the source says now", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "belljar-page-code-"));
+    const entry = pathToFileURL(join(dir, "one.ts"));
+    const module: PageModule = { name: "one", entry };
+    try {
+      for (const word of ["before", "after"]) {
+        await Bun.write(entry, `export const say = (): string => "${word}";`);
+        expect(await bundlePageCode(module)).toContain(word);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("code that would be sent twice, or that no page can run, is not bundled", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "belljar-page-code-"));
+    const bundle = async (source: string) => {
+      const entry = pathToFileURL(join(dir, `${Bun.hash(source)}.ts`));
+      await Bun.write(entry, source);
+      return bundlePageCode({ name: "one", entry, needs: DOM });
+    };
+    const pristine = join(import.meta.dir, "../src/page/pristine.ts");
+    try {
+      await expect(bundle(`export { tagOf } from ${JSON.stringify(pristine)};`)).rejects.toThrow();
+      await expect(bundle(`export { availableParallelism } from "node:os";`)).rejects.toThrow();
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("the snapshot", () => {
-  test("shows what can be used and leaves out what a person cannot see", () => {
+  test("shows what can be used and leaves out what a person cannot see", async () => {
     const run = fakeDom([
       ["h1", {}, "Title"],
       ["button", {}, "Go"],
@@ -260,7 +315,7 @@ describe("the snapshot", () => {
       ["input", { name: "q", placeholder: "Search" }],
       ["div", {}, "gone", { display: "none" }],
     ]);
-    const { snapshot } = run(DOM.source) as {
+    const { snapshot } = run(`${await bundlePageCode(DOM)};${placeOf(DOM.name)}`) as {
       snapshot: (wanted: object) => {
         lines: PageLine[];
         nodes: Record<string, { name: string }>;

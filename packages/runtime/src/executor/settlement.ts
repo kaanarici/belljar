@@ -10,13 +10,15 @@ import {
   READ_ONLY_EGRESS_BLOCKED,
 } from "@belljar/contracts";
 import { type QuietBrowserControl, redactUrl } from "@belljar/engine";
-import type { RawSnapshotResult, RefScope } from "@belljar/engine/internal";
+import type { SnapshotRequest } from "@belljar/engine/internal";
+import type { Before } from "../page/before.ts";
+import type { Settled } from "../page/settle.ts";
 import type { Call, Traffic } from "../traffic.ts";
 import { pause, until } from "../waiting.ts";
 import { describeExpectation, findExpected, observed } from "./expectations.ts";
 import type { Point } from "./hand.ts";
 import { isHeard } from "./listeners.ts";
-import { type Before, describeTarget, type Place } from "./place.ts";
+import { describeTarget, type Place } from "./place.ts";
 
 const DEFAULT_MAX_MS = 2_000;
 /** A page that will react to a click has begun to by then. */
@@ -35,28 +37,8 @@ const RETRY_MS = 15;
 const GLIDE_MS = 1_500;
 
 /** The same afterwards, or the page that took its place. */
-interface After {
-  readonly url: string;
-  readonly title?: string;
-  readonly activeElementDesc: string;
-  readonly targetValue?: string;
-  readonly targetChecked?: boolean;
-  readonly totalMutations: number;
-  readonly causalMutations?: number;
-  readonly persistentDomChanged?: boolean;
-  readonly urlChangedInInputTurn?: boolean;
-  readonly invalidEventFired?: boolean;
-  readonly submitEventFired?: boolean;
-  /** Why the page never got the press. */
-  readonly heldBack?: string;
-  /** From when to when the page's own handlers of the input ran. */
-  readonly inputSpans?: readonly (readonly [start: number, end: number])[];
-  readonly domDigest: string;
-  readonly observerPresent: boolean;
-  /** After a drag: something is somewhere else now, or says or shows something else. */
-  readonly isArranged?: boolean;
-  readonly snapshot?: { readonly raw: RawSnapshotResult; readonly ms: number };
-}
+type After = Partial<Settled> &
+  Pick<Settled, "url" | "activeElementDesc" | "totalMutations" | "domDigest" | "observerPresent">;
 
 /** What was sent to the page. */
 export interface Sent {
@@ -81,7 +63,7 @@ export interface Sent {
 /** A snapshot to be taken along with the last look at the page. */
 export interface SnapshotSlot {
   readonly snapshotId: number;
-  readonly wanted: { readonly options: Contracts.SnapshotOptions; readonly scope: RefScope };
+  readonly wanted: SnapshotRequest;
   /** The page may have been told the id, whether an answer came or not. */
   isAsked?: boolean;
   taken?: After["snapshot"];
@@ -240,7 +222,7 @@ const isReplaced = (error: unknown) =>
 const READ_NEW = `(() => {
   const doc = document;
   const text = (doc.body && doc.body.textContent) || "";
-  const refs = globalThis[Symbol.for("belljar.isolated.dom")]?.__belljarP?.refSymbol;
+  const refs = globalThis[Symbol.for("belljar.isolated.dom")]?.pristine.refSymbol;
   const tag = (el) => String(el.tagName || "").toUpperCase();
   let active = doc.activeElement;
   for (let depth = 0; active && depth < 10; depth++) {
@@ -268,6 +250,8 @@ export interface SettlementOptions {
   readonly traffic: Traffic;
   readonly departure: Departure;
   readonly place: Place;
+  /** The frame of another site that the step acts in. */
+  readonly frameId?: string;
   readonly step: Contracts.ActionStep;
   readonly sent: Sent;
   readonly run: Pick<Contracts.BatchRunOptions, "settle" | "settleMaxMs">;
@@ -319,7 +303,8 @@ export class Settlement {
   /** The step's own requests: those of the tab, and of its origin's API that the page does not make by itself. */
   #look(): Sight {
     const { control, traffic, sent } = this.on;
-    const { before, isUnheard, frameId = control.targets.active.mainFrameId } = sent;
+    const { mainFrameId } = control.targets.active;
+    const { before, isUnheard, frameId = this.on.frameId ?? mainFrameId } = sent;
     const { endedAtMs = Number.POSITIVE_INFINITY } = sent;
     const origin = URL.parse(before.url)?.origin;
     const sight: Sight = { open: [] };
@@ -329,7 +314,8 @@ export class Settlement {
       const { answer, end, method } = request;
       const isApi = isData(call) && call.origin === origin;
       if (isQuiet || !(isApi || request.type === "document")) continue;
-      if (!before.targetInSubframe && frameId && (request.frameId ?? frameId) !== frameId) continue;
+      const isOurs = [undefined, frameId, isApi ? undefined : mainFrameId].includes(request.frameId);
+      if (!before.targetInSubframe && frameId && !isOurs) continue;
       const isLate = request.startedAtMs > endedAtMs + SAME_TURN_MS;
       const isKnown = before.ambientResourcePaths?.includes(call.origin + call.pathname);
       if (isApi && (traffic.isHabit(call) || (isKnown && (isRead(method) || isLate)))) continue;
@@ -372,7 +358,7 @@ export class Settlement {
     if (slot) slot.isAsked = true;
     const kept = { keep, before: sent.before, focusCounts: this.#focusCounts };
     const lateMs = Math.max(0, this.#noticedBy - Date.now());
-    const read = place.call<After>("settle", keep ? kept : { snapshot: slot?.wanted, lateMs });
+    const read = place.call("settle", keep ? kept : { snapshot: slot?.wanted, lateMs });
     read.catch(ignored("settlement: page"));
     const leaving = new AbortController();
     const gone = until(
@@ -387,11 +373,23 @@ export class Settlement {
       this.#heldBack ??= after?.heldBack;
       return after ?? (await this.#readNew());
     } catch (error) {
-      if (departure.isGone || isReplaced(error)) return this.#readNew();
-      return { ...NOWHERE };
+      if (departure.isGone) return this.#readNew();
+      if (this.on.frameId !== undefined) return this.#readFrame(this.on.frameId);
+      return isReplaced(error) ? this.#readNew() : { ...NOWHERE };
     } finally {
       leaving.abort();
     }
+  }
+
+  /** What is in the frame once its document has gone. */
+  async #readFrame(frameId: string): Promise<After> {
+    const { control, place } = this.on;
+    for (const deadline = Date.now() + READ_NEW_MS; Date.now() < deadline; await pause(RETRY_MS)) {
+      if (!control.targets.hasFrame(frameId)) break;
+      const after = await place.call("settle", {}).catch(ignored("settlement: frame"));
+      if (after) return after;
+    }
+    return { ...NOWHERE };
   }
 
   /** The page the tab went to. */
@@ -477,7 +475,7 @@ export class Settlement {
     const { value, rerenderSurvived } = this.on.sent;
     const { url, title } = after;
     const settledMs = this.#isPatient ? Math.round(performance.now() - this.#startedAt) : undefined;
-    const page = title === undefined ? undefined : { url, title };
+    const page = title === undefined || this.#isInFrame ? undefined : { url, title };
     return {
       effect,
       evidence: this.#evidence(after, evidence),
@@ -518,12 +516,23 @@ export class Settlement {
     });
   }
 
-  /** The step's request for another page in this tab. */
+  /** What happened in a frame does not say where the page is. */
+  get #isInFrame(): boolean {
+    return this.on.frameId !== undefined && !this.on.departure.isGone;
+  }
+  /** The step's request for another page in this tab, or in the frame it acts in. */
   get #pageRequest(): Call | undefined {
-    const { mainFrameId } = this.on.control.targets.active;
-    return this.on.traffic.caused.findLast(
-      ({ request }) => request.type === "document" && (request.frameId ?? mainFrameId) === mainFrameId,
+    const { control, departure, frameId, traffic } = this.on;
+    const { mainFrameId } = control.targets.active;
+    const wanted = departure.isGone ? mainFrameId : (frameId ?? mainFrameId);
+    return traffic.caused.findLast(
+      ({ request }) => request.type === "document" && (request.frameId ?? mainFrameId) === wanted,
     );
+  }
+  /** The document in the frame has gone, and what was watched with it. The frame may be gone too. */
+  #isFrameReplaced({ observerPresent, url }: After): boolean {
+    const { control, frameId } = this.on;
+    return frameId !== undefined && !observerPresent && (url !== "" || !control.targets.hasFrame(frameId));
   }
 
   /** The session may not reach the page that the step went for. The request never left. */
@@ -540,7 +549,8 @@ export class Settlement {
     const { url } = page;
     const failure = formatEgressRefusedMessage(url, reason);
     const more = { outcome: isDnsFailure(reason) ? "action_failed" : "egress_refused", failure } as const;
-    return (after) => ({ ...this.#result("refused", after, { reason }, more), page: { url, title: "" } });
+    const at = this.#isInFrame ? undefined : { url, title: "" };
+    return (after) => ({ ...this.#result("refused", after, { reason }, more), page: at });
   }
 
   // Clicks and keys, which may do anything
@@ -564,7 +574,10 @@ export class Settlement {
         seen = toSee;
         const after = await this.#read(true);
         const { open: started, ...meanwhile } = this.#look();
-        const isQuiet = !started.length && !departure.isLeaving && !Object.values(meanwhile).some(Boolean);
+        // Of a form sent in a frame the first word comes later than this look, and not from the page itself.
+        const isSending = this.on.frameId !== undefined && after.submitEventFired === true;
+        const isQuiet =
+          !isSending && !started.length && !departure.isLeaving && !Object.values(meanwhile).some(Boolean);
         if (isQuiet && !sent.opensTab && this.#isTargetChanged(after))
           return this.#result("confirmed", after, {});
         if (isQuiet && this.#isTaken(after)) break;
@@ -592,9 +605,7 @@ export class Settlement {
       !control.targets.hasCompany &&
       place.frameIndex === undefined;
     if (!isAlone()) return false;
-    const isOver = await place
-      .call<boolean>("isOver", { calmMs: CALM_MS })
-      .catch(ignored("settlement: still going"));
+    const isOver = await place.call("isOver", { calmMs: CALM_MS }).catch(ignored("settlement: still going"));
     return isOver === true && isAlone();
   }
 
@@ -616,7 +627,7 @@ export class Settlement {
       return { ...kept, outcome: "egress_refused", failure };
     }
     if (rejected) return this.#refused(after, "server_rejected", rejected);
-    if (departure.isGone) {
+    if (departure.isGone || this.#isFrameReplaced(after)) {
       const isError = (this.#pageRequest?.request.answer?.status ?? 0) >= 400;
       return isError
         ? this.#result("suspected_noop", after, { domMutated: true, reason: "nav_server_rejected" })
@@ -653,7 +664,7 @@ export class Settlement {
     const { place, traffic, departure } = this.on;
     const rest = () => {
       const timeoutMs = Math.min(GLIDE_MS, Math.max(1, this.#deadline - Date.now()));
-      const still = place.call<boolean>("rest", { timeoutMs }).catch(ignored("settlement: rest"));
+      const still = place.call("rest", { timeoutMs }).catch(ignored("settlement: rest"));
       const gone = until(() => (departure.isGone ? 0 : Number.POSITIVE_INFINITY), this.#deadline, [
         departure.onChange,
       ]);
@@ -824,7 +835,7 @@ export class Settlement {
       );
       const asked = { urlContains, textContains, timeoutMs: Math.max(1, this.#deadline - Date.now()) };
       const shown = place
-        .call<{ matched: boolean }>("waitPredicate", asked)
+        .call("waitPredicate", asked)
         .then(({ matched }) => matched, ignored("settlement: expectation"));
       const isShown = await Promise.race([shown, interrupted.then(() => undefined)]);
       over.abort();

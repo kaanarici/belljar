@@ -20,7 +20,7 @@ import type { Traffic } from "../traffic.ts";
 import { pause } from "../waiting.ts";
 import { type Pointer, paceOf } from "./hand.ts";
 import { findDrop, sendInput } from "./input.ts";
-import { type Aim, aimAt, type Before, describeTarget, Place } from "./place.ts";
+import { type Aim, aimAt, describeTarget, observe, Place } from "./place.ts";
 import { Departure, type Sent, Settlement, type SnapshotSlot, type StepResult } from "./settlement.ts";
 
 const POLL_MS = 15;
@@ -94,8 +94,9 @@ function scopeOf({ control }: RunContext, snapshotId: number | undefined): RefSc
   return control.capability === "read" ? { refs: "read_only" } : { refs: "owner", snapshotId };
 }
 
-async function read<T>({ control }: RunContext, op: string, wanted: object): Promise<T> {
-  const reply = await control.call<RefProbeResult<T>>(PAGE_READS, op, wanted);
+/** What was read, unless the ref it was to be read from means nothing any more. */
+async function readingOf<T>(asked: Promise<RefProbeResult<T>>): Promise<T> {
+  const reply = await asked;
   if (reply.ok) return reply.value;
   throw new ActionRefusalError(reply.reason, reply.detail);
 }
@@ -115,7 +116,11 @@ async function waitFor(
   const deadline = Date.now() + timeoutMs;
   const late = (what: string) => `waitFor ${what} timed out after ${timeoutMs}ms`;
   if (selector)
-    await poll(() => read(run, "exists", { selector, scope }), deadline, `${late("selector")}: ${selector}`);
+    await poll(
+      () => readingOf(run.control.call(PAGE_READS, "exists", { selector, scope })),
+      deadline,
+      `${late("selector")}: ${selector}`,
+    );
   if (text)
     await poll(
       () => run.control.call(PAGE_READS, "includesText", text),
@@ -221,7 +226,9 @@ async function perform(
       return waitFor(step, run, scopeOf(run, snapshotId));
     case "extract": {
       const { op: _, ...wanted } = step;
-      const value = await read(run, "extract", { ...wanted, scope: scopeOf(run, snapshotId) });
+      const value = await readingOf(
+        control.call(PAGE_READS, "extract", { ...wanted, scope: scopeOf(run, snapshotId) }),
+      );
       return { value, effect: "confirmed", evidence: {} };
     }
   }
@@ -229,6 +236,7 @@ async function perform(
   const departure = new Departure(control);
   const { sessionId: tab } = control;
   let aim: Aim = { place: new Place(control) };
+  let frameId: string | undefined;
   let [downloadsBefore, receiptsBefore] = [0, 0];
   const begin = async () => {
     // Asked for before anything else of the step, so this is known by now.
@@ -254,17 +262,20 @@ async function perform(
     if (drop?.node) run.onFound?.(drop.node, "to");
     aim = await aimAt(control, "target" in step ? step : {}, snapshotId, number);
     const { place, node } = aim;
+    if (place.frameIndex !== undefined) {
+      const frame = control.targets.frame(place.frameIndex);
+      frameId = frame.id;
+      await traffic.watchFrame(frame.target);
+    }
     if (node) run.onFound?.(node, "target");
     const expect = "expect" in step ? step.expect : undefined;
     // What the page shows already proves nothing when it shows it afterwards.
     const shown =
-      expect && !expect.request
-        ? place.call<{ matched: boolean }>("waitPredicate", { ...expect, timeoutMs: 1 })
-        : undefined;
+      expect && !expect.request ? place.call("waitPredicate", { ...expect, timeoutMs: 1 }) : undefined;
     const wasMet = (await shown?.catch(ignored("steps: expectation")))?.matched === true;
     let sent: Sent;
     if (step.op === "eval") {
-      const before = await place.call<Before>("observe").catch(ignored("steps: eval"));
+      const before = await observe({ place }).catch(ignored("steps: eval"));
       await begin();
       const value = await runScript(step.fn, run);
       if (!before) return { value, effect: "unverifiable", evidence: {} };
@@ -291,6 +302,7 @@ async function perform(
       traffic,
       departure,
       place,
+      frameId,
       step,
       sent,
       run: options,

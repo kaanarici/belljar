@@ -21,6 +21,8 @@ const POPUPS: Record<string, string> = {
 };
 
 const PAGES: Record<string, string> = {
+  "odd-tags": `<div><div class="card"><fb:like tabindex="0" role="button">Up</fb:like></div>
+    <div class="card new"><fb:like tabindex="0" role="button">Down</fb:like><b>New</b></div></div>`,
   prose: `<p>The first web browser, called <a title="A browser" href="/wiki/WorldWideWeb?from=en">World<b>Wide</b>Web</a>, was
     created in <strong>1990</strong> by Sir <a href="https://people.test/tim">Tim Berners-Lee</a>. Run <code>npm&shy; i</code> or
     <button>press <i>here</i></button>, then <a href="#more">read on</a>.</p>
@@ -98,6 +100,11 @@ describe("text", () => {
       `text "The first web browser, called [WorldWideWeb ${ref("WorldWideWeb")} /wiki/WorldWideWeb?from=en], was created in 1990 by Sir [Tim Berners-Lee ${ref("Tim Berners-Lee")} https://people.test/tim]. Run npm i or [button press here ${ref("press here")}], then [read on ${ref("read on")} #more]."`,
     );
     expect(tree).toContain(`text "1. | [upvote ${ref("upvote")} /up] | by | [ada ${ref("ada")} /ada]"`);
+  });
+
+  test("tags that no selector can name are read like any others", async () => {
+    const { nodes } = await read("odd-tags");
+    expect(Object.values(nodes).map(({ name }) => name)).toEqual(["Up", "Down"]);
   });
 
   test("what is in a slot is read where the slot is, and what has none is not there", async () => {
