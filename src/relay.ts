@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: Apache-2.0
+// The browser as programs in the room get it: each its own line to Chrome, so they do not disturb each other. All of
+// a page is theirs. Kept from them is what reaches past the page: this computer's files, other proxies, the door.
+import { randomBytes } from "node:crypto";
+import { realpathSync } from "node:fs";
+import { sep } from "node:path";
+import type { Params } from "./line.ts";
+import type { StandIns } from "./secrets.ts";
+import type { ShellOptions } from "./shell.ts";
+
+const PAGE = new Set(
+  `Accessibility Animation Audits CSS CacheStorage Console DOM DOMDebugger DOMSnapshot DOMStorage Debugger Emulation
+  EventBreakpoints Fetch HeapProfiler IO IndexedDB Input Inspector LayerTree Log Media Memory Network Overlay Page
+  Performance PerformanceTimeline Preload Profiler Runtime Security ServiceWorker Storage WebAudio WebAuthn`.split(
+    /\s+/,
+  ),
+);
+const WHOLE = new Set(
+  `Browser.getVersion Browser.getWindowForTarget Browser.getWindowBounds Browser.setWindowBounds Browser.setPermission
+  Browser.grantPermissions Browser.resetPermissions Browser.setDownloadBehavior Browser.cancelDownload Browser.close
+  Target.getTargets Target.getTargetInfo Target.getBrowserContexts Target.createBrowserContext Target.createTarget
+  Target.disposeBrowserContext Target.setDiscoverTargets Target.setAutoAttach Target.autoAttachRelated
+  Target.attachToTarget Target.attachToBrowserTarget Target.detachFromTarget Target.activateTarget Target.closeTarget`.split(
+    /\s+/,
+  ),
+);
+/** Loads past the door, or believes any certificate. */
+const NEVER =
+  /^(?:Network\.loadNetworkResource|Security\.(?:setIgnoreCertificateErrors|handleCertificateError|setOverrideCertificateErrors)|Page\.setDownloadBehavior|Input\.setInterceptDrags)$/;
+const PAGES = /^(?:https?|about|data|blob):/i;
+const MAX_FRAME = 512 * 1024 * 1024;
+
+export interface RelayOptions {
+  readonly chrome: string;
+  readonly folder: string;
+  readonly downloads: string;
+  readonly secrets: StandIns;
+  /** Where to listen instead of at a port. */
+  readonly socketFile?: string;
+  /** Copies a file as a program in the room would, to where such programs cannot change it. */
+  readonly stage: (path: string) => Promise<string>;
+}
+class Refused extends Error {}
+
+function isInside(folder: string, path: unknown): boolean {
+  try {
+    return `${realpathSync(String(path))}${sep}`.startsWith(`${realpathSync(folder)}${sep}`);
+  } catch {
+    return false;
+  }
+}
+
+/** The command as Chrome gets it; undefined if there is nothing to do. */
+async function vet(
+  method: string,
+  params: Params,
+  isWhole: boolean,
+  options: RelayOptions,
+): Promise<Params | undefined> {
+  const [domain = ""] = method.split(".");
+  if (NEVER.test(method) || !(WHOLE.has(method) || (PAGE.has(domain) && (domain !== "Fetch" || !isWhole))))
+    throw new Refused(`${method} reaches out of the room`);
+  switch (method) {
+    case "Browser.close":
+      return undefined;
+    case "Browser.setDownloadBehavior":
+      if (!/^allow/.test(String(params.behavior))) return params;
+      // Under names of Chrome's own making, so that none is chosen by a site.
+      return {
+        ...params,
+        behavior: "allowAndName",
+        downloadPath: isInside(options.folder, params.downloadPath) ? params.downloadPath : options.downloads,
+      };
+    case "Target.createBrowserContext":
+      // It ends with the program that opened it: the next one is to find the room's own page.
+      return { disposeOnDetach: true };
+    case "Target.setAutoAttach":
+    case "Target.attachToTarget":
+      if (params.flatten !== true && params.autoAttach !== false)
+        throw new Refused(`${method} needs flatten: true`);
+      return params;
+    case "Page.navigate":
+    case "Target.createTarget":
+      if (params.url && !PAGES.test(String(params.url)))
+        throw new Refused(`${params.url} is not a page of the web`);
+      return params;
+    case "DOM.setFileInputFiles":
+      return { ...params, files: await Promise.all((params.files as string[]).map(options.stage)) };
+    case "Input.dispatchDragEvent": {
+      const { files = [], items = [] } = (params.data ?? {}) as {
+        files?: unknown[];
+        items?: { data?: string }[];
+      };
+      if (files.length || items.some(({ data }) => /file:/i.test(String(data))))
+        throw new Refused("A drag cannot carry files: set them on the page's file input");
+    }
+  }
+  return params;
+}
+
+interface Client {
+  readonly chrome: WebSocket;
+  readonly early: string[];
+  /** Lines to the whole browser: none, which is this one, and those opened besides. */
+  readonly whole: Set<string | undefined>;
+  /** Commands that open one, until they are answered. */
+  readonly opening: Set<number>;
+  /** Commands go in the order they came, though some take a moment to look at. */
+  turn: Promise<void>;
+}
+
+export interface Relay {
+  /** As programs in the room know it. */
+  readonly address: string;
+  /** As the server of this computer does. */
+  readonly outside: string;
+  readonly place: NonNullable<ShellOptions["browser"]>;
+  close(): void;
+}
+
+export function openRelay(options: RelayOptions, onLeft: () => void): Relay {
+  const path = `/${randomBytes(24).toString("base64url")}`;
+  const server = Bun.serve<{ client?: Client }>({
+    ...(options.socketFile ? { unix: options.socketFile } : { hostname: "127.0.0.1", port: 0 }),
+    fetch(request, server) {
+      if (new URL(request.url).pathname !== path) return new Response("Not found", { status: 404 });
+      return server.upgrade(request, { data: {} })
+        ? undefined
+        : new Response("WebSocket only", { status: 426 });
+    },
+    websocket: {
+      maxPayloadLength: MAX_FRAME,
+      backpressureLimit: MAX_FRAME,
+      idleTimeout: 0,
+      open(socket) {
+        const chrome = new WebSocket(options.chrome);
+        const client: Client = {
+          chrome,
+          early: [],
+          whole: new Set([undefined]),
+          opening: new Set(),
+          turn: Promise.resolve(),
+        };
+        socket.data.client = client;
+        chrome.onopen = () => {
+          for (const message of client.early.splice(0)) chrome.send(message);
+        };
+        // What a site was told may come back in headers and events.
+        chrome.onmessage = ({ data }) => {
+          const text = String(data);
+          if (client.opening.size && text.startsWith('{"id":')) {
+            const { id, result } = JSON.parse(text);
+            if (client.opening.delete(id) && result) client.whole.add(result.sessionId);
+          }
+          socket.send(options.secrets.hideInJson(text));
+        };
+        chrome.onclose = () => socket.close(1001, "the room is closed");
+      },
+      message(socket, message) {
+        const { client } = socket.data;
+        if (!client) return;
+        client.turn = client.turn.then(
+          async () => {
+            const { id, method, params = {}, sessionId } = JSON.parse(String(message));
+            const answer = (reply: object) => void socket.send(JSON.stringify({ id, sessionId, ...reply }));
+            try {
+              const vetted = await vet(String(method), params, client.whole.has(sessionId), options);
+              if (!vetted) return answer({ result: {} });
+              if (method === "Target.attachToBrowserTarget") client.opening.add(id);
+              const text = JSON.stringify({ id, method, params: vetted, sessionId });
+              if (client.chrome.readyState === WebSocket.CONNECTING) client.early.push(text);
+              else client.chrome.send(text);
+            } catch (error) {
+              answer({ error: { code: -32000, message: (error as Error).message } });
+            }
+          },
+          () => {},
+        );
+      },
+      close(socket) {
+        socket.data.client?.chrome.close();
+        onLeft();
+      },
+    },
+  });
+  // Behind a socket file any port will do: the room's shell has them all to itself.
+  const port = server.port ?? 9222;
+  const { socketFile } = options;
+  const address = `ws://127.0.0.1:${port}${path}`;
+  return {
+    address,
+    outside: socketFile ? `ws+unix://${socketFile}:${path}` : address,
+    place: { port, socketFile },
+    close: () => void server.stop(true),
+  };
+}

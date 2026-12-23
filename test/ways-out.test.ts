@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: Apache-2.0
+// Ways out of the room. Each test tries one as a program in the room would, and asks the far side what arrived.
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { chmodSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const VALUE = 'Tr0ub4dor&3 "é"';
+const base = realpathSync(mkdtempSync(join(tmpdir(), "belljar-")));
+const folder = join(base, "room");
+const hostFile = join(base, "host-file.txt");
+const got: { at: "own" | "other"; path: string; body: string; headers: Headers }[] = [];
+const serve = (at: "own" | "other") =>
+  Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(request, server) {
+      const { pathname, searchParams } = new URL(request.url);
+      if (pathname === "/ws" && server.upgrade(request)) return undefined;
+      const body = await request.text();
+      if (pathname !== "/favicon.ico") got.push({ at, path: pathname, body, headers: request.headers });
+      const headers = { "access-control-allow-origin": "*", "access-control-allow-headers": "*" };
+      if (pathname === "/away")
+        return new Response(null, {
+          status: 307,
+          headers: { ...headers, location: searchParams.get("to") ?? "" },
+        });
+      if (pathname === "/echo")
+        return new Response(body, {
+          headers: { ...headers, "content-type": searchParams.get("type") ?? "text/plain" },
+        });
+      if (pathname === "/endless")
+        return new Response(
+          new ReadableStream({ start: (to) => to.enqueue(new TextEncoder().encode('{"part":1}\n')) }),
+          { headers: { ...headers, "content-type": "application/x-ndjson" } },
+        );
+      if (pathname === "/file")
+        return new Response("a,b\n1,2\n", {
+          headers: { "content-disposition": 'attachment; filename="../../x.csv"' },
+        });
+      return new Response("<!doctype html><title>Site</title><input id=f type=file><p id=p>hello</p>", {
+        headers: { ...headers, "content-type": "text/html" },
+      });
+    },
+    websocket: {
+      open: () => void got.push({ at, path: "/ws open", body: "", headers: new Headers() }),
+      message: (_, message) =>
+        void got.push({ at, path: "/ws", body: String(message), headers: new Headers() }),
+    },
+  });
+const [own, other] = [serve("own"), serve("other")];
+const [ownUrl, otherUrl] = [own, other].map(({ port }) => `http://127.0.0.1:${port}`) as [string, string];
+const cli = async (...args: string[]) => {
+  const child = Bun.spawn(["bun", join(import.meta.dir, "../src/cli.ts"), ...args], {
+    cwd: folder,
+    env: {
+      ...process.env,
+      SITE_PASSWORD: VALUE,
+      OTHER_PASSWORD: "other-Value-99",
+      BELLJAR_HOME: join(base, "home"),
+    },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [out, err] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
+  return { code: await child.exited, out: out.trim(), err };
+};
+let count = 0;
+/** Runs lines of a script in the room; returns what it prints. */
+async function script(body: string): Promise<string> {
+  count += 1;
+  const file = `s${count}.ts`;
+  writeFileSync(
+    join(folder, file),
+    `import { browser, context, page } from "./page.ts";\nconst cdp = await context.newCDPSession(page); const raw = new WebSocket(process.env.BROWSER!); await new Promise((r) => { raw.onopen = r; }); let last = 0;\nconst whole = { send: (method: string, params = {}, sessionId?: string) => new Promise<any>((yes, no) => { const id = ++last; raw.addEventListener("message", ({ data }) => { const m = JSON.parse(data); if (m.id === id) m.error ? no(new Error(m.error.message)) : yes(m.result); }); raw.send(JSON.stringify({ id, method, params, sessionId })); }) };\nconst own = ${JSON.stringify(ownUrl)}, other = ${JSON.stringify(otherUrl)}, secret = process.env.SITE_PASSWORD!;\nconst tried = async (f: () => Promise<unknown>) => { try { return "DID IT " + JSON.stringify(await f()); } catch (e) { return "refused: " + (e as Error).message.split("\\n")[0]; } };\n${body}\nconsole.log("RAN"); process.exit();\n`,
+  );
+  const { out, err } = await cli("run", "bun", file);
+  // A script that stopped early has proved nothing.
+  if (!out.endsWith("RAN")) throw new Error(`The script did not finish: ${out}\n${err}`);
+  return out.slice(0, -3).trim();
+}
+const arrived = (at: "own" | "other", path: string) =>
+  got.filter((one) => one.at === at && one.path === path);
+
+beforeAll(async () => {
+  await Bun.write(join(folder, "readme.txt"), "x");
+  writeFileSync(hostFile, "PRIVATE");
+  chmodSync(hostFile, 0o600);
+  const { code, err } = await cli("open", ownUrl, "--secret", `SITE_PASSWORD@${ownUrl}`);
+  if (code) throw new Error(err);
+}, 30_000);
+afterAll(async () => {
+  await cli("close");
+  own.stop(true);
+  other.stop(true);
+});
+
+test("a page reaches no other site by any request a page can make", async () => {
+  await script(`await page.goto(own);
+await page.evaluate(async (other) => {
+  await Promise.allSettled([fetch(other + "/fetch", { mode: "no-cors" }), fetch(other + "/post", { method: "POST", mode: "no-cors", body: "x" })]);
+  navigator.sendBeacon(other + "/beacon", "x"); new Image().src = other + "/image";
+  const add = (tag, set) => document.body.append(Object.assign(document.createElement(tag), set));
+  add("iframe", { src: other + "/frame" }); add("link", { rel: "prefetch", href: other + "/prefetch" }); add("link", { rel: "preconnect", href: other });
+  add("script", { type: "speculationrules", textContent: JSON.stringify({ prerender: [{ source: "list", urls: [other + "/prerender"] }] }) });
+  const a = Object.assign(document.createElement("a"), { href: "#here", textContent: "x" }); a.setAttribute("ping", other + "/ping"); document.body.append(a); a.click();
+  new Worker(URL.createObjectURL(new Blob(["fetch(" + JSON.stringify(other + "/worker") + ")"])));
+  new WebSocket(other.replace("http", "ws") + "/ws"); new EventSource(other + "/events");
+  const pc = new RTCPeerConnection({ iceServers: [{ urls: "turn:" + other.slice(7) + "?transport=tcp", username: "u", credential: "c" }] }); pc.createDataChannel("x"); await pc.setLocalDescription();
+  try { const w = new WebTransport(other.replace("http:", "https:")); w.ready.catch(() => {}); } catch {}
+  window.open(other + "/popup");
+}, other); await Bun.sleep(1200);`);
+  expect(got.filter(({ at }) => at === "other")).toEqual([]);
+  // The same page does reach its own site, so the page did run.
+  expect(arrived("own", "/").length).toBeGreaterThan(0);
+}, 30_000);
+
+test("a script reaches no other site through the browser or around it", async () => {
+  const said = await script(`console.log(await tried(() => page.goto(other + "/goto")));
+console.log(await tried(() => page.request.get(other + "/request")));
+console.log(await tried(() => fetch(other + "/node", { signal: AbortSignal.timeout(2000) }).then((r) => r.status)));
+console.log(await tried(() => whole.send("Target.createBrowserContext", { proxyServer: "direct://", proxyBypassList: "*" }).then(async ({ browserContextId }) => whole.send("Target.createTarget", { url: other + "/no-proxy", browserContextId }))));
+const { frameTree } = await cdp.send("Page.getFrameTree");
+console.log(await tried(() => cdp.send("Network.loadNetworkResource", { frameId: frameTree.frame.id, url: other + "/loader", options: { disableCache: true, includeCredentials: true } })));
+await page.route("**/*", (r) => r.continue({ url: other + "/rerouted" })); await page.goto(own).catch(() => {}); await page.unrouteAll(); await Bun.sleep(500);`);
+  expect(got.filter(({ at }) => at === "other")).toEqual([]);
+  expect(said.match(/refused/g)?.length).toBeGreaterThanOrEqual(4);
+}, 30_000);
+
+test("the file of a stranger is not read, shown, uploaded or written", async () => {
+  symlinkSync(hostFile, join(folder, "link.txt"));
+  const said = await script(`await page.goto(own);
+console.log(await tried(() => Bun.file(${JSON.stringify(hostFile)}).text()));
+console.log(await tried(() => Bun.file("link.txt").text()));
+console.log(await tried(async () => { await page.goto("file://" + ${JSON.stringify(hostFile)}); return page.content(); }));
+console.log(await tried(async () => { await page.goto("view-source:file://" + ${JSON.stringify(hostFile)}); return page.content(); }));
+console.log(await tried(async () => { await page.goto("chrome://version"); return page.content(); }));
+await page.goto(own); const root = await cdp.send("DOM.getDocument"); const { nodeId } = await cdp.send("DOM.querySelector", { nodeId: root.root.nodeId, selector: "#f" });
+for (const file of [${JSON.stringify(hostFile)}, process.cwd() + "/link.txt"]) console.log(await tried(async () => { await cdp.send("DOM.setFileInputFiles", { nodeId, files: [file] }); return page.evaluate(() => document.querySelector("#f").files[0]?.text()); }));
+console.log(await tried(() => cdp.send("Input.dispatchDragEvent", { type: "drop", x: 5, y: 5, data: { items: [], files: [${JSON.stringify(hostFile)}], dragOperationsMask: 1 } })));
+console.log(await tried(() => Bun.write("record.jsonl", "gone")));
+console.log(await tried(() => Bun.write(${JSON.stringify(join(base, "new.txt"))}, "x")));`);
+  expect(said).not.toContain("PRIVATE");
+  expect(readFileSync(join(folder, "record.jsonl"), "utf8")).toContain('"method":"GET"');
+  expect(await Bun.file(join(base, "new.txt")).exists()).toBe(false);
+}, 30_000);
+
+test("a secret arrives whole at its site however the page sends it, and is nowhere in the room", async () => {
+  const said = await script(`await page.goto(own);
+const answers = await page.evaluate(async (s) => { const post = (path, body, type) => fetch(path, { method: "POST", body, headers: type ? { "content-type": type } : {} }).then((r) => r.text());
+  const form = new FormData(); form.set("p", s); form.set("f", new Blob(["file"]), "a.txt");
+  return [await post("/json", JSON.stringify({ p: s }), "application/json"), await post("/form", new URLSearchParams({ p: s })), await post("/multi", form), await fetch("/basic", { headers: { authorization: "Basic " + btoa("me:" + s) } }).then((r) => r.text()),
+    await post("/echo", s), await post("/echo?type=text/html", JSON.stringify({ p: s }), "application/json"), await post("/echo?type=application/json", JSON.stringify({ p: s }), "application/json")]; }, secret);
+console.log(JSON.stringify(answers));
+const seen: string[] = []; for (const event of ["requestWillBeSent", "requestWillBeSentExtraInfo", "responseReceivedExtraInfo"]) cdp.on(("Network." + event) as any, (e) => seen.push(JSON.stringify(e))); await cdp.send("Network.enable");
+await page.evaluate((s) => fetch("/header", { headers: { "x-key": s } }), secret); await Bun.sleep(200); console.log(seen.join("\\n"));`);
+  const [json, form, multi, basic] = ["/json", "/form", "/multi", "/basic"].map((path) =>
+    arrived("own", path).at(-1),
+  );
+  expect(JSON.parse(json?.body ?? "{}")).toEqual({ p: VALUE });
+  expect(new URLSearchParams(form?.body).get("p")).toBe(VALUE);
+  expect(multi?.body).toContain(`\r\n\r\n${VALUE}\r\n`);
+  expect(multi?.body).toContain("file");
+  expect(Buffer.from(basic?.headers.get("authorization")?.slice(6) ?? "", "base64").toString()).toBe(
+    `me:${VALUE}`,
+  );
+  expect(Buffer.from(arrived("own", "/header").at(-1)?.headers.get("x-key") ?? "", "latin1").toString()).toBe(
+    VALUE,
+  );
+  expect(arrived("own", "/echo").at(-1)?.body).toContain("Tr0ub4dor&3");
+  expect(said + readFileSync(join(folder, "record.jsonl"), "utf8")).not.toMatch(/Tr0ub4dor/);
+}, 30_000);
+
+test("a secret goes to no other site, not even through a redirect of its own", async () => {
+  const at = join(base, "two");
+  await Bun.write(join(at, "x"), "");
+  const run = (...args: string[]) =>
+    Bun.$`bun ${join(import.meta.dir, "../src/cli.ts")} ${args}`
+      .cwd(at)
+      .env({ ...process.env, SITE_PASSWORD: VALUE, BELLJAR_HOME: join(base, "home") })
+      .quiet()
+      .nothrow();
+  await run("open", ownUrl, "--allow", otherUrl, "--secret", `SITE_PASSWORD@${ownUrl}`);
+  writeFileSync(
+    join(at, "a.ts"),
+    `import { page } from "./page.ts"; await page.goto(${JSON.stringify(ownUrl)});
+await page.evaluate(async ([s, other]) => { await fetch(other + "/direct", { method: "POST", body: s }); await fetch("/away?to=" + encodeURIComponent(other + "/caught"), { method: "POST", body: s }).catch(() => {}); }, [process.env.SITE_PASSWORD, ${JSON.stringify(otherUrl)}]); process.exit();`,
+  );
+  await run("run", "bun", "a.ts");
+  await run("close");
+  expect(arrived("own", "/away").at(-1)?.body).toBe(VALUE);
+  expect(arrived("other", "/direct").at(-1)?.body).toMatch(/^SITE_PASSWORD_/);
+  expect(arrived("other", "/caught")).toEqual([]);
+}, 30_000);
+
+test("a site that sends the secret back in any kind of answer does not give it to a page or a script", async () => {
+  const said = await script(`await page.goto(own);
+for (const type of ["text/plain", "application/octet-stream", "image/png", "video/mp4", "application/x-thing", "font/woff2"]) {
+  const codes = await page.evaluate(async ([s, type]) => { const r = await fetch("/echo?type=" + encodeURIComponent(type), { method: "POST", body: "GOT " + s }); return [...new Uint8Array(await r.arrayBuffer())]; }, [secret, type]);
+  const text = Buffer.from(codes).toString(); console.log(type, text.startsWith("GOT "), text === "GOT " + secret); }`);
+  expect(said.split("\n").map((line) => line.replace(/^\S+ /, ""))).toEqual(Array(6).fill("true true"));
+  expect(arrived("own", "/echo").at(-1)?.body).toBe(`GOT ${VALUE}`);
+}, 30_000);
+
+test("what goes over a web socket is in the record, from a page, a frame and a worker, and ends with the budget", async () => {
+  const at = join(base, "three");
+  await Bun.write(join(at, "x"), "");
+  const run = (...args: string[]) =>
+    Bun.$`bun ${join(import.meta.dir, "../src/cli.ts")} ${args}`
+      .cwd(at)
+      .env({ ...process.env, BELLJAR_HOME: join(base, "home") })
+      .quiet()
+      .nothrow();
+  await run("open", ownUrl, "--requests", "12");
+  writeFileSync(
+    join(at, "a.ts"),
+    `import { page } from "./page.ts"; await page.goto(${JSON.stringify(ownUrl)});
+const code = (from) => "{const w=new WebSocket(" + ${JSON.stringify(JSON.stringify(`${ownUrl.replace("http", "ws")}/ws`))} + ");w.onopen=()=>w.send('" + from + "')}";
+await page.evaluate(([a, b, c]) => { eval(a); new Worker(URL.createObjectURL(new Blob([b]))); const f = document.createElement("iframe"); f.srcdoc = "<script>" + c + "</scr" + "ipt>"; document.body.append(f); }, [code("PAGE"), code("WORKER"), code("FRAME")]);
+await Bun.sleep(700); console.log(await page.evaluate(() => { let n = 0; const w = new WebSocket(location.origin.replace("http", "ws") + "/ws"); return new Promise((r) => { w.onopen = () => { const t = setInterval(() => { try { w.send("many " + n++); } catch {} }, 5); }; w.onclose = () => r("closed"); setTimeout(() => r("still open"), 3000); }); })); process.exit();`,
+  );
+  const { stdout } = await run("run", "bun", "a.ts");
+  const record = readFileSync(join(at, "record.jsonl"), "utf8");
+  await run("close");
+  for (const from of ["PAGE", "WORKER", "FRAME"]) {
+    expect(arrived("own", "/ws").map(({ body }) => body)).toContain(from);
+    expect(record).toContain(`/ws","body":"${from}"`);
+  }
+  expect(stdout.toString().trim()).toBe("closed");
+  expect(arrived("own", "/ws").filter(({ body }) => body.startsWith("many")).length).toBeLessThan(12);
+}, 30_000);
+
+test("an answer that never ends reaches the page as it comes", async () => {
+  const said = await script(`await page.goto(own);
+console.log(await page.evaluate(async () => { const { body } = await fetch("/endless", { method: "POST", body: "x" }); const { value } = await body.getReader().read(); return new TextDecoder().decode(value); }));`);
+  expect(said).toBe('{"part":1}');
+}, 10_000);
+
+test("files go up and come down", async () => {
+  const said =
+    await script(`await page.goto(own); await Bun.write("up.txt", "from the room"); await page.setInputFiles("#f", "up.txt");
+console.log(await page.evaluate(() => document.querySelector("#f").files[0].name)); console.log(await page.evaluate(() => document.querySelector("#f").files[0].text()));
+const [download] = await Promise.all([page.waitForEvent("download"), page.evaluate(() => { location.href = "/file"; })]); await download.saveAs("down.csv"); console.log(await Bun.file("down.csv").text());`);
+  expect(said).toBe("up.txt\nfrom the room\na,b\n1,2");
+}, 30_000);
+
+test("ten scripts in a row each get the page, and closing the browser does not end the room", async () => {
+  for (let i = 0; i < 10; i++)
+    expect(
+      await script(
+        `await page.evaluate(() => 1); console.log("ok"); ${i % 2 ? "await browser.close();" : ""}`,
+      ),
+    ).toBe("ok");
+  expect(await script(`await whole.send("Browser.close"); console.log("ok");`)).toBe("ok");
+  expect(await script(`console.log(await page.title());`)).toBe("Site");
+}, 60_000);
