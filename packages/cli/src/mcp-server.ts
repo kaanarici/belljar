@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Belljar as an MCP server: answers one JSON-RPC message after the other, however they arrive.
-import { isPlainObject } from "@belljar/contracts";
+import { isPlainObject, WIRE_LIMITS } from "@belljar/contracts";
 import type { ModelPort } from "@belljar/sdk";
 import { fileTools, OutputDir } from "./mcp-files.ts";
 import { modelTools } from "./mcp-model.ts";
@@ -132,7 +132,7 @@ export class McpServer {
           protocolVersion: version ?? MCP_PROTOCOL_VERSION,
           capabilities: { tools: onNotification ? { listChanged: true } : {} },
           serverInfo: { name: "belljar", version: "0.1.0" },
-          instructions: `browser_open starts a session (${allow}). browser_snapshot reads its page; search and interactive keep that short. browser_act takes steps by @eN ref or by name and tells what changed. Never type a password: browser_fill_secret knows it by name. Sessions end after ${DEFAULT_TTL_MS / 60_000} minutes unless ttlMs says otherwise, or with browser_close.`,
+          instructions: `browser_open starts a session (${allow}). browser_snapshot reads its page; search and interactive keep that short. browser_act takes steps by @eN ref or by name and tells what changed. Never type a password: browser_fill_secret knows it by name. Sessions end after ${DEFAULT_TTL_MS / 60_000} minutes unless ttlMs says otherwise, after ${WIRE_LIMITS.SESSION_IDLE_MS / 60_000} without use, or with browser_close.`,
         };
       }
       case "tools/list":

@@ -3,14 +3,17 @@
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
-import { constantTimeEqualUtf8, isPlainObject, messageOf, readCapped } from "@belljar/contracts";
+import { constantTimeEqualUtf8, isPlainObject, messageOf, readCapped, WIRE_LIMITS } from "@belljar/contracts";
 import { isLoopbackName } from "./allow.ts";
 
 import type { McpServer, Reply } from "./mcp-server.ts";
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_CLIENTS = 1_024;
-const IDLE_MS = 30 * 60_000;
+/** A client may wait as long as a session lasts before it calls again, for a review say. */
+const IDLE_MS = WIRE_LIMITS.MAX_TTL_MS;
+/** How long an unused one keeps its place when a new client needs it. */
+const CROWDED_IDLE_MS = WIRE_LIMITS.SESSION_IDLE_MS;
 const CLIENT_ID = /^[\x21-\x7e]{1,128}$/;
 
 export const log = (line: string) => void process.stderr.write(`[belljar mcp] ${line}\n`);
@@ -76,9 +79,9 @@ export async function serveHttp(
   const forget = (id: string) => {
     if (clients.delete(id)) server.forget(id);
   };
-  const clientOf = (id: string) => {
+  const clientOf = (id: string, idleMs: number = IDLE_MS) => {
     const client = clients.get(id);
-    const isIdle = client && !client.active && Date.now() - client.lastUsedMs >= IDLE_MS;
+    const isIdle = client && !client.active && Date.now() - client.lastUsedMs >= idleMs;
     if (isIdle) forget(id);
     return isIdle ? undefined : client;
   };
@@ -125,7 +128,7 @@ export async function serveHttp(
       const issued: Record<string, string> = {};
       if (isFirst) {
         if (!reply || Array.isArray(reply) || "error" in reply) return Response.json(reply, { status: 400 });
-        if (clients.size >= MAX_CLIENTS) for (const known of clients.keys()) clientOf(known);
+        if (clients.size >= MAX_CLIENTS) for (const known of clients.keys()) clientOf(known, CROWDED_IDLE_MS);
         if (clients.size >= MAX_CLIENTS) return refuse(503, "MCP session limit reached");
         clients.set(id, { active: 0, lastUsedMs: Date.now() });
         issued["mcp-session-id"] = id;

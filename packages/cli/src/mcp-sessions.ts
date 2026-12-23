@@ -3,10 +3,12 @@
 import { randomBytes } from "node:crypto";
 import {
   ActionRefusalError,
+  clockSays,
   describeSessionCapabilities,
   type EgressPolicy,
   type HandoffReason,
   ignored,
+  LeaseExpiredError,
   normalizeSessionStealth,
   type RegisterLeaseSecretRequest,
   type RetirementReceipt,
@@ -19,6 +21,7 @@ import {
   createBrowser,
   type LiveViewEndpoint,
   type PageSnapshot,
+  SessionClosedError,
   type SessionTraceHandle,
 } from "@belljar/sdk";
 import { isOfUse, parseAllow, policyFor } from "./allow.ts";
@@ -38,7 +41,6 @@ import {
 
 export const DEFAULT_MAX_SESSIONS = 8;
 export const DEFAULT_TTL_MS = 5 * 60_000;
-export const MAX_TTL_MS = 60 * 60_000;
 const PAGE_LIMIT_MS = 30_000;
 /** How much of a page an answer brings that nobody asked for. */
 const UNASKED_CHARS = 2_000;
@@ -226,9 +228,19 @@ export class McpSessions {
         "unknown_session",
         `Unknown sessionId "${id}". browser_sessions lists those that are open`,
       );
-    if (found.expiresInMs) return found;
+    return found.expiresInMs ? found : this.#expired(id, clockSays("deadline_expired"));
+  }
+  async #expired(id: string, why = "Open a new one"): Promise<never> {
     await this.close(id).catch(ignored("mcp: expired session"));
-    throw new CliError("session_expired", `Session "${id}" expired; open a new one`);
+    throw new CliError("session_expired", `Session "${id}" expired. ${why}`);
+  }
+  /** Lets go of those that ended while nobody called. */
+  async sweep(): Promise<void> {
+    const over = this.all.map(async ({ id, expiresInMs, session }) => {
+      if (!expiresInMs || (await session.isOver()))
+        await this.close(id).catch(ignored("mcp: expired session"));
+    });
+    await Promise.all(over);
   }
 
   /** A tool that is about one of them. */
@@ -249,17 +261,25 @@ export class McpSessions {
           if (result.isError) await this.#assertThere(on);
           return result;
         } catch (error) {
+          await this.#assertOpen(on, error);
           await this.#assertThere(on);
           throw error;
         }
       },
     });
   }
+  /** Throws if the clock has ended the session. */
+  async #assertOpen({ id }: McpSession, error: unknown): Promise<void> {
+    const isOver = error instanceof LeaseExpiredError || error instanceof SessionClosedError;
+    const why = isOver ? clockSays(error.reason) : undefined;
+    if (why) await this.#expired(id, why);
+  }
   /** After a failure: what else it says does not matter when the browser is gone. */
   async #assertThere(on: McpSession): Promise<void> {
     try {
       await on.session.tabs();
     } catch (error) {
+      await this.#assertOpen(on, error);
       if (isRefused(error))
         throw new CliError(
           "endpoint_unavailable",
@@ -308,8 +328,7 @@ export class McpSessions {
     assertWebUrl(request.url);
     const allow = this.allow(request.allow);
     const secrets = this.#secretsFor(allow, request.secrets);
-    for (const { id, expiresInMs } of this.all)
-      if (!expiresInMs) await this.close(id).catch(ignored("mcp: expired session"));
+    await this.sweep();
     const { maxSessions = DEFAULT_MAX_SESSIONS } = this.limits;
     if (this.size + this.#opening.size >= maxSessions)
       throw new CliError(

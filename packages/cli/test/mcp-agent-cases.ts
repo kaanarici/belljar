@@ -69,6 +69,7 @@ function agentFixture() {
           armedOneShotDialogGen: () => null,
           expireOneShotDialog: async () => {},
           tabs: async () => [],
+          isOver: async () => false,
           close: async () => ({ outcome: "ok" }),
         };
       },

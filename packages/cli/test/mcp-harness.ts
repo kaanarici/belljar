@@ -157,6 +157,7 @@ function fakeBrowser(log: FakeLog, opts: FakeOptions = {}): () => BelljarBrowser
           closeTab: async (id: string) => {
             log.tabCalls.push(`close:${id}`);
           },
+          isOver: async () => false,
           close: async () => ({ outcome: "ok" }),
         };
       },

@@ -233,16 +233,18 @@ async function serverOf(session: SavedSession, flags: Flags): Promise<RemoteServ
   return (await daemon.isGone()) ? undefined : new RemoteServer(await daemon.connect());
 }
 
-/** False only when the session is surely over. */
-export async function isThere(session: SavedSession, flags: Flags): Promise<boolean> {
+/** Whether it is surely over: its server says so, or is gone. One that cannot be asked has ended nothing. */
+export async function isOver(session: SavedSession, flags: Flags): Promise<boolean> {
   try {
     const server = await serverOf(session, flags);
-    if (!server) return false;
+    if (!server) return true;
     const { state } = await server.json<Contracts.LeaseStatus>(HTTP_V1_ROUTES.lease(session.handle));
-    return state !== "reaped";
+    return state === "revoked" || state === "reaped";
   } catch (error) {
-    const isUnknown = error instanceof RemoteHttpError && [404, 410].includes(error.status);
-    return !isUnknown && !isServerGone(error, session);
+    // Only this user's own server knows all of its sessions.
+    const isUnknown = error instanceof RemoteHttpError && error.status === 404 && session.isLocal;
+    const isGone = error instanceof RemoteHttpError && error.status === 410;
+    return isGone || isUnknown || isServerGone(error, session);
   }
 }
 

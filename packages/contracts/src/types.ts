@@ -28,6 +28,7 @@ export type RetirementReason =
   | "completed"
   | "client_ended"
   | "deadline_expired"
+  | "idle_expired"
   | "engine_crash"
   | "pool_shutdown";
 

@@ -26,9 +26,13 @@ func main() {
 	for lines.Scan() {
 		ctx, cancel := context.WithCancel(context.Background())
 		var err error
-		switch lines.Text() {
+		word, ttlMs := lines.Text(), 0
+		if _, notOne := fmt.Sscanf(word, "open-for %d", &ttlMs); notOne == nil {
+			word = "open"
+		}
+		switch word {
 		case "open":
-			session, err = browser.Open(ctx, belljar.OpenOptions{Allow: os.Args[3:]})
+			session, err = browser.Open(ctx, belljar.OpenOptions{Allow: os.Args[3:], TTLMs: ttlMs})
 		case "open-with-profile":
 			session, err = browser.Open(ctx, belljar.OpenOptions{Profile: &belljar.ProfileOptions{ProfileID: "work"}})
 			if err == nil {

@@ -14,6 +14,7 @@ import {
   type PageOpField,
   type SnapshotCatalogInput,
   type WatchCatalogInput,
+  WIRE_LIMITS,
 } from "@belljar/contracts";
 
 import {
@@ -30,7 +31,6 @@ import {
   DEFAULT_TTL_MS,
   isFreed,
   LOOKS,
-  MAX_TTL_MS,
   type McpSession,
   type McpSessions,
   type Review,
@@ -80,7 +80,7 @@ function openTool(sessions: McpSessions, ceiling: readonly string[]): Tool {
       snapshot: bool("Also read it"),
       interactive: bool("Also read its controls"),
       readOnly: bool("Only GET, HEAD, OPTIONS"),
-      ttlMs: whole(1_000, MAX_TTL_MS, `Default ${DEFAULT_TTL_MS}`),
+      ttlMs: whole(1_000, WIRE_LIMITS.MAX_TTL_MS, `Default ${DEFAULT_TTL_MS}`),
       secrets: texts("Names; default: all for these sites"),
       stripResources: bool("No images, media, fonts"),
       enablePdfViewer: bool("false: download PDFs"),
@@ -289,7 +289,7 @@ const yieldTool = (sessions: McpSessions): Tool =>
     fields: {
       action: oneOf(["start", "status", "resume", "cancel", "detect"]),
       reason: oneOf(REASONS),
-      ttlMs: whole(1_000, MAX_TTL_MS, ""),
+      ttlMs: whole(1_000, WIRE_LIMITS.MAX_TTL_MS, ""),
     },
     hints: ADDING,
     async run(on, { action = "start", reason = "manual", ttlMs }) {
@@ -398,6 +398,7 @@ export const pageTools = (
     fields: { sessionId: text() },
     hints: LOOKING,
     async run({ sessionId }) {
+      await sessions.sweep();
       if (sessionId === undefined)
         return answer(sessions.all.map(({ id, url, expiresInMs }) => ({ sessionId: id, url, expiresInMs })));
       const { session, url, expiresInMs, capabilities, site } = await sessions.find(sessionId);

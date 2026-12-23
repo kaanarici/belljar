@@ -158,6 +158,7 @@ function fakeTraceSession(
         ...(destPath ? { path: destPath } : {}),
       };
     },
+    isOver: async () => false,
     close: async () => ({ outcome: "ok" }),
   } as unknown as BrowserSession;
   return { session, getGotoCalls: () => gotoCalls, getActCalls: () => actCalls };

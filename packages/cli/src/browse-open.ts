@@ -8,17 +8,12 @@ import {
   HTTP_V1_ROUTES,
   messageOf,
   sha256Hex,
+  tooLong,
+  WIRE_LIMITS,
 } from "@belljar/contracts";
 import { loadSecretManifest, RemoteHttpError, RemoteServer } from "@belljar/sdk";
 import { isOfUse, pageUrl, parseAllow, policyFor } from "./allow.ts";
-import {
-  assertArrived,
-  closeSession,
-  endSession,
-  isThere,
-  OpenSession,
-  refusalOf,
-} from "./browse-session.ts";
+import { assertArrived, closeSession, endSession, isOver, OpenSession, refusalOf } from "./browse-session.ts";
 import {
   type Answer,
   badRequest,
@@ -43,7 +38,7 @@ export const OPEN_OPTIONS = {
   replace: flag("End the session of this name first, if there is one"),
   "secrets-file": option("<path>", "Secrets that fill --secret may use, by name"),
   "read-only": flag("Only GET, HEAD and OPTIONS leave the browser"),
-  "ttl-ms": option("<ms>", `Lifetime (default: ${DEFAULT_TTL_MS})`),
+  "ttl-ms": option("<ms>", `Lifetime (default: ${DEFAULT_TTL_MS}; at most a day, or 30 minutes without use)`),
   "no-pdf-viewer": flag("Download PDFs instead of showing them"),
   workspace: option("<id>", "Have a workspace's files where upload steps can read them"),
   "extension-id": repeated("<id>", "Load an uploaded extension (repeatable, at most 8)"),
@@ -107,9 +102,12 @@ export async function openSession(
   const readOnly = flags.on("read-only");
   const workspaceId = flags.text("workspace");
   const allow = allowedBy(flags, url);
+  const ttlMs = flags.whole("ttl-ms", 1_000) ?? DEFAULT_TTL_MS;
+  const why = tooLong(ttlMs);
+  if (why) throw badRequest(`--ttl-ms: ${why}`);
   const secrets = await secretsFor(flags, allow);
   const body: Contracts.CreateLease = {
-    ttlMs: flags.whole("ttl-ms", 1_000) ?? DEFAULT_TTL_MS,
+    ttlMs,
     egress: { ...policyFor(allow), readOnly: readOnly || undefined },
     ...looksFrom(flags),
     enablePdfViewer: flags.on("no-pdf-viewer") ? false : undefined,
@@ -117,25 +115,26 @@ export async function openSession(
     extensionIds: extensionIds.length ? extensionIds : undefined,
   };
   const { session: before, opening } = saved.read(name);
-  if (before && before.deadlineMs > Date.now()) {
-    if (flags.on("replace")) {
-      // One that nobody can reach is left to its deadline.
-      await closeSession(saved, name, before, flags).catch((error: unknown) => {
-        if ((error as CliError).code !== "endpoint_unavailable") throw error;
-        saved.forget(name);
-      });
-    } else if (await isThere(before, flags))
+  if (before && before.deadlineMs > Date.now() && !(await isOver(before, flags))) {
+    if (!flags.on("replace"))
       throw new CliError(
         "session_already_open",
         `Session "${name}" is open already. Use it, end it with --replace, or open another with --session <name>`,
       );
+    // One that nobody can reach is left to its deadline.
+    await closeSession(saved, name, before, flags).catch((error: unknown) => {
+      if ((error as CliError).code !== "endpoint_unavailable") throw error;
+      saved.forget(name);
+    });
   }
 
   const { endpoint, apiKey, isLocal } = await serverFor(flags);
   const server = new RemoteServer({ endpoint, apiKey });
   const hash = sha256Hex(canonicalWireJson({ url, endpoint, body }));
   const isAgain = opening?.hash === hash && opening.deadlineMs > Date.now();
-  const asked = isAgain ? opening : { hash, key: randomUUID(), deadlineMs: Date.now() + body.ttlMs };
+  const asked = isAgain
+    ? opening
+    : { hash, key: randomUUID(), deadlineMs: Date.now() + Math.min(ttlMs, WIRE_LIMITS.SESSION_IDLE_MS) };
   saved.write(name, { opening: asked });
   let created: Contracts.CreateReply;
   try {
