@@ -15,6 +15,8 @@ import type { Before, Place } from "./place.ts";
 const DEFAULT_MAX_MS = 2_000;
 /** A page that will react to a click has begun to by then. */
 const NOTICE_MS = 180;
+/** A page with nothing left to do has been still for this long after the input. */
+const CALM_MS = 40;
 /** A request that starts this long after the input was not sent by its handler. */
 const SAME_TURN_MS = 25;
 const ARRIVAL_MS = 2_500;
@@ -55,6 +57,8 @@ export interface Sent {
   readonly frameId?: string;
   readonly point?: Point;
   readonly endedAtMs?: number;
+  /** The page right after the input. It holds while the page asks nobody for anything. */
+  readonly after?: After;
 }
 
 /** A snapshot to be taken along with the last look at the page. */
@@ -129,6 +133,7 @@ export class Departure {
       on("frameNavigated", ({ frame }) => {
         leave(frame ?? {});
         this.isGone = true;
+        control.worlds.prepare(control.targets.active);
       }),
       on("navigatedWithinDocument", ({ url = "" }) => {
         this.hasNewAddress = true;
@@ -153,7 +158,12 @@ export class Departure {
   reset(): void {
     this.isLeaving = this.isGone = this.isReady = this.isLoaded = this.hasNewAddress = false;
     this.url = "";
-    this.opened = undefined;
+    this.opened = this.#openedUrl = undefined;
+  }
+
+  /** The page asked for a tab that is not there yet. */
+  get isOpening(): boolean {
+    return this.#openedUrl !== undefined && !this.opened;
   }
 
   /** The tab the page opened, with the address it was sent to while it has none of its own. */
@@ -249,6 +259,8 @@ export class Settlement {
   readonly #deadline: number;
   readonly #isPatient: boolean;
   readonly #signals: readonly ((listener: () => void) => () => void)[];
+  /** Until then the page may still react to the input, whether somebody waits for it or not. */
+  #noticedBy = 0;
 
   constructor(private readonly on: SettlementOptions) {
     this.#maxMs = on.run.settleMaxMs ?? DEFAULT_MAX_MS;
@@ -320,7 +332,8 @@ export class Settlement {
     const slot = keep ? undefined : snapshot;
     if (slot) slot.isAsked = true;
     const kept = { keep, before: sent.before, focusCounts: this.#focusCounts };
-    const read = place.call<After>("settle", keep ? kept : { snapshot: slot?.wanted });
+    const lateMs = Math.max(0, this.#noticedBy - Date.now());
+    const read = place.call<After>("settle", keep ? kept : { snapshot: slot?.wanted, lateMs });
     read.catch(ignored("settlement: page"));
     const leaving = new AbortController();
     const gone = until(
@@ -480,7 +493,8 @@ export class Settlement {
     const { sent, step, departure } = this.on;
     const { targetIsCheckboxLike, targetEditable } = sent.before;
     if (sent.isUnheard || !this.#isPatient) return this.#conclude();
-    const noticedBy = Date.now() + Math.min(this.#maxMs, NOTICE_MS);
+    this.#noticedBy = Date.now() + Math.min(this.#maxMs, NOTICE_MS);
+    let isAsked = this.#maxMs <= CALM_MS;
     const showsItself = targetIsCheckboxLike || targetEditable || step.op === "press";
     let seen = 0;
     for (;;) {
@@ -498,11 +512,32 @@ export class Settlement {
         if (isQuiet && this.#isTargetChanged(after)) return this.#result("confirmed", after, {});
         if (isQuiet && this.#isTaken(after)) break;
       }
-      const deadline = isBusy ? this.#deadline : noticedBy;
+      if (!isBusy && !isAsked) {
+        isAsked = true;
+        if (await this.#isOver()) break;
+        continue;
+      }
+      const deadline = isBusy ? this.#deadline : this.#noticedBy;
       if (Date.now() >= deadline) break;
       await this.#next(deadline);
     }
     return this.#conclude();
+  }
+
+  /** Whether the page has shown what it had to show. What nobody can see it wait for counts as a no. */
+  async #isOver(): Promise<boolean> {
+    const { control, traffic, departure, place } = this.on;
+    const isAlone = () =>
+      traffic.isSilent &&
+      !departure.isLeaving &&
+      !departure.isOpening &&
+      !control.targets.hasCompany &&
+      place.frameIndex === undefined;
+    if (!isAlone()) return false;
+    const isOver = await place
+      .call<boolean>("isOver", { calmMs: CALM_MS })
+      .catch(ignored("settlement: still going"));
+    return isOver === true && isAlone();
   }
 
   async #conclude(): Promise<StepResult> {
@@ -558,7 +593,7 @@ export class Settlement {
       (sight) => sight.lost || !sight.open.some(isData),
       this.#isPatient && step.op !== "eval",
     );
-    const after = await this.#read();
+    const after = this.#seen() ?? (await this.#read());
     if (lost && !departure.isGone) return this.#lost(lost, after);
     const unanswered = open.filter(isData);
     if (unanswered.length && Date.now() >= this.#deadline) return this.#unanswered(unanswered, after);
@@ -583,6 +618,15 @@ export class Settlement {
     return effect === "confirmed"
       ? this.#result("partial", after, { domMutated, serverRejected, reason: "server_rejected" })
       : this.#result(effect, after, { domMutated, serverRejected, reason });
+  }
+
+  /** What the input itself brought back, if the page has done nothing since that would need another look. */
+  #seen(): After | undefined {
+    const { departure, place, sent, snapshot, traffic } = this.on;
+    if (!sent.after || snapshot || !traffic.isSilent || departure.isLeaving) return undefined;
+    // Chrome runs this before anything the next step sends.
+    place.call("disconnect").catch(ignored("settlement: watch"));
+    return sent.after;
   }
 
   #judgeChange(

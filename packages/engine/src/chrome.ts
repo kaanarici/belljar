@@ -111,7 +111,12 @@ export function buildChromeArgs(
   const { major, profile, proxyPort, graphicsMode, hasExtensions, spkiPins = [], extraArgs = [] } = options;
   const { viewport = { width: 1280, height: 720 }, locale = "en-US", windowPosition: at } = profile;
   const pixel = (value: number) => Math.max(0, Math.round(value));
-  const disabled = new Set(["Translate", "OptimizationHints", "MediaRouter", "DialMediaRouteProvider"]);
+  const disabled = new Set([
+    ...["Translate", "OptimizationHints", "MediaRouter", "DialMediaRouteProvider"],
+    // Processes no page can tell are missing: one that draws the suggestions under the address bar, and one kept
+    // ready for the next site. That makes going to another site a few milliseconds slower.
+    ...["WebUIOmniboxPopup", "SpareRendererForSitePerProcess"],
+  ]);
   const others = extraArgs.filter((arg) => {
     const features = parseDisableFeaturesSwitch(arg);
     for (const feature of features ?? []) disabled.add(feature);
