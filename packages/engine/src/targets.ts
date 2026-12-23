@@ -27,8 +27,10 @@ export interface Target {
   address?: string;
   /** Set while Chrome reports its requests. */
   network?: Promise<unknown>;
-  /** Which sockets it was last told to refuse. */
-  told?: { readonly sockets: string; readonly done: Promise<unknown> };
+  /** What a driver wants of its network, as `Network.emulateNetworkConditionsByRule` takes it. */
+  conditions?: readonly object[];
+  /** The network rules it was last given. */
+  told?: { readonly rules: string; readonly done: Promise<unknown> };
   /**
    * It began before every request was paused, on connections that cannot be brought under that any more: a shared or
    * service worker, or a tab that a page opened and that has loaded nothing of its own. Such a tab sends over copies
@@ -137,6 +139,7 @@ const HOLD_NEW = holdNew(...SHARED_WORKERS, "page");
 /** With an extension, also its background and its pages. */
 export const HOLD_EXTENSIONS = holdNew(...SHARED_WORKERS, "background_page", "page");
 const INSIDE_A_PAGE = holdNew("iframe", "worker");
+const UNLIMITED = { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 };
 const CLOSE_CHECKS = 100;
 const MAX_FRAME_DEPTH = 8;
 /** Chrome's own extensions start with the first page, which gets this much of a head start. */
@@ -298,10 +301,24 @@ export class Targets {
 
   /** Stops the reports, unless the socket rules need them: Chrome forgets those with its Network domain. */
   async unwatch(target: Target): Promise<void> {
-    if (this.rules().sockets.length) return void (await this.watch(target));
+    if (this.rules().sockets.length) return target.conditions && this.emulate(target, UNLIMITED);
     await this.#send(target, "Network.disable");
-    target.network = undefined;
-    if (target.told) target.told = { ...target.told, sockets: "[]" };
+    target.network = target.conditions = undefined;
+    if (target.told) target.told = { ...target.told, rules: "[]" };
+  }
+
+  /** Slows a target's network or cuts it off, as a driver asks. */
+  async emulate(target: Target, { matchedNetworkConditions, ...forAll }: Params = {}): Promise<void> {
+    const { conditions } = target;
+    target.conditions = (matchedNetworkConditions as object[]) ?? [{ ...forAll, urlPattern: "" }];
+    try {
+      await this.tell(target);
+    } catch (error) {
+      target.conditions = conditions;
+      throw error;
+    }
+    // What the page itself reads about its network.
+    if (!matchedNetworkConditions) await this.#send(target, "Network.overrideNetworkState", forAll);
   }
 
   /** Puts the browser and the first tab under the rules, before anything is loaded. */
@@ -330,12 +347,13 @@ export class Targets {
     this.#pausing = pausing;
   }
 
-  /** Tells a target which sockets to refuse, if it was told others before. */
+  /** Tells a target which sockets to refuse, and then what a driver wants, if it was told something else before. */
   async tell(target: Target): Promise<void> {
-    const { sockets: matchedNetworkConditions } = this.rules();
-    const sockets = JSON.stringify(matchedNetworkConditions);
-    const before = target.told ?? { sockets: "[]", done: Promise.resolve() };
-    if (before.sockets === sockets) return void (await before.done);
+    // Chrome keeps one list, and the first rule that fits a request counts.
+    const matchedNetworkConditions = [...this.rules().sockets, ...(target.conditions ?? [])];
+    const rules = JSON.stringify(matchedNetworkConditions);
+    const before = target.told ?? { rules: "[]", done: Promise.resolve() };
+    if (before.rules === rules) return void (await before.done);
     // They hold only where Chrome reports requests. A worker or frame has to say first that it does. A new tab says so
     // only once it runs, but takes both before that.
     const reports = this.watch(target);
@@ -343,7 +361,7 @@ export class Targets {
       this.#send(target, "Network.emulateNetworkConditionsByRule", { matchedNetworkConditions });
     const isTab = target.type === "page";
     if (isTab) reports.catch(ignored("targets: reports"));
-    const told = { sockets, done: isTab ? refuse() : reports.then(refuse) };
+    const told = { rules, done: isTab ? refuse() : reports.then(refuse) };
     target.told = told;
     try {
       await told.done;

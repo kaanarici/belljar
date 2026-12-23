@@ -76,6 +76,7 @@ const NEVER = new Set([
   "DOM.getFileInfo",
   "Network.setRequestInterception",
   "Network.continueInterceptedRequest",
+  "Network.loadNetworkResource",
 ]);
 /** Playwright sends these, and pages can tell. */
 const PLAYWRIGHT_ONLY = new Set(["Runtime.enable", "Audits.enable", "Performance.enable"]);

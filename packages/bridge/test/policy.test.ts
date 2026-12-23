@@ -65,6 +65,7 @@ describe("what a driver may send", () => {
       "DOM.getFileInfo",
       "Network.setRequestInterception",
       "Network.continueInterceptedRequest",
+      "Network.loadNetworkResource",
       "Nonsense",
     ])
       expect(isAllowed(method), method).toBe(false);
