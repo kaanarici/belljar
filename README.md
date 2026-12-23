@@ -215,15 +215,15 @@ The first three are measured against Playwright on one machine, [with commands t
 
 ## More
 
-| You want to | Read |
-| --- | --- |
-| Know every step, target and outcome | [Steps](docs/STEPS.md) |
-| Keep, copy, limit or share a session | [Sessions](docs/SESSIONS.md) |
-| Handle passwords, codes, logins and people | [Logins](docs/LOGINS.md) |
-| Connect an agent, use the shell or your own model | [Agent tools](docs/AGENT-TOOLS.md), and the [skill](skills/belljar/SKILL.md) for agents |
-| Record a run and repeat it without a model | [Recordings](docs/RECORDINGS.md) |
-| Run it for a company | [Deployment](docs/DEPLOYMENT.md), [threat model](docs/ARCHITECTURE.md#threat-model-summary), [security](SECURITY.md) |
-| Know how it looks to a site | [Stealth](docs/STEALTH.md) |
-| Change it | [Architecture](docs/ARCHITECTURE.md), [contributing](CONTRIBUTING.md), [third parties](THIRD_PARTY.md) |
+| You want to                                       | Read                                                                                                                 |
+| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| Know every step, target and outcome               | [Steps](docs/STEPS.md)                                                                                               |
+| Keep, copy, limit or share a session              | [Sessions](docs/SESSIONS.md)                                                                                         |
+| Handle passwords, codes, logins and people        | [Logins](docs/LOGINS.md)                                                                                             |
+| Connect an agent, use the shell or your own model | [Agent tools](docs/AGENT-TOOLS.md), and the [skill](skills/belljar/SKILL.md) for agents                              |
+| Record a run and repeat it without a model        | [Recordings](docs/RECORDINGS.md)                                                                                     |
+| Run it for a company                              | [Deployment](docs/DEPLOYMENT.md), [threat model](docs/ARCHITECTURE.md#threat-model-summary), [security](SECURITY.md) |
+| Know how it looks to a site                       | [Stealth](docs/STEALTH.md)                                                                                           |
+| Change it                                         | [Architecture](docs/ARCHITECTURE.md), [contributing](CONTRIBUTING.md), [third parties](THIRD_PARTY.md)               |
 
 Belljar needs nothing from npm to run, which `bun run check:boundaries` enforces. It is made by the team behind [Peel](https://peel.sh) and needs none of its services. Apache License 2.0: [LICENSE](LICENSE), [NOTICE](NOTICE).

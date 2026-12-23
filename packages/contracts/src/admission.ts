@@ -33,6 +33,8 @@ export interface Place {
   startsInMs(): number;
   /** The process whose memory, with that of all it started, is counted here. */
   pid?: () => number | undefined;
+  /** Whose session it is. All that do not say are one customer's. */
+  customer?: string;
   /** Ends it, for when the machine runs out of memory. */
   evict?: () => Promise<unknown>;
   /** It has started, or failed to: the next one may. */
@@ -54,6 +56,7 @@ interface Counted extends Place {
   upAtMs: number;
   usedMiB: number;
   peakMiB: number;
+  growsMiBPerS: number;
   go(): void;
 }
 
@@ -73,6 +76,8 @@ const SURE_SESSIONS = 8;
 /** How many ended sessions are remembered. */
 const PAST = 20;
 const SAMPLE_MS = 250;
+/** A page that takes this much a second is not just working. */
+const FAST_MIB_PER_S = 100;
 /** One that has to go gets this long before the next one has to, too. */
 const EVICTION_MS = 5_000;
 
@@ -91,6 +96,7 @@ export class HostAdmission {
   #reading?: HostReading & { readonly atMs: number };
   readonly #dueAtMs = { machine: 0, sessions: 0 };
   #lossMiBPerS = 0;
+  #sessionsAtMs = 0;
   #watch?: ReturnType<typeof setInterval>;
   #evicted?: Counted;
   #evictedAtMs = 0;
@@ -122,9 +128,14 @@ export class HostAdmission {
     this.#every("sessions", () => {
       const places = new Map([...this.#places].map((place) => [place.pid?.() ?? 0, place]));
       places.delete(0);
+      const sinceMs = Date.now() - this.#sessionsAtMs;
+      // Two looks right after each other say nothing of how fast something grows.
+      const isLater = sinceMs >= SAMPLE_MS / 2;
+      if (isLater) this.#sessionsAtMs = Date.now();
       for (const [pid, usedMiB] of host.memoryOf([...places.keys()])) {
         const place = places.get(pid);
         if (!place) continue;
+        if (isLater) place.growsMiBPerS = (1_000 * (usedMiB - place.usedMiB)) / sinceMs;
         place.usedMiB = usedMiB;
         place.peakMiB = Math.max(place.peakMiB, usedMiB);
       }
@@ -264,6 +275,7 @@ export class HostAdmission {
       upAtMs: Date.now(),
       usedMiB: 0,
       peakMiB: 0,
+      growsMiBPerS: 0,
       queuedMs: () => (place.startingAtMs ?? Date.now()) - place.enteredAtMs,
       startsInMs: () => {
         const places = [...this.#places];
@@ -322,9 +334,10 @@ export class HostAdmission {
   }
 
   /**
-   * Ends one that waits, or else the largest one, when half of the reserve is used up, or when a very large one would
-   * leave nothing in a second, before the kernel ends whatever it likes: a session may grow to any size after it was
-   * let in.
+   * Ends one that waits, or else the largest session of the customer that uses the most in total, before the kernel
+   * ends whatever it likes: a session may grow to any size after it was let in. So nobody loses one while others use
+   * more, in however many small ones. It is time when half of the reserve is used up, or when a very large one that
+   * goes on growing would leave nothing in a second. Then it can only be such a one.
    */
   #relieve(): void {
     const reading = this.#sample();
@@ -335,13 +348,20 @@ export class HostAdmission {
     if (!isShort && availableMiB > this.#lossMiBPerS) return;
     this.#dueAtMs.sessions = 0;
     this.#sample();
-    const [largest] = [...this.#places]
-      .filter((place) => place !== this.#evicted)
-      .sort((a, b) => Number(b.use === "warm") - Number(a.use === "warm") || b.usedMiB - a.usedMiB);
-    if (!largest || (!isShort && largest.usedMiB < HEAVY_SESSION_MIB)) return;
+    const places = [...this.#places].filter((place) => place !== this.#evicted);
+    const totals = new Map<string | undefined, number>();
+    for (const { customer, usedMiB } of places) totals.set(customer, (totals.get(customer) ?? 0) + usedMiB);
+    const totalOf = ({ customer }: Counted) => totals.get(customer) ?? 0;
+    const waits = ({ use }: Counted) => Number(use === "warm");
+    const isRunaway = ({ usedMiB, growsMiBPerS }: Counted) =>
+      usedMiB >= HEAVY_SESSION_MIB && growsMiBPerS >= FAST_MIB_PER_S;
+    const [next] = places
+      .filter((place) => isShort || isRunaway(place))
+      .sort((a, b) => waits(b) - waits(a) || totalOf(b) - totalOf(a) || b.usedMiB - a.usedMiB);
+    if (!next) return;
     this.#evictedAtMs = Date.now();
-    this.#evicted = largest;
-    largest.evict?.().catch(ignored("admission: eviction"));
+    this.#evicted = next;
+    next.evict?.().catch(ignored("admission: eviction"));
   }
 
   /** What is used, what is left, and why there is no more. */

@@ -80,13 +80,13 @@ Over MCP, start the server with `--secrets-file secrets.json`. The agent calls `
 
 Belljar brings no model and never calls one you didn't name. [The sample](../README.md#6-and-7-get-data-or-a-whole-task-done-with-your-own-model) uses `createAgent(session, model)`, which can:
 
-| | |
-| --- | --- |
-| `extract(instruction, schema)` | Return data that matches a JSON schema |
-| `run(goal, { maxSteps })` | Work towards a goal, step by step |
-| `act(instruction)` | Take one step |
-| `observe(instruction)` | List steps that would fit, and take none |
-| `replay(steps)` | Take recorded steps again, without the model |
+|                                |                                              |
+| ------------------------------ | -------------------------------------------- |
+| `extract(instruction, schema)` | Return data that matches a JSON schema       |
+| `run(goal, { maxSteps })`      | Work towards a goal, step by step            |
+| `act(instruction)`             | Take one step                                |
+| `observe(instruction)`         | List steps that would fit, and take none     |
+| `replay(steps)`                | Take recorded steps again, without the model |
 
 ```ts
 import { createAgent, createOpenAICompatibleModel } from "@belljar/sdk";
@@ -128,13 +128,13 @@ Closed session "default"
 
 ## What each client can do
 
-| | TypeScript | Shell | MCP | Python, Go |
-| --- | --- | --- | --- | --- |
-| Read, act, tabs, pictures, files | yes | yes | yes | yes |
-| Secrets, saved logins | yes | yes | yes | yes |
-| Pause for a person | yes | without a link | yes | yes |
-| Record a run | yes | yes | yes | no |
-| Work with your model | yes | yes | yes | no |
-| [Workspaces](DEPLOYMENT.md): files that outlive a session | yes | yes | no | no |
+|                                                           | TypeScript | Shell          | MCP | Python, Go |
+| --------------------------------------------------------- | ---------- | -------------- | --- | ---------- |
+| Read, act, tabs, pictures, files                          | yes        | yes            | yes | yes        |
+| Secrets, saved logins                                     | yes        | yes            | yes | yes        |
+| Pause for a person                                        | yes        | without a link | yes | yes        |
+| Record a run                                              | yes        | yes            | yes | no         |
+| Work with your model                                      | yes        | yes            | yes | no         |
+| [Workspaces](DEPLOYMENT.md): files that outlive a session | yes        | yes            | no  | no         |
 
 `session.capabilities()`, `belljar browse capabilities` and `browser_sessions` with a `sessionId` say what the session at hand can do, and why not the rest.

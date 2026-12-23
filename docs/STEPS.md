@@ -24,12 +24,12 @@ In the shell these are `browse snapshot --search`, `--interactive` and `--diff`;
 
 ## Naming a control
 
-| Target | Example |
-| --- | --- |
+| Target                                | Example                                                    |
+| ------------------------------------- | ---------------------------------------------------------- |
 | Its name, and its role if several fit | `{ role: "button", name: "Send" }`, or `{ name: "Email" }` |
-| A ref from the last snapshot | `"@e7"` |
-| A CSS selector | `"#total"` |
-| A point in `session.screenshot()` | `{ x: 420, y: 130 }` |
+| A ref from the last snapshot          | `"@e7"`                                                    |
+| A CSS selector                        | `"#total"`                                                 |
+| A point in `session.screenshot()`     | `{ x: 420, y: 130 }`                                       |
 
 **Names.** Some whole words of the name are enough, in any case: "Delete" finds "Delete account", but "OK" does not find "Book now". A control with exactly that name wins, and is waited for briefly before a partial match is taken. When several fit, the step is refused and lists them; `exact: true` asks for the whole name. `snapshot().find({ role, name })` follows the same rule.
 
@@ -37,21 +37,21 @@ In the shell these are `browse snapshot --search`, `--interactive` and `--diff`;
 
 ## The steps
 
-| Step | Fields |
-| --- | --- |
-| `goto`, `reload`, `back`, `forward` | `url` for `goto` |
-| `click` | `target`, `button?` (`"right"`, `"middle"`), `count?` (2 is a double click), `modifiers?` (`["Shift"]`) |
-| `hover` | `target` |
-| `drag` | `target`, `to` |
-| `fill` | `target`, and `value` or `secret` |
-| `type` | `text` or `secret`, `target?` (without it, what has the focus), `delayMs?` |
-| `press` | `key`, such as `"Enter"` or `"ControlOrMeta+a"`, and `target?` |
-| `select` | `target`, `value`: an option's value or label, or a list of them |
-| `scroll` | `deltaY`, `deltaX` or `y`, and `target?` |
-| `upload` | `target`, `files`: paths from `uploadFile()` |
-| `waitFor` | `selector`, `text` or `networkIdle` |
-| `extract` | `selector?`, `all?`, `schema?`: the text of what matches |
-| `eval` | `fn`: JavaScript to run on the page |
+| Step                                | Fields                                                                                                  |
+| ----------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `goto`, `reload`, `back`, `forward` | `url` for `goto`                                                                                        |
+| `click`                             | `target`, `button?` (`"right"`, `"middle"`), `count?` (2 is a double click), `modifiers?` (`["Shift"]`) |
+| `hover`                             | `target`                                                                                                |
+| `drag`                              | `target`, `to`                                                                                          |
+| `fill`                              | `target`, and `value` or `secret`                                                                       |
+| `type`                              | `text` or `secret`, `target?` (without it, what has the focus), `delayMs?`                              |
+| `press`                             | `key`, such as `"Enter"` or `"ControlOrMeta+a"`, and `target?`                                          |
+| `select`                            | `target`, `value`: an option's value or label, or a list of them                                        |
+| `scroll`                            | `deltaY`, `deltaX` or `y`, and `target?`                                                                |
+| `upload`                            | `target`, `files`: paths from `uploadFile()`                                                            |
+| `waitFor`                           | `selector`, `text` or `networkIdle`                                                                     |
+| `extract`                           | `selector?`, `all?`, `schema?`: the text of what matches                                                |
+| `eval`                              | `fn`: JavaScript to run on the page                                                                     |
 
 A wrong field is refused by name before anything runs.
 
@@ -79,12 +79,12 @@ console.log(receipt.steps.length, receipt.title); // 3 Thank you, Bo
 
 `goto()`, `act()` and `run()` throw an `ActionRefusalError` when something surely didn't happen: no such control, a site the session may not reach, a paused session. The message says what to do next, `error.reason` is a code and `error.receipt` is the receipt. For a site that isn't allowed it is an `EgressRefusedError`, which one `catch` gets too. Python raises errors of the same names, Go returns an `*ActionRefusalError`, `belljar browse` exits with 1 and MCP answers `isError`.
 
-| `effect` | What it means | What to do |
-| --- | --- | --- |
-| `confirmed` | Belljar saw it work | Go on |
-| `partial` | Some of it was seen | Look at the page |
+| `effect`                         | What it means                                 | What to do                            |
+| -------------------------------- | --------------------------------------------- | ------------------------------------- |
+| `confirmed`                      | Belljar saw it work                           | Go on                                 |
+| `partial`                        | Some of it was seen                           | Look at the page                      |
 | `unverifiable`, `suspected_noop` | It was sent, and nothing shows that it worked | Look at the page before you repeat it |
-| `refused` | It was not done | Read `error.reason` |
+| `refused`                        | It was not done                               | Read `error.reason`                   |
 
 - **To be told when an outcome is missing, name it.** `expect` takes `textContains` or `urlContains`:
 

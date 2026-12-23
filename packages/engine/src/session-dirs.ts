@@ -22,9 +22,13 @@ function processSpace(): string {
 const HOST = createHash("sha256").update(`${hostname()}\0${processSpace()}`).digest("hex").slice(0, 8);
 const OWNED = new RegExp(`^belljar-(?:${KINDS.join("|")})-${HOST}-(\\d+)-[A-Za-z0-9]{6}$`);
 
+/** The process a session directory belongs to, unless it is of another host or no session directory at all. */
+export const sessionDirOwner = (name: string): number | undefined =>
+  Number(name.match(OWNED)?.[1]) || undefined;
+
 /** Of this process, and of no use without it. A microVM's is not: whoever takes the VM down needs it. */
 export const isOwnSessionDir = (name: string): boolean =>
-  Number(name.match(OWNED)?.[1]) === process.pid && !name.startsWith("belljar-vm-");
+  sessionDirOwner(name) === process.pid && !name.startsWith("belljar-vm-");
 
 /** A new private (0700) directory owned by this process. */
 export function createSessionDir(kind: SessionDirKind, root = tmpdir()): string {
@@ -39,7 +43,7 @@ export async function sweepOrphanedSessionDirs(root = tmpdir()): Promise<number>
   let found = 0;
   const names = await readdir(root).catch((): string[] => []);
   for (const name of names) {
-    const pid = Number(name.match(OWNED)?.[1]);
+    const pid = sessionDirOwner(name);
     if (!pid || isProcessAlive(pid)) continue;
     const path = join(root, name);
     try {

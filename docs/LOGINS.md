@@ -11,7 +11,12 @@ await session.registerSecret("pw", process.env.PW, { allowedOrigins: [shop] });
 await session.goto(`${shop}/login`);
 await session.act({ op: "fill", target: { name: "Password" }, secret: "pw" });
 const { tree } = await session.snapshot();
-console.log(tree.split("\n").find((line) => line.includes("Password"))?.trim()); // textbox @e6 "Password" [val="[REDACTED]"]
+console.log(
+  tree
+    .split("\n")
+    .find((line) => line.includes("Password"))
+    ?.trim(),
+); // textbox @e6 "Password" [val="[REDACTED]"]
 const unset = session.registerSecret("key", process.env.NOT_SET, { allowedOrigins: [shop] });
 await unset.catch((error) => console.log(error.message)); // invalid_secret: key is empty. Is its environment variable set?
 ```
