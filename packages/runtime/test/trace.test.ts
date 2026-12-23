@@ -36,7 +36,12 @@ async function shopping() {
     },
   );
   trace.asked(`${SHOP}/api/items`, {
-    requestHeaders: { Authorization: "Bearer s3cret", Cookie: "sid=abc", "X-Api-Key": "key-of-the-shop", Accept: "*/*" },
+    requestHeaders: {
+      Authorization: "Bearer s3cret",
+      Cookie: "sid=abc",
+      "X-Api-Key": "key-of-the-shop",
+      Accept: "*/*",
+    },
     responseHeaders: { "Set-Cookie": "sid=def", "content-type": "application/json" },
     responseBody: { items: [{ sku: "A1" }] },
   });
