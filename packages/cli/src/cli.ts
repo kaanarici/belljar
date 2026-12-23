@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import type { runLive } from "@belljar/evals";
 import SKILL from "../../../skills/belljar/SKILL.md" with { type: "text" };
 import { runBrowse } from "./browse.ts";
 import {
@@ -49,18 +48,12 @@ const HELP = [
   "  daemon [options]        Run the single-host lease daemon",
   "  router [options]        Run the multi-node FleetRouter",
   "",
-  "Maintainer benchmarks:",
+  "Checks for maintainers:",
   "  oracle                  Golden Reference Oracle fidelity suite",
   "  eval                    Tier-1 determinism and torture suite",
-  "  bench                   Latency and reliability benchmark",
-  "  bench-live              Live public-web diagnostic panel",
   "",
   'Run "belljar <command> --help" for options.',
 ].join("\n");
-
-export interface RunCliDependencies {
-  readonly runLive?: typeof runLive;
-}
 
 const REPORT_OPTIONS = {
   json: flag("Emit JSON report"),
@@ -76,7 +69,7 @@ function reported(flags: Flags, report: unknown, text: string, hasPassed: boolea
 }
 
 /** What starts quickly is here; the rest is loaded when it is asked for. */
-const COMMANDS: Readonly<Record<string, (deps: RunCliDependencies) => Command | Promise<Command>>> = {
+const COMMANDS: Readonly<Record<string, () => Command | Promise<Command>>> = {
   doctor: () => DOCTOR,
   open: () => OPEN,
   mcp: () => MCP,
@@ -121,52 +114,10 @@ const COMMANDS: Readonly<Record<string, (deps: RunCliDependencies) => Command | 
       return reported(flags, report, formatTortureMarkdown(report), report.allPassed);
     },
   }),
-  bench: () => ({
-    usage: "bench [options]",
-    summary: "Run the full Belljar latency and reliability benchmark suite.",
-    options: {
-      iterations: option("<n>", "Benchmark iterations (default: 5)"),
-      baseline: option("<path>", "Compare against an earlier --out report"),
-      ...REPORT_OPTIONS,
-    },
-    async run(_args, flags) {
-      const [iterations, baselinePath] = [flags.whole("iterations"), flags.text("baseline")];
-      const { formatBenchMarkdown, runBenchmark } = await import("@belljar/evals");
-      const report = await runBenchmark({ iterations, baselinePath });
-      return reported(flags, report, formatBenchMarkdown(report), report.passed);
-    },
-  }),
-  "bench-live": (deps) => ({
-    usage: "bench-live [options]",
-    summary: "Run the live public-web diagnostic panel.",
-    options: {
-      cohort: option("<direct|isp|residential>", "Egress cohort (default: direct)"),
-      sites: option("<n>", "Limit number of sites tested"),
-      flows: flag("Include multi-step flow diagnostics"),
-      "no-strip-compare": flag("Skip paired asset-strip comparison"),
-      "timeout-ms": option("<ms>", "Per-site navigation timeout in ms"),
-      ...REPORT_OPTIONS,
-    },
-    async run(_args, flags) {
-      const options = {
-        cohort: flags.oneOf("cohort", ["direct", "isp", "residential"]),
-        maxSites: flags.whole("sites"),
-        timeoutMs: flags.whole("timeout-ms"),
-        compareAssetStrip: !flags.on("no-strip-compare"),
-        includeFlows: flags.on("flows"),
-      };
-      const { formatLiveMarkdown, runLive } = await import("@belljar/evals");
-      const report = await (deps.runLive ?? runLive)(options);
-      return reported(flags, report, formatLiveMarkdown(report), !report.leakedPids.length);
-    },
-  }),
 };
 
-export async function runCli(
-  [name = "help", ...argv]: readonly string[],
-  deps: RunCliDependencies = {},
-): Promise<number> {
-  if (name === "help" && argv.length) return runCli([argv[0] ?? "", "--help"], deps);
+export async function runCli([name = "help", ...argv]: readonly string[]): Promise<number> {
+  if (name === "help" && argv.length) return runCli([argv[0] ?? "", "--help"]);
   if (["help", "-h", "--help"].includes(name)) {
     console.log(HELP);
     return EXIT_OK;
@@ -175,7 +126,7 @@ export async function runCli(
   if (name === "router") return (await import("@belljar/fleet")).runRouterMain(argv);
   const isLocal = name === "daemon" && ["status", "stop"].includes(argv[0] ?? "");
   if (name === "daemon" && !isLocal) return (await import("@belljar/daemon")).runDaemonMain(argv);
-  const command = isLocal ? LOCAL_DAEMON : Object.hasOwn(COMMANDS, name) && (await COMMANDS[name]?.(deps));
+  const command = isLocal ? LOCAL_DAEMON : Object.hasOwn(COMMANDS, name) && (await COMMANDS[name]?.());
   if (command) return runCommand(command, argv, helpOf(command));
   console.error(`Unknown command: ${name}\n\n${HELP}`);
   return EXIT_ERROR;

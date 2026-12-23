@@ -99,17 +99,6 @@ const BENCH_PAGE_HTML = `<!doctype html>
 </body>
 </html>`;
 
-const BENCH_SECONDARY_HTML = `<!doctype html>
-<html lang="en">
-<head><meta charset="utf-8"><title>Belljar Bench Return</title></head>
-<body>
-  <main>
-    <h1>Return Navigation Target</h1>
-    <p id="return-ok">return-navigation-complete</p>
-  </main>
-</body>
-</html>`;
-
 const RED_CONTROL_HTML = `<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><title>Portfolio Dashboard</title></head>
@@ -780,7 +769,6 @@ const PAGES: Record<string, string> = {
   "/challenge": CHALLENGE_HTML,
   "/auth-wall": AUTH_WALL_HTML,
   "/bench": BENCH_PAGE_HTML,
-  "/bench-secondary": BENCH_SECONDARY_HTML,
   "/screencast-motion": SCREENCAST_MOTION_HTML,
   "/red-control": RED_CONTROL_HTML,
   "/rerender-reliability": RERENDER_RELIABILITY_HTML,
