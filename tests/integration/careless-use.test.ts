@@ -167,7 +167,8 @@ test.each(CLIENTS)(
 test.each(["SIGINT", "SIGTERM"] as const)(
   "%s leaves no folder and no browser behind",
   async (signal) => {
-    const own = mkdtempSync(join(dir, "tmp-"));
+    // Short, or Chrome has no room for the name of its socket and keeps that elsewhere.
+    const own = mkdtempSync("/tmp/bjc-");
     const sdk = resolve(import.meta.dir, "../../packages/sdk/src/index.ts");
     const script = `import { createBrowser } from ${JSON.stringify(sdk)};
     await using browser = createBrowser({ warmPoolSize: 0 }); await using session = await browser.open({ allow: [] });
@@ -182,7 +183,9 @@ test.each(["SIGINT", "SIGTERM"] as const)(
     child.kill(signal);
     await child.exited;
     expect(child.signalCode).toBe(signal);
-    expect(readdirSync(own)).toEqual([]);
+    const left = readdirSync(own);
+    rmSync(own, { recursive: true, force: true });
+    expect(left).toEqual([]);
   },
   30_000,
 );

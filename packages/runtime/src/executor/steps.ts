@@ -167,7 +167,7 @@ async function goTo(
     return {
       value: { url: finalUrl, status, navMs },
       effect: "confirmed",
-      evidence: { urlChanged: finalUrl !== before?.url, reason: isLoading && "still_loading" },
+      evidence: defined({ urlChanged: finalUrl !== before?.url, reason: isLoading && "still_loading" }),
     };
   const isUnknown = outcome === "action_unknown_after_dispatch";
   const reason = receipt.refusalReason ?? "navigation_failed";
