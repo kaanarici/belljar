@@ -350,7 +350,7 @@ export class Settlement {
     const { departure, sent, step } = this.on;
     // If the page goes elsewhere there may be no time to ask it later.
     const mayAsk = !sent.isUnheard && !sent.before.targetHasNativeAction && !departure.isGone;
-    if (mayAsk && (step.op === "click" || step.op === "press")) await this.#ask();
+    if (mayAsk && (step.op === "click" || step.op === "press")) await this.#ask(true);
     if ("expect" in step && step.expect) return this.#settleExpected(step.expect);
     if (step.op === "drag") return this.#settleDrop();
     return step.op === "click" || step.op === "press" ? this.#settleActivation() : this.#settleChange();
@@ -758,14 +758,15 @@ export class Settlement {
   }
 
   /** Asks the page whose doing things can be, before it is gone. */
-  async #ask(): Promise<void> {
+  async #ask(isEarly = false): Promise<void> {
     const { departure, place } = this.on;
     const gone = until(() => (departure.isGone ? 0 : Number.POSITIVE_INFINITY), this.#deadline, [
       departure.onChange,
     ]).then(() => undefined);
     const ask = <T>(asked: Promise<T>) => Promise.race([asked.catch(ignored("settlement: doing")), gone]);
     this.#learn(await ask(place.call("doing")));
-    if (this.#doing && !this.#canFollow && !departure.isLeaving)
+    // At first nothing has happened yet that a database could explain.
+    if (!isEarly && this.#doing && !this.#canFollow && !departure.isLeaving)
       this.#isStirred ||= (await ask(place.call("hasDatabase"))) === true;
   }
   /** Something that can only have come of our own input. */
