@@ -15,6 +15,7 @@ import type { Before, Place } from "./place.ts";
 const DEFAULT_MAX_MS = 2_000;
 /** A page that will react to a click has begun to by then. */
 const NOTICE_MS = 180;
+const NEW_TAB_MS = 1_000;
 /** A page with nothing left to do has been still for this long after the input. */
 const CALM_MS = 40;
 /** A request that starts this long after the input was not sent by its handler. */
@@ -24,6 +25,8 @@ const ARRIVAL_MS = 2_500;
 const LOAD_GRACE_MS = 120;
 const READ_NEW_MS = 500;
 const RETRY_MS = 15;
+/** Libraries let what was dropped glide for less than this. */
+const GLIDE_MS = 1_500;
 
 /** The same afterwards, or the page that took its place. */
 interface After {
@@ -40,6 +43,8 @@ interface After {
   readonly submitEventFired?: boolean;
   readonly domDigest: string;
   readonly observerPresent: boolean;
+  /** After a drag: something is somewhere else now, or says or shows something else. */
+  readonly isArranged?: boolean;
   readonly snapshot?: { readonly raw: RawSnapshotResult; readonly ms: number };
 }
 
@@ -54,6 +59,8 @@ export interface Sent {
   readonly scrollChanged?: boolean;
   /** Nothing on the page listens for it, and the browser does nothing with it either. */
   readonly isUnheard?: boolean;
+  /** The browser opens a tab for it, unless the page prevents that. */
+  readonly opensTab?: boolean;
   readonly frameId?: string;
   readonly point?: Point;
   readonly endedAtMs?: number;
@@ -168,13 +175,20 @@ export class Departure {
 
   /** The tab the page opened, with the address it was sent to while it has none of its own. */
   async describeOpened(): Promise<Contracts.TabInfo | undefined> {
-    if (!this.opened) return undefined;
+    const { targetId } = this.opened ?? {};
+    if (targetId === undefined) return undefined;
+    const look = () => this.control.targets.info(targetId).catch(ignored("settlement: opened tab"));
+    const isEmpty = (url: string) => !URL.canParse(url) || url === "about:blank";
+    let tab = await look();
+    // Of one the browser opened by itself, for a click with Cmd, nobody says where it is going until it is there.
+    for (const end = Date.now() + READ_NEW_MS; tab && isEmpty(tab.url) && this.#openedUrl === undefined; ) {
+      if (Date.now() > end) break;
+      await pause(RETRY_MS);
+      tab = await look();
+    }
     // It may have closed itself again.
-    const tab = await this.control.targets
-      .info(this.opened.targetId)
-      .catch(ignored("settlement: opened tab"));
     if (!tab) return undefined;
-    const isBlank = !URL.canParse(tab.url) || tab.url === "about:blank";
+    const isBlank = isEmpty(tab.url);
     return isBlank && this.#openedUrl ? { ...tab, url: redactUrl(this.#openedUrl) } : tab;
   }
 
@@ -251,6 +265,7 @@ export interface SettlementOptions {
   readonly downloadsBefore: number;
   /** How many network receipts there were. */
   readonly receiptsBefore: number;
+  readonly dialogsBefore: number;
 }
 
 export class Settlement {
@@ -272,6 +287,7 @@ export class Settlement {
   async settle(): Promise<StepResult> {
     const { step } = this.on;
     if ("expect" in step && step.expect) return this.#settleExpected(step.expect);
+    if (step.op === "drag") return this.#settleDrop();
     return step.op === "click" || step.op === "press" ? this.#settleActivation() : this.#settleChange();
   }
 
@@ -306,6 +322,12 @@ export class Settlement {
 
   #hasDownload(): boolean {
     return this.on.traffic.downloads.count > this.on.downloadsBefore;
+  }
+
+  /** The page has told the person something. Of a question nobody knows whether the answer was the one wanted. */
+  #hasAlert(): boolean {
+    const { answered } = this.on.control.dialogs;
+    return answered.since(this.on.dialogsBefore).items.some(({ type }) => type === "alert");
   }
 
   /** The network once `isEnough`, or as it is when time is up. */
@@ -380,6 +402,7 @@ export class Settlement {
 
   #evidence(after: After, known: Contracts.ActionEvidence = {}): Contracts.ActionEvidence {
     const { before } = this.on.sent;
+    const { hit } = before;
     const urlChanged = after.url !== "" && after.url !== before.url;
     const { targetValue: value, targetChecked = before.targetChecked } = after;
     return defined({
@@ -388,6 +411,7 @@ export class Settlement {
       urlChanged,
       domMutated: after.persistentDomChanged === true || (!after.observerPresent && urlChanged),
       focusChanged: after.activeElementDesc !== "" && after.activeElementDesc !== before.activeElementDesc,
+      hit,
       ...known,
     });
   }
@@ -493,7 +517,7 @@ export class Settlement {
     const { sent, step, departure } = this.on;
     const { targetIsCheckboxLike, targetEditable } = sent.before;
     if (sent.isUnheard || !this.#isPatient) return this.#conclude();
-    this.#noticedBy = Date.now() + Math.min(this.#maxMs, NOTICE_MS);
+    this.#noticedBy = Date.now() + Math.min(this.#maxMs, sent.opensTab ? NEW_TAB_MS : NOTICE_MS);
     let isAsked = this.#maxMs <= CALM_MS;
     const showsItself = targetIsCheckboxLike || targetEditable || step.op === "press";
     let seen = 0;
@@ -509,7 +533,8 @@ export class Settlement {
         const after = await this.#read(true);
         const { open: started, ...meanwhile } = this.#look();
         const isQuiet = !started.length && !departure.isLeaving && !Object.values(meanwhile).some(Boolean);
-        if (isQuiet && this.#isTargetChanged(after)) return this.#result("confirmed", after, {});
+        if (isQuiet && !sent.opensTab && this.#isTargetChanged(after))
+          return this.#result("confirmed", after, {});
         if (isQuiet && this.#isTaken(after)) break;
       }
       if (!isBusy && !isAsked) {
@@ -526,11 +551,12 @@ export class Settlement {
 
   /** Whether the page has shown what it had to show. What nobody can see it wait for counts as a no. */
   async #isOver(): Promise<boolean> {
-    const { control, traffic, departure, place } = this.on;
+    const { control, traffic, departure, place, sent } = this.on;
     const isAlone = () =>
       traffic.isSilent &&
       !departure.isLeaving &&
       !departure.isOpening &&
+      !sent.opensTab &&
       !control.targets.hasCompany &&
       place.frameIndex === undefined;
     if (!isAlone()) return false;
@@ -543,6 +569,8 @@ export class Settlement {
   async #conclude(): Promise<StepResult> {
     const { sent, step, departure } = this.on;
     const after = await this.#read();
+    // A field takes the focus without anybody listening.
+    if (sent.isUnheard && this.#isTargetChanged(after)) return this.#result("confirmed", after, {});
     if (sent.isUnheard) return this.#nothing(after);
     const { open, lost, isKept, rejected, answered } = this.#look();
     const refusal = this.#refusedPage();
@@ -562,7 +590,8 @@ export class Settlement {
         ? this.#result("suspected_noop", after, { domMutated: true, reason: "nav_server_rejected" })
         : this.#result("confirmed", after, { domMutated: true });
     }
-    if (this.#hasDownload() || departure.opened) return this.#result("confirmed", after, {});
+    if (this.#hasDownload() || departure.opened || this.#hasAlert())
+      return this.#result("confirmed", after, {});
     if (open.length && Date.now() >= this.#deadline) return this.#unanswered(open, after);
     if (answered)
       return this.#result("confirmed", after, { domMutated: true, requestMatched: observed(answered) });
@@ -587,6 +616,24 @@ export class Settlement {
 
   // Everything else, which shows in the target
 
+  /** What was dropped glides to its place, or back, and a server may say later that it cannot stay there. */
+  async #settleDrop(): Promise<StepResult> {
+    const { place, traffic, departure } = this.on;
+    const rest = () => {
+      const timeoutMs = Math.min(GLIDE_MS, Math.max(1, this.#deadline - Date.now()));
+      const still = place.call<boolean>("rest", { timeoutMs }).catch(ignored("settlement: rest"));
+      const gone = until(() => (departure.isGone ? 0 : Number.POSITIVE_INFINITY), this.#deadline, [
+        departure.onChange,
+      ]);
+      return Promise.race([still, gone]);
+    };
+    if (this.#isPatient) await rest();
+    const asked = traffic.caused.length;
+    await this.#when((sight) => sight.lost || !sight.open.some(isData));
+    if (this.#isPatient && (asked || traffic.caused.length)) await rest();
+    return this.#settleChange();
+  }
+
   async #settleChange(): Promise<StepResult> {
     const { departure, traffic, sent, step } = this.on;
     const { open, lost, rejected, answered } = await this.#when(
@@ -609,7 +656,8 @@ export class Settlement {
     const isRedrawn =
       after.domDigest !== "" && sent.before.domDigest !== "" && after.domDigest !== sent.before.domDigest;
     const domMutated =
-      after.totalMutations > 0 || isRedrawn || (!after.observerPresent && (isMoved || isTraffic));
+      after.isArranged ??
+      (after.totalMutations > 0 || isRedrawn || (!after.observerPresent && (isMoved || isTraffic)));
     const { effect, reason, failure } = this.#judgeChange(after, isMoved || domMutated, isTraffic);
     if (failure)
       return this.#result(effect, after, { domMutated, reason }, { outcome: "action_failed", failure });
@@ -637,7 +685,10 @@ export class Settlement {
     const { step, sent } = this.on;
     const { op } = step;
     const { targetValue: value } = after;
-    const noop = (reason: string) => ({ effect: "suspected_noop", reason }) as const;
+    const noop = (reason: string) =>
+      sent.before.isOpaque
+        ? ({ effect: "unverifiable", reason: "in_frame_of_another_site" } as const)
+        : ({ effect: "suspected_noop", reason } as const);
     const isConfirmed = { effect: "confirmed" } as const;
     const hasChanged = isChanged || isTraffic;
     switch (op) {
@@ -663,6 +714,12 @@ export class Settlement {
         if (isChanged && (op !== "fill" || value === undefined)) return isConfirmed;
         return noop(isSelect ? "selection_unchanged" : "value_unchanged");
       }
+      case "drag":
+        if (hasChanged || this.#isValueChanged(after) || this.#hasAlert()) return isConfirmed;
+        // Something else has changed, or there was nothing to look at, as in a frame of another site.
+        return after.persistentDomChanged || after.isArranged === undefined
+          ? { effect: "unverifiable", reason: "nothing_moved" }
+          : noop("nothing_moved");
       case "upload":
         return this.#isValueChanged(after) || hasChanged ? isConfirmed : noop("file_input_unchanged");
       case "scroll":

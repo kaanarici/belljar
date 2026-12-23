@@ -4,8 +4,7 @@
 import { DOM, type PageModule } from "@belljar/engine/internal";
 
 const ACTIVE_ELEMENT = `
-const __belljarActiveDesc = () => {
-  try {
+const __belljarActive = () => {
     let active = __belljarP.docActiveElement ? __belljarP.docActiveElement.call(document) : document.activeElement;
     let depth = 0;
     while (active && depth < 10) {
@@ -22,6 +21,11 @@ const __belljarActiveDesc = () => {
       }
       break;
     }
+    return active;
+};
+const __belljarActiveDesc = () => {
+  try {
+    const active = __belljarActive();
     if (!active) return "";
     const tag = __pTag(active);
     const id = __pId(active);
@@ -421,7 +425,7 @@ const OBSERVER = `
 
   const inspectTargetActivation = (el) => {
     const INLINE_ATTRS = [
-      "onclick", "ondblclick", "onauxclick", "onmousedown", "onmouseup",
+      "onclick", "ondblclick", "onauxclick", "oncontextmenu", "onmousedown", "onmouseup",
       "onpointerdown", "onpointerup", "ontouchstart", "ontouchend",
       "onsubmit", "onchange", "oninput", "onfocus", "onfocusin", "onkeydown", "onkeyup",
     ];
@@ -479,18 +483,204 @@ const OBSERVER = `
   };
 `;
 
+// What is at a point, through shadow roots and frames of this origin.
+const AT_POINT = `
+  const describeEl = (node) => {
+    if (!node) return "none";
+    const t = __pTag(node).toLowerCase() || "node";
+    const id = __pId(node);
+    const cls = __pAttr(node, "class") || "";
+    return t + (id ? "#" + id : "") + (cls ? "." + cls.trim().split(/\\s+/).slice(0, 2).join(".") : "");
+  };
+  const drillHit = (doc, x, y) => {
+    if (!doc) return null;
+    let hit = null;
+    try {
+      hit = __belljarP.docElementFromPoint ? __belljarP.docElementFromPoint.call(doc, x, y) : doc.elementFromPoint(x, y);
+    } catch {
+      return null;
+    }
+    let depth = 0;
+    while (hit && depth < 12) {
+      depth++;
+      const sr = __pShadow(hit);
+      if (!sr) break;
+      let inner = null;
+      try {
+        inner = __belljarP.shadowElementFromPoint
+          ? __belljarP.shadowElementFromPoint.call(sr, x, y)
+          : (typeof sr.elementFromPoint === "function" ? sr.elementFromPoint(x, y) : null);
+      } catch {
+        break;
+      }
+      if (!inner || inner === hit) break;
+      hit = inner;
+    }
+    return hit;
+  };
+  const upFrom = (node) => __pUp(node) || (node.nodeType === 9 && node.defaultView?.frameElement) || null;
+  const hitAt = (px, py) => {
+    let [doc, x, y] = [document, px, py];
+    const frameChain = [];
+    for (;;) {
+      const el = drillHit(doc, x, y);
+      const inner = el && frameChain.length < 8 && /^I?FRAME$/.test(__pTag(el)) && __pIframeDoc(el);
+      if (!inner) return el && { el, frameChain };
+      const box = __pRect(el);
+      x -= box.left + el.clientLeft;
+      y -= box.top + el.clientTop;
+      frameChain.push(el);
+      doc = inner;
+    }
+  };
+  // A frame of another site: what happens in it cannot be seen from here.
+  const isOpaque = (el) => /^I?FRAME$/.test(__pTag(el)) && !__pIframeDoc(el);
+  // As a person would call it: the control it belongs to, or else what it is and says.
+  const nameHit = (el) => {
+    for (let cur = el, i = 0; cur && i < 6; cur = upFrom(cur), i++) {
+      if (cur.nodeType !== 1) continue;
+      const role = __pInferRole(cur);
+      const label = __pIsInteractive(cur, role) && __pLabelFor(cur, 60);
+      if (label) return role + " " + JSON.stringify(label);
+    }
+    const words = /^(HTML|BODY)$/.test(__pTag(el)) ? "" : __pClean(__pText(el), 60);
+    return describeEl(el) + (words ? " " + JSON.stringify(words) : "");
+  };
+`;
+
+// What a person sees of a place on the page, to tell whether a drag has changed it. A library leaves styles and
+// announcements behind even when it put everything back, so those count for nothing.
+const LOOKS = `
+  const UNSEEN = /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|META|LINK|HEAD)$/;
+  const SILENT = /^(status|alert|log|tooltip)$/;
+  const STATES = ["aria-valuenow", "aria-valuetext", "aria-checked", "aria-selected", "aria-pressed", "aria-expanded"];
+  const MAX_SEEN = 4000;
+  // Where it is in what is around it, so that neither scrolling nor a banner above moves it.
+  const placeIn = (el, around) => {
+    const parent = around?.nodeType === 1 ? around : null;
+    const [own, from] = [__pRect(el), parent ? __pRect(parent) : { left: 0, top: 0 }];
+    const scrolled = parent ? [parent.scrollLeft, parent.scrollTop] : [0, 0];
+    return [own.left - from.left + scrolled[0], own.top - from.top + scrolled[1]];
+  };
+  // Nothing for an element that only holds others.
+  const wordsOf = (el) => {
+    const said = [__pAttr(el, "src"), __pAttr(el, "alt")];
+    for (const node of __pChildNodes(el)) if (node.nodeType === 3) said.push(node.nodeValue.trim());
+    if (/^(INPUT|TEXTAREA|SELECT)$/.test(__pTag(el))) said.push("=" + __pVal(el) + __pChecked(el));
+    // What it was drawn to, such as a pane or a picture.
+    said.push(el.style?.width, el.style?.height, el.style?.flexBasis);
+    for (const name of STATES) if (__pHasAttr(el, name)) said.push(name + "=" + __pAttr(el, name));
+    const words = said.filter(Boolean).join(" ");
+    return words && __pTag(el) + " " + words;
+  };
+  const isSilent = (el) => {
+    const live = __pAttr(el, "aria-live");
+    return UNSEEN.test(__pTag(el)) || (live && live !== "off") || SILENT.test(__pAttr(el, "role") || "");
+  };
+  const paintOf = (canvas) => {
+    try {
+      const { width, height } = canvas;
+      const copy = new OffscreenCanvas(width, height).getContext("2d", { willReadFrequently: true });
+      copy.drawImage(canvas, 0, 0);
+      let sum = 0;
+      for (const pixel of new Uint32Array(copy.getImageData(0, 0, width, height).data.buffer)) {
+        sum = Math.imul(sum ^ pixel, 0x01000193);
+        sum ^= sum >>> 15;
+      }
+      return sum;
+    } catch {
+      // A picture from another site is in it, or it is empty.
+      return null;
+    }
+  };
+  const lookAt = (board) => {
+    const seen = new Map();
+    const hidden = new Set();
+    const canvases = [];
+    const walk = (el, parent) => {
+      if (!el || seen.size + hidden.size >= MAX_SEEN || isSilent(el)) return;
+      const place = placeIn(el, parent);
+      const { width, height } = __pRect(el);
+      const isShown = width > 0 && height > 0 && el.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+      if (isShown) seen.set(el, { place, parent, words: wordsOf(el) });
+      else hidden.add(el);
+      if (__pTag(el) === "CANVAS" && canvases.length < 4) canvases.push(el);
+      for (const child of __pChildren(el)) walk(child, el);
+      const root = __pShadow(el);
+      if (root) for (const child of __pChildren(root)) walk(child, el);
+      const doc = /^I?FRAME$/.test(__pTag(el)) ? __pIframeDoc(el) : null;
+      if (doc) walk(doc.body, null);
+    };
+    walk(board, __pUp(board));
+    return { seen, hidden, paint: new Map(canvases.map((canvas) => [canvas, paintOf(canvas)])) };
+  };
+  const isElsewhere = (a, b, most) => a.some((at, i) => Math.abs(at - b[i]) > most);
+  // The smallest part of the page that has both in it, with what lies on top of or under a canvas.
+  const boardOf = (el, other) => {
+    const around = new Set();
+    for (let cur = el; cur; cur = upFrom(cur)) around.add(cur);
+    let board = other;
+    while (board && !around.has(board)) board = upFrom(board);
+    board = board && board.nodeType === 1 ? board : document.body;
+    const isAlone = board === el || board === other || __pTag(board) === "CANVAS";
+    return (isAlone && __pUp(board)?.nodeType === 1 && __pUp(board)) || board;
+  };
+  // The page itself has put it somewhere else. What the mouse over it does to a card leaves no such trace.
+  const isMoved = (el, was, now, leastPx, { mutTrack }) =>
+    was.parent !== now.parent ||
+    (isElsewhere(was.place, now.place, leastPx) &&
+      Boolean(mutTrack.get(el)?.attrOld.size || mutTrack.get(was.parent)?.touchedChildList));
+  const isDifferent = ({ el: dragged, look, leastPx }, now, obsState) => {
+    const { ambientMut } = ensureLayoutState();
+    for (const [el, was] of look.seen) {
+      const later = now.seen.get(el);
+      if (ambientMut.has(el)) continue;
+      if (later ? later.words !== was.words || isMoved(el, was, later, leastPx, obsState) : el === dragged && now.hidden.has(el))
+        return true;
+    }
+    // Other elements may say the same, where a page draws itself anew. What only the mouse over it shows or hides
+    // was there before and after.
+    const said = (one, other) =>
+      [...one.seen].flatMap(([el, { words }]) => (words && !other.hidden.has(el) ? [words] : [])).join("\\n");
+    return ![...now.seen.keys()].some((el) => ambientMut.has(el)) && said(look, now) !== said(now, look);
+  };
+  // What a map or a chart moves is often not on the board but around it.
+  const isTaken = ({ around, leastPx }, obsState) =>
+    around.some(([el, was]) => {
+      const parent = __pUp(el);
+      return __pConnected(el) && isMoved(el, was, { parent, place: placeIn(el, was.parent) }, leastPx, obsState);
+    });
+  // It is gone from where it was, and another that says the same is somewhere else.
+  const isRedrawn = ({ el, words, around: [[, { parent }]], look }, now) =>
+    Boolean(words) && !__pConnected(el) && __pConnected(parent) &&
+    [...now.seen].some(([one, at]) =>
+      !look.seen.has(one) && !look.hidden.has(one) && at.parent !== parent && !parent.contains(one) && __pText(one) === words);
+  // Something else on the page has changed, and nobody can tell whether that was the drop. Styles count for nothing.
+  const isToldElsewhere = ({ mutTrack }) => {
+    const { ambientMut } = ensureLayoutState();
+    return [...mutTrack].some(([node, { addedNodes, removedNodes, charOld }]) => {
+      if (ambientMut.has(node)) return false;
+      for (let cur = node; cur; cur = __pUp(cur)) if (cur.nodeType === 1 && isSilent(cur)) return false;
+      return (
+        [...addedNodes].some((one) => __pConnected(one)) ||
+        [...removedNodes].some((one) => !__pConnected(one)) ||
+        [...charOld].some(([text, was]) => __pConnected(text) && text.nodeValue !== was)
+      );
+    });
+  };
+  const isRepainted = async (before, paintNow) => {
+    const changed = [...before].filter(([canvas, paint]) => paint !== null && paintNow.get(canvas) !== paint);
+    if (!changed.length) return false;
+    // One that never stands still says nothing about the input.
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    return changed.some(([canvas]) => __pConnected(canvas) && paintOf(canvas) === paintNow.get(canvas));
+  };
+`;
+
 // Checks the hit in the element's own document and in every frame around it.
 const HIT_TEST = `
     const checkHit = (entry, r2) => {
       const el = entry.el;
-      const describeEl = (node) => {
-        if (!node) return "none";
-        const t = __pTag(node).toLowerCase() || "node";
-        const id = __pId(node);
-        const cls = __pAttr(node, "class") || "";
-        return t + (id ? "#" + id : "") + (cls ? "." + cls.trim().split(/\\s+/).slice(0, 2).join(".") : "");
-      };
-
       const isSameOrDescendant = (ancestor, node) => {
         let cur = node;
         let guard = 0;
@@ -507,33 +697,6 @@ const HIT_TEST = `
           }
         }
         return false;
-      };
-
-      const drillHit = (doc, x, y) => {
-        if (!doc) return null;
-        let hit = null;
-        try {
-          hit = __belljarP.docElementFromPoint ? __belljarP.docElementFromPoint.call(doc, x, y) : doc.elementFromPoint(x, y);
-        } catch {
-          return null;
-        }
-        let depth = 0;
-        while (hit && depth < 12) {
-          depth++;
-          const sr = __pShadow(hit);
-          if (!sr) break;
-          let inner = null;
-          try {
-            inner = __belljarP.shadowElementFromPoint
-              ? __belljarP.shadowElementFromPoint.call(sr, x, y)
-              : (typeof sr.elementFromPoint === "function" ? sr.elementFromPoint(x, y) : null);
-          } catch {
-            break;
-          }
-          if (!inner || inner === hit) break;
-          hit = inner;
-        }
-        return hit;
       };
 
       let px = r2.localCx;
@@ -590,6 +753,74 @@ const HIT_TEST = `
     };
 `;
 
+// Starts watching what an input does, and says how the page and its target are before.
+const WATCH = `
+  // All that is chosen, where several can be.
+  const valueOf = (el) =>
+    __pTag(el) === "SELECT" && el.multiple
+      ? JSON.stringify([...el.selectedOptions].map((option) => option.value))
+      : __pVal(el);
+  const watch = (el, target = null, expectedSnapshotId = null) => {
+    const layout = ensureLayoutState();
+    if (!el) {
+      const known = { ambientResourcePaths: collectAmbientResources(layout), ambientNavSeen: layout.ambientNavCount > 0 };
+      observeAction(null);
+      return {
+        url: location.href, activeElementDesc: __belljarActiveDesc(), targetTag: "", targetType: "", targetRole: "",
+        targetValue: "", targetChecked: false, targetEditable: false, targetIsCheckboxLike: false,
+        targetIsPassword: false, ...known, domDigest: __belljarDomDigest(null),
+      };
+    }
+    const tag = __pTag(el).toLowerCase();
+    const ambientResourcePaths = collectAmbientResources(layout);
+    const ambientNavSeen = layout.ambientNavCount > 0;
+    const obsState = observeAction(el, target, expectedSnapshotId);
+      const { targetRoot, targetDoc } = obsState;
+      if (tag === "canvas") obsState.paint = new Map([[el, paintOf(el)]]);
+    const targetRole = __pInferRole(el);
+    const targetType = tag === "input" ? (__pAttr(el, "type") || "text").toLowerCase() : "";
+    const targetIsCheckboxLike =
+      targetRole === "checkbox" ||
+      targetRole === "radio" ||
+      targetRole === "switch" ||
+      (tag === "input" && (targetType === "checkbox" || targetType === "radio"));
+    const targetEditable =
+      tag === "textarea" ||
+      tag === "select" ||
+      __pAttr(el, "contenteditable") === "true" ||
+      (tag === "input" &&
+        targetType !== "button" &&
+        targetType !== "submit" &&
+        targetType !== "reset" &&
+        targetType !== "checkbox" &&
+        targetType !== "radio");
+
+    const { targetHasInlineHandler, targetHasNativeAction, targetIsAnchorLink, targetIsFormSubmit } =
+      inspectTargetActivation(el);
+
+    return {
+      url: location.href,
+      activeElementDesc: __belljarActiveDesc(),
+      targetTag: tag,
+      targetType,
+      targetRole,
+      targetValue: valueOf(el),
+      targetChecked: __pChecked(el),
+      targetEditable,
+      targetIsCheckboxLike,
+      targetIsPassword: tag === "input" && targetType === "password",
+      targetHasInlineHandler,
+      targetHasNativeAction,
+      targetIsAnchorLink,
+      targetIsFormSubmit,
+      targetInSubframe: Boolean(targetDoc && targetDoc !== document),
+      ambientResourcePaths,
+      ambientNavSeen,
+      domDigest: __belljarDomDigest(targetRoot !== document ? targetRoot : targetDoc),
+    };
+  };
+`;
+
 export const ACTIONS: PageModule = {
   name: "action",
   needs: [DOM],
@@ -597,9 +828,10 @@ export const ACTIONS: PageModule = {
   const {
     __belljarP, __pTag, __pId, __pAttr, __pConnected, __pText, __pShadow, __pOwnerDoc, __pRootNode, __pRect,
     __pIframeDoc, __pVal, __pChecked, __pDisabled, __pStrictlyVisible, __pInferRole, __belljarViewportRect,
-    __belljarResolvePinned, __belljarSnapshotSlot, snapshot,
+    __belljarResolvePinned, __belljarSnapshotSlot, snapshot, __pUp, __pLabelFor, __pIsInteractive, __pClean,
+    __pChildNodes, __pChildren, __pHasAttr,
   } = globalThis[Symbol.for("belljar.isolated.dom")];
-  ${ACTIVE_ELEMENT}${LAYOUT_STATE}${PENDING}${OBSERVER}${HIT_TEST}
+  ${ACTIVE_ELEMENT}${LAYOUT_STATE}${PENDING}${OBSERVER}${AT_POINT}${LOOKS}${HIT_TEST}${WATCH}
   return Object.freeze({
   // The ref the caller's own snapshot gave to an element that was looked up by name.
   ownRef: ({ ref }) => {
@@ -609,7 +841,7 @@ export const ACTIONS: PageModule = {
   },
   // Finds the target, waits until it holds still and can be hit, and starts watching what the input does.
   target: async (a) => {
-    const { target, expectedSnapshotId, requireEnabled, requireHitTest, stabilityMs, also } = a;
+    const { target, expectedSnapshotId, requireEnabled, requireHitTest, stabilityMs, also, isDrop, stays } = a;
     const layout = ensureLayoutState();
     const resolved = __belljarResolvePinned(target, expectedSnapshotId);
     if (!resolved.ok) {
@@ -636,7 +868,8 @@ export const ACTIONS: PageModule = {
     }
 
     try {
-      if (__belljarP.scrollIntoView) {
+      if (stays) el.scrollIntoViewIfNeeded(true);
+      else if (__belljarP.scrollIntoView) {
         __belljarP.scrollIntoView.call(el, { behavior: "instant", block: "center", inline: "center" });
       } else {
         el.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
@@ -693,86 +926,89 @@ export const ACTIONS: PageModule = {
 
     layout.rects.set(el, { x: r2.x, y: r2.y, width: r2.width, height: r2.height });
 
-    const ambientResourcePaths = collectAmbientResources(layout);
-    const ambientNavSeen = layout.ambientNavCount > 0;
-    const { targetRoot, targetDoc } = observeAction(el, target, expectedSnapshotId);
-    const targetRole = __pInferRole(el);
-    const targetType = tag === "input" ? (__pAttr(el, "type") || "text").toLowerCase() : "";
-    const targetIsCheckboxLike =
-      targetRole === "checkbox" ||
-      targetRole === "radio" ||
-      targetRole === "switch" ||
-      (tag === "input" && (targetType === "checkbox" || targetType === "radio"));
-    const targetEditable =
-      tag === "textarea" ||
-      tag === "select" ||
-      __pAttr(el, "contenteditable") === "true" ||
-      (tag === "input" &&
-        targetType !== "button" &&
-        targetType !== "submit" &&
-        targetType !== "reset" &&
-        targetType !== "checkbox" &&
-        targetType !== "radio");
-
-    const { targetHasInlineHandler, targetHasNativeAction, targetIsAnchorLink, targetIsFormSubmit } =
-      inspectTargetActivation(el);
-
-    const pre = {
-      url: location.href,
-      activeElementDesc: __belljarActiveDesc(),
-      targetTag: tag,
-      targetType,
-      targetRole,
-      targetValue: __pVal(el),
-      targetChecked: __pChecked(el),
-      targetEditable,
-      targetIsCheckboxLike,
-      targetIsPassword: tag === "input" && targetType === "password",
-      targetHasInlineHandler,
-      targetHasNativeAction,
-      targetIsAnchorLink,
-      targetIsFormSubmit,
-      targetInSubframe: Boolean(targetDoc && targetDoc !== document),
-      ambientResourcePaths,
-      ambientNavSeen,
-      domDigest: __belljarDomDigest(targetRoot !== document ? targetRoot : targetDoc),
-    };
+    const own = { ok: true, rerenderSurvived: Boolean(resolved.rerenderSurvived), cx: r2.cx, cy: r2.cy, width: r2.width, height: r2.height };
+    if (isDrop) {
+      globalThis.__belljarDrop = entry;
+      return own;
+    }
+    const pre = watch(el, target, expectedSnapshotId);
     const self = globalThis[Symbol.for("belljar.isolated.action")];
     const wanted = { target, snapshotId: expectedSnapshotId, phase: "prepare" };
     const done = also && (also === "focus" ? self.focus(wanted) : self.fill(wanted));
-    return {
-      ok: true,
-      done,
-      rerenderSurvived: Boolean(resolved.rerenderSurvived),
-      cx: r2.cx,
-      cy: r2.cy,
-      width: r2.width,
-      height: r2.height,
-      tag,
-      pre,
-    };
+    return { ...own, done, pre };
   },
-  // Starts watching for a step that names no target.
-  observe: () => {
-    const layout = ensureLayoutState();
-    const ambientResourcePaths = collectAmbientResources(layout);
-    const ambientNavSeen = layout.ambientNavCount > 0;
-    observeAction(null);
-    return {
-      url: location.href,
-      activeElementDesc: __belljarActiveDesc(),
-      targetTag: "",
-      targetType: "",
-      targetRole: "",
-      targetValue: "",
-      targetChecked: false,
-      targetEditable: false,
-      targetIsCheckboxLike: false,
-      targetIsPassword: false,
-      ambientResourcePaths,
-      ambientNavSeen,
-      domDigest: __belljarDomDigest(null),
-    };
+  // Starts watching for a step that names no element: at a point, where the focus is, or anywhere.
+  observe: ({ at, isFocus, isPressed } = {}) => {
+    const focused = isFocus && !at ? __belljarActive() : null;
+    if (!at) return { ...watch(focused), isOpaque: Boolean(focused) && isOpaque(focused) };
+    const hit = hitAt(at.x, at.y);
+    if (!hit) {
+      const window = innerWidth + "x" + innerHeight;
+      const isOutside = at.x >= innerWidth || at.y >= innerHeight;
+      const detail = "There is nothing at " + at.x + "," + at.y + (isOutside ? ": the window is " + window : "");
+      return { refusal: { reason: "target_not_found", detail } };
+    }
+    const { el } = hit;
+    const name = nameHit(el);
+    for (let cur = el, i = 0; isPressed && cur && i < 6; cur = upFrom(cur), i++)
+      if (cur.nodeType === 1 && __pDisabled(cur))
+        return { refusal: { reason: "target_disabled", detail: name + " at " + at.x + "," + at.y + " is disabled" } };
+    return { ...watch(el), hit: name, isOpaque: isOpaque(el) };
+  },
+  // Where a drag is to end. Found before it begins, since what is dragged will cover it.
+  dropAt: ({ x, y }) => {
+    const hit = hitAt(x, y);
+    globalThis.__belljarDrop = hit;
+    return hit && { hit: nameHit(hit.el), isOpaque: isOpaque(hit.el) };
+  },
+  dropBox: () => {
+    const entry = globalThis.__belljarDrop;
+    if (!entry || !__pConnected(entry.el)) return null;
+    entry.el.scrollIntoViewIfNeeded(true);
+    return __belljarViewportRect(entry);
+  },
+  // The page right before it is dragged, with the mouse over it already. Null if it is not under the mouse any more.
+  beforeDrag: ({ distance, at }) => {
+    const obsState = globalThis.__belljarActionObs;
+    const el = obsState?.targetEl;
+    if (!el) return { isCanvas: false };
+    let under = hitAt(at.x, at.y)?.el;
+    while (under && under !== el) under = upFrom(under);
+    if (!under) return null;
+    const drop = globalThis.__belljarDrop?.el;
+    const board = boardOf(el, drop || el);
+    const around = [];
+    for (let cur = el, parent; cur?.nodeType === 1 && cur !== document.body; cur = parent) {
+      parent = __pUp(cur);
+      around.push([cur, { parent, place: placeIn(cur, parent) }]);
+    }
+    // A card may rise a little under the mouse. That is no move.
+    const leastPx = Math.max(4, Math.min(8, distance / 3));
+    const isLoading = document.readyState !== "complete";
+    obsState.drag = { el, words: __pText(el), board, leastPx, around, isLoading, look: lookAt(board) };
+    return { isCanvas: __pTag(el) === "CANVAS" };
+  },
+  // Until what was dropped has come to rest: libraries let it glide to its place, or back.
+  rest: async ({ timeoutMs }) => {
+    const { drag } = globalThis.__belljarActionObs || {};
+    if (!drag) return false;
+    const pause = () => new Promise((resolve) => setTimeout(resolve, 40));
+    const isGliding = () =>
+      drag.board.getAnimations?.({ subtree: true }).some((one) =>
+        one.playState === "running" && one.effect?.getComputedTiming().endTime !== Infinity);
+    let before = lookAt(drag.board);
+    let calm = 0;
+    for (const end = performance.now() + timeoutMs; calm < 3 && performance.now() < end; ) {
+      await pause();
+      const now = lookAt(drag.board);
+      const isSame = now.seen.size === before.seen.size && [...now.seen].every(([el, { place, words }]) => {
+        const was = before.seen.get(el);
+        return was?.words === words && !isElsewhere(place, was.place, 0.5);
+      });
+      calm = isSame && !isGliding() ? calm + 1 : 0;
+      before = now;
+    }
+    return calm >= 3;
   },
   // What the page looks like now. Ends the watch, unless asked to keep it while the target has not changed.
   settle: async ({ keep, before, focusCounts, lateMs = 0, snapshot: wanted }) => {
@@ -788,12 +1024,23 @@ export const ACTIONS: PageModule = {
     let targetValue;
     let targetChecked;
     let extraRoot = null;
+    let isArranged;
     const activeElementDesc = __belljarActiveDesc();
     if (obsState) {
       totalMutations = obsState.totalMutations || 0;
       causalMutations = obsState.causalMutations || 0;
       persistentDomChanged = hasPersistentCausalDomChange(obsState);
       urlChangedInInputTurn = Boolean(obsState.urlChangedInInputTurn);
+      const { drag, paint } = obsState;
+      if (drag && !keep) {
+        const now = lookAt(drag.board);
+        const isDrawn =
+          isDifferent(drag, now, obsState) || (await isRepainted(drag.look.paint, now.paint));
+        // While the page still loads, the rest of it changes by itself.
+        isArranged = isTaken(drag, obsState) || isRedrawn(drag, now) || (isDrawn && !drag.isLoading);
+        persistentDomChanged = isDrawn || isToldElsewhere(obsState);
+      } else if (paint && !persistentDomChanged)
+        persistentDomChanged = await isRepainted(paint, new Map([...paint.keys()].map((one) => [one, paintOf(one)])));
       invalidEventFired = Boolean(obsState.invalidEventFired);
       submitEventFired = Boolean(obsState.submitEventFired);
       let el = obsState.targetEl;
@@ -805,7 +1052,7 @@ export const ACTIONS: PageModule = {
         targetConnected = __pConnected(el);
         if (targetConnected) {
           const tag = __pTag(el).toLowerCase();
-          if (tag === "input" || tag === "textarea" || tag === "select") targetValue = __pVal(el);
+          if (tag === "input" || tag === "textarea" || tag === "select") targetValue = valueOf(el);
           const role = __pInferRole(el);
           if (role === "checkbox" || role === "radio" || role === "switch") targetChecked = __pChecked(el);
         }
@@ -838,6 +1085,7 @@ export const ACTIONS: PageModule = {
       title: document.title || "",
       activeElementDesc,
       targetConnected,
+      ...(isArranged !== undefined ? { isArranged } : {}),
       ...(targetValue !== undefined ? { targetValue } : {}),
       ...(targetChecked !== undefined ? { targetChecked } : {}),
       totalMutations,
@@ -1014,43 +1262,67 @@ export const ACTIONS: PageModule = {
     if (globalThis.__belljarActionObs) globalThis.__belljarActionObs.targetEl = finalEl;
     return { ok: true, rerenderSurvived: survived };
   },
-  select: (a) => {
-    const resolved = __belljarResolvePinned(a.target, a.snapshotId ?? null);
+  // All or none: a person sees which choices there are before they make one.
+  select: ({ target, snapshotId = null, value }) => {
+    const resolved = __belljarResolvePinned(target, snapshotId);
     if (!resolved.ok) return { ok: false, error: "target disappeared" };
     const el = resolved.entry.el;
     if (__pTag(el) !== "SELECT") return { ok: false, error: "target is not a <select>" };
-    const wanted = a.value;
-    const options = __belljarP.selectOptions ? __belljarP.selectOptions.call(el) : el.options;
-    let matched = null;
-    for (let i = 0; i < options.length; i++) {
-      const opt = options[i];
-      if (opt.value === wanted || (__pText(opt) || "").trim() === wanted) {
-        matched = opt;
-        break;
+    const wanted = [value].flat();
+    if (Array.isArray(value) && !el.multiple && wanted.length !== 1)
+      return { ok: false, error: "this <select> takes one choice, not " + wanted.length };
+    const options = [...(__belljarP.selectOptions ? __belljarP.selectOptions.call(el) : el.options)];
+    const labelOf = (option) => (__pText(option) || "").trim();
+    const chosen = [];
+    for (const one of wanted) {
+      const option = options.find((option) => option.value === one || labelOf(option) === one);
+      if (!option) {
+        const known = options.slice(0, 8).map((option) => JSON.stringify(labelOf(option) || option.value));
+        const more = options.length > 8 ? ", ..." : "";
+        return { ok: false, error: "option not found: " + one + "; there is " + (known.join(", ") + more || "none") };
       }
+      if (option.disabled || option.closest("optgroup")?.disabled) return { ok: false, error: "option is disabled: " + one };
+      chosen.push(option);
     }
-    if (!matched) return { ok: false, error: "option not found: " + wanted };
-    el.value = matched.value;
+    if (el.multiple) for (const option of options) option.selected = chosen.includes(option);
+    else el.value = chosen[0].value;
     el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
     el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
-    return { ok: true, selected: matched.value };
+    const values = chosen.map((option) => option.value);
+    const text = el.multiple ? JSON.stringify(options.filter((one) => chosen.includes(one)).map((one) => one.value)) : values[0];
+    return { ok: true, selected: Array.isArray(value) ? values : values[0], text };
   },
   // Reads and writes through the same element. Only the mode apply changes anything.
   scroll: (a) => {
-    const { target, y, deltaY, mode } = a;
+    const { target, y, deltaY, deltaX, mode, at } = a;
     const resolved = target ? __belljarResolvePinned(target, a.snapshotId ?? null) : null;
     if (resolved && !resolved.ok) return { ok: false, reason: resolved.reason, detail: resolved.detail };
-    const el = resolved ? resolved.entry.el : document.scrollingElement || document.documentElement;
-    const before = Math.round(el.scrollTop);
+    const page = document.scrollingElement || document.documentElement;
+    // At a point, what the wheel would turn: the nearest that still can.
+    const canTurn = (one) => {
+      const style = getComputedStyle(one);
+      const isFree = (overflow) => /auto|scroll|overlay/.test(overflow);
+      const left = [[deltaX, one.scrollLeft, one.scrollWidth - one.clientWidth, isFree(style.overflowX)],
+        [deltaY ?? y, one.scrollTop, one.scrollHeight - one.clientHeight, isFree(style.overflowY)]];
+      return left.some(([by, from, most, isOpen]) => by && isOpen && (by > 0 ? from < most - 1 : from > 0));
+    };
+    const turned = () => {
+      for (let cur = hitAt(at.x, at.y)?.el; cur; cur = __pUp(cur)) if (cur.nodeType === 1 && canTurn(cur)) return cur;
+      return page;
+    };
+    if (at && mode !== "read") globalThis.__belljarTurned = turned();
+    const el = resolved ? resolved.entry.el : at ? globalThis.__belljarTurned : page;
+    const [before, leftBefore] = [Math.round(el.scrollTop), Math.round(el.scrollLeft)];
     if (mode === "apply") {
-      if (target) {
-        if (y !== null || deltaY !== null) {
+      if (target || at) {
+        if (y !== null || deltaY !== null || deltaX !== null) {
           if (y !== null) el.scrollTop = y;
-          else el.scrollTop += deltaY;
+          else el.scrollTop += deltaY ?? 0;
+          el.scrollLeft += deltaX ?? 0;
           el.dispatchEvent(new Event("scroll", { bubbles: false }));
         } else el.scrollIntoView({ behavior: "instant", block: "center" });
       } else if (y !== null) window.scrollTo(0, y);
-      else if (deltaY !== null) window.scrollBy(0, deltaY);
+      else if (deltaY !== null || deltaX !== null) window.scrollBy(deltaX ?? 0, deltaY ?? 0);
     }
     const after = Math.round(el.scrollTop);
     return {
@@ -1058,8 +1330,9 @@ export const ACTIONS: PageModule = {
       scrollTop: after,
       scrollHeight: Math.round(el.scrollHeight),
       clientHeight: Math.round(el.clientHeight),
+      ...(deltaX !== null ? { scrollLeft: Math.round(el.scrollLeft), scrollWidth: el.scrollWidth, clientWidth: el.clientWidth } : {}),
       rerenderSurvived: Boolean(resolved?.rerenderSurvived),
-      scrollChanged: after !== before || Boolean(target && y === 0),
+      scrollChanged: after !== before || Math.round(el.scrollLeft) !== leftBefore || Boolean(target && y === 0),
       ...(mode === "locate" && resolved ? { rect: __belljarViewportRect(resolved.entry) } : {}),
     };
   },
