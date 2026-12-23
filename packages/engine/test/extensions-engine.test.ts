@@ -20,7 +20,6 @@ import type { ExfilAttemptEvent, RenderProfile } from "@belljar/contracts";
 import { ExtensionValidationError, isProcessAlive, zip } from "@belljar/contracts";
 import { buildChromeArgs, type ChromeOptions } from "../src/chrome.ts";
 import { assertSafeChromeExtraArgs, ChromeArgRejectedError } from "../src/chrome-args-policy.ts";
-import { SecretVault } from "../src/egress.ts";
 import { packExtensionDir, stageExtension } from "../src/extensions.ts";
 import { LocalLeaseProvider } from "../src/local-provider.ts";
 
@@ -262,9 +261,7 @@ fetch(${JSON.stringify(`${blockedOrigin}/content-exfil`)}, { mode: "no-cors" }).
     await once(tlsServer, "listening");
     const httpsOrigin = `https://127.0.0.1:${(tlsServer.address() as net.AddressInfo).port}`;
 
-    const vault = new SecretVault();
     const secretValue = "sk-belljar-ext-sw-top-secret-987654321";
-    vault.register("API_KEY", secretValue, { allowedOrigins: ["https://other.allowed.invalid"] });
     const exfilEvents: ExfilAttemptEvent[] = [];
 
     const src = writeExtensionDir({
@@ -317,7 +314,6 @@ fetch(${JSON.stringify(`${blockedOrigin}/content-exfil`)}, { mode: "no-cors" }).
       maxConcurrent: 2,
       defaultRenderProfile: renderProfile,
       caBundlePem: caPem,
-      secretVault: vault,
       onExfilAttempt: (e) => exfilEvents.push(e),
     });
     try {
@@ -329,6 +325,7 @@ fetch(${JSON.stringify(`${blockedOrigin}/content-exfil`)}, { mode: "no-cors" }).
         deadlineMs: deadline,
         stagedExtensionDirs: [staged.dir],
       });
+      pending.vault?.register("API_KEY", secretValue, { allowedOrigins: ["https://other.allowed.invalid"] });
       const { control } = await pending.ready;
       // Opening a second tab on an extension lease must not deadlock!
       const secondTab = await control.openTab(`${httpsOrigin}/tab-check`);

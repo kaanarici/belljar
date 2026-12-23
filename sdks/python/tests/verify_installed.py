@@ -18,7 +18,7 @@ from typing import Any
 
 import belljar
 from belljar import BelljarHttpError, CatalogOpError, create_browser, stop_local_daemon
-from belljar.transport import is_process_alive, resolve_binary_path
+from belljar.transport import is_process_alive, resolve_command
 
 
 def sha256_file(path: Path) -> str:
@@ -296,7 +296,7 @@ def main() -> int:
     if Path(sys.prefix).resolve() not in pkg_file.parents:
         raise AssertionError(f"belljar ({pkg_file}) is not inside active venv ({sys.prefix})")
 
-    resolved_bin = Path(resolve_binary_path(args.binary_path or None)).resolve()
+    resolved_bin = Path(resolve_command(args.binary_path or None)[0]).resolve()
     bin_sha256 = sha256_file(resolved_bin)
     if args.expected_binary_sha256 and bin_sha256 != args.expected_binary_sha256:
         raise AssertionError(

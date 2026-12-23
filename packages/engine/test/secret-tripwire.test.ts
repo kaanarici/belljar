@@ -586,12 +586,9 @@ describe("vault tripwire on real Chrome child targets", () => {
     // 127.0.0.1 and localhost are different sites, so the iframe runs out of process.
     top = `http://127.0.0.1:${port}`;
     other = `http://localhost:${port}`;
-    const vault = new SecretVault();
-    vault.register("api_key", SECRET, { allowedOrigins: [top] });
     provider = new LocalLeaseProvider({
       warmPoolSize: 0,
       maxConcurrent: 1,
-      secretVault: vault,
       onExfilAttempt: (e) => exfil.push(e),
     });
     const deadline = Date.now() + 120_000;
@@ -601,6 +598,7 @@ describe("vault tripwire on real Chrome child targets", () => {
       egressPolicy: { allowLoopbackOrigins: [top, other] },
       deadlineMs: deadline,
     });
+    pending.vault?.register("api_key", SECRET, { allowedOrigins: [top] });
     ({ control } = await pending.ready);
     end = () => pending.end("completed").then(() => {});
   }, 120_000);

@@ -109,6 +109,7 @@ describe.each(CLIENTS)("%s", (_name, connect) => {
       expect((await client.tell("open")).profile ?? undefined).toBeUndefined();
       const { post, op } = await besides();
       await op("goto", { url: `${origin}/` });
+      await op("controlEvaluateIsolated", { expression: "document.cookie = 'sid=1'" });
       const body = { profileId: "work", allowedOrigins: [origin] };
       const { version } = (await post("/profile/save", body)).body;
       expect((await post("/profile/save", body)).body.version).toBe(version + 1);

@@ -85,7 +85,7 @@ beforeAll(async () => {
   const args = [CLI, "daemon", "--port", "0", "--allow-loopback-egress", "--locator-file", locator];
   const env = { ...clean, BELLJAR_API_KEY: KEY, BELLJAR_HOME: join(root, "server") };
   server = spawn(process.execPath, args, { env, stdio: "ignore" });
-  await until(() => existsSync(locator), "the server");
+  await until(() => existsSync(locator), 20_000);
   remote = { BELLJAR_ENDPOINT: JSON.parse(readFileSync(locator, "utf8")).url, BELLJAR_API_KEY: KEY };
 }, 180_000);
 afterAll(async () => {
