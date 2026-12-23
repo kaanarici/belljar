@@ -120,10 +120,7 @@ async function go(
   if (browser.isClosed) return failed("control_closed_before_dispatch");
 
   // The next page can live in the same process, and would never come while a script of this one runs.
-  if (!isAnswering)
-    await cdp
-      .send("Runtime.terminateExecution", undefined, { sessionId: tab.sessionId, timeoutMs: STOP_TIMEOUT_MS })
-      .catch(ignored("navigation: stuck page"));
+  if (!isAnswering) await cdp.endScript(tab.sessionId);
 
   tab.status = tab.loadingFrom = tab.address = undefined;
   const cursor = log.receipts.total;

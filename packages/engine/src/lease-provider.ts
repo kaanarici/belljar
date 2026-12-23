@@ -106,6 +106,7 @@ export abstract class LeaseProvider<K extends Kind, M extends Machine> {
     const refusal = warm?.place.lend();
     if (refusal) throw refused(refusal);
     const { machine, place } = warm ?? this.#launchFor(kind);
+    place.customer = spec.principalId;
     this.#noteDemand(kind);
     const lease = new BrowserLease(spec, requestId, machine, place, this.newVault?.(), this.onExfilAttempt);
     this.#leases.add(lease);

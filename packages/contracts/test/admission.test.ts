@@ -177,6 +177,56 @@ describe("memory", () => {
     expect(ended).toEqual(["large", "middle"]);
   });
 
+  /** Who is ended first, of sessions of these customers and sizes, once so much is left. */
+  async function firstToGo(sessions: readonly [customer: string, usedMiB: number][], availableMiB = 400) {
+    const { host, open } = machine({ sessionMemoryMiB: 1 });
+    const ended: string[] = [];
+    const places = sessions.map(([customer, usedMiB]) => {
+      const place = open(usedMiB);
+      if (typeof place === "string") throw new Error(place);
+      place.customer = customer;
+      place.evict = async () => ended.push(`${customer} ${usedMiB}`);
+      return place;
+    });
+    await Bun.sleep(300);
+    host.availableMiB = availableMiB;
+    await Bun.sleep(600);
+    for (const place of places) place.release();
+    return ended;
+  }
+  const many = (customer: string, count: number, usedMiB: number) =>
+    Array.from({ length: count }, () => [customer, usedMiB] as [string, number]);
+
+  test.each([
+    ["one session that is the largest is spared", [...many("many", 20, 500), ["one", 700]], "many 500"],
+    [
+      "idle customers beside them change nothing",
+      [...many("many", 6, 500), ["one", 1_300], ["c", 5], ["d", 5]],
+      "many 500",
+    ],
+    ["many small ones do not hide who uses the most", [...many("many", 60, 60), ["one", 3_000]], "many 60"],
+    ["one huge page goes before a few light ones", [...many("many", 6, 150), ["one", 4_000]], "one 4000"],
+    [
+      "a customer alone loses its largest",
+      [
+        ["x", 100],
+        ["x", 900],
+        ["x", 300],
+      ],
+      "x 900",
+    ],
+  ] as [string, [string, number][], string][])(
+    "that runs out costs whoever uses the most: %s",
+    async (_, sessions, first) => {
+      expect(await firstToGo(sessions)).toEqual([first]);
+    },
+  );
+
+  test("that falls fast costs nobody whose session does not grow", async () => {
+    // Others take it, each a little, and there is still some left.
+    expect(await firstToGo([...many("many", 6, 900), ["one", 2_000]], 3_000)).toEqual([]);
+  });
+
   test("that runs out ends a browser that waits before any session", async () => {
     const { host, admission, open } = machine({ sessionMemoryMiB: 1 });
     const ended: string[] = [];
