@@ -101,14 +101,11 @@ async function within<T>(work: Promise<T>, ms: number, otherwise: T): Promise<T>
 
 /** The page's own state. A page that does not answer in time gives what it has. */
 export async function exportState(control: QuietBrowserControl): Promise<Contracts.PortableSessionState> {
-  const page = await control.call<Omit<Contracts.PortableSessionState, "exportedAtMs" | "cookies">>(
-    PAGE_FACTS,
-    "storage",
-  );
+  const page = await control.call(PAGE_FACTS, "storage");
   const { origin, url, localStorage, sessionStorage } = page;
   const isSite = url.startsWith("http");
   const cookies = isSite ? await within(readCookies(control, [url]), COOKIES_MS, []) : [];
-  const read = () => control.call<Contracts.PortableIndexedDbDatabase[]>(PAGE_FACTS, "indexedDb");
+  const read = () => control.call(PAGE_FACTS, "indexedDb");
   const databases = isSite ? await within(read(), DATABASES_MS, []) : [];
   const indexedDb = databases.length ? databases : undefined;
   return { origin, url, exportedAtMs: Date.now(), cookies, localStorage, sessionStorage, indexedDb };

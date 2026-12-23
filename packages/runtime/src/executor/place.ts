@@ -3,17 +3,19 @@
 import {
   type ActionQueryTarget,
   ActionRefusalError,
-  type ActionRefusalReason,
   type ActionStep,
   type ActionTarget,
   attachSnapshotHelpers,
   type SnapshotNode,
 } from "@belljar/contracts";
 import type { QuietBrowserControl } from "@belljar/engine";
+import type { AnswerOf, ArgsOf } from "@belljar/engine/internal";
+import type { Before } from "../page/before.ts";
+import type { Found } from "../page/ready.ts";
 import { lookUpControls, parseFrameRef } from "../snapshot.ts";
 import { pause } from "../waiting.ts";
 import type { Box, Point } from "./hand.ts";
-import { ACTIONS } from "./page-actions.ts";
+import { ACTIONS, type ActionOp, type Actions } from "./page-actions.ts";
 
 const RETRY_MS = 20;
 const COVERED_RETRY_MS = 40;
@@ -32,8 +34,8 @@ export class Place {
     readonly offset: Point = { x: 0, y: 0 },
   ) {}
 
-  call<T>(op: string, args?: object): Promise<T> {
-    return this.control.call<T>(ACTIONS, op, args ?? {}, this.frameIndex);
+  call<K extends ActionOp>(op: K, args?: ArgsOf<Actions, K>): Promise<AnswerOf<Actions, K>> {
+    return this.control.call(ACTIONS, op, args, this.frameIndex);
   }
 
   /** Scrolls a frame into view, so that input can reach it. */
@@ -101,7 +103,7 @@ function others(nodes: readonly SnapshotNode[], role?: string): string {
 /** What the caller's own snapshot calls an element that was looked up. */
 async function ownRefOf(control: QuietBrowserControl, ref: string): Promise<string | undefined> {
   const { frameIndex, ref: inner = ref } = parseFrameRef(ref) ?? {};
-  const own = await new Place(control, frameIndex).call<string | null>("ownRef", { ref: inner });
+  const own = await new Place(control, frameIndex).call("ownRef", { ref: inner });
   return (frameIndex === undefined ? own : own?.replace("@e", `@f${frameIndex}e`)) ?? undefined;
 }
 
@@ -193,59 +195,14 @@ export async function aimAt(
   return { place, target, snapshotId: pinned };
 }
 
-/** The page and the target before the input, as the page code tells it. */
-export interface Before {
-  readonly url: string;
-  readonly activeElementDesc: string;
-  readonly targetValue: string;
-  readonly targetChecked: boolean;
-  readonly targetEditable: boolean;
-  readonly targetIsCheckboxLike: boolean;
-  readonly targetIsPassword: boolean;
-  readonly targetHasInlineHandler?: boolean;
-  readonly targetHasNativeAction?: boolean;
-  readonly targetIsAnchorLink?: boolean;
-  readonly targetIsFormSubmit?: boolean;
-  readonly targetInSubframe?: boolean;
-  /** What the page asked for while nobody acted. */
-  readonly ambientResourcePaths?: readonly string[];
-  readonly ambientNavSeen?: boolean;
-  readonly domDigest: string;
-  /** What was at the point. */
-  readonly hit?: string;
-  /** It went into a frame of another site, where nobody sees from here what it does. */
-  readonly isOpaque?: boolean;
-}
-type Refusal = { readonly reason: ActionRefusalReason; readonly detail: string };
-
 /** Starts watching at a point, where the focus is or anywhere, and says how things are. */
 export async function observe(
   { place, point: at }: Aim,
   more: { isFocus?: boolean; isPressed?: boolean } = {},
 ): Promise<Before> {
-  const { refusal, ...before } = await place.call<Before & { refusal?: Refusal }>("observe", { at, ...more });
-  if (refusal) throw new ActionRefusalError(refusal.reason, refusal.detail);
+  const before = await place.call("observe", { at, ...more });
+  if ("refusal" in before) throw new ActionRefusalError(before.refusal.reason, before.refusal.detail);
   return before;
-}
-
-type Found =
-  | {
-      ok: true;
-      rerenderSurvived: boolean;
-      cx: number;
-      cy: number;
-      width: number;
-      height: number;
-      pre: Before;
-      done?: Field;
-    }
-  | { ok: false; reason: ActionRefusalReason; detail: string; immediateRefusal?: boolean };
-
-/** A field that has the focus, with what was in it selected. */
-export interface Field {
-  readonly ok: boolean;
-  readonly isTextControl: boolean;
-  readonly hasValue: boolean;
 }
 
 export interface Ready {
@@ -254,7 +211,7 @@ export interface Ready {
   /** Where it is in the tab's window. */
   readonly box: Box;
   /** What came of `also`. */
-  readonly done?: Field;
+  readonly done?: Extract<Found, { ok: true }>["done"];
 }
 
 export interface Needs {
@@ -297,13 +254,14 @@ export async function makeReady(
   const deadline = Date.now() + timeoutMs;
   for (let wasCovered = false; ; ) {
     await beforeTry?.();
-    let found = await place.call<Found>("target", args);
+    let found: Found = await place.call("target", args);
     if (found.ok) {
       const { rerenderSurvived, width, height, pre: before, done } = found;
       const box = { x: found.cx + offset.x, y: found.cy + offset.y, width, height };
+      // Only where something is to be dropped there is no `before`, and `findDrop` asks for nothing.
       const isHit =
         frameIndex === undefined || !isUncovered || (await new Place(control).call("frameHit", { ...box }));
-      if (isHit) return { before, rerenderSurvived, box, done };
+      if (isHit) return { before: before as Before, rerenderSurvived, box, done };
       const detail = `Frame of ${target} is occluded in the top page`;
       found = { ok: false, reason: "target_occluded", detail };
     }

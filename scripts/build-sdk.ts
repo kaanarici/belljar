@@ -3,6 +3,7 @@
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
+import { withPageCode } from "./page-code.ts";
 
 const rootDir = join(import.meta.dir, "..");
 const distDir = join(rootDir, "packages/sdk/dist");
@@ -12,6 +13,7 @@ const WORKSPACE_SPECIFIER_TARGETS: Record<string, string> = {
   "@belljar/contracts": "contracts/src/index.js",
   "@belljar/engine": "engine/src/index.js",
   "@belljar/engine/internal": "engine/src/internal.js",
+  "@belljar/engine/page": "engine/src/page/dom.js",
   "@belljar/bridge": "bridge/src/index.js",
   "@belljar/runtime": "runtime/src/index.js",
   "@belljar/sdk": "sdk/src/index.js",
@@ -99,6 +101,7 @@ const buildResult = await Bun.build({
   format: "esm",
   sourcemap: "external",
   splitting: false,
+  plugins: [withPageCode],
 });
 
 if (!buildResult.success) {
