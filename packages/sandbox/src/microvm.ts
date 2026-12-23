@@ -81,6 +81,8 @@ export interface Blueprint {
   verify(): string;
   /** The frozen machine that others are copies of. */
   base(): Promise<Frozen>;
+  /** Settles when the host has nothing left of an earlier daemon's networks. */
+  readonly cleared?: Promise<void>;
 }
 
 export interface VmKind extends Kind {
@@ -169,6 +171,7 @@ export class MicroVm implements Machine {
     mkdirSync(this.#dir, { mode: 0o700 });
     const vsockPath = join(this.#dir, VSOCK);
     if (options.egressTransport === "netns_tap") {
+      await this.blueprint.cleared;
       this.#network = new TapNetwork(slots, options.netnsTap ?? {}, host, this.#dir);
       this.#wayOut = this.#network;
       await this.#network.start();

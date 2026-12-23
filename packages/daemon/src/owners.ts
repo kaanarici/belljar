@@ -52,7 +52,7 @@ export interface OwnersOptions {
   readonly command: readonly string[];
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly admission: HostAdmission;
-  /** The one API key owners take, as this daemon does. */
+  /** The one API key owners take, as this daemon does. So all sessions are one customer's. */
   readonly apiKey: string;
   /** Where this daemon looks for logins. An owner of an earlier one may keep them elsewhere. */
   readonly logins: LoginPlace;
