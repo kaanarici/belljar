@@ -49,6 +49,8 @@ func main() {
 	if _, err := session.Act(ctx, more, nil); err != nil {
 		log.Fatal(err)
 	}
+	// Also: {"op": "drag", "target": "#card", "to": "#done"}, "button": "right", "count": 2,
+	// "modifiers": []string{"Shift"}, a point {"x": 420, "y": 130} as a target, and {"op": "reload"}
 
 	// Tabs and screenshots
 	tab2, err := session.OpenTab(ctx, "https://news.ycombinator.com/newest")

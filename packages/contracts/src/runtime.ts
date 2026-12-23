@@ -195,8 +195,13 @@ export interface ActionEvidence {
     expected: string;
     closestRequest?: { method: string; url: string; status?: number };
   };
+  /** What was at the point a step was given, such as `button "Send"`; for a drag from where to where. */
+  hit?: string;
   reason?: string;
 }
+
+/** `ControlOrMeta` is Meta (Cmd) when Chrome runs on a Mac and Control elsewhere. On a Mac Control+click is a right click. */
+export type KeyModifier = "Alt" | "Control" | "ControlOrMeta" | "Meta" | "Shift";
 
 /**
  * Literal text, or `secret`: the name of a vault secret resolved to plaintext only for the page's
@@ -211,10 +216,26 @@ export type ActionStep =
   | {
       op: "click";
       target: ActionTarget;
+      /** Default: left. The right one opens the page's own menu. */
+      button?: "left" | "right" | "middle";
+      /** 2 is a double click, 3 selects a paragraph. */
+      count?: number;
+      /** Keys held down meanwhile. */
+      modifiers?: KeyModifier[];
       snapshotId?: number;
       timeoutMs?: number;
       expect?: ActionExpectation;
     }
+  | {
+      /** Takes hold of `target`, moves to `to` and lets go there. Works for what the browser drags and what follows the mouse. */
+      op: "drag";
+      target: ActionTarget;
+      to: ActionTarget;
+      snapshotId?: number;
+      timeoutMs?: number;
+      expect?: ActionExpectation;
+    }
+  | { op: "reload"; waitUntil?: "commit" | "domcontentloaded" | "load"; timeoutMs?: number }
   | {
       op: "hover";
       target: ActionTarget;
@@ -240,7 +261,8 @@ export type ActionStep =
     } & SecretOrLiteral<"value">)
   | ({
       op: "type";
-      target: ActionTarget;
+      /** Without one the text goes to whatever has the focus. A `secret` needs one. */
+      target?: ActionTarget;
       delayMs?: number;
       snapshotId?: number;
       timeoutMs?: number;
@@ -248,6 +270,7 @@ export type ActionStep =
     } & SecretOrLiteral<"text">)
   | {
       op: "press";
+      /** One key, or several held together: `Control+a`, `Shift+Tab`. */
       key: string;
       target?: ActionTarget;
       snapshotId?: number;
@@ -257,16 +280,19 @@ export type ActionStep =
   | {
       op: "select";
       target: ActionTarget;
-      value: string;
+      /** Values or labels. A list leaves exactly these selected in a `<select multiple>`. */
+      value: string | string[];
       snapshotId?: number;
       timeoutMs?: number;
       expect?: ActionExpectation;
     }
   | {
       op: "scroll";
+      /** At a point the wheel turns there. */
       target?: ActionTarget;
       y?: number;
       deltaY?: number;
+      deltaX?: number;
       snapshotId?: number;
       timeoutMs?: number;
     }

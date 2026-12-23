@@ -23,6 +23,16 @@ const POINTER = [
 ];
 const LISTENED = {
   click: [...POINTER, "submit"],
+  right_click: [
+    "contextmenu",
+    "auxclick",
+    "mousedown",
+    "mouseup",
+    "pointerdown",
+    "pointerup",
+    "focus",
+    "focusin",
+  ],
   press: ["keydown", "keyup", "keypress", "beforeinput", "input", "change", "submit", "click"],
   /** What still fires when the browser refuses to submit a form. */
   blocked_submit: [...POINTER, "invalid"],

@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	belljar "github.com/kaanarici/belljar/sdks/go"
@@ -25,11 +27,19 @@ func main() {
 	for lines.Scan() {
 		ctx, cancel := context.WithCancel(context.Background())
 		var err error
-		word, ttlMs := lines.Text(), 0
-		if _, notOne := fmt.Sscanf(word, "open-for %d", &ttlMs); notOne == nil {
+		var receipt map[string]any
+		word, given, _ := strings.Cut(lines.Text(), " ")
+		ttlMs := 0
+		if word == "open-for" {
+			ttlMs, err = strconv.Atoi(given)
 			word = "open"
 		}
 		switch word {
+		case "step":
+			var step map[string]any
+			if err = json.Unmarshal([]byte(given), &step); err == nil {
+				receipt, err = session.Act(ctx, step, nil)
+			}
 		case "open":
 			session, err = browser.Open(ctx, belljar.OpenOptions{Allow: os.Args[3:], TTLMs: ttlMs})
 		case "open-with-profile":
@@ -58,7 +68,7 @@ func main() {
 			err = browser.Close()
 		}
 		cancel()
-		said := map[string]any{"ok": err == nil}
+		said := map[string]any{"ok": err == nil, "receipt": receipt}
 		if session != nil && session.Profile != nil {
 			said["profile"] = session.Profile.Version
 		}

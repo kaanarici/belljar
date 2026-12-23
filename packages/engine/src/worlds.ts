@@ -29,7 +29,7 @@ ${SNAPSHOT_SOURCE}
     __belljarP, __belljarSnapshotSlot, __pTag, __pId, __pAttr, __pHasAttr, __pConnected, __pText,
     __pChildren, __pChildNodes, __pShadow, __pOwnerDoc, __pRootNode, __pRect, __pIframeDoc, __pVal,
     __pChecked, __pDisabled, __pClean, __pStyle, __pVisible, __pStrictlyVisible, __pInferRole,
-    __pIsInteractive, __pLabelFor, __pRowContext, __belljarViewportRect, __belljarResolvePinned,
+    __pIsInteractive, __pLabelFor, __pUp, __pRowContext, __belljarViewportRect, __belljarResolvePinned,
     __belljarProbeTarget, __belljarResolveAll, __belljarTextIncludes, __belljarWalkVisible,
     snapshot: __belljarSnapshot,
   });

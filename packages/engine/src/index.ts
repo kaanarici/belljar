@@ -44,7 +44,7 @@ export {
   extractFullBrowserVersion,
   generateChromeBrandList,
 } from "./identity.ts";
-export { CDP_MODIFIER_SHIFT, resolveKeyDescriptor } from "./keyboard.ts";
+export { CDP_MODIFIER_SHIFT, type HeldKey, heldKeys, readChord, resolveKeyDescriptor } from "./keyboard.ts";
 export { BrowserLease, type LeaseSpec } from "./lease.ts";
 export { LocalLeaseProvider, type LocalLeaseProviderOptions } from "./local-provider.ts";
 export {

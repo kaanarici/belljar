@@ -487,7 +487,7 @@ export class RuntimeSession {
       filesDir: this.downloadDirectory,
       humanInputs: () => this.#humanInputs,
       isLive: () => turn.live(),
-      onFound: (node) => this.tracer.found(node),
+      onFound: (node, as) => this.tracer.found(node, as),
       onNavigation: () => this.#snapshots.resetBaselines(),
     };
   }
