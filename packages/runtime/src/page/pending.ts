@@ -5,25 +5,34 @@
 type Ids = readonly [timer: number, frame: number, idle: number];
 export interface Pending {
   readonly targetEl: Element | null;
-  /** Timers of Belljar's own, which are no sign that the page has something going. */
-  ownTimers: number;
   ids: Ids;
+  /** Where the page was when our own input came. */
+  stirFrom?: Ids;
+  /** Our own input has set something in motion. */
+  hasStirred: boolean;
   readonly timelineAt: CSSNumberish;
 }
 
-/** The numbers that the next timer, frame and idle callback get. The page's own go on from there. */
-export function nextIds(): Ids {
+/** Belljar takes numbers too. */
+let [timers, looks] = [0, 0];
+export function ownTimeout(run: () => void, ms: number): ReturnType<typeof setTimeout> {
+  timers += 1;
+  return setTimeout(run, ms);
+}
+/** How many timers, frames and idle callbacks the page has asked for so far. */
+export function pageIds(): Ids {
   const timer = setTimeout(() => {}, 0) as unknown as number;
   clearTimeout(timer);
   const frame = requestAnimationFrame(() => {});
   cancelAnimationFrame(frame);
   const idle = requestIdleCallback(() => {});
   cancelIdleCallback(idle);
-  return [timer, frame, idle];
+  looks += 1;
+  return [timer - timers - looks, frame - looks, idle - looks];
 }
-export function ownTimeout(state: Pending, run: () => void, ms: number): ReturnType<typeof setTimeout> {
-  state.ownTimers += 1;
-  return setTimeout(run, ms);
+const isSame = (a: Ids, b: Ids) => a.every((id, i) => id === b[i]);
+export function endStir(state: Pending): void {
+  if (state.stirFrom && !isSame(state.stirFrom, pageIds())) state.hasStirred = true;
 }
 
 /** A spinner, or something other than the target and what is around it that begins to move. */
@@ -36,12 +45,13 @@ const isMoving = ({ targetEl: el, timelineAt }: Pending): boolean =>
   });
 /** Whether the page has asked to be called later, or moves. */
 export function hasPending(state: Pending): boolean {
-  const [timer, frame, idle] = nextIds();
-  const [timerBefore, frameBefore, idleBefore] = state.ids;
-  const isMore =
-    timer - timerBefore !== state.ownTimers + 1 || frame - frameBefore !== 1 || idle - idleBefore !== 1;
-  state.ids = [timer, frame, idle];
-  state.ownTimers = 0;
+  const before = state.ids;
+  state.ids = pageIds();
   // A frame of this process has timers of its own.
-  return isMore || window.length > 0 || isMoving(state);
+  return !isSame(before, state.ids) || window.length > 0 || isMoving(state);
+}
+/** Whether what comes later can be the doing of our input. Without a word of it nobody knows, and then it can. */
+export function mayFollow(state: Pending): boolean {
+  if (!state.hasStirred) endStir(state);
+  return !state.stirFrom || state.hasStirred || window.length > 0 || isMoving(state);
 }

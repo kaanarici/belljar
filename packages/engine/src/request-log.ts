@@ -37,6 +37,8 @@ interface NetworkEvent {
   readonly type?: string;
   readonly frameId?: string;
   readonly initiator?: unknown;
+  /** In seconds. */
+  readonly wallTime?: number;
   readonly request: SentRequest;
   /** The answer to the request this one follows, under the same id. */
   readonly redirectResponse?: NetworkEvent["response"];
@@ -57,6 +59,8 @@ export interface PageRequest extends SentRequest {
   /** What in the page sent it. */
   readonly initiator?: unknown;
   readonly startedAtMs: number;
+  /** When the page sent it, by the clock that the page has too. */
+  readonly sentAtMs?: number;
   answer?: NetworkEvent["response"];
   /** Set once it is over. A redirected request goes on as another one with its id. */
   end?: {
@@ -136,7 +140,8 @@ export class RequestLog {
   }
 
   #onSent(event: NetworkEvent, tab: Target) {
-    const { requestId: id, type = "other", frameId, initiator, request: sent, redirectResponse } = event;
+    const { requestId: id, type = "other", frameId, initiator, wallTime, request: sent } = event;
+    const { redirectResponse } = event;
     const before = this.#open.get(id);
     if (before && redirectResponse) {
       Object.assign(before, { answer: redirectResponse, end: { bytes: 0, isRedirected: true } });
@@ -145,7 +150,8 @@ export class RequestLog {
       this.#missed += 1;
       return undefined;
     }
-    const facts = { id, tab, frameId, initiator, startedAtMs: Date.now() };
+    const sentAtMs = wallTime && wallTime * 1000;
+    const facts = { id, tab, frameId, initiator, sentAtMs, startedAtMs: Date.now() };
     const names = { type: type.toLowerCase(), method: sent.method.toUpperCase() };
     const request: PageRequest = { ...sent, ...facts, ...names };
     this.#open.set(id, request);

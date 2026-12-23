@@ -124,10 +124,6 @@ export class HeldSession implements Held {
         return receipt;
       },
       (error: unknown) => {
-        if (this.isLostWith(error)) {
-          this.by.delete(this);
-          return this.#lost();
-        }
         this.#ending = undefined;
         if (isGone(error)) this.by.delete(this);
         throw error instanceof Unanswered ? error.cause : error;
@@ -149,6 +145,7 @@ export class HeldSession implements Held {
       try {
         return await this.#end(reason, signal);
       } catch (error) {
+        if (this.isLostWith(error)) return this.#lost();
         if (!(error instanceof StaleGenerationError) || !this.#at) throw error;
         // Its browser came up after we last looked.
         const path = HTTP_V1_ROUTES.lease(this.#at.handle);

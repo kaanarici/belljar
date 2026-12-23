@@ -40,7 +40,7 @@ func isUnclear(err error, askedAgain bool) bool {
 		return false
 	}
 	if httpErr.Status == 0 {
-		return askedAgain || isUnanswered(err)
+		return httpErr.Code != "lease_lost" && (askedAgain || isUnanswered(err))
 	}
 	if httpErr.Code == "placement_unknown" || httpErr.Code == "owner_unreachable" {
 		return true

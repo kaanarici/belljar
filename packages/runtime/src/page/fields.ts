@@ -10,9 +10,11 @@ import {
   pristine,
   resolvePinned,
   roleOf,
+  shownTextOf,
   tagOf,
   textOf,
 } from "@belljar/engine/page";
+import { focusEditor, isEditor, isInEditor, selectAllIn, writeInto } from "./editors.ts";
 import { current } from "./watching.ts";
 
 export interface Pinned {
@@ -75,12 +77,21 @@ export function notAField(pinned: Pinned): string | undefined {
 export interface Prepared {
   readonly ok: boolean;
   readonly isTextControl: boolean;
+  /** Not a field, but text that can be edited: all of an editor, or a part of one. */
+  readonly editor?: "whole" | "part";
   readonly hasValue: boolean;
 }
 export function prepareField(pinned: Pinned): Prepared {
   const found = resolve(pinned);
   if (!found.ok) return { ok: false, isTextControl: false, hasValue: false };
   const el = found.entry.el as Field;
+  if (isInEditor(el)) {
+    focusEditor(el);
+    const watched = current();
+    if (watched) watched.isEditor = true;
+    const editor = isEditor(el) ? "whole" : "part";
+    return { ok: true, isTextControl: false, editor, hasValue: shownTextOf(el).trim() !== "" };
+  }
   el.focus();
   const isTextControl = /^(?:INPUT|TEXTAREA)$/.test(tagOf(el));
   const hasValue = fieldValueOf(el).length > 0;
@@ -104,6 +115,12 @@ export function confirmField({ value, ...pinned }: Pinned & { readonly value: st
   if (ok) tell(entry.el, "change");
   return { ok, rerenderSurvived };
 }
+/** Selects all that is in an editor, so that what comes next replaces it. */
+export async function selectAll(pinned: Pinned): Promise<boolean> {
+  const found = resolve(pinned);
+  if (found.ok) await selectAllIn(found.entry.el);
+  return found.ok;
+}
 /** Writes through the setter of the browser, which a framework has not wrapped. */
 export function writeField({
   value,
@@ -113,6 +130,10 @@ export function writeField({
   const found = resolve(pinned);
   if (!found.ok) return { ok: false, rerenderSurvived: false, reason: found.reason, detail: found.detail };
   const el = found.entry.el as Field;
+  if (isInEditor(el)) {
+    const ok = writeInto(el, value, append === true);
+    return { ok, rerenderSurvived: found.rerenderSurvived };
+  }
   el.focus();
   const text = (append ? fieldValueOf(el) : "") + value;
   const { prototype } = tagOf(el) === "TEXTAREA" ? HTMLTextAreaElement : HTMLInputElement;

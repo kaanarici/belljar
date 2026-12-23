@@ -7,15 +7,18 @@ import {
   resolvePinned,
   roleOf,
   type SnapshotRequest,
+  shownTextOf,
   snapshot,
   tagOf,
 } from "@belljar/engine/page";
 import { type Before, chosenIn, isCheckboxLike } from "./before.ts";
 import { hasLastingChange } from "./changes.ts";
 import { comeToRest, endDrag, isRepainted } from "./drag.ts";
+import { holds } from "./editors.ts";
 import { describeFocus, digest } from "./focus.ts";
 import { endStep } from "./habits.ts";
-import { hasPending, ownTimeout } from "./pending.ts";
+import type { Other } from "./ownership.ts";
+import { hasPending, mayFollow, ownTimeout } from "./pending.ts";
 import { current, stopWatching, type Watched } from "./watching.ts";
 
 export interface SettleRequest {
@@ -26,6 +29,8 @@ export interface SettleRequest {
   readonly focusCounts?: boolean;
   /** What the page does so soon after this look is still the step's. */
   readonly lateMs?: number;
+  /** What an editor should hold now. */
+  readonly text?: string;
   /** Takes a snapshot too. */
   readonly snapshot?: SnapshotRequest;
 }
@@ -47,10 +52,48 @@ export interface Settled {
   readonly submitEventFired: boolean;
   /** Why the page never got the press. */
   readonly heldBack?: string;
-  /** When the page's handlers of the input ran, as times of day. */
-  readonly inputSpans?: readonly (readonly [from: number, to: number])[];
+  /** Whose doing it can be. */
+  readonly doing?: Doing;
   readonly domDigest: string;
   readonly observerPresent: boolean;
+}
+
+/** Whose doing something on the page can be. */
+export interface Doing {
+  /** When the page's handlers of our own input ran, as times of day. */
+  readonly spans: readonly (readonly [from: number, to: number])[];
+  /** When everything was over that can come of our input without a trace. Undefined if it is not yet. */
+  readonly overAt?: number;
+  /** What anybody else did meanwhile. */
+  readonly others: readonly Other[];
+  /** Our press came, but no click of it, and somebody else pressed too: Chrome has only one mouse. */
+  readonly isCutShort: boolean;
+  /** Our input has set something in motion that can still do things. */
+  readonly mayFollow: boolean;
+}
+const doingOf = (watched: Watched): Doing => ({
+  spans: watched.inputSpans,
+  overAt: watched.turnOverAt,
+  others: watched.others,
+  isCutShort:
+    watched.owner?.isPressed === true &&
+    !watched.owner.hasClicked &&
+    watched.others.some(({ isPress }) => isPress),
+  mayFollow: mayFollow(watched),
+});
+/** Nothing shows that a page waits for its database, so what comes later on one that has any can be ours. */
+export async function doing(): Promise<Doing | null> {
+  const watched = current();
+  if (!watched) return null;
+  const own = doingOf(watched);
+  return own.mayFollow ? own : { ...own, mayFollow: await hasDatabase() };
+}
+async function hasDatabase(): Promise<boolean> {
+  try {
+    return (await indexedDB.databases()).length > 0;
+  } catch {
+    return false;
+  }
 }
 
 /** The target, or what has taken its place. */
@@ -69,12 +112,16 @@ async function changeOf(watched: Watched, keep: boolean) {
   }
   return { persistentDomChanged: isLasting || (paint !== undefined && (await isRepainted(paint))) };
 }
-function targetState(watched: Watched) {
+/** As it was written, if the editor shows the same in its own way. */
+const textNow = (el: Element, wanted?: string) =>
+  wanted !== undefined && holds(el, wanted) ? wanted : shownTextOf(el as HTMLElement);
+function targetState(watched: Watched, text?: string) {
   const el = targetNow(watched);
   if (!el || !isConnected(el)) return { targetConnected: false };
   return {
     targetConnected: true,
     ...(/^(?:INPUT|TEXTAREA|SELECT)$/.test(tagOf(el)) ? { targetValue: chosenIn(el) } : {}),
+    ...(watched.isEditor ? { targetValue: textNow(el, text) } : {}),
     ...(isCheckboxLike(roleOf(el)) ? { targetChecked: isChecked(el) } : {}),
   };
 }
@@ -87,13 +134,14 @@ export async function settle(wanted: SettleRequest): Promise<Settled> {
   const activeElementDesc = describeFocus();
   const { totalMutations = 0, causalMutations = 0, urlChangedInInputTurn = false } = watched ?? {};
   const change = watched ? await changeOf(watched, keep) : { persistentDomChanged: false };
-  const target: TargetState = watched ? targetState(watched) : { targetConnected: false };
+  const target: TargetState = watched ? targetState(watched, wanted.text) : { targetConnected: false };
   const { targetValue: value, targetChecked: checked } = target;
   const isAnswered =
     before !== undefined &&
     ((before.targetIsCheckboxLike && checked !== undefined && checked !== before.targetChecked) ||
       (value !== undefined && value !== before.targetValue) ||
       (focusCounts && activeElementDesc !== "" && activeElementDesc !== before.activeElementDesc));
+  const doing = watched ? doingOf(watched) : undefined;
   if (watched && (!keep || isAnswered)) {
     stopWatching();
     endStep(lateMs);
@@ -114,7 +162,7 @@ export async function settle(wanted: SettleRequest): Promise<Settled> {
     invalidEventFired: Boolean(watched?.invalidEventFired),
     submitEventFired: Boolean(watched?.submitEventFired),
     heldBack: watched?.press?.heldBack() || undefined,
-    inputSpans: watched?.inputSpans,
+    doing,
     domDigest: digest(targetRoot && targetRoot !== document ? targetRoot : targetDoc),
     observerPresent: watched !== null,
   };
@@ -126,14 +174,7 @@ export async function isOver({ calmMs }: { readonly calmMs: number }): Promise<b
   if (!watched || hasPending(watched)) return false;
   // Nothing shows that a page waits for its database, so one that has any may. The first answer can come while one
   // is still being made, but then it is slow, and the next answer waits for that.
-  const pause = () => new Promise<boolean>((resolve) => ownTimeout(watched, () => resolve(true), calmMs / 2));
-  const hasDatabase = async () => {
-    try {
-      return (await indexedDB.databases()).length > 0;
-    } catch {
-      return false;
-    }
-  };
+  const pause = () => new Promise<boolean>((resolve) => ownTimeout(() => resolve(true), calmMs / 2));
   const half = pause();
   if (await Promise.race([hasDatabase(), half])) return false;
   await half;

@@ -146,16 +146,17 @@ test("the shell and MCP open a page that never finishes loading", async () => {
   await Promise.all([inShell(), inMcp()]);
 }, 90_000);
 
-describe.each(CLIENTS)("%s", (_name, connect) => {
+describe.each(CLIENTS)("%s", (name, connect) => {
   // One that is only out of reach may still have it: packages/sdk/test/ownership.test.ts.
   test("says that a session ended with its server, and has nothing left to close", async () => {
     const doomed = start();
     const client = connect(doomed.origin, origin);
     expect(await client.tell("open")).toMatchObject({ ok: true });
     await doomed.close();
-    expect((await client.tell("act")).error).toBe(
-      `The Belljar server at ${doomed.origin} is gone, so this session ended. Open a new one`,
-    );
+    const gone = `The Belljar server at ${doomed.origin} is gone, so this session ended. Open a new one`;
+    // Go asks again by itself when a kept connection dies, and then the first try may have arrived.
+    const mayHaveArrived = name === "Go" ? [gone, `action_unknown_after_dispatch: ${gone}`] : [gone];
+    expect(mayHaveArrived).toContain(String((await client.tell("act")).error));
     expect(await client.tell("end")).toMatchObject({ ok: true });
     expect((await client.tell("open")).error).toBe(
       `The Belljar server at ${doomed.origin} does not answer. Check that it runs there, then try again`,

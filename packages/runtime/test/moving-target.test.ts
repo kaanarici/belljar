@@ -442,7 +442,10 @@ test("a person's click while the agent's mouse travels reaches the page, and the
     if (page === "still") {
       // The person just caused the same request, so the receipt may say it cannot tell whose it was.
       expect(receipt.effect).not.toBe("refused");
-      expect(await heardOf(2)).toEqual(["Bob invoice 1043", "Unfollow"]);
+      // A press of theirs while our button is down takes our click away, and then the receipt says so.
+      const isLost = receipt.evidence.reason === "click_cut_short";
+      const heard = await heardOf(isLost ? 1 : 2);
+      expect(heard).toEqual(isLost ? ["Unfollow"] : ["Bob invoice 1043", "Unfollow"]);
     } else {
       expect(receipt).toMatchObject(WITHHELD);
       expect(await heardOf(1)).toEqual(["Unfollow"]);

@@ -257,23 +257,20 @@ func (c *HTTPClient) RequestBytes(ctx context.Context, method, path string, opts
 			return 0, nil, nil, httpErr
 		}
 		message := ""
-		if !isSent.Load() && reqCtx.Err() == nil {
+		// Where nobody listens any more the server is gone, whatever became of a first try on a kept connection.
+		isRefused := errors.Is(err, syscall.ECONNREFUSED)
+		code := "network_error"
+		if reqCtx.Err() == nil && (!isSent.Load() || isRefused) {
 			message = "The Belljar server at " + c.Origin + " does not answer. Check that it runs there, then try again"
-			isOfSession := c.sessionsEndWithIt.Load() && strings.HasPrefix(path, "/v1/leases/")
-			if isOfSession && errors.Is(err, syscall.ECONNREFUSED) {
-				return 0, nil, nil, &HTTPError{
-					Code:     "lease_lost",
-					Reason:   err.Error(),
-					Message:  "The Belljar server at " + c.Origin + " is gone, so this session ended. Open a new one",
-					Cause:    err,
-					isUnsent: true,
-				}
+			if isRefused && c.sessionsEndWithIt.Load() && strings.HasPrefix(path, "/v1/leases/") {
+				code = "lease_lost"
+				message = "The Belljar server at " + c.Origin + " is gone, so this session ended. Open a new one"
 			}
 		}
 		return 0, nil, nil, &HTTPError{
 			Status:    0,
-			Code:      "network_error",
-			Retryable: true,
+			Code:      code,
+			Retryable: code == "network_error",
 			Reason:    err.Error(),
 			Message:   message,
 			Cause:     err,

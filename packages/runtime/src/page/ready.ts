@@ -17,6 +17,7 @@ import { type Before, watch } from "./before.ts";
 import { type Prepared, prepareField, takeFocus } from "./fields.ts";
 import { habits } from "./habits.ts";
 import { coverOf } from "./hits.ts";
+import { type Expected, Ownership } from "./ownership.ts";
 import { guardPress } from "./press.ts";
 
 const CENTER = { behavior: "instant", block: "center", inline: "center" } as const;
@@ -36,6 +37,8 @@ export interface Wanted {
   readonly stabilityMs: number;
   /** So many presses will follow, which are kept from anything that has taken its place. */
   readonly presses?: number;
+  /** What the step sends next, to tell it from the input of others. */
+  readonly expected?: Expected;
   /** What to do with it at once. */
   readonly also?: "focus" | "prepare";
   /** Something is to be dropped there. It is kept, and not watched. */
@@ -84,7 +87,8 @@ export function keepDrop(entry: Entry | null): void {
 }
 
 export async function ready(wanted: Wanted): Promise<Found> {
-  const { target, expectedSnapshotId, requireEnabled, requireHitTest, stabilityMs, presses, also } = wanted;
+  const { target, expectedSnapshotId, requireEnabled, requireHitTest, stabilityMs, presses, expected, also } =
+    wanted;
   const refuse = (
     reason: ActionRefusalReason,
     detail: string,
@@ -146,7 +150,8 @@ export async function ready(wanted: Wanted): Promise<Found> {
     return own;
   }
   const press = presses ? guardPress(entry, rect, presses) : undefined;
-  const pre = watch(el, { target, expectedSnapshotId, press });
+  const owner = expected && new Ownership(expected, [cx, cy]);
+  const pre = watch(el, { target, expectedSnapshotId, press, owner });
   const field = { target, snapshotId: expectedSnapshotId };
   const done = also && (also === "focus" ? takeFocus(field) : prepareField(field));
   return { ...own, done, pre };
