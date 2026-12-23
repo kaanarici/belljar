@@ -56,9 +56,10 @@ export class Dialogs {
     const dialog = { type, message, url: redactUrl(url), defaultPrompt };
     const { accept, promptText = defaultPrompt ?? "" } = await this.#decide(dialog);
     const params = { accept, promptText: accept && type === "prompt" ? promptText : undefined };
-    // The page goes on as soon as it has the answer, so the time is taken before.
     const handledAction = accept ? "accepted" : "dismissed";
     const event = { ...dialog, handledAction, openedAtMs, timestampMs: Date.now() } as const;
+    // The page goes on as soon as it has the answer. What its handler does then has to bear a later time.
+    while (Date.now() === event.timestampMs) await new Promise((resolve) => setImmediate(resolve));
     await this.cdp.send("Page.handleJavaScriptDialog", params, sessionId);
     this.#tabs.set(event, sessionId);
     this.answered.push(event);

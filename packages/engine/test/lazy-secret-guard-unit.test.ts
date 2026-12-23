@@ -84,8 +84,8 @@ async function lease({
       chrome.say("Target.detachedFromTarget", { sessionId });
       await settle();
     },
-    async verdict(requestId: string, frameId: string, url = "https://1.1.1.1/") {
-      const request = { url, method: "POST", headers: {}, postData: "p=hunter2-secret" };
+    async verdict(requestId: string, frameId: string, url = "https://1.1.1.1/", headers = {}) {
+      const request = { url, method: "POST", headers, postData: "p=hunter2-secret" };
       chrome.say("Fetch.requestPaused", { requestId, frameId, resourceType: "XHR", request });
       await settle();
       return chrome.asked.find(({ params }) => params.requestId === requestId)?.method;
@@ -323,7 +323,9 @@ describe("shared and service workers", () => {
     await start("service_worker", "new", { url: `${script}?2` });
     await start("service_worker", "again", { url: script });
     expect(running()).toEqual(["sess-old", "sess-new"]);
-    expect(await verdict("script", "new", `${script}?2`)).toBe("Fetch.failRequest");
+    // Chrome may say this together with the worker's start.
+    const asWorker = { "Service-Worker": "script" };
+    expect(await verdict("script", "new", `${script}?2`, asWorker)).toBe("Fetch.failRequest");
     expect(reasons()).toEqual(["service_worker_closed", "service_worker_refused"]);
     await chrome.releaseAll("Network.enable");
     await settle();
@@ -371,6 +373,22 @@ describe("a tab that a page opens", () => {
     await end("sess-popup");
     expect([closed, reasons()]).toEqual([[], []]);
     await control.guarded();
+  });
+
+  test("one that is gone as soon as it is there does not hold up what comes after it", async () => {
+    const { chrome, control, vault, attached, closed, reasons } = await lease();
+    const popup = { targetId: "brief", type: "page", url: "", browserContextId: "ctx", openerId: "A" };
+    // In one breath: nobody has had a turn in between.
+    attached("sess-brief", popup, true);
+    chrome.say("Target.detachedFromTarget", { sessionId: "sess-brief" });
+    chrome.answers["Network.emulateNetworkConditionsByRule"] = ({ sessionId }) => {
+      if (sessionId === "sess-brief") throw new Error("Session with given id not found.");
+      return {};
+    };
+    await settle();
+    register(vault);
+    await control.guarded();
+    expect([closed, reasons()]).toEqual([[], []]);
   });
 
   test("no session starts where Chrome does not hold it", async () => {
