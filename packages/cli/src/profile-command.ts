@@ -18,7 +18,7 @@ const PARTS = ["", "-journal", "-wal"];
 const NOW = "(unixepoch() + 11644473600) * 1000000";
 
 interface Source {
-  /** What holds the profiles, and `Local State`. */
+  /** What holds the profiles. */
   readonly root: string;
   readonly profile: string;
   /** Where its cookies are, seen from `root`. */
@@ -103,8 +103,6 @@ async function readChrome(from: Source, hosts: readonly string[], flags: Flags) 
       ...(process.platform === "linux" && !isSystem ? ["--password-store=basic"] : []),
     ],
     prepare(dir) {
-      const state = join(from.root, "Local State");
-      if (existsSync(state)) copyFileSync(state, join(dir, "Local State"));
       copyCookies(join(from.root, from.cookies), join(dir, from.cookies));
       kept = keepOnly(join(dir, from.cookies), hosts);
     },
