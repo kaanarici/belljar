@@ -216,7 +216,7 @@ export class Webhooks {
   /** Deliveries given up on. */
   failed = 0;
   readonly #stop = new AbortController();
-  readonly #work = new Set<Promise<void>>();
+  readonly #work = new Set<Promise<boolean>>();
   /** Each tenant gets one delivery at a time, so a slow receiver holds up only its own. */
   readonly #busy = new Set<string>();
   readonly #sweep: ReturnType<typeof setInterval>;
@@ -240,9 +240,16 @@ export class Webhooks {
     return AbortSignal.any([signal, AbortSignal.timeout(this.options.timeoutMs ?? 5_000)]);
   }
 
-  #track(what: string, work: Promise<void>): Promise<void> {
+  /** Whether it worked. */
+  #track(what: string, work: Promise<void>): Promise<boolean> {
     const tracked = work
-      .catch((error: unknown) => debuglog("belljar")(`webhooks: ${what} failed: ${error}`))
+      .then(
+        () => true,
+        (error: unknown) => {
+          debuglog("belljar")(`webhooks: ${what} failed: ${error}`);
+          return false;
+        },
+      )
       .finally(() => {
         this.#work.delete(tracked);
         this.#deliverWaiting();
@@ -252,20 +259,20 @@ export class Webhooks {
   }
 
   /**
-   * Queues `event` for every subscription, and settles once it is in the queue. Replicas that see the same
-   * event pass the same `eventId`.
+   * Queues `event` for every subscription, and says whether it is in the queue. Whoever reports the same event
+   * again, or from another replica, passes the same `eventId`.
    */
   async emit(
     principalId: string,
     event: WebhookEvent,
     leaseId: string,
     eventId: string = randomUUID(),
-  ): Promise<void> {
-    if (!this.#stop.signal.aborted)
-      await this.#track(
-        "queueing",
-        inTurn(`webhooks ${principalId}`, () => this.#queue(principalId, event, leaseId, eventId)),
-      );
+  ): Promise<boolean> {
+    if (this.#stop.signal.aborted) return false;
+    return this.#track(
+      "queueing",
+      inTurn(`webhooks ${principalId}`, () => this.#queue(principalId, event, leaseId, eventId)),
+    );
   }
 
   async #queue(principalId: string, event: WebhookEvent, leaseId: string, eventId: string): Promise<void> {

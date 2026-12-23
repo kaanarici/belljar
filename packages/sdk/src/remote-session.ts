@@ -14,6 +14,7 @@ import {
   HTTP_V1_ROUTES,
   ignored,
   isPlainObject,
+  isUnsent,
   LeaseExpiredError,
   messageOf,
   streamWatch,
@@ -24,7 +25,6 @@ import type * as Backend from "./backend.ts";
 import type { HeldSession } from "./held-session.ts";
 import { type DownloadTraceOptions, RemoteFiles } from "./remote-files.ts";
 import {
-  isUnsent,
   RemoteHttpError,
   type RemoteRequest,
   type RemoteServer,
@@ -178,7 +178,9 @@ export class RemoteSession implements Backend.SessionBackend {
       signal,
     });
     const { value, meta, evidence } = await request.catch(async (error: unknown) => {
-      if (error instanceof BelljarError || isUnsent(error)) throw error;
+      const isAnswer =
+        error instanceof BelljarError && (error as RemoteHttpError).code !== "owner_unreachable";
+      if (isAnswer || isUnsent(error)) throw error;
       // It was sent, so it may have happened, also when the caller no longer wants it.
       if (idempotencyKey && op !== "snapshot" && !(await this.#callOff(attempt)))
         throw new ActionUnknownAfterDispatchError(op, idempotencyKey, messageOf(error));

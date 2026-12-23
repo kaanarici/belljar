@@ -26,7 +26,11 @@ const (
 // isUnanswered says whether the server may have done what it was asked: it was sent, and nothing came back.
 func isUnanswered(err error) bool {
 	var httpErr *HTTPError
-	return errors.As(err, &httpErr) && httpErr.Status == 0 && !httpErr.isUnsent
+	if !errors.As(err, &httpErr) {
+		return false
+	}
+	// The second is a router's word for it: its daemon did not answer.
+	return httpErr.Status == 0 && !httpErr.isUnsent || httpErr.Code == "owner_unreachable"
 }
 
 // isUnclear says whether err settles nothing. A gateway's 502 and 504 say that it asked and was not answered.
@@ -38,7 +42,7 @@ func isUnclear(err error, askedAgain bool) bool {
 	if httpErr.Status == 0 {
 		return askedAgain || isUnanswered(err)
 	}
-	if httpErr.Code == "placement_unknown" {
+	if httpErr.Code == "placement_unknown" || httpErr.Code == "owner_unreachable" {
 		return true
 	}
 	if askedAgain {
