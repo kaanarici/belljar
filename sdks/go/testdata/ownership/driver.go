@@ -19,7 +19,6 @@ import (
 func main() {
 	browser := belljar.CreateBrowser(belljar.Options{Endpoint: os.Args[1], APIKey: os.Args[2]})
 	var session *belljar.BrowserSession
-	profileVersion := 0
 	press := map[string]any{"op": "press", "key": "Enter"}
 	click := map[string]any{"op": "click", "target": "#go"}
 	lines := bufio.NewScanner(os.Stdin)
@@ -30,10 +29,7 @@ func main() {
 		case "open":
 			session, err = browser.Open(ctx, belljar.OpenOptions{Allow: os.Args[3:]})
 		case "open-with-profile":
-			session, err = browser.Open(ctx, belljar.OpenOptions{Profile: &belljar.ProfileOptions{ProfileID: "work"}})
-			if err == nil {
-				profileVersion = session.ProfileVersion
-			}
+			session, err = browser.Open(ctx, belljar.OpenOptions{Profile: "work"})
 		case "open-briefly":
 			brief, done := context.WithTimeout(ctx, 300*time.Millisecond)
 			session, err = browser.Open(brief, belljar.OpenOptions{})
@@ -58,7 +54,10 @@ func main() {
 			err = browser.Close()
 		}
 		cancel()
-		said := map[string]any{"ok": err == nil, "profileVersion": profileVersion}
+		said := map[string]any{"ok": err == nil}
+		if session != nil && session.Profile != nil {
+			said["profile"] = session.Profile.Version
+		}
 		if err != nil {
 			said["error"] = err.Error()
 			said["isCancelled"] = errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)

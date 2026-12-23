@@ -112,8 +112,8 @@ def probe_negotiation(browser: belljar.Belljar, *, origin: str) -> dict[str, Any
 def probe_shared_daemon(runtime_root: str, binary_path: str) -> dict[str, Any]:
     # S1a: closing starter client keeps shared daemon alive and healthy for other clients
     rt_shared = os.path.join(runtime_root, "shared-kill")
-    a = create_browser(binary_path=binary_path, runtime_dir=rt_shared, allow_loopback_egress=True)
-    b = create_browser(binary_path=binary_path, runtime_dir=rt_shared, allow_loopback_egress=True)
+    a = create_browser(binary_path=binary_path, runtime_dir=rt_shared)
+    b = create_browser(binary_path=binary_path, runtime_dir=rt_shared)
     try:
         a.version()
         pid = a._resolved.daemon_pid if a._resolved else None
@@ -140,7 +140,7 @@ def probe_shared_daemon(runtime_root: str, binary_path: str) -> dict[str, Any]:
         rt_conc = os.path.join(runtime_root, f"concurrent-{run}")
         try:
             def worker(_: int) -> tuple[int, int | None]:
-                c = create_browser(binary_path=binary_path, runtime_dir=rt_conc, allow_loopback_egress=True)
+                c = create_browser(binary_path=binary_path, runtime_dir=rt_conc)
                 try:
                     resolved, http = c._ensure_endpoint()
                     try:
@@ -321,7 +321,6 @@ def main() -> int:
         kwargs: dict[str, Any] = {}
         if endpoint is None:
             kwargs["runtime_dir"] = os.path.join(args.runtime_dir, "local-rt")
-            kwargs["allow_loopback_egress"] = True
             kwargs["binary_path"] = str(resolved_bin)
             kwargs["stop_daemon_on_close"] = True
         else:

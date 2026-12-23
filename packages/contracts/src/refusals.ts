@@ -68,6 +68,8 @@ export interface AdviceWords {
   readonly allow: (origin: string) => string;
   /** How to end a pause of one's own. Nobody is told to end somebody else's. */
   readonly takeBack: string;
+  /** How to give a session a file that a step may upload. */
+  readonly giveFile: string;
 }
 
 /** A target that reads like the words on a button and not like a CSS selector. */
@@ -95,6 +97,8 @@ export function adviceFor(
       return `A ref is good until the page changes. ${say.look}`;
     case "expect_unmet":
       return `The step was sent, so look before you repeat it. ${say.look}`;
+    case "upload_path_refused":
+      return say.giveFile;
     case "controller_busy":
       return detail === PAUSED ? say.takeBack : undefined;
     case "origin_not_allowed":

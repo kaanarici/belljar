@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
+import { access } from "node:fs/promises";
+import { basename } from "node:path";
 import type * as Contracts from "@belljar/contracts";
-import { ActionRefusalError, describeSessionCapabilities, ignored } from "@belljar/contracts";
+import {
+  ActionRefusalError,
+  describeSessionCapabilities,
+  ignored,
+  SecretVaultError,
+} from "@belljar/contracts";
 import type * as Runtime from "@belljar/runtime";
 import { executeSandboxedScript, refusedActReceipt, refusedBatchReceipt } from "@belljar/runtime";
 import type * as Backend from "./backend.ts";
@@ -9,7 +16,6 @@ import {
   Custody,
   type HandoffEndpoint,
   type OpenHandoffEndpointOptions,
-  type SaveSessionProfileOptions,
 } from "./custody.ts";
 import { isGone } from "./held-session.ts";
 import { HookBus, refusalHookReason, withTarget } from "./hooks.ts";
@@ -34,7 +40,6 @@ export interface FillSecretOptions extends Contracts.ActOptions {
 export interface SessionOrigin {
   readonly egressPolicy: Contracts.EgressPolicy;
   readonly forkMetadata?: Contracts.ForkSessionMetadata;
-  readonly profileVersion?: number;
   fork(
     parent: BrowserSession,
     count: number,
@@ -59,15 +64,15 @@ export class BrowserSession {
   #inGate = false;
   /** How often one was set. */
   #dialogPolicies = 0;
-  #profileVersion?: number;
+  #profile?: Contracts.OpenedProfile;
   #closing?: Promise<Contracts.RetirementReceipt>;
   #retirement?: Contracts.RetirementReceipt;
 
   constructor(on: Backend.SessionBackend, origin: SessionOrigin) {
     this.#on = on;
     this.#origin = origin;
-    this.#profileVersion = origin.profileVersion;
-    this.#custody = new Custody(on, (store, options) => this.saveProfile(store, options));
+    this.#profile = on.profile;
+    this.#custody = new Custody(on);
     ({
       lease: this.lease,
       readiness: this.readiness,
@@ -101,12 +106,9 @@ export class BrowserSession {
   get forkMetadata(): Contracts.ForkSessionMetadata | undefined {
     return this.#origin.forkMetadata;
   }
-  /** Of the profile the browser was given, or that was last saved from here. */
-  get profileVersion(): number | undefined {
-    return this.#profileVersion;
-  }
-  get downloadDirectory(): string | null {
-    return this.#on.downloadDirectory;
+  /** The saved login of `open({ profile })`. `isNew` until it is saved for the first time: the session began empty. */
+  get profile(): (Contracts.OpenedProfile & { readonly isNew: boolean }) | undefined {
+    return this.#profile && { ...this.#profile, isNew: this.#profile.version === 0 };
   }
   /** The snapshot whose refs are good now. */
   get latestSnapshotId(): number {
@@ -374,11 +376,17 @@ export class BrowserSession {
     if (secrets) return secrets;
     throw new Error("this daemon does not keep secrets");
   }
+  /**
+   * Gives this session a secret for `secret` steps and `fillSecret`. It is filled only on its `allowedOrigins`, sent
+   * nowhere else, and hidden in what the session returns. `process.env.PW` that is not set is refused by name.
+   */
   async registerSecret(
     name: string,
-    value: string,
+    value: string | undefined,
     options: Contracts.RegisterSecretOptions,
   ): Promise<Contracts.SecretHandle> {
+    if (!value)
+      throw new SecretVaultError("invalid_secret", `${name} is empty. Is its environment variable set?`);
     return this.#secrets.register(name, value, options);
   }
   async listSecrets(): Promise<Contracts.SecretHandle[]> {
@@ -429,14 +437,9 @@ export class BrowserSession {
 
   // Files
 
-  enableDownloads(): Promise<string | null> {
-    return this.#on.enableDownloads();
-  }
-  waitForDownload(timeoutMs?: number): Promise<Contracts.DownloadReceipt> {
-    return this.#on.waitForDownload(timeoutMs);
-  }
-  downloads(): Contracts.DownloadReceipt[] {
-    return this.#on.downloads();
+  /** The next finished download that no earlier call returned. `downloadFile` fetches it. Default: 10 seconds. */
+  async waitForDownload(timeoutMs?: number): Promise<Contracts.LeaseDownloadEntry> {
+    return this.#open.waitForDownload(timeoutMs);
   }
   /** What the page downloaded. Two files of one name stay two files. */
   async listDownloads(): Promise<Contracts.LeaseDownloadEntry[]> {
@@ -446,9 +449,13 @@ export class BrowserSession {
   async downloadFile(filename: string, destPath?: string): Promise<Contracts.DownloadedFile> {
     return this.#open.downloadFile(filename, destPath);
   }
-  /** Bytes, or the file at a path. The receipt's `path` is what `upload` steps take. */
-  async uploadFile(filename: string, source: Uint8Array | string): Promise<Contracts.LeaseUploadReceipt> {
-    return this.#open.uploadFile(filename, source);
+  /**
+   * Gives the session a file of yours, or `content` under that name. An `upload` step takes the `path` this returns,
+   * and no other file of this machine.
+   */
+  async uploadFile(path: string, content?: Uint8Array): Promise<Contracts.LeaseUploadReceipt> {
+    if (!content) await access(path);
+    return this.#open.uploadFile(basename(path), content ?? path);
   }
 
   // Recordings
@@ -515,14 +522,13 @@ export class BrowserSession {
     return this.#open.rotateProxy(request);
   }
 
-  /** Saves this session's login, encrypted, for later sessions of the same principal. Local sessions only. */
-  async saveProfile(
-    store: Runtime.EncryptedProfileStore,
-    { profileId, allowedOrigins, ...options }: SaveSessionProfileOptions,
-  ): Promise<Contracts.EncryptedProfileMetadata> {
-    const captured = await this.#open.captureProfileData(allowedOrigins);
-    const saved = store.save({ principalId: this.lease.principalId, profileId, ...captured, ...options });
-    this.#profileVersion = saved.version;
+  /** Saves this session's login, encrypted, under the name it was opened with. */
+  async saveProfile(options: Backend.SaveProfileOptions = {}): Promise<Contracts.EncryptedProfileMetadata> {
+    const { name } = this.#profile ?? {};
+    if (!name)
+      throw new Error('This session has no profile to save: open it with open({ profile: "a-name" })');
+    const saved = await this.#open.saveProfile(name, options);
+    this.#profile = { name, version: saved.version };
     return saved;
   }
 

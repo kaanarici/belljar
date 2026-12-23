@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Lending a session to someone else, a driver or a person, and getting it back.
 import type * as Contracts from "@belljar/contracts";
-import { ActionRefusalError, defined, ignored } from "@belljar/contracts";
-import type { EncryptedProfileStore } from "@belljar/runtime";
+import { ActionRefusalError, ignored } from "@belljar/contracts";
 import type * as Backend from "./backend.ts";
 import { SessionClosedError, type SessionClosedReason } from "./errors.ts";
 import { UnsupportedRemoteOperationError } from "./remote-http.ts";
@@ -14,26 +13,12 @@ const busy = (detail: string) => new ActionRefusalError("controller_busy", detai
 export type AttachedCdpController = Contracts.AttachedController &
   Pick<Backend.CdpBridgeEndpoint, "compatibility" | "wsEndpoint" | "headers">;
 
-export interface SaveSessionProfileOptions {
-  profileId: string;
-  allowedOrigins?: readonly string[];
-  expectedVersion?: number;
-  ttlMs?: number;
-  expiresAtMs?: number;
-}
-
 export interface OpenHandoffEndpointOptions {
   reason?: Contracts.HandoffReason;
   ttlMs?: number;
   fps?: number;
   /** Adds `viewerUrl`, a link that already holds the token. */
   includeViewerUrl?: boolean;
-  /** With `profileId`: saves the login the person left behind. */
-  profileStore?: EncryptedProfileStore;
-  profileId?: string;
-  allowedOrigins?: readonly string[];
-  expectedProfileVersion?: number;
-  profileTtlMs?: number;
 }
 
 export interface HandoffEndpoint {
@@ -64,13 +49,7 @@ export class Custody {
   /** What ends with the session, by how to end it. */
   readonly #lent = new Set<() => Promise<void>>();
 
-  constructor(
-    private readonly on: Backend.SessionBackend,
-    private readonly saveProfile: (
-      store: EncryptedProfileStore,
-      options: SaveSessionProfileOptions,
-    ) => Promise<Contracts.EncryptedProfileMetadata>,
-  ) {}
+  constructor(private readonly on: Backend.SessionBackend) {}
 
   get isHeld(): boolean {
     return this.#holder !== undefined;
@@ -282,12 +261,8 @@ export class Custody {
     ttlMs,
     fps,
     includeViewerUrl,
-    ...save
   }: OpenHandoffEndpointOptions = {}): Promise<HandoffEndpoint> {
     if (this.on.isRemote) throw new UnsupportedRemoteOperationError("openHandoffEndpoint");
-    const { profileStore, profileId, allowedOrigins } = save;
-    if (Boolean(profileStore) !== Boolean(profileId))
-      throw new Error("openHandoffEndpoint requires both profileStore and profileId when saving a profile");
     const ended = Promise.withResolvers<Contracts.HandoffResolution["status"]>();
     const { view, over, settle } = await this.#show(reason, {
       ttlMs,
@@ -298,23 +273,12 @@ export class Custody {
     let status: Contracts.HandoffEndpointStatus = "paused";
     const resolve = async (): Promise<Contracts.HandoffResolution> => {
       const outcome = await ended.promise;
-      let profileMetadata: Contracts.EncryptedProfileMetadata | undefined;
-      let isApproved = false;
       try {
-        if (outcome === "resumed" && profileStore && profileId)
-          profileMetadata = await this.saveProfile(profileStore, {
-            profileId,
-            allowedOrigins,
-            expectedVersion: save.expectedProfileVersion,
-            ttlMs: save.profileTtlMs,
-          });
-        isApproved = outcome === "resumed";
+        await settle(outcome === "resumed");
       } finally {
-        await settle(isApproved);
-        status = isApproved ? outcome : outcome === "resumed" ? "cancelled" : outcome;
+        status = outcome;
       }
-      const profileSaved = profileMetadata !== undefined;
-      return defined({ status: outcome, reason, resolvedAtMs: Date.now(), profileSaved, profileMetadata });
+      return { status: outcome, reason, resolvedAtMs: Date.now() };
     };
     const resolution = resolve();
     resolution.catch(log);

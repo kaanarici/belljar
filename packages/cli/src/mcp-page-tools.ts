@@ -440,7 +440,7 @@ export function fetchTool(sessions: McpSessions, ceiling: readonly string[], isR
       } = isRemote
         ? await sessions.browser.fetch(url, {
             ...how,
-            profileId,
+            profile: profileId,
             allowPublicInternet,
             allowedOrigins,
             allowLoopbackOrigins,

@@ -20,13 +20,12 @@ import {
 } from "@belljar/contracts";
 import { LocalLeaseProvider, type LocalLeaseProviderOptions } from "@belljar/engine";
 import { sweepOrphanedSessionDirsOnce } from "@belljar/engine/internal";
-import { EncryptedProfileStore } from "@belljar/runtime";
+import type { EncryptedProfileStore } from "@belljar/runtime";
 import { FirecrackerLeaseProvider, type FirecrackerLeaseProviderOptions } from "@belljar/sandbox";
 import type { DaemonCredentials } from "./auth.ts";
 import { type DaemonServer, type HttpOptions, serveDaemon } from "./http.ts";
 import { JOURNAL_TABLES, Journal } from "./journal.ts";
 import { type DaemonBackend, LeaseManager } from "./leases.ts";
-import { artifactProfiles } from "./profiles.ts";
 
 const log = ignored("daemon");
 
@@ -59,7 +58,9 @@ export interface DaemonOptions
   readonly auditDb?: string;
   readonly controlDb?: string;
   readonly artifacts?: ArtifactStore;
-  /** 32 bytes. Seals webhook secrets, and lets tenants save profiles. */
+  /** Saved logins. Without it, none can be saved or opened. */
+  readonly profiles?: EncryptedProfileStore;
+  /** 32 bytes. Seals webhook secrets. */
   readonly encryptionKey?: Uint8Array;
   readonly allowLoopbackWebhooks?: boolean;
   readonly webhookTimeoutMs?: number;
@@ -92,6 +93,7 @@ export function startDaemon(options: DaemonOptions): DaemonServer & { readonly r
     local,
     artifacts,
     encryptionKey,
+    profiles,
     admission = {},
   } = options;
   const bootId = `boot-${randomUUID().slice(0, 12)}`;
@@ -118,8 +120,6 @@ export function startDaemon(options: DaemonOptions): DaemonServer & { readonly r
     encryptionKey,
     audit,
   });
-  const storage = artifacts && artifactProfiles(artifacts);
-  const profiles = encryptionKey && new EncryptedProfileStore({ masterKey: encryptionKey, storage });
   const upstreamProxy = (firecracker ?? local)?.upstreamProxy;
   const manager = new LeaseManager({
     nodeId,

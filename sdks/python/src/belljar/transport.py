@@ -19,7 +19,7 @@ import urllib.request
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, BinaryIO, Literal
 
 from ._generated import (
     CATALOG_ERRORS,
@@ -29,10 +29,10 @@ from ._generated import (
     DAEMON_KEY_FILE,
     DAEMON_LOCATOR_FILE,
     DAEMON_LOCK_TIMEOUT_S,
+    DAEMON_LOG_FILE,
     DAEMON_STARTUP_POLL_S,
     DAEMON_STARTUP_TIMEOUT_S,
     DAEMON_STOP_TIMEOUT_S,
-    ENV_ALLOW_LOOPBACK_EGRESS,
     ENV_BIN,
     ENV_HOME,
     ENV_IDLE_SHUTDOWN_MS,
@@ -175,7 +175,9 @@ class HttpClient:
         body: Any = None,
         timeout: float = 35.0,
         max_bytes: int = MAX_RESPONSE_BYTES,
+        into: BinaryIO | None = None,
     ) -> tuple[int, bytes, Any]:
+        """Sends a request. ``into`` gets the answer instead, however large it is."""
         req_headers: dict[str, str] = {}
         if bearer is not None:
             req_headers["authorization"] = f"Bearer {bearer}"
@@ -192,8 +194,12 @@ class HttpClient:
         try:
             with self._opener.open(req, timeout=timeout) as res:
                 status = res.status
-                raw = _read_bounded(res, max_bytes=max_bytes)
-                return status, raw, res.headers
+                if into is None:
+                    return status, _read_bounded(res, max_bytes=max_bytes), res.headers
+                shutil.copyfileobj(res, into)
+                if into.tell() != int(res.headers.get("content-length") or into.tell()):
+                    raise OSError("the answer was cut off")
+                return status, b"", res.headers
         except urllib.error.HTTPError as exc:
             try:
                 raw = _read_bounded(exc)
@@ -273,24 +279,33 @@ def resolve_runtime_dir(override: str | os.PathLike[str] | None = None) -> Path:
     return Path.home() / ".belljar" / "run"
 
 
-def resolve_binary_path(override: str | os.PathLike[str] | None = None) -> str:
+def resolve_command(override: str | os.PathLike[str] | None = None) -> list[str]:
+    """How to run ``belljar``: what was named, this clone of the repository, or the one on ``PATH``."""
     if override is not None and str(override).strip():
         path = Path(override)
         if not path.is_file():
             raise FileNotFoundError(f"Belljar binary not found: {path}")
-        return str(path)
+        return [str(path)]
     env_bin = os.environ.get(ENV_BIN, "").strip()
     if env_bin:
         path = Path(env_bin)
         if not path.is_file():
             raise FileNotFoundError(f"BELLJAR_BIN not found: {path}")
-        return str(path)
+        return [str(path)]
+    here = Path(__file__).resolve().parent
+    cli = here / "../../../../packages/cli/src/cli.ts"
+    is_clone = here.match("sdks/python/src/belljar") and cli.is_file()
+    bun = shutil.which("bun")
+    if bun and is_clone:
+        return [bun, str(cli.resolve())]
     found = shutil.which("belljar")
     if not found:
+        needs = "Bun, which runs this clone of Belljar" if is_clone else "the `belljar` program on PATH"
         raise FileNotFoundError(
-            "Could not find installed `belljar` binary on PATH; install belljar or pass binary_path= / BELLJAR_BIN"
+            f"A browser on this machine needs {needs}. Install it, name the program in BELLJAR_BIN, "
+            "or set BELLJAR_ENDPOINT and BELLJAR_API_KEY to use a server"
         )
-    return found
+    return [found]
 
 
 def _resolve_idle_shutdown_ms(override: int | None) -> int:
@@ -355,7 +370,6 @@ def resolve_or_start_local_daemon(
     *,
     binary_path: str | os.PathLike[str] | None = None,
     runtime_dir: str | os.PathLike[str] | None = None,
-    allow_loopback_egress: bool = False,
     idle_shutdown_ms: int | None = None,
     startup_timeout_s: float = DAEMON_STARTUP_TIMEOUT_S,
 ) -> ResolvedEndpoint:
@@ -388,34 +402,35 @@ def resolve_or_start_local_daemon(
             except Exception:
                 pass
 
-        binary = resolve_binary_path(binary_path)
+        command = resolve_command(binary_path)
         api_key = f"belljar_local_{secrets.token_urlsafe(24)}"
         _write_private_file(key_path, f"{api_key}\n")
         locator_path.unlink(missing_ok=True)
 
-        allow_loopback = allow_loopback_egress or os.environ.get(ENV_ALLOW_LOOPBACK_EGRESS) == "1"
         cmd = build_daemon_start_args(
-            binary,
+            command,
             idle_shutdown_ms=idle_ms,
             key_path=key_path,
             locator_path=locator_path,
             journal_path=journal_path,
-            allow_loopback_egress=allow_loopback,
         )
-        proc = subprocess.Popen(
-            cmd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-            env=_clean_local_env(),
-        )
+        log_path = rt_dir / DAEMON_LOG_FILE
+        with open(os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as log:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=log,
+                start_new_session=True,
+                env=_clean_local_env(),
+            )
 
         deadline = time.monotonic() + startup_timeout_s
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 locator_path.unlink(missing_ok=True)
-                raise RuntimeError(f"Local belljar daemon exited early with code {proc.returncode}")
+                said = log_path.read_text("utf-8", errors="replace").strip()[-2_000:]
+                raise RuntimeError(f"The local Belljar daemon ended at once, with code {proc.returncode}. {said}")
             if locator_path.is_file():
                 try:
                     locator = json.loads(locator_path.read_text("utf-8"))
@@ -434,7 +449,7 @@ def resolve_or_start_local_daemon(
                             daemon_pid=pid,
                             locator_path=locator_path,
                             runtime_dir=rt_dir,
-                            binary_path=binary,
+                            binary_path=explicit_bin,
                             started_by_us=True,
                         )
                 except Exception:
@@ -461,8 +476,7 @@ def stop_local_daemon(
     timeout_s: float = DAEMON_STOP_TIMEOUT_S,
 ) -> dict[str, Any]:
     rt_dir = resolve_runtime_dir(runtime_dir)
-    binary = resolve_binary_path(binary_path)
-    result = run_cli_daemon_stop(binary, rt_dir, env=_clean_local_env(), timeout_s=timeout_s)
+    result = run_cli_daemon_stop(resolve_command(binary_path), rt_dir, env=_clean_local_env(), timeout_s=timeout_s)
     stopped_pid = pid or (int(result["pid"]) if isinstance(result.get("pid"), int) else None)
     if stopped_pid:
         _reap_if_child(stopped_pid)
@@ -595,6 +609,7 @@ class HttpSessionTransport:
         headers: dict[str, str] | None = None,
         timeout: float = 60.0,
         max_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES,
+        into: BinaryIO | None = None,
     ) -> tuple[int, bytes, Any]:
         self._ensure_open()
         return self._http.request_bytes(
@@ -604,6 +619,7 @@ class HttpSessionTransport:
             headers=headers,
             timeout=timeout,
             max_bytes=max_bytes,
+            into=into,
         )
 
     def control(

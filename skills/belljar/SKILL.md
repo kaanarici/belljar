@@ -91,8 +91,8 @@ Errors are typed: `ActionRefusalError` (with `reason` and `receipt`), its subcla
 Never type a password or one-time code yourself. Register it once; fill it by name.
 
 ```ts
-browser.registerSecret("app_pw", process.env.APP_PW ?? "", { allowedOrigins: ["https://app.example.com"] });
-browser.registerSecret("app_totp", process.env.APP_TOTP_SEED ?? "", {
+await session.registerSecret("app_pw", process.env.APP_PW, { allowedOrigins: ["https://app.example.com"] });
+await session.registerSecret("app_totp", process.env.APP_TOTP_SEED, {
   allowedOrigins: ["https://app.example.com"],
   type: "totp", // base32 seed; each fill resolves the current 6-digit code
 });
@@ -100,14 +100,15 @@ await session.act({ op: "fill", target: { name: "Password" }, secret: "app_pw" }
 await session.act({ op: "fill", target: { name: "Code" }, secret: "app_totp" });
 ```
 
-The value is resolved only on its allowed origins, redacted from receipts, snapshots and traces, and requests carrying it (or common encodings of it) to any other origin are blocked. On a remote session, register them on the session instead: `await session.registerSecret(name, value, { allowedOrigins })`.
+The value is resolved only on its allowed origins, redacted from receipts, snapshots and traces, and requests carrying it (or common encodings of it) to any other origin are blocked.
 
 In a screenshot a striped box covers every line and field where a registered secret can be read. The box means the value is there, not that the field is empty or broken. While the page holds a secret, its canvases are striped too, because a canvas can't be searched. If covering fails there is no picture and the error gives the reason: `secret_search_failed` and `secret_cover_failed` (try again, or use `snapshot`), or `secret_needs_png` (ask raw CDP for a PNG). Recordings leave out the moments when a secret can be read. A PDF, a live view, and a secret inside an image or video are not covered: don't open those to look for one.
 
 ## Native dialogs, uploads, cookies
 
 - `alert`/`confirm`/`prompt` dialogs are auto-handled by policy instead of hanging and reported on action receipts when they fire. Default is dismiss (and accept `beforeunload`). A policy applies only to **future** dialogs: arm it before the step that opens one. Use `await session.setDialogPolicy("accept")`, `await session.setDialogPolicy({ accept: true, promptText: "Ada", once: true })` (next dialog only, then dismiss), or a local handler `(d) => ({ accept: true, promptText: "Ada" })`. `belljar browse dialog accept [--text "Ada"]` and MCP `browser_dialog` `action: "accept"` are one-shot by default; add `--persist` or `persist: true` to keep accepting. A one-shot accept (`once: true`) disarms back to dismiss when the next action or batch ends, even if no dialog fired. It also disarms when that action is denied before it runs: a refusal (for example `stale_snapshot` or `controller_busy`), a `beforeAction` hook deny or fault, or an MCP `browser_act` rejected on its arguments. Only that unspent one-shot accept disarms; a persistent accept or a newer policy stays. Arm it right before the step that opens the dialog. Read what happened with `await session.dialogs()` or `belljar browse dialogs`.
-- Uploads read only from allowed roots: `browser.open({ allow, uploadRoots: ["/abs/dir"] })`. Paths outside them, or with `..`, are refused. A file that was sent to the session first needs no root: SDK `session.uploadFile(name, source)`, `belljar browse upload <path>` and MCP `browser_upload` return the path for the `upload` step.
+- An `upload` step takes only files the session was given, by the path that returns: SDK `session.uploadFile(path)`, `belljar browse upload <path>` or MCP `browser_upload`. `await session.waitForDownload()` returns the next download, and `session.downloadFile(file.filename, dest)` fetches it.
+- To stay signed in between runs, open with a name, `browser.open({ allow, profile: "acct" })`, and call `session.saveProfile()` once signed in. `session.profile.isNew` says that nothing was saved yet.
 - `session.cookieHeader(url)` returns the `Cookie` header the browser would send (for credentialed replay).
 
 ## Login walls and humans

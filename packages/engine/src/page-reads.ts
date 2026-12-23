@@ -189,9 +189,11 @@ export const PAGE_FACTS: PageModule = {
   source: `({
   handoffSignals: ${DETECT_HANDOFF_FN},
   storage: () => (() => {
-  const readStore = (store) => {
+  // A blank page has no storage, and throws when asked.
+  const readStore = (name) => {
     const out = {};
     try {
+      const store = window[name];
       for (let i = 0; i < store.length; i++) {
         const k = store.key(i);
         if (k !== null) out[k] = store.getItem(k) ?? "";
@@ -202,9 +204,8 @@ export const PAGE_FACTS: PageModule = {
   return {
     url: location.href,
     origin: location.origin,
-    localStorage: readStore(window.localStorage),
-    sessionStorage: readStore(window.sessionStorage),
-    documentCookie: document.cookie || "",
+    localStorage: readStore("localStorage"),
+    sessionStorage: readStore("sessionStorage"),
   };
 })(),
   indexedDb: () => (async () => {

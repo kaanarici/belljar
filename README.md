@@ -80,7 +80,7 @@ A step names its target as the page does: `{ role: "button", name: "Send" }`, or
 - `allow` is the egress allow-list. Leave it out and `goto()` fails closed. `allow: ["*"]` opens the public web but still blocks private, loopback, link-local and cloud-metadata addresses.
 - `snapshot()` returns the page's accessibility tree. Each interactive node gets a ref such as `@e7`, which is what a model passes as `target`. CSS selectors work too.
 - To find controls on a long page, use `session.snapshot({ interactive: true, diff: false })`, `browse snapshot --interactive` or `interactive: true` on MCP `browser_open` and `browser_snapshot`. The view keeps the page header and each control's ancestors. Use a full snapshot to read status messages. Each view tracks its own diffs.
-- To use a daemon or router instead of local Chrome, pass `createBrowser({ endpoint, apiKey })`. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). When every browser is busy, `open()` throws `LeaseRefusedError`; `open({ waitMs: 60_000 })` waits for one instead.
+- The same script runs on a server when `BELLJAR_ENDPOINT` and `BELLJAR_API_KEY` are set, in every client. `createBrowser({ endpoint, apiKey })` says the same in code. See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md). When every browser is busy, `open()` throws `LeaseRefusedError`; `open({ waitMs: 60_000 })` waits for one instead.
 - A session on a server is yours until the server says it is gone. If a connection breaks while one is made or ended, the client asks again under the same key. If nobody answers, `browser.close()` throws `SessionsLeftOpenError` with the ids that may still be open, and calling it again tries again. If an action was sent and not answered, or cancelled with its `signal`, the client asks the server whether it had begun. If not, it never will: a cancelled one throws an error with `code: "aborted"`. If it had begun, or nobody can say, it throws `ActionUnknownAfterDispatchError`: look at the page before you repeat it.
 - On Node 24+, install the SDK tarball, or run `bun run build` and import `packages/sdk/dist/index.js` (self-contained ESM with `.d.ts`).
 
@@ -135,7 +135,8 @@ console.log(result.status);
 | Open, read, act, tabs, screenshots | yes            | yes        | yes | yes           |
 | Upload and download files          | yes            | yes        | yes | yes           |
 | Pause for a person, live view      | yes            | pause only | yes | yes           |
-| Fill registered secrets            | yes            | no         | yes | no            |
+| Fill registered secrets            | yes            | no         | yes | yes           |
+| Stay signed in between runs        | yes            | no         | no  | yes           |
 | Record a run and download it       | yes            | yes        | yes | no            |
 | Tasks with your model              | yes            | yes        | yes | no            |
 | Persistent workspaces              | yes            | yes        | no  | no            |
@@ -195,14 +196,13 @@ import { createBrowser } from "@belljar/sdk";
 await using browser = createBrowser({
   onExfilAttempt: (e) => console.warn("blocked secret", e.secretName, "->", e.targetOrigin),
 });
-browser.registerSecret("db_pw", process.env.DB_PW ?? "", { allowedOrigins: ["https://app.example.com"] });
-
 await using session = await browser.open({ allow: ["https://app.example.com"] });
+await session.registerSecret("db_pw", process.env.DB_PW, { allowedOrigins: ["https://app.example.com"] });
 await session.goto("https://app.example.com/login");
 await session.act({ op: "fill", target: { name: "Password" }, secret: "db_pw" });
 ```
 
-On a daemon or router, register it on the session: `await session.registerSecret("db_pw", value, { allowedOrigins })`. The value is held in the daemon's memory until the lease ends.
+A secret belongs to its session and is gone with it. A server holds the value in memory until then. A variable that is not set is refused by name: `db_pw is empty`. Python has `session.register_secret(name, value, allowed_origins=[...])` and Go `session.RegisterSecret(ctx, name, value, opts)`. `onExfilAttempt` works with local Chrome.
 
 The value is redacted from receipts, snapshots and traces, and covered in screenshots ([limits](SECURITY.md#secrets-in-pictures)). Requests that carry it to another origin are blocked and reported, including URL-encoded and base64 copies. Other transformations (encryption, splitting, compression) are not detected, so keep the allow-list tight.
 
@@ -250,22 +250,56 @@ Recording works the same on local, daemon, and routed sessions:
 - A recording stops growing at 16 MiB. `stop()` still returns it, signed, with `droppedEntries` set, and `compileTrace` refuses it as `incomplete_trace`.
 - `listTraces()` and `downloadTrace()` work until the session closes. After that, only a daemon with an artifact store still has the recordings, and the lease owner's API key reads them. Save local recordings before closing.
 
-### Files, and what outlives a session
-
-On a daemon or router, send the file first, then use the path it returns. Keep the session's id to read its recordings and downloads after the browser is gone:
+### Stay signed in
 
 ```ts
 import { createBrowser } from "@belljar/sdk";
 
-const apiKey = process.env.BELLJAR_API_KEY ?? "";
-await using browser = createBrowser({ endpoint: "https://belljar.example.com", apiKey });
+const site = "https://app.example.com";
+await using browser = createBrowser();
+await using session = await browser.open({ allow: [site], profile: "acct" });
+await session.goto(`${site}/account`);
+
+if (session.profile?.isNew) {
+  // Nothing was saved under this name yet, so the session began empty. Sign in here, then:
+  await session.saveProfile();
+}
+```
+
+The next session with `profile: "acct"` starts with the same cookies and storage. `saveProfile()` keeps those of every site in `allow` or, with `"*"`, of the site the session is on; `allowedOrigins` names others. It refuses when there is nothing to save, such as on a blank page. A site can sign you out at any time, so check the page rather than `isNew` when it matters.
+
+Logins are encrypted. Without a server they are in `~/.belljar/profiles`, with their key beside them in `master.key`, both readable only by your user. **That protects a login someone copies, not a stolen laptop:** whoever has both has the login. Set `BELLJAR_PROFILE_KEY` (32 bytes, hex or base64) to keep the key elsewhere. A server keeps its logins itself ([how](docs/DEPLOYMENT.md#saved-logins)).
+
+### Files, and what outlives a session
+
+```ts
+import { createBrowser } from "@belljar/sdk";
+
+await using browser = createBrowser();
+await using session = await browser.open({ allow: ["https://jobs.example.com"] });
+await session.goto("https://jobs.example.com/apply");
+
+const resume = await session.uploadFile("./resume.pdf");
+await session.act({ op: "upload", target: "input[type=file]", files: [resume.path] });
+
+await session.act({ op: "click", target: { name: "Get CSV" } });
+const file = await session.waitForDownload(); // each call returns the next one
+await session.downloadFile(file.filename, "./report.csv");
+```
+
+An `upload` step sends only files the session was given with `uploadFile`, and its own downloads. So a model that writes the steps can't send another file of yours.
+
+On a server, keep the session's id to read its recordings and downloads after the browser is gone:
+
+```ts
+import { createBrowser } from "@belljar/sdk";
+
+await using browser = createBrowser(); // with BELLJAR_ENDPOINT and BELLJAR_API_KEY set
 const session = await browser.open({ allow: ["https://jobs.example.com"], waitMs: 60_000 });
 const { leaseId } = session.lease;
 
-const resume = await session.uploadFile("resume.pdf", "./resume.pdf");
 const recording = session.startTraceRecording({ traceId: "application" });
 await session.goto("https://jobs.example.com/apply");
-await session.act({ op: "upload", target: "input[type=file]", files: [resume.path] });
 const { publicKeyPem } = await recording.stop();
 await session.close();
 
@@ -309,11 +343,11 @@ await release();
 
 The [self-check](#measured-numbers) covers default settings, not Playwright compatibility mode.
 
-### Dialogs, uploads, one-time codes
+### Dialogs, PDFs, one-time codes
 
 Native `alert`/`confirm`/`prompt` dialogs are auto-handled by policy instead of hanging and reported on action receipts when they fire. They are dismissed by default (`beforeunload` is accepted so navigation proceeds). A policy only applies to **future** dialogs, so arm it before the click that opens one: `await session.setDialogPolicy("accept")`, `await session.setDialogPolicy({ accept: true, promptText: "Ada", once: true })` (answer only the next dialog, then dismiss), or a local handler. `belljar browse dialog accept` and MCP `browser_dialog` with `action: "accept"` are one-shot by default: they accept the next dialog and dismiss any later surprise, unless you pass `--persist` or `persist: true`. A one-shot accept disarms back to dismiss when the next action or batch ends, even if no dialog fired, and also when that action is denied before it runs: a refusal (`stale_snapshot`, `controller_busy`), a `beforeAction` hook deny or fault, or an MCP `browser_act` rejected on its arguments. Only that unspent one-shot accept is disarmed; a persistent accept or a newer policy stays. A policy change waits for in-flight actions, and `await session.dialogs()` lists what happened.
 
-`browser.open({ uploadRoots: ["/abs/dir"] })` lets `upload` steps read files from those directories only. Pass `enablePdfViewer: false` (or `belljar browse open --no-pdf-viewer`, or MCP `browser_open` with `enablePdfViewer: false`) to download direct `application/pdf` navigations instead of opening Chrome's built-in PDF viewer (Chrome aborts the page navigation with `net::ERR_ABORTED` as the download begins; retrieve the file via `waitForDownload()`, `listDownloads()`, or `downloadFile()`). `browser.registerSecret(name, base32Seed, { allowedOrigins, type: "totp" })` fills the current 6-digit code by name, under the same origin rules as other secrets.
+Pass `enablePdfViewer: false` (or `belljar browse open --no-pdf-viewer`, or MCP `browser_open` with `enablePdfViewer: false`) to download direct `application/pdf` navigations instead of opening Chrome's built-in PDF viewer (Chrome aborts the page navigation with `net::ERR_ABORTED` as the download begins; retrieve the file via `waitForDownload()`, `listDownloads()`, or `downloadFile()`). `session.registerSecret(name, base32Seed, { allowedOrigins, type: "totp" })` fills the current 6-digit code by name, under the same origin rules as other secrets.
 
 ### MCP
 

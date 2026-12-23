@@ -52,7 +52,6 @@ job("remote: open, act, tabs, dialogs, screenshot, pdf, script, capabilities", a
     "receipts",
   );
   ok((s.egressMeteringStats()?.ingressBytes ?? 0) > 0, "metering");
-  await throws(() => b.open({ allow: [origin], uploadRoots: [tmp] }), /Unsupported/, "uploadRoots is local");
   await s.close();
   eq((await b.listSessions()).length, 0, "gone");
 });
@@ -78,7 +77,7 @@ job(
     const s = await b.open({ allow: [origin] });
     const { leaseId } = s.lease;
     writeFileSync(join(tmp, "resume.pdf"), "my resume");
-    const up = await s.uploadFile("resume.pdf", join(tmp, "resume.pdf"));
+    const up = await s.uploadFile(join(tmp, "resume.pdf"));
     eq(up.bytes, 9, "bytes");
     const rec = s.startTraceRecording({ traceId: "application" });
     await s.goto(`${origin}/upload`);
@@ -94,7 +93,7 @@ job(
     );
     await s.goto(`${origin}/download`);
     await click(s, "Get CSV", "link");
-    await until(async () => (await s.listDownloads()).length, "download");
+    eq((await s.waitForDownload()).suggestedFilename, "report.csv", "waited for");
     eq(Buffer.from((await s.downloadFile("report.csv")).data!).toString(), "a,b\n1,2\n", "live download");
     const { publicKeyPem } = await rec.stop();
     await s.close();
@@ -322,7 +321,7 @@ job("remote: fetch without Chrome", async ({ origin, tmp }) => {
 job("remote: a killed daemon's browsers and files are swept by the next one", async ({ origin, tmp }) => {
   const d = await daemon(tmp);
   const b = connect(d.url);
-  const s = await b.open({ allow: [origin], enableDownloads: true });
+  const s = await b.open({ allow: [origin] });
   await s.uploadFile("resume.pdf", new TextEncoder().encode("a person's file"));
   const { execSync } = await import("node:child_process");
   const left = () =>

@@ -3,7 +3,7 @@
 // gone, and what was asked for and not answered is never called a failure.
 import { beforeAll, describe, expect, test } from "bun:test";
 import { Daemon, KEY, until } from "../../daemon/test/harness.ts";
-import { createBrowser, EncryptedProfileStore, type OpenSessionOptions } from "../src/index.ts";
+import { createBrowser, type OpenSessionOptions } from "../src/index.ts";
 import { buildGo, CLIENTS, type Client, go, typescript } from "./clients.ts";
 import { type Asked, type Loss, LossyNetwork } from "./lossy-network.ts";
 
@@ -157,7 +157,6 @@ test("Go: a context that ends does not take the session with it", async () => {
 }, 60_000);
 
 describe("what a session on a server says of itself", () => {
-  const encryptionKey = new Uint8Array(32).fill(7);
   const on = (daemon: Daemon) =>
     createBrowser({ endpoint: `http://127.0.0.1:${daemon.server.port}`, apiKey: KEY });
 
@@ -173,14 +172,10 @@ describe("what a session on a server says of itself", () => {
     expect(again.capabilities()).toEqual(session.capabilities());
   });
 
-  test("what cannot be sent is refused, and a profile it has not got opens nothing", async () => {
-    await using daemon = new Daemon({ encryptionKey });
+  test("what cannot be sent is refused, and nothing opens on a server that keeps no logins", async () => {
+    await using daemon = new Daemon();
     await using browser = on(daemon);
-    const store = new EncryptedProfileStore({ masterKey: encryptionKey });
-    const data = { cookies: [], origins: [], savedAtMs: 1 };
-    store.save({ principalId: "p", profileId: "work", allowedOrigins: [], data });
     const local: OpenSessionOptions[] = [
-      { principalId: "p", profile: { store, profileId: "work", required: true } },
       { upstreamProxy: { url: "http://proxy.example:8080", tier: "isp" } },
       { egressPolicy: { allowPrivateIps: true } },
     ];
@@ -188,8 +183,10 @@ describe("what a session on a server says of itself", () => {
       await expect(browser.open({ allow: [], ...options })).rejects.toMatchObject({
         code: "unsupported_remote_operation",
       });
-    const profile = { profileId: "work" };
-    await expect(browser.open({ allow: [], profile })).rejects.toMatchObject({ reason: "profile_not_found" });
+    await expect(browser.open({ allow: [], profile: "work" })).rejects.toMatchObject({
+      reason: "profile_store_unavailable",
+    });
+    await expect(browser.open({ allow: [], profile: "../work" })).rejects.toThrow("A profile's name");
     expect(daemon.browsers.calls.acquire).toBe(0);
   });
 });

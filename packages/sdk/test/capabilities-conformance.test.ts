@@ -2,14 +2,13 @@
 // Probes every declared session feature against real Chrome so `capabilities()` cannot drift from behavior.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { once } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import http from "node:http";
 import type net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type * as Contracts from "@belljar/contracts";
 import { describeSessionCapabilities } from "@belljar/contracts";
-import { EncryptedProfileStore, generateProfileMasterKey } from "@belljar/runtime";
 import {
   type BelljarBrowser,
   type BrowserSession,
@@ -30,8 +29,6 @@ const REPORT = "capabilities report\n";
 interface Fixture {
   origin: string;
   browser: BelljarBrowser;
-  uploadFile: string;
-  store: EncryptedProfileStore;
 }
 
 /** Bridge endpoints are page-scoped: send one CDP command and return its reply. */
@@ -76,9 +73,6 @@ const PROBES: Record<SessionFeature, (s: BrowserSession, fx: Fixture) => Promise
     return s.stopRecording();
   },
   downloads: async (s, fx) => {
-    // Local sessions opt in; the daemon routes every owner action's downloads into the lease directory.
-    if (s.capabilities().transport === "local" && !(await s.enableDownloads()))
-      throw new Error("no download dir");
     await s.goto(`${fx.origin}/dl`);
     await s.act({ op: "click", target: "#dl" });
     await until(async () => (await s.listDownloads()).length > 0, "download listing");
@@ -132,7 +126,7 @@ const PROBES: Record<SessionFeature, (s: BrowserSession, fx: Fixture) => Promise
   },
   profiles: async (s, fx) => {
     await s.goto(`${fx.origin}/`).catch(() => {});
-    return s.saveProfile(fx.store, { profileId: `p-${s.lease.leaseId}` });
+    return s.saveProfile();
   },
   tabs: async (s) => {
     const tab = await s.newTab();
@@ -191,6 +185,7 @@ describe("session capabilities match real behavior (real Chrome)", () => {
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
     origin = `http://127.0.0.1:${(server.address() as net.AddressInfo).port}`;
+    process.env.BELLJAR_PROFILE_DIR = join(workDir, "logins");
     daemon = await spawnTestDaemon(apiKey, workDir);
   });
 
@@ -198,14 +193,9 @@ describe("session capabilities match real behavior (real Chrome)", () => {
     await Promise.allSettled(browsers.map((b) => b.close()));
     await daemon?.stop();
     await new Promise((r) => server.close(r));
+    delete process.env.BELLJAR_PROFILE_DIR;
     rmSync(workDir, { recursive: true, force: true });
   });
-
-  const uploadRoot = () => {
-    const dir = mkdtempSync(join(workDir, "up-"));
-    writeFileSync(join(dir, "note.txt"), "hello");
-    return dir;
-  };
 
   const modes: Array<{
     name: string;
@@ -234,7 +224,7 @@ describe("session capabilities match real behavior (real Chrome)", () => {
     {
       name: "local read capability",
       browser: () => createBrowser({ warmPoolSize: 0, maxConcurrent: 4 }),
-      open: { capability: "read" },
+      open: { capability: "read", profile: undefined },
       expectMode: { transport: "local", role: "owner", capability: "read" },
       // It saves the login of a page, which this session cannot open.
       untested: ["profiles"],
@@ -265,22 +255,13 @@ describe("session capabilities match real behavior (real Chrome)", () => {
       const fx: Fixture = {
         origin,
         browser,
-        uploadFile: "",
-        store: new EncryptedProfileStore({ masterKey: generateProfileMasterKey() }),
       };
       const mismatches: string[] = [];
       const working = new Set<SessionFeature>();
       let declaredCaps: Contracts.SessionCapabilities | undefined;
       for (const feature of SESSION_FEATURES) {
         if (mode.untested?.includes(feature)) continue;
-        const root = uploadRoot();
-        fx.uploadFile = join(root, "note.txt");
-        const remote = mode.expectMode.transport === "remote";
-        const session = await browser.open({
-          allow: [origin],
-          ...(remote ? {} : { principalId: "caps", uploadRoots: [root] }),
-          ...mode.open,
-        });
+        const session = await browser.open({ allow: [origin], profile: "caps", ...mode.open });
         try {
           const caps = session.capabilities();
           declaredCaps = caps;

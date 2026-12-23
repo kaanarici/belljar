@@ -29,7 +29,7 @@ export interface InputContext {
   readonly pointer: Pointer;
   readonly vault?: Contracts.SecretResolver;
   readonly principalId?: string;
-  readonly uploadRoots?: readonly string[];
+  readonly filesDir: string | null;
   /** Throws when somebody else took over. */
   readonly check: () => void;
   /** Lets the caller write the step down before it happens. `recheck` finds the target again. */
@@ -268,11 +268,11 @@ async function upload(
   call: Call,
   timeoutMs: number,
 ): Promise<Sent> {
-  const { control, aim, uploadRoots } = on;
+  const { control, aim, filesDir } = on;
   const { place, target, snapshotId } = aim;
   if (target === undefined)
     throw new ActionRefusalError("target_not_found", "upload step missing valid target");
-  const paths = confineUploadPaths(files, uploadRoots);
+  const paths = confineUploadPaths(files, filesDir);
   for (const deadline = Date.now() + timeoutMs; ; await pause(FILE_CHECK_MS)) {
     const { ok, retry, reason, detail } = await call<Refusable & { retry?: boolean }>("uploadCheck");
     if (ok) break;
@@ -290,8 +290,11 @@ async function upload(
   throw new ActionRefusalError("target_not_found", `upload target is not an <input type=file>: ${target}`);
 }
 
-/** The real paths of `files`: absolute, without `..`, and inside a folder uploads may come from, links resolved. */
-export function confineUploadPaths(files: unknown, roots: readonly string[] = []): string[] {
+/**
+ * The real paths of `files`: absolute, without `..`, and inside the session's own folder, links resolved. Whoever
+ * runs the session puts files there; whoever writes its steps, often a model, can only choose among them.
+ */
+export function confineUploadPaths(files: unknown, filesDir: string | null): string[] {
   const refuse = (detail: string) => new ActionRefusalError("upload_path_refused", detail);
   if (!Array.isArray(files) || files.length === 0) throw refuse("upload needs at least one file");
   if (files.length > MAX_UPLOAD_FILES) throw refuse(`upload accepts at most ${MAX_UPLOAD_FILES} files`);
@@ -302,18 +305,14 @@ export function confineUploadPaths(files: unknown, roots: readonly string[] = []
       return undefined;
     }
   };
-  const allowed = roots.flatMap((root) => realPath(root) ?? []);
-  if (!allowed.length) throw refuse("no upload roots are configured for this session");
+  const root = filesDir && realPath(filesDir);
   return files.map((file) => {
     if (typeof file !== "string" || !file || file.includes("\0"))
       throw refuse("upload paths must be strings");
-    if (!isAbsolute(file)) throw refuse(`upload path must be absolute: ${file}`);
-    if (file.split(/[\\/]+/).includes("..")) throw refuse(`upload path may not contain "..": ${file}`);
-    const real = realPath(file);
-    if (!real) throw refuse(`upload file does not exist: ${file}`);
-    if (!allowed.some((root) => real.startsWith(root.endsWith(sep) ? root : root + sep)))
-      throw refuse(`upload path is outside every allowed root: ${file}`);
-    if (!statSync(real).isFile()) throw refuse(`upload path is not a regular file: ${file}`);
+    const real = isAbsolute(file) && !file.split(/[\\/]+/).includes("..") ? realPath(file) : undefined;
+    // The same words whether it exists or not: a step must not find out what is on this machine.
+    if (!root || !real?.startsWith(root + sep) || !statSync(real).isFile())
+      throw refuse(`${file} is not one of this session's files`);
     return real;
   });
 }

@@ -191,9 +191,7 @@ export class LeaseManager {
     if (asked.engineDigest && asked.engineDigest !== engineDigest) throw badRequest("engine_digest_mismatch");
     const isMicrovm = isolation === "microvm_single_use";
     if (extensionIds.length && isMicrovm) throw badRequest("extensions_unsupported_on_firecracker");
-    const profile = profileId
-      ? await loadProfile(profiles, audit, principalId, profileId, asked.profileAllowedOrigins)
-      : undefined;
+    const profile = profileId ? await loadProfile(profiles, audit, principalId, profileId) : undefined;
     const render = await resolveSessionRender(asked, {
       defaults: { mode: "headless-new", viewport: { width: 1280, height: 720 }, locale: "en-US" },
       modes: renderModes,
@@ -338,7 +336,9 @@ export class LeaseManager {
       owner: grant && this.grants.toWire(grant),
       attachedCapability: grant && session?.capability,
       egress: browser.spec.egressPolicy,
-      profileVersion: lease.profileVersion,
+      profile: lease.asked.profileId
+        ? { name: lease.asked.profileId, version: lease.profileVersion }
+        : undefined,
       retirement,
       failureCode: lease.failureCode ?? (lease.hasFailedToEnd ? "reap_failed" : undefined),
     };

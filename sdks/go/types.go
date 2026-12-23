@@ -112,11 +112,35 @@ type HandoffCancelResult struct {
 	State string `json:"state"`
 }
 
+// DownloadEntry is a finished download. Filename is unique; SuggestedFilename is what the site called it.
 type DownloadEntry struct {
 	Filename          string `json:"filename"`
 	Bytes             int64  `json:"bytes"`
-	SuggestedFilename string `json:"suggestedFilename,omitempty"`
-	SHA256            string `json:"sha256,omitempty"`
+	SuggestedFilename string `json:"suggestedFilename"`
+	SHA256            string `json:"sha256"`
+}
+
+// DownloadedFile is a download that was fetched: its content in Data, or in the file at Path.
+type DownloadedFile struct {
+	Filename string
+	Bytes    int64
+	SHA256   string
+	Data     []byte
+	Path     string
+}
+
+// SecretOptions says where a secret may go. Type "totp" takes the seed of a one-time code and fills today's code.
+type SecretOptions struct {
+	AllowedOrigins []string `json:"allowedOrigins"`
+	Type           string   `json:"type,omitempty"`
+	MinLength      int      `json:"minLength,omitempty"`
+}
+
+// SecretHandle is a registered secret, without its value.
+type SecretHandle struct {
+	Name           string   `json:"name"`
+	AllowedOrigins []string `json:"allowedOrigins"`
+	Type           string   `json:"type,omitempty"`
 }
 
 type UploadReceipt struct {
@@ -127,14 +151,20 @@ type UploadReceipt struct {
 	SHA256   string `json:"sha256"`
 }
 
-type ProfileOptions struct {
-	ProfileID      string
-	AllowedOrigins []string
+// OpenedProfile is the saved login a session was opened with. Version 0 has never been saved.
+type OpenedProfile struct {
+	Name    string `json:"name"`
+	Version int    `json:"version"`
 }
 
+// IsNew says that nothing was saved under this name yet, so the session began empty.
+func (p *OpenedProfile) IsNew() bool { return p.Version == 0 }
+
 type SaveProfileOptions struct {
-	ProfileID       string
-	AllowedOrigins  []string
+	// AllowedOrigins are the sites whose cookies and storage to keep. Default: every site in Allow and, with "*", the
+	// one the session is on.
+	AllowedOrigins []string
+	// ExpectedVersion refuses when somebody saved it since that version.
 	ExpectedVersion *int
 }
 

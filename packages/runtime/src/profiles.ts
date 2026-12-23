@@ -27,8 +27,19 @@ export class ProfileAuthError extends BelljarError {
   }
 }
 
-export class ProfileVersionConflictError extends BelljarError {
-  readonly code = "PROFILE_VERSION_CONFLICT";
+/** Why a login was not saved or opened, in words for whoever asked. */
+export class ProfileError extends BelljarError {
+  readonly code = "PROFILE_REFUSED";
+  constructor(
+    readonly reason: "no_page" | "empty" | "key_missing" | "key_invalid" | "version_conflict",
+    message: string,
+  ) {
+    super(message);
+    this.name = "ProfileError";
+  }
+}
+
+export class ProfileVersionConflictError extends ProfileError {
   constructor(
     readonly principalId: string,
     readonly profileId: string,
@@ -36,7 +47,8 @@ export class ProfileVersionConflictError extends BelljarError {
     readonly actualVersion: number,
   ) {
     super(
-      `Profile version conflict for ${principalId}/${profileId}: expected version ${expectedVersion}, actual version ${actualVersion}`,
+      "version_conflict",
+      `Profile version conflict: ${profileId} is at version ${actualVersion}, not ${expectedVersion}. Somebody saved it meanwhile`,
     );
     this.name = "ProfileVersionConflictError";
   }
@@ -99,9 +111,7 @@ export class MemoryProfileStorage implements ProfileStorage {
 
 /** One folder per profile, one file per version. A version is written once, so of two writers one loses. */
 export class FileProfileStorage implements ProfileStorage {
-  constructor(readonly directory: string) {
-    mkdirSync(directory, { recursive: true, mode: 0o700 });
-  }
+  constructor(readonly directory: string) {}
 
   #folder = (key: string) => join(this.directory, encodeURIComponent(key));
   #versions(key: string): number[] {
@@ -152,6 +162,9 @@ export class FileProfileStorage implements ProfileStorage {
   }
 }
 
+/** Whose saved logins these are when nobody says: the user of this machine. A daemon's API key has the same name. */
+export const LOCAL_PRINCIPAL = "local-user";
+
 export const generateProfileMasterKey = (): Uint8Array => new Uint8Array(randomBytes(32));
 
 /** Each principal has its own names, so nobody can see or guess at another's profiles. */
@@ -177,8 +190,8 @@ const aadOf = ({
   Buffer.from([principalId, profileId, version, normalizeAllowedOrigins(allowedOrigins).join(",")].join("|"));
 
 export interface EncryptedProfileStoreOptions {
-  /** 32 bytes. */
-  masterKey?: Uint8Array;
+  /** 32 bytes, or where to get them when they are needed. */
+  masterKey?: Uint8Array | (() => Uint8Array);
   keyId?: string;
   /** Keys that older profiles may still be sealed with. */
   keys?: Record<string, Uint8Array>;
@@ -188,7 +201,7 @@ export interface EncryptedProfileStoreOptions {
 }
 
 export class EncryptedProfileStore {
-  readonly #keys = new Map<string, Buffer>();
+  readonly #keys = new Map<string, () => Uint8Array>();
   readonly #storage: ProfileStorage | AsyncProfileStorage;
   #activeKeyId = "";
 
@@ -207,10 +220,11 @@ export class EncryptedProfileStore {
       throw new ProfileAuthError("invalid_key", "store", "at least one 32-byte master key is required");
   }
 
-  rotateKey(keyId: string, masterKey: Uint8Array): void {
-    if (masterKey.byteLength !== 32)
+  rotateKey(keyId: string, masterKey: Uint8Array | (() => Uint8Array)): void {
+    if (typeof masterKey !== "function" && masterKey.byteLength !== 32)
       throw new ProfileAuthError("invalid_key", keyId, `AES-256-GCM key "${keyId}" must be exactly 32 bytes`);
-    this.#keys.set(keyId, Buffer.from(masterKey));
+    const key = typeof masterKey === "function" ? undefined : Uint8Array.from(masterKey);
+    this.#keys.set(keyId, key ? () => key : (masterKey as () => Uint8Array));
     this.#activeKeyId = keyId;
   }
 
@@ -232,7 +246,8 @@ export class EncryptedProfileStore {
       expiresAtMs: params.expiresAtMs ?? (ttlMs === undefined ? undefined : nowMs + ttlMs),
     } as const);
     const iv = randomBytes(12);
-    const cipher = createCipheriv("aes-256-gcm", this.#keys.get(keyId) as Buffer, iv).setAAD(aadOf(metadata));
+    const key = this.#keys.get(keyId) as () => Uint8Array;
+    const cipher = createCipheriv("aes-256-gcm", key(), iv).setAAD(aadOf(metadata));
     const ciphertext = Buffer.concat([cipher.update(JSON.stringify(params.data)), cipher.final()]);
     const record = {
       ...metadata,
@@ -252,10 +267,11 @@ export class EncryptedProfileStore {
     if (record.expiresAtMs !== undefined && nowMs > record.expiresAtMs) throw refuse("profile_expired");
     const key = this.#keys.get(record.keyId);
     if (!key) throw refuse("unknown_key_id");
+    const bytes = key();
     try {
       // Sealed to the principal, id, version and origins: a record moved or edited does not open.
       const aad = aadOf({ principalId, profileId, version: record.version, allowedOrigins });
-      const cipher = createDecipheriv("aes-256-gcm", key, Buffer.from(record.iv, "base64"));
+      const cipher = createDecipheriv("aes-256-gcm", bytes, Buffer.from(record.iv, "base64"));
       cipher.setAAD(aad).setAuthTag(Buffer.from(record.authTag, "base64"));
       const plain = Buffer.concat([cipher.update(Buffer.from(record.ciphertext, "base64")), cipher.final()]);
       return { metadata: toMetadata(record), data: JSON.parse(plain.toString()) };

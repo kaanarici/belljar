@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // A session: one browser, driven one action at a time, and everything it saw and saved.
+import { basename } from "node:path";
 import type * as Contracts from "@belljar/contracts";
 import {
   ActionRefusalError,
@@ -73,7 +74,6 @@ const snapshotOptions = ({
 export interface RuntimeSessionOptions {
   readonly secretVault?: Contracts.SecretResolver;
   readonly principalId?: string;
-  readonly uploadRoots?: readonly string[];
   readonly humanize?: boolean | Contracts.HumanizeOptions;
 }
 
@@ -87,7 +87,6 @@ export class RuntimeSession {
   readonly tracer: SessionTracer;
   readonly #vault?: Contracts.SecretResolver;
   readonly #principalId?: string;
-  readonly #uploadRoots: readonly string[];
   readonly #traffic: Traffic;
   readonly #recorder: Recorder;
   readonly #handoff: HandoffController;
@@ -107,12 +106,11 @@ export class RuntimeSession {
 
   constructor(
     readonly control: QuietBrowserControl,
-    { secretVault, principalId, uploadRoots = [], humanize }: RuntimeSessionOptions = {},
+    { secretVault, principalId, humanize }: RuntimeSessionOptions = {},
   ) {
     this.humanize = humanize;
     this.#vault = secretVault;
     this.#principalId = principalId;
-    this.#uploadRoots = uploadRoots;
     this.#traffic = new Traffic(control, secretVault);
     this.tracer = new SessionTracer(this.#traffic);
     this.#recorder = new Recorder(() => control.screencast, control, control);
@@ -473,7 +471,6 @@ export class RuntimeSession {
   }
 
   #context(turn: WriterTicket, snapshot?: SnapshotSlot, durable?: Durable): RunContext {
-    const { dir } = this.#traffic.downloads;
     const { latestSnapshotId } = this.#snapshots;
     return {
       control: this.control,
@@ -485,7 +482,7 @@ export class RuntimeSession {
       snapshot,
       latestSnapshotId,
       ...durable,
-      uploadRoots: dir ? [...this.#uploadRoots, dir] : this.#uploadRoots,
+      filesDir: this.downloadDirectory,
       humanInputs: () => this.#humanInputs,
       isLive: () => turn.live(),
       onFound: (node) => this.tracer.found(node),
@@ -673,12 +670,12 @@ export class RuntimeSession {
   enableDownloads(): Promise<string | null> {
     return this.#traffic.downloads.enable(this.control);
   }
-  async waitForDownload(timeoutMs = 10_000): Promise<Contracts.DownloadReceipt> {
+  /** The next finished download that no earlier call returned. */
+  async waitForDownload(timeoutMs = 10_000): Promise<Contracts.LeaseDownloadEntry> {
     await this.enableDownloads();
-    return this.#traffic.downloads.wait(timeoutMs);
-  }
-  downloads(): Contracts.DownloadReceipt[] {
-    return this.#traffic.downloads.receipts();
+    const { filePath, receivedBytes, sha256, suggestedFilename } =
+      await this.#traffic.downloads.next(timeoutMs);
+    return { filename: basename(filePath), bytes: receivedBytes, sha256, suggestedFilename };
   }
   /** Every file in the download folder, with its SHA-256. Downloads of the same name stay apart. */
   listDownloads(): Promise<Contracts.LeaseDownloadEntry[]> {

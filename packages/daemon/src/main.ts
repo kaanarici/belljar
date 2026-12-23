@@ -4,6 +4,7 @@ import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  type ArtifactStore,
   encryptionKey,
   HostAdmission,
   OptionError,
@@ -12,11 +13,12 @@ import {
   selfCommand,
   writeAtomicPrivateFile,
 } from "@belljar/contracts";
-
+import { EncryptedProfileStore, openProfileFolder, ProfileError, parseProfileKey } from "@belljar/runtime";
 import type { FirecrackerLeaseProviderOptions, SignedCohortManifest } from "@belljar/sandbox";
 import { type DaemonOptions, startDaemon } from "./factory.ts";
 import { type DaemonConfig, daemonUsage, parseDaemonOptions } from "./options.ts";
 import { Owners } from "./owners.ts";
+import { artifactProfiles } from "./profiles.ts";
 
 function firecrackerOptions(config: DaemonConfig): FirecrackerLeaseProviderOptions {
   const { "fc-manifest": manifestPath, "fc-manifest-key": key } = config;
@@ -59,7 +61,7 @@ function apiKeyFor(config: DaemonConfig): string {
   if (config["router-service-token"]) return made;
   if (!config["ephemeral-dev-key"] && !process.stderr.isTTY)
     throw new OptionError(
-      "belljar-daemon: no API key configured. Set BELLJAR_DAEMON_API_KEY, pass --api-key-file <path>, or pass --ephemeral-dev-key.",
+      "belljar-daemon: no API key configured. Set BELLJAR_API_KEY, pass --api-key-file <path>, or pass --ephemeral-dev-key.",
     );
   console.error(`belljar-daemon: ephemeral dev API key (dev only, changes every boot): ${made}`);
   return made;
@@ -79,8 +81,23 @@ function readCaBundle(path: string | undefined): string | undefined {
 const admissionFor = ({ "max-memory-mib": maxMemoryMiB }: DaemonConfig) =>
   maxMemoryMiB === 0 ? (false as const) : { maxMemoryMiB };
 
+/** A bucket is shared by every node, so its logins need a key they share too. */
+function profilesFor(config: DaemonConfig, artifacts: ArtifactStore | undefined): EncryptedProfileStore {
+  const { "profile-dir": dir, "profile-key": key } = config;
+  if (!artifacts || !config["artifact-store-s3-bucket"]) return openProfileFolder({ dir, key });
+  const masterKey = () => {
+    if (key) return parseProfileKey(key, "BELLJAR_PROFILE_KEY");
+    throw new ProfileError(
+      "key_missing",
+      "Logins in a bucket need BELLJAR_PROFILE_KEY, the same on every node",
+    );
+  };
+  return new EncryptedProfileStore({ masterKey, storage: artifactProfiles(artifacts) });
+}
+
 function daemonOptions(config: DaemonConfig): DaemonOptions {
   const { "router-service-token": routerToken, "admin-token": adminToken } = config;
+  const artifacts = openArtifacts(config);
   return {
     nodeId: config["node-id"],
     hostname: config.host,
@@ -111,7 +128,8 @@ function daemonOptions(config: DaemonConfig): DaemonOptions {
     auditDb: config["audit-db"],
     controlDb: config["control-db"],
     encryptionKey: encryptionKey(config),
-    artifacts: openArtifacts(config),
+    artifacts,
+    profiles: profilesFor(config, artifacts),
   };
 }
 
@@ -148,7 +166,7 @@ async function startOwners(config: DaemonConfig, options: DaemonOptions) {
       ...process.argv.slice(2),
       ...Object.entries({ ...own, ...databases }).map(([name, value]) => `--${name}=${value}`),
     ],
-    env: { ...process.env, BELLJAR_DAEMON_API_KEY: apiKey },
+    env: { ...process.env, BELLJAR_API_KEY: apiKey },
     admission: new HostAdmission(admissionFor(config), config["max-concurrent"]),
     apiKey,
   });

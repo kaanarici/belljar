@@ -186,7 +186,7 @@ export async function runBenchmark(
 ): Promise<BenchReport> {
   const baselinePath = options.baselinePath || process.env.BELLJAR_BASELINE_PATH;
   const sites = await startEvalSites();
-  const browser = createBrowser({ warmPoolSize: 3, maxConcurrent: 4 });
+  const browser = createBrowser({ endpoint: "", warmPoolSize: 3, maxConcurrent: 4 });
   const { version = "unknown", digest = "unknown" } = browser.engineInfo ?? {};
   const attempts = await measureBrowser(browser, sites.origin, Math.max(3, options.iterations ?? 5)).finally(
     () => sites.close(),

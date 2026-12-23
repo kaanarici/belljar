@@ -31,7 +31,7 @@ async function start(): Promise<void> {
   const flags = ["--port=0", `--owner-dir=${ownerDir}`, "--max-concurrent=2", "--allow-loopback-egress"];
   const main = join(import.meta.dir, "../src/main.ts");
   front = spawn(process.execPath, [main, ...flags, `--locator-file=${locator}`], {
-    env: { ...process.env, BELLJAR_DAEMON_API_KEY: KEY },
+    env: { ...process.env, BELLJAR_API_KEY: KEY },
     stdio: ["ignore", "ignore", "inherit"],
   });
   await until(async () => {

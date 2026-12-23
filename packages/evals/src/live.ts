@@ -176,7 +176,11 @@ export interface LiveOptions {
 export async function runLive(options: LiveOptions = {}): Promise<LiveReport> {
   const { cohort = "direct", timeoutMs = 15_000, allowLoopbackOrigins = [] } = options;
   const proxy = liveProxy(cohort);
-  const browser = createBrowser({ maxConcurrent: 2, ...(proxy ? { upstreamProxy: proxy } : {}) });
+  const browser = createBrowser({
+    endpoint: "",
+    maxConcurrent: 2,
+    ...(proxy ? { upstreamProxy: proxy } : {}),
+  });
   const open = (assetStrip: boolean) =>
     browser.open({
       egressPolicy: {

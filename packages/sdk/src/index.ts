@@ -20,7 +20,7 @@ export {
   ZipError,
 } from "@belljar/contracts";
 export type { ChromeBinaryInfo, LocalLeaseProviderOptions } from "@belljar/engine";
-export { GEO_PROFILES, resolvePersona, SecretVault } from "@belljar/engine";
+export { GEO_PROFILES, resolvePersona } from "@belljar/engine";
 export type * from "@belljar/runtime";
 export {
   ActionCache,
@@ -41,13 +41,16 @@ export {
   fetchPage,
   generateProfileMasterKey,
   generateReceiptSigningKeyPair,
+  LOCAL_PRINCIPAL,
   loadSecretManifest,
   MAX_AGENT_MAX_STEPS,
   MAX_FETCH_MAX_BYTES,
   MemoryProfileStorage,
   modelFromEnv,
   modelPricingFromUsd,
+  openProfileFolder,
   ProfileAuthError,
+  ProfileError,
   ProfileVersionConflictError,
   parseAndVerifyTrace,
   qualifyGraduatedRead,
@@ -81,7 +84,6 @@ export type {
   AttachedCdpController,
   HandoffEndpoint,
   OpenHandoffEndpointOptions,
-  SaveSessionProfileOptions,
 } from "./custody.ts";
 export { SessionClosedError, type SessionClosedReason, SessionsLeftOpenError } from "./errors.ts";
 export type { ExecuteGraduatedReadCallOptions } from "./graduated-reads.ts";
@@ -93,12 +95,7 @@ export {
   semantic,
 } from "./model.ts";
 export type * from "./network-inspection.ts";
-export type {
-  CreateBrowserOptions,
-  OpenSessionOptions,
-  OpenSessionProfileOptions,
-  ServerProfileOptions,
-} from "./open-options.ts";
+export type { CreateBrowserOptions, OpenSessionOptions } from "./open-options.ts";
 export {
   type AuditEventsQuery,
   ExtensionsClient,

@@ -26,7 +26,7 @@ const OPTIONS = {
     help: "Run each session in a process of its own that outlives this one; a daemon started on the same directory finds them again",
   },
   "api-key": {
-    env: "BELLJAR_DAEMON_API_KEY",
+    env: "BELLJAR_API_KEY",
     value: "key",
     isSecret: true,
     help: "API key of direct callers",
@@ -99,6 +99,17 @@ const OPTIONS = {
     help: "Another Chrome switch, as --chrome-arg=--name; repeatable",
   },
   ...STORAGE_OPTIONS,
+  "profile-dir": {
+    env: "BELLJAR_PROFILE_DIR",
+    value: "path",
+    help: "Keep saved logins here, encrypted (default: ~/.belljar/profiles)",
+  },
+  "profile-key": {
+    env: "BELLJAR_PROFILE_KEY",
+    value: "key",
+    isSecret: true,
+    help: "32 bytes, hex or base64, that seal saved logins (default: master.key in their folder, made by the first save)",
+  },
   "fc-manifest": { env: "BELLJAR_FC_MANIFEST", value: "path", help: "Signed image manifest" },
   "fc-manifest-key": { env: "BELLJAR_FC_MANIFEST_KEY", value: "path", help: "Ed25519 key it is signed with" },
   "fc-kernel": { env: "BELLJAR_FC_KERNEL", value: "path", help: "Kernel the manifest must name" },

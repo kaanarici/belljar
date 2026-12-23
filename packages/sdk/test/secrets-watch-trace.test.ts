@@ -97,13 +97,12 @@ describe("SDK: secret handles, outbound exfil tripwire, read-only watch, redacte
     });
 
     try {
-      const handle = browser.registerSecret("prod_pw", secretValue, { allowedOrigins: [appOrigin] });
-      expect(handle).toEqual({ name: "prod_pw", allowedOrigins: [appOrigin] });
-      expect(JSON.stringify(handle)).not.toContain(secretValue);
-
       const session = await browser.open({
         allow: [appOrigin, attackerOrigin],
       });
+      const handle = await session.registerSecret("prod_pw", secretValue, { allowedOrigins: [appOrigin] });
+      expect(handle).toMatchObject({ name: "prod_pw", allowedOrigins: [appOrigin] });
+      expect(JSON.stringify(handle)).not.toContain(secretValue);
       await session.goto(`${appOrigin}/`);
 
       const snap = await session.snapshot({ budgetTokens: 500 });
@@ -183,8 +182,8 @@ describe("SDK: secret handles, outbound exfil tripwire, read-only watch, redacte
     const browser = createBrowser({ warmPoolSize: 0, onExfilAttempt: (event) => exfilEvents.push(event) });
     const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
     try {
-      browser.registerSecret("tok", secretValue, { allowedOrigins: [appOrigin] });
       const session = await browser.open({ allow: [appOrigin, attackerOrigin] });
+      await session.registerSecret("tok", secretValue, { allowedOrigins: [appOrigin] });
       await session.goto(`${appOrigin}/`);
       const snap = await session.snapshot({ diff: false });
       const tok = snap.find({ role: "textbox", name: "Token" });
@@ -257,8 +256,8 @@ describe("SDK: secret handles, outbound exfil tripwire, read-only watch, redacte
     const attackerPort = new URL(attackerOrigin).port;
     const browser = createBrowser({ warmPoolSize: 0 });
     try {
-      browser.registerSecret("tok", secretValue, { allowedOrigins: [appOrigin] });
       const session = await browser.open({ allow: [appOrigin, attackerOrigin] });
+      await session.registerSecret("tok", secretValue, { allowedOrigins: [appOrigin] });
       await session.goto(`${appOrigin}/`);
       const snap = await session.snapshot({ diff: false });
       const tok = snap.find({ role: "textbox", name: "Token" });
@@ -287,30 +286,17 @@ describe("SDK: secret handles, outbound exfil tripwire, read-only watch, redacte
     }
   }, 30_000);
 
-  test("real Chrome: a principal-scoped secret cannot be filled by another tenant on its allowed origin", async () => {
-    const secretValue = "tenant_A_only_pw_778899";
-    const browser = createBrowser({ warmPoolSize: 0 });
-    try {
-      browser.registerSecret("a_pw", secretValue, { allowedOrigins: [appOrigin], principalId: "tenant-a" });
-      for (const [principalId, effect] of [
-        ["tenant-b", "refused"],
-        ["tenant-a", "confirmed"],
-      ] as const) {
-        const session = await browser.open({ principalId, allow: [appOrigin] });
-        await session.goto(`${appOrigin}/`);
-        const snap = await session.snapshot({ diff: false });
-        const pw = snap.find({ role: "textbox", name: "Password" });
-        if (!pw) throw new Error("Password textbox not found");
-        const receipt = await session.act(
-          { op: "fill", target: pw, secret: "a_pw" },
-          { throwOnRefusal: false },
-        );
-        expect(receipt.effect).toBe(effect);
-        if (effect === "refused") expect(receipt.evidence.reason).toBe("secret_origin_refused");
-        await session.close();
-      }
-    } finally {
-      await browser.close();
-    }
+  test("a secret belongs to its session, and one that is not set is refused by its name", async () => {
+    await using browser = createBrowser({ warmPoolSize: 0 });
+    await using mine = await browser.open({ allow: [appOrigin] });
+    await using other = await browser.open({ allow: [appOrigin] });
+    await expect(mine.registerSecret("pw", undefined, { allowedOrigins: [appOrigin] })).rejects.toThrow(
+      "pw is empty",
+    );
+    await mine.registerSecret("pw", "only_in_mine_778899", { allowedOrigins: [appOrigin] });
+    expect(await other.listSecrets()).toEqual([]);
+    await other.goto(`${appOrigin}/`);
+    const step = { op: "fill", target: { name: "Password" }, secret: "pw" } as const;
+    await expect(other.act(step)).rejects.toMatchObject({ reason: "secret_origin_refused" });
   }, 60_000);
 });

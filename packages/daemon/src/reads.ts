@@ -26,7 +26,7 @@ import {
   fetchPage,
 } from "@belljar/runtime";
 import { type Actor, egressFor, forbidden } from "./auth.ts";
-import { loadProfile } from "./profiles.ts";
+import { requireProfile } from "./profiles.ts";
 
 const MAX_PER_TENANT = 16;
 
@@ -102,7 +102,7 @@ export function fetchRoute(options: ReadOptions) {
         const policy = egressFor(egress, actor);
         const { profiles: store, audit } = options;
         // Opened first: a profile that cannot be used must not cost a request.
-        if (profileId) await loadProfile(store, audit, principalId, profileId);
+        if (profileId) await requireProfile(store, audit, principalId, profileId);
         return fetchPage(url, {
           ...rest,
           allowedOrigins: [...(policy.allowPublicInternet ? ["*"] : []), ...(policy.allowedOrigins ?? [])],
@@ -162,7 +162,7 @@ export function graduatedReadRoute(reads: GraduatedReads, options: ReadOptions) 
       limited(principalId, async () => {
         const { auth } = plan.policy;
         const profile =
-          auth && (await loadProfile(options.profiles, options.audit, principalId, auth.profileId));
+          auth && (await requireProfile(options.profiles, options.audit, principalId, auth.profileId));
         // The plan sends cookies only where it was told to, and never beyond what the profile was saved for.
         if (auth?.cookieOrigins.some((origin) => !profile?.metadata.allowedOrigins.includes(origin)))
           throw forbidden("profile_origin_not_allowed");

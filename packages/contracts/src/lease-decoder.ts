@@ -18,6 +18,8 @@ import {
 import { isValidId } from "./traces.ts";
 
 export const originList = list(text(2048), 256);
+/** The name of a saved login. */
+export const profileName = text(128, /^(?!\.{1,2}$)[\w.-]+$/);
 /** A positive amount, rounded down. */
 const whole = (min: number, max = Number.MAX_VALUE) => map(num(min, max), Math.floor);
 
@@ -57,8 +59,7 @@ const createLease = object<CreateLease>(
     stealth,
     humanize,
     egress,
-    profileId: text(128, /^[\w.-]+$/),
-    profileAllowedOrigins: list(text(2048), 64),
+    profileId: profileName,
     workspaceId: (raw) => (isValidId(raw) ? raw : undefined),
     extensionIds: map(
       list((raw) => (isValidId(raw) ? raw : undefined), 8),

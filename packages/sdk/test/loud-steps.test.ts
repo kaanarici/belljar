@@ -177,7 +177,7 @@ test("what surely did not happen throws, and what may have is told", async () =>
   const { origin } = gone.url;
   await gone.stop(true);
   await session.close();
-  session = await browser.open({ allow: [site.url.origin, origin], enableDownloads: true, ttlMs: 60_000 });
+  session = await browser.open({ allow: [site.url.origin, origin], ttlMs: 60_000 });
   await go("/file");
   expect(await refusal(session.goto(origin))).toMatchObject({ reason: "navigation_failed" });
   expect((await session.goto(origin, { throwOnRefusal: false })).receipt.outcome).not.toBe("ok");

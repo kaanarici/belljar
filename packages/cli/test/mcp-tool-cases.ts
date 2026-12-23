@@ -56,10 +56,10 @@ describe("MCP step ops (fake browser)", () => {
     h.meta(await h.call("browser_open", open));
     expect(h.log.opens).toMatchObject([
       {
-        ...{ allow: ["*"], enableDownloads: true, ...asked },
+        ...{ allow: ["*"], ...asked },
         egressPolicy: { readOnly: true, stripResourceTypes: ["image", "media", "font"] },
       },
-      { enableDownloads: true },
+      { allow: ["*"] },
     ]);
     expect(h.log.opens[1]?.enablePdfViewer).toBeUndefined();
     await h.handler.close();

@@ -20,8 +20,6 @@ export interface SessionCreateOptions {
   readonly ttlMs?: number;
   /** Optional profile ID to restore on session start. */
   readonly profileId?: string;
-  /** Allowed origins for profile restore. */
-  readonly profileAllowedOrigins?: readonly string[];
 }
 
 export interface UploadedFileReceipt {

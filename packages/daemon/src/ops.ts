@@ -33,6 +33,9 @@ const calledOff = () =>
   new HttpError(409, "action_cancelled", "cancelled_before_it_began", undefined, { retryable: true });
 const isCalledOff = (error: unknown) => error instanceof HttpError && error.code === "action_cancelled";
 
+/** Reasons whose words are ours, with at most the name of a file in them. */
+const TOLD: ReadonlySet<string> = new Set(["no_download", "download_canceled"]);
+
 export const leaseOver = () => new HttpError(410, "lease_expired", "lease_ended");
 
 /** The HTTP answer to what a session threw. Its words may hold page contents, so only known reasons are sent. */
@@ -40,7 +43,8 @@ export function toHttpError(error: unknown): HttpError {
   if (error instanceof HttpError) return error;
   if (error instanceof CatalogOpError || error instanceof TraceRefusedError) {
     const retryable = error instanceof CatalogOpError && error.retryable;
-    return new HttpError(error.status, error.code, error.reason, undefined, { retryable });
+    const message = error.reason && TOLD.has(error.reason) ? error.message : undefined;
+    return new HttpError(error.status, error.code, error.reason, undefined, { retryable, message });
   }
   if (error instanceof StaleGenerationError)
     return new HttpError(409, "stale_generation", "generation_mismatch");
@@ -102,6 +106,7 @@ const OPS: Ops = {
     base64: Buffer.from(await control.screenshot()).toString("base64"),
   }),
   controlPdf: (runtime, args) => runtime.pdf(args),
+  waitForDownload: (runtime, { timeoutMs }) => runtime.waitForDownload(timeoutMs),
   controlTrace: (runtime, _args, { since }) => evidenceSince(runtime, since, MAX_TRACE_BYTES),
   tabList: (runtime) => runtime.tabs(),
   tabOpen: (runtime, { url }) => runtime.openTab(url),
@@ -122,6 +127,7 @@ const READS: ReadonlySet<Contracts.OpName> = new Set([
   "controlWaitForSelector",
   "controlScreenshot",
   "controlPdf",
+  "waitForDownload",
   "controlTrace",
   "tabList",
 ]);

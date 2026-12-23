@@ -9,7 +9,7 @@ Zero third-party runtime dependencies (Go 1.22+ standard library only).
 go get github.com/kaanarici/belljar/sdks/go
 ```
 
-For local sessions, make sure the compiled `belljar` binary is on `PATH` (or pass `BinaryPath` / set `BELLJAR_BIN`).
+**On this machine** the first session starts a private server that ends a minute after the last one. Built in a clone it runs the clone itself, with [Bun](https://bun.sh). Elsewhere it needs the `belljar` program on `PATH`, or its path in `BELLJAR_BIN`. **On a server** set `BELLJAR_ENDPOINT` and `BELLJAR_API_KEY`. The program stays the same.
 
 ## Usage
 
@@ -72,32 +72,46 @@ func main() {
 
 `Goto` and `Act` return an `*ActionRefusalError` for a step that was refused or failed, beside the receipt. Its text says what to do next, and `Reason` is a code such as `target_not_found` or `origin_not_allowed`. A step that may have worked is no error: its receipt has the `effect` `unverifiable` or `suspected_noop`. A loop that hands every receipt to a model passes `map[string]any{"throwOnRefusal": false}`. A click that opens a tab names it in `receipt["openedTab"]`.
 
-For an explicit daemon or routed fleet endpoint (with profiles, files, handoff, live view, and CDP grants):
+## Sign in once
 
 ```go
-browser := belljar.CreateBrowser(belljar.Options{
-	Endpoint: "http://127.0.0.1:8787",
-	APIKey:   "...",
-})
-defer browser.Close()
-
-session, err := browser.Open(ctx, belljar.OpenOptions{
-	Allow: []string{"https://example.com"},
-	Profile: &belljar.ProfileOptions{
-		ProfileID:      "acct",
-		AllowedOrigins: []string{"https://example.com"},
-	},
-})
+site := "https://app.example.com"
+session, err := browser.Open(ctx, belljar.OpenOptions{Allow: []string{site}, Profile: "acct"})
 if err != nil {
 	log.Fatal(err)
 }
-defer session.Close(ctx, "client_ended")
+defer session.Close(ctx, "")
 
-_, _ = session.Upload(ctx, "hello.txt", []byte("hello"))
-_, _ = session.SaveProfile(ctx, belljar.SaveProfileOptions{
-	ProfileID:      "acct",
-	AllowedOrigins: []string{"https://example.com"},
-})
+if session.Profile.IsNew() { // Nothing was saved under this name yet.
+	secret := belljar.SecretOptions{AllowedOrigins: []string{site}}
+	if _, err := session.RegisterSecret(ctx, "pw", os.Getenv("PW"), secret); err != nil {
+		log.Fatal(err) // "pw is empty" when PW is not set
+	}
+	// ...sign in with {"op": "fill", "target": ..., "secret": "pw"}, then:
+	if _, err := session.SaveProfile(ctx, belljar.SaveProfileOptions{}); err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+[Where logins are kept, and what the key protects](../../SECURITY.md#the-key-of-saved-logins).
+
+## Files
+
+```go
+resume, _ := session.UploadFile(ctx, "./resume.pdf")
+_, _ = session.Act(ctx, map[string]any{"op": "upload", "target": "input[type=file]", "files": []string{resume.Path}}, nil)
+
+_, _ = session.Act(ctx, map[string]any{"op": "click", "target": map[string]any{"name": "Get CSV"}}, nil)
+file, _ := session.WaitForDownload(ctx, 0) // each call returns the next one
+_, _ = session.DownloadFile(ctx, file.Filename, "./report.csv")
+```
+
+An `upload` step sends only files the session was given, and its own downloads.
+
+## People and drivers
+
+```go
 live, _ := session.CreateLiveViewGrant(ctx, belljar.LiveViewGrantOptions{Mode: "watch", TTLMs: 30_000})
 _, _ = session.FetchLiveFrame(ctx, live.Token)
 cdp, _ := session.CreateCdpGrant(ctx, belljar.CdpGrantOptions{Scope: "cdp_owner", TTLMs: 30_000})
@@ -110,4 +124,4 @@ _, _ = session.ResumeHandoff(ctx, belljar.HandoffResumeOptions{Reviewed: true})
 
 A session is yours until the server says it is gone. `Open` and `Close` ask again, under the same key, when an answer is lost. `browser.Close()` ends every session it opened and returns `*SessionsLeftOpenError` if one may still be open; call it again to try again. A session is ended even if its context is over.
 
-When the context of an action ends, or its answer is lost, the client asks the server whether it had begun. If not, it never will, and you get the context's error or a retryable `network_error`. If it had begun, or nobody can say, you get an `*HTTPError` with code `action_unknown_after_dispatch`: look at the page before you repeat it. `session.ProfileVersion` is the version of the saved profile it was opened with.
+When the context of an action ends, or its answer is lost, the client asks the server whether it had begun. If not, it never will, and you get the context's error or a retryable `network_error`. If it had begun, or nobody can say, you get an `*HTTPError` with code `action_unknown_after_dispatch`: look at the page before you repeat it.

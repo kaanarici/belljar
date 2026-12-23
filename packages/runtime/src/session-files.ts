@@ -47,7 +47,7 @@ export function listDownloads(downloads: Downloads): Promise<Contracts.LeaseDown
   const files = filesOf(downloads).map(async ({ filename, path, bytes, receipt }) => {
     const isSame = receipt?.sha256 && receipt.receivedBytes === bytes;
     const sha256 = isSame ? receipt.sha256 : await sha256OfFile(path);
-    return { filename, bytes, sha256, suggestedFilename: receipt?.suggestedFilename };
+    return { filename, bytes, sha256, suggestedFilename: receipt?.suggestedFilename ?? filename };
   });
   return Promise.all(files);
 }

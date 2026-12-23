@@ -201,8 +201,8 @@ func probeNegotiation(ctx context.Context, browser *belljar.Belljar, origin stri
 func probeSharedDaemon(ctx context.Context, runtimeRoot, binaryPath string) map[string]any {
 	// S1a: closing starter client keeps shared daemon alive and healthy for other clients
 	rtShared := filepath.Join(runtimeRoot, "shared-kill")
-	a := belljar.CreateBrowser(belljar.Options{BinaryPath: binaryPath, RuntimeDir: rtShared, AllowLoopbackEgress: true})
-	b := belljar.CreateBrowser(belljar.Options{BinaryPath: binaryPath, RuntimeDir: rtShared, AllowLoopbackEgress: true})
+	a := belljar.CreateBrowser(belljar.Options{BinaryPath: binaryPath, RuntimeDir: rtShared})
+	b := belljar.CreateBrowser(belljar.Options{BinaryPath: binaryPath, RuntimeDir: rtShared})
 	if _, err := a.Version(ctx); err != nil {
 		panic(fmt.Sprintf("shared a.Version failed: %v", err))
 	}
@@ -246,7 +246,7 @@ func probeSharedDaemon(ctx context.Context, runtimeRoot, binaryPath string) map[
 				go func(idx int) {
 					defer wg.Done()
 					ep, err := belljar.ResolveOrStartLocalDaemon(ctx, belljar.LocalDaemonOptions{
-						BinaryPath: binaryPath, RuntimeDir: rtConc, AllowLoopbackEgress: true,
+						BinaryPath: binaryPath, RuntimeDir: rtConc,
 					})
 					if err != nil {
 						outcomes[idx] = outcome{err: err}
@@ -490,7 +490,6 @@ func main() {
 		var opts belljar.Options
 		if tier.endpoint == "" {
 			opts.RuntimeDir = filepath.Join(*runtimeDir, "local-rt")
-			opts.AllowLoopbackEgress = true
 			opts.BinaryPath = resolvedBin
 			opts.StopDaemonOnClose = belljar.Ptr(true)
 		} else {

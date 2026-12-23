@@ -73,7 +73,6 @@ async function openAndConnect(
     idempotencyKey?: string;
     ttlMs?: number;
     profileId?: string;
-    profileAllowedOrigins?: string[];
   } = {},
 ) {
   const t0 = performance.now();
@@ -1278,7 +1277,6 @@ export async function runProfileSaveRestoreWorkload(ctx: WorkloadRunContext): Pr
       const second = await openAndConnect(ctx.adapter, ctx.fixture.origin, {
         idempotencyKey: `${ctx.runId}-prof-b-${i}`,
         profileId,
-        profileAllowedOrigins: [ctx.fixture.origin],
       });
       s2 = second.session;
       c2 = second.cdp;

@@ -346,13 +346,12 @@ describe("durable graduated reads on the daemon", () => {
 });
 
 describe("profile-authenticated graduated reads on the daemon", () => {
-  const encryptionKey = generateProfileMasterKey();
   const artifacts = localArtifacts(join(dir, "artifacts"));
   const profiles = new EncryptedProfileStore({
-    masterKey: encryptionKey,
+    masterKey: generateProfileMasterKey(),
     storage: artifactProfiles(artifacts),
   });
-  const durable = { controlDb: freshDb(), artifacts, encryptionKey };
+  const durable = { controlDb: freshDb(), artifacts, profiles };
   const saveProfile = (profileId: string, ttlMs = 60_000) =>
     profiles.saveAsync({
       ttlMs,

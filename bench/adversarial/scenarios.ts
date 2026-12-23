@@ -43,7 +43,7 @@ function environment(f: Fixtures) {
   const daemon = startDaemon({
     apiKeys,
     artifacts,
-    encryptionKey: masterKey,
+    profiles: store,
     allowLoopbackWebhooks: true,
     local: { warmPoolSize: 0, maxConcurrent: 3 },
   });
@@ -184,9 +184,11 @@ async function auth(env: Client, f: Fixtures, metrics: Metrics) {
   const profile = { store: env.store, principalId, profileId };
   const local = createBrowser({ warmPoolSize: 0 });
   try {
-    const login = await local.open({ principalId, allow: [f.a] });
+    const login = await local.open({ allow: [f.a] });
     await login.goto(`${f.a}/login`, { waitUntil: "load" });
-    const meta = await login.saveProfile(env.store, { profileId, allowedOrigins: [f.a] });
+    const cookies = (await login.handoff().exportState()).cookies;
+    const data = { cookies, origins: [], savedAtMs: Date.now() };
+    const meta = await env.store.saveAsync({ ...profile, allowedOrigins: [f.a], data });
     metrics.algorithm = meta.algorithm;
     assert.equal(meta.algorithm, "aes-256-gcm");
     assert.equal(meta.version, 1);
@@ -198,7 +200,6 @@ async function auth(env: Client, f: Fixtures, metrics: Metrics) {
       ttlMs: 60000,
       egress: { allowLoopbackOrigins: [f.a] },
       profileId,
-      profileAllowedOrigins: [f.a],
     })
   ).json()) as CreateReply;
   const resumed = await env.client().attachSession(lease.handle);

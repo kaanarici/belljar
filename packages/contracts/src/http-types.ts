@@ -3,7 +3,7 @@ import type { JavaScriptDialogEvent, JavaScriptDialogWirePolicy } from "./dialog
 import type { EgressMeteringStats, EgressPolicy, ResourceType } from "./egress-policy.ts";
 import { BelljarError } from "./errors.ts";
 import type { SnapshotCatalogInput, WatchCatalogInput, WatchCatalogResult } from "./page-ops.ts";
-import { MAX_PDF_BYTES, type PdfOptions, type PdfResult } from "./pdf-types.ts";
+import { type LeaseDownloadEntry, MAX_PDF_BYTES, type PdfOptions, type PdfResult } from "./pdf-types.ts";
 import type * as Render from "./render-profile.ts";
 import type * as Runtime from "./runtime.ts";
 import type * as SessionState from "./session-state.ts";
@@ -141,6 +141,8 @@ export interface WireErrorBody {
   error: {
     code: WireErrorCode;
     reason?: string;
+    /** For a person to read, where the reason alone would not say what to do. */
+    message?: string;
     retryable?: boolean;
     retryAfterMs?: number;
     requestId: string;
@@ -166,10 +168,8 @@ export interface CreateLease extends Render.SessionStealthOptions {
   /** Chrome's built-in PDF viewer (default true). False downloads direct PDF navigations while keeping the daemon's default render profile. */
   enablePdfViewer?: boolean;
   egress?: CreateLeaseEgress;
-  /** One of the caller's saved profiles; its cookies and storage are there before the first page. */
+  /** A saved login: its cookies and storage are there before the first page. The first time, it is empty. */
   profileId?: string;
-  /** Must be the origins the profile was saved for. */
-  profileAllowedOrigins?: string[];
   /** Persistent cross-run workspace to mount (`[a-z0-9][a-z0-9._-]{0,63}`). */
   workspaceId?: string;
   /** Uploaded confined MV3 extension IDs to load for this session (max 8). */
@@ -234,8 +234,8 @@ export interface LeaseStatus {
   owner?: GrantWire;
   /** What the session may reach. */
   egress?: EgressPolicy;
-  /** Of the saved profile it was opened with. */
-  profileVersion?: number;
+  /** The saved login it was opened with. Version 0 has never been saved. */
+  profile?: SessionState.OpenedProfile;
   retirement?: Types.RetirementReceipt;
   failureCode?: string;
   /** While its browser waits for its turn to start: how long that may take. */
@@ -403,6 +403,8 @@ export interface OpMap {
   controlQueryText: Rpc<{ selector: string }, string | null>;
   controlScreenshot: Rpc<Record<string, never>, { base64: string }>;
   controlPdf: Rpc<PdfOptions, PdfResult>;
+  /** The next finished download that no earlier call returned. */
+  waitForDownload: Rpc<{ timeoutMs?: number }, LeaseDownloadEntry>;
   controlTrace: Rpc<Record<string, never>, SessionEvidence>;
   tabList: Rpc<Record<string, never>, Runtime.TabInfo[]>;
   tabOpen: Rpc<{ url?: string }, Runtime.TabInfo>;

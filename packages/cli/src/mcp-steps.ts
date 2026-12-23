@@ -40,7 +40,7 @@ const STEPS = {
   scroll: onTarget("deltaY (relative px) or y (absolute), target?", [], "target", "y", "deltaY"),
   back: step("no fields (history back)", [], "timeoutMs"),
   forward: step("no fields (history forward)", [], "timeoutMs"),
-  upload: onTarget("target (file input) + files (absolute paths inside an allowed upload root)", [
+  upload: onTarget("target (file input) + files (paths that browser_upload returned)", [
     ...["target", "files"],
   ]),
   waitFor: step(
@@ -73,7 +73,9 @@ const FIELDS: Readonly<Record<string, JsonSchema>> = {
   url: text(`Absolute URL. ${usedBy("url")}`),
   waitUntil: oneOf(["commit", "domcontentloaded", "load"], usedBy("waitUntil")),
   selector: text(`CSS selector. ${usedBy("selector")}`),
-  files: texts(`Absolute file paths inside an allowed upload root. ${usedBy("files")}`, { minItems: 1 }),
+  files: texts(`Paths that browser_upload returned, or of the session's downloads. ${usedBy("files")}`, {
+    minItems: 1,
+  }),
   deltaY: pixels("Relative scroll in px (negative scrolls up).", "deltaY"),
   y: pixels("Absolute scroll position in px.", "y"),
   delayMs: whole(0, undefined, `Per-key delay. ${usedBy("delayMs")}`),

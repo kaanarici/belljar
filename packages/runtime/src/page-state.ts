@@ -4,7 +4,7 @@ import type * as Contracts from "@belljar/contracts";
 import { ignored, settlesWithin } from "@belljar/contracts";
 import type { QuietBrowserControl } from "@belljar/engine";
 import { PAGE_FACTS } from "@belljar/engine/internal";
-import { normalizeAllowedOrigins } from "./profiles.ts";
+import { normalizeAllowedOrigins, ProfileError } from "./profiles.ts";
 
 const COOKIES_MS = 5_000;
 const DATABASES_MS = 3_000;
@@ -124,23 +124,35 @@ export async function importState(
   if (state.origin && state.origin !== "null") await control.evaluateIsolated(restoreScript(state));
 }
 
-/** What a profile keeps: the cookies of its origins, and the storage of the page if it is one of theirs. */
+/**
+ * What a profile keeps: the cookies of its origins, and the storage of the page if it is one of theirs. Its origins
+ * are those the session names in its allow list and, where that is the whole internet, the page's.
+ */
 export async function captureProfile(
   control: QuietBrowserControl,
   wanted: readonly string[] = [],
 ): Promise<{ data: Contracts.ProfileBundleData; allowedOrigins: string[] }> {
-  const { cookies, origin, localStorage, sessionStorage, indexedDb } = await exportState(control);
-  const isSite = Boolean(origin) && origin !== "null";
-  const allowedOrigins = normalizeAllowedOrigins(wanted.length ? wanted : isSite ? [origin] : []);
-  const isIncluded = isSite && (!allowedOrigins.length || allowedOrigins.includes(origin));
-  return {
-    data: {
-      cookies: allowedOrigins.length ? await readCookies(control, allowedOrigins) : cookies,
-      origins: isIncluded ? [{ origin, localStorage, sessionStorage, indexedDb }] : [],
-      savedAtMs: Date.now(),
-    },
-    allowedOrigins,
-  };
+  const { url, origin, localStorage, sessionStorage, indexedDb } = await exportState(control);
+  if (!url.startsWith("http"))
+    throw new ProfileError(
+      "no_page",
+      "Nothing was saved: the session is on a blank page. Open the site and sign in first",
+    );
+  const { allowedOrigins: named = [], allowLoopbackOrigins = [] } = control.options.egressPolicy;
+  const own = [...named, ...allowLoopbackOrigins].filter((one) => !one.includes("*"));
+  const allowedOrigins = normalizeAllowedOrigins(wanted.length ? wanted : [...own, origin]);
+  const cookies = await readCookies(control, allowedOrigins);
+  const stored = { origin, localStorage, sessionStorage, indexedDb };
+  const isIncluded = allowedOrigins.includes(origin);
+  if (
+    !cookies.length &&
+    !(isIncluded && [localStorage, sessionStorage, indexedDb ?? []].some((one) => Object.keys(one).length))
+  )
+    throw new ProfileError(
+      "empty",
+      `Nothing was saved: ${allowedOrigins.join(", ")} set no cookies and stored nothing. Sign in first`,
+    );
+  return { data: { cookies, origins: isIncluded ? [stored] : [], savedAtMs: Date.now() }, allowedOrigins };
 }
 
 /** Brings a profile back: cookies now, and storage when the first page of each origin loads. */

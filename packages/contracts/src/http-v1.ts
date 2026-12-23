@@ -8,7 +8,7 @@ import {
   WIRE_LIMITS,
 } from "./http-types.ts";
 import { PAGE_OP_NAMES, snapshotInput, watchInput } from "./page-ops.ts";
-import { pdfOptions } from "./pdf-types.ts";
+import { MAX_DOWNLOAD_WAIT_MS, pdfOptions } from "./pdf-types.ts";
 import { humanize } from "./render-profile.ts";
 import type { ActionRequestExpectation, ActionStep } from "./runtime.ts";
 import type { HandoffInputEvent } from "./session-state.ts";
@@ -156,6 +156,7 @@ const OP_ARGS: { readonly [K in OpName]: Check<OpMap[K]["args"]> } = {
   controlQueryText: object({ selector }, { required: ["selector"] }),
   controlScreenshot: none,
   controlPdf: pdfOptions,
+  waitForDownload: object({ timeoutMs: num(0, MAX_DOWNLOAD_WAIT_MS) }),
   controlTrace: none,
   tabList: none,
   tabOpen: object({ url: text(8192, undefined, 0) }),

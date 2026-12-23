@@ -51,7 +51,6 @@ function httpOrigin(raw: string): string | undefined {
 /**
  * Named secrets and the guard around them: a value resolves only on its own origins, requests carrying it
  * (or a common encoding of it) anywhere else are caught, and text that leaves the browser is redacted.
- * A lease's vault stands on the browser's: the lease wins on names, and both guard and redact.
  */
 export class SecretVault implements Contracts.SecretResolver {
   readonly #secrets = new Map<string, StoredSecret>();
@@ -59,14 +58,10 @@ export class SecretVault implements Contracts.SecretResolver {
   #redactions: ReadonlyArray<readonly [needle: string, replacement: string]> = [];
   #sealed = false;
 
-  constructor(
-    private readonly parent?: SecretVault,
-    private readonly limit = Number.POSITIVE_INFINITY,
-  ) {}
+  constructor(private readonly limit = Number.POSITIVE_INFINITY) {}
 
-  /** Registered secrets, the parent's included. */
   get size(): number {
-    return this.#secrets.size + (this.parent?.size ?? 0);
+    return this.#secrets.size;
   }
 
   register(name: string, value: string, options: Contracts.SecretScopeOptions): Contracts.SecretHandle {
@@ -129,14 +124,10 @@ export class SecretVault implements Contracts.SecretResolver {
     }
   }
 
-  /** Runs `listener` after every registration here or in the parent; returns how to stop. */
+  /** Runs `listener` after every registration; returns how to stop. */
   onRegister(listener: () => void): () => void {
     this.#listeners.add(listener);
-    const offParent = this.parent?.onRegister(listener);
-    return () => {
-      this.#listeners.delete(listener);
-      offParent?.();
-    };
+    return () => void this.#listeners.delete(listener);
   }
 
   delete(name: string): boolean {
@@ -146,20 +137,16 @@ export class SecretVault implements Contracts.SecretResolver {
   }
 
   list(): Contracts.SecretHandle[] {
-    const inherited = (this.parent?.list() ?? []).filter((handle) => !this.#secrets.has(handle.name));
-    return [...inherited, ...[...this.#secrets.values()].map((secret) => secret.handle)];
+    return this.#all().map((secret) => secret.handle);
   }
 
   /** A secret scoped to another principal looks the same as a missing one. */
   getHandle(name: string, principalId?: string): Contracts.SecretHandle | undefined {
-    return this.#visible(name, principalId)?.handle ?? this.parent?.getHandle(name, principalId);
+    return this.#visible(name, principalId)?.handle;
   }
 
   resolveForOrigin(name: string, currentOrigin: string, principalId?: string): string {
     const secret = this.#sealed ? undefined : this.#visible(name, principalId);
-    if (!secret && this.parent && !this.#sealed) {
-      return this.parent.resolveForOrigin(name, currentOrigin, principalId);
-    }
     if (!secret) throw new SecretVaultError("unknown_secret", `no secret named ${name}`);
     const origin = httpOrigin(currentOrigin);
     if (!origin || !secret.handle.allowedOrigins.includes(origin)) {
@@ -239,13 +226,12 @@ export class SecretVault implements Contracts.SecretResolver {
     for (const [needle, replacement] of this.#redactions) out = out.replaceAll(needle, () => replacement);
     const beforeEllipses = out.split("…");
     const rest = beforeEllipses.pop() ?? "";
-    out = beforeEllipses.map((part) => this.#redactCut(part)).join("") + rest;
-    return this.parent?.redact(out) ?? out;
+    return beforeEllipses.map((part) => this.#redactCut(part)).join("") + rest;
   }
 
-  /** Every form of every secret that `redact` takes out, the parent's included. */
+  /** Every form of every secret that `redact` takes out. */
   spellings(): string[] {
-    return [...this.#redactions.map(([needle]) => needle), ...(this.parent?.spellings() ?? [])];
+    return this.#redactions.map(([needle]) => needle);
   }
 
   /** A snapshot shows a long value as `<start of value>…`, which no whole needle matches. */
@@ -273,7 +259,7 @@ export class SecretVault implements Contracts.SecretResolver {
   }
 
   #all(): StoredSecret[] {
-    return [...this.#secrets.values(), ...(this.parent ? this.parent.#all() : [])];
+    return [...this.#secrets.values()];
   }
 
   #exposedTo(origin: string | undefined): StoredSecret[] {

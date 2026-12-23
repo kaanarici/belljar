@@ -97,7 +97,7 @@ describe("flags", () => {
       });
     const file = join(dir, "key");
     writeFileSync(file, "from-file\n", { mode: 0o600 });
-    const both = { BELLJAR_DAEMON_API_KEY: "from-env" };
+    const both = { BELLJAR_API_KEY: "from-env" };
     expect(parseDaemonOptions(["--api-key-file", file], both)["api-key"]).toBe("from-file");
     expect(parseDaemonOptions([], both)["api-key"]).toBe("from-env");
   });

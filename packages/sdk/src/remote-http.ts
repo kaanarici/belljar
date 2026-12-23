@@ -21,12 +21,14 @@ import {
   type WireErrorCode,
   wireJsonReplacer,
 } from "@belljar/contracts";
-import { RECORDING_EXPORT_ERROR_CODES, RecordingExportError } from "@belljar/runtime";
+import { ProfileError, RECORDING_EXPORT_ERROR_CODES, RecordingExportError } from "@belljar/runtime";
 
 export interface RemoteRefusal {
   readonly status: number;
   readonly code: WireErrorCode;
   readonly reason?: string;
+  /** In words, where the server has any. */
+  readonly message?: string;
   readonly retryAfterMs?: number;
   readonly requestId?: string;
   /** What the server found out before it refused, if anything. */
@@ -43,8 +45,8 @@ export class RemoteHttpError extends BelljarError implements RemoteRefusal {
   readonly result?: unknown;
 
   constructor({ retryable, ...refusal }: RemoteRefusal & { readonly retryable?: boolean }) {
-    const { status, code, reason, retryAfterMs, requestId, result } = refusal;
-    super(`${code}${reason ? `: ${reason}` : ""} (HTTP ${status})`, { retryable });
+    const { status, code, reason, message, retryAfterMs, requestId, result } = refusal;
+    super(message ?? `${code}${reason ? `: ${reason}` : ""} (HTTP ${status})`, { retryable });
     this.name = "RemoteHttpError";
     this.status = status;
     this.code = code;
@@ -109,6 +111,9 @@ function sessionError(refusal: RemoteHttpError, { leaseId, generation }: LeaseRe
     return new ActionRefusalError(refused as ActionRefusalReason, detail);
   }
   if (reason === "tab_not_found" || reason === "last_tab") return new TabError(reason);
+  const [, profileReason] =
+    /^profile_(no_page|empty|key_missing|key_invalid|version_conflict)$/.exec(reason) ?? [];
+  if (profileReason) return new ProfileError(profileReason as ProfileError["reason"], refusal.message);
   if (isTraceRefusal(reason)) return new TraceRefusedError(reason, { cause: refusal });
   if (code !== "egress_refused" && SECRET_REASONS.includes(reason))
     return new SecretVaultError(reason as SecretVaultErrorCode, reason);

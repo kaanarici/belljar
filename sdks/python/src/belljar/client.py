@@ -3,18 +3,21 @@ from __future__ import annotations
 
 import base64
 import binascii
+import hashlib
 import os
 import time
 import urllib.parse
 import uuid
 from collections.abc import Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any, Literal
 
 from ._generated import CatalogClient
 from .errors import BelljarHttpError, SessionsLeftOpenError
 from .held import HeldSession
 from .refusals import ActionRefusalError, assert_arrived, assert_done
+from .snapshot import Snapshot
 from .transport import (
     DEFAULT_MAX_DOWNLOAD_BYTES,
     HttpClient,
@@ -29,6 +32,7 @@ from .types import (
     CdpCompatibility,
     CdpGrant,
     CdpScope,
+    DownloadedFile,
     DownloadEntry,
     HandoffCancelResult,
     HandoffDetection,
@@ -38,9 +42,10 @@ from .types import (
     LiveViewGrant,
     LiveViewMode,
     LoopbackCdpTicket,
+    OpenedProfile,
     ProfileMetadata,
-    ProfileOptions,
     ScreenshotResult,
+    SecretHandle,
     TabInfo,
     UploadReceipt,
 )
@@ -71,42 +76,6 @@ def _split_egress(allow: Sequence[str] | None, egress: dict[str, Any] | None) ->
     return out if out else None
 
 
-def _resolve_profile_fields(
-    profile: str | ProfileOptions | dict[str, Any] | None,
-    profile_allowed_origins: Sequence[str] | None,
-) -> dict[str, Any]:
-    if profile is None:
-        if profile_allowed_origins is not None:
-            raise ValueError("profile_allowed_origins requires profile")
-        return {}
-    profile_id: str | None = None
-    origins: Sequence[str] | None = profile_allowed_origins
-    if isinstance(profile, str):
-        profile_id = profile
-    elif isinstance(profile, ProfileOptions):
-        profile_id = profile.profile_id
-        if origins is None:
-            origins = profile.allowed_origins
-    elif isinstance(profile, dict):
-        raw_id = profile.get("profileId", profile.get("profile_id"))
-        profile_id = raw_id if isinstance(raw_id, str) else None
-        if origins is None:
-            raw_origins = profile.get(
-                "allowedOrigins",
-                profile.get("allowed_origins", profile.get("profileAllowedOrigins")),
-            )
-            if isinstance(raw_origins, Sequence) and not isinstance(raw_origins, (str, bytes)):
-                origins = raw_origins
-    else:
-        raise TypeError("profile must be a str, ProfileOptions, or dict")
-    if not profile_id:
-        raise ValueError("profile must specify a non-empty profile_id")
-    out: dict[str, Any] = {"profileId": profile_id}
-    if origins is not None:
-        out["profileAllowedOrigins"] = list(origins)
-    return out
-
-
 def _origin_from_url(raw_url: str, fallback: str) -> str:
     parsed = urllib.parse.urlsplit(raw_url)
     if parsed.scheme in ("http", "https") and parsed.netloc:
@@ -125,6 +94,12 @@ def _throws(options: dict[str, Any] | None) -> bool:
 
 
 class BrowserSession:
+    """An open browser session, from ``browser.open()``. Leaving its ``with`` block closes it.
+
+    What to call: ``goto``, ``snapshot`` and ``act`` for the page; ``register_secret`` for a password; ``upload_file``,
+    ``wait_for_download`` and ``download_file`` for files; ``save_profile`` to stay signed in.
+    """
+
     def __init__(
         self,
         *,
@@ -134,15 +109,15 @@ class BrowserSession:
         handle: str,
         generation: int,
         transport: HttpSessionTransport,
-        profile_version: int | None = None,
+        profile: OpenedProfile | None = None,
     ) -> None:
         self._http = http
         self._held = held
         self.lease_id = lease_id
         self.handle = handle
         self.generation = generation
-        # Of the saved profile it was opened with.
-        self.profile_version = profile_version
+        # The saved login of open(profile=...). Its is_new says that the session began empty.
+        self.profile = profile
         self.transport = transport
         self.catalog = CatalogClient(transport)
         self._closed = False
@@ -184,12 +159,20 @@ class BrowserSession:
         if options:
             args["options"] = options
         receipt = self.transport.call_op("act", args, idempotency_key=str(uuid.uuid4()), timeout=timeout)
+        if isinstance(receipt.get("snapshot"), dict):
+            receipt["snapshot"] = Snapshot(receipt["snapshot"])
         return assert_done(receipt, step) if _throws(options) else receipt
 
-    def snapshot(self, **kwargs: Any) -> dict[str, Any]:
-        return self.catalog.snapshot(**kwargs)
+    def snapshot(self, **kwargs: Any) -> Snapshot:
+        """What is on the page: ``["tree"]`` to read, and ``.find(role="button", name="Send")`` for one element.
+
+        After the first one the tree says only what changed; ``diff=False`` gives all of it. Other options are those
+        of ``session.catalog.snapshot``, such as ``budget_tokens`` and ``search``.
+        """
+        return Snapshot(self.catalog.snapshot(**kwargs))
 
     def watch_poll(self, **kwargs: Any) -> dict[str, Any]:
+        """Changes on the page since cursor ``after``, waiting up to ``wait_ms`` for one."""
         return self.catalog.watch(**kwargs)
 
     def watch(
@@ -199,6 +182,7 @@ class BrowserSession:
         wait_ms: int = 5_000,
         **kwargs: Any,
     ) -> Iterator[dict[str, Any]]:
+        """What changes on the page, as it changes, until the session is closed."""
         cursor = after
         while not self._closed:
             reply = self.catalog.watch(after=cursor, wait_ms=wait_ms, **kwargs)
@@ -207,15 +191,18 @@ class BrowserSession:
                 yield event
 
     def list_tabs(self) -> list[TabInfo]:
+        """The open tabs. ``active`` is the one that steps go to."""
         raw = self.transport.call_op("tabList", {})
         if not isinstance(raw, list):
             return []
         return [TabInfo.from_wire(item) for item in raw if isinstance(item, dict)]
 
     def tabs(self) -> list[TabInfo]:
+        """The same as ``list_tabs``."""
         return self.list_tabs()
 
     def open_tab(self, url: str | None = None) -> TabInfo:
+        """Opens a tab and switches to it."""
         args: dict[str, Any] = {"url": url} if url is not None else {}
         raw = self.transport.call_op("tabOpen", args, idempotency_key=str(uuid.uuid4()))
         if not isinstance(raw, dict):
@@ -223,15 +210,18 @@ class BrowserSession:
         return TabInfo.from_wire(raw)
 
     def switch_tab(self, target_id: str) -> TabInfo:
+        """Sends the next steps to another tab."""
         raw = self.transport.call_op("tabSwitch", {"targetId": target_id}, idempotency_key=str(uuid.uuid4()))
         if not isinstance(raw, dict):
             raise ValueError(f"Unexpected tabSwitch reply: {raw!r}")
         return TabInfo.from_wire(raw)
 
     def close_tab(self, target_id: str) -> None:
+        """Closes a tab. The last one cannot be closed."""
         self.transport.call_op("tabClose", {"targetId": target_id}, idempotency_key=str(uuid.uuid4()))
 
     def screenshot(self) -> ScreenshotResult:
+        """A picture of the page. Its content is in ``data``."""
         raw, meta = self.transport.call_op_envelope("controlScreenshot", {})
         b64 = raw.get("base64") if isinstance(raw, dict) else None
         if not isinstance(b64, str) or not b64:
@@ -243,12 +233,14 @@ class BrowserSession:
         return ScreenshotResult.from_bytes(image_bytes, meta=meta)
 
     def detect_handoff(self) -> HandoffDetection:
+        """Whether the page needs a person, such as for a login or a challenge."""
         raw = self.transport.call_op("handoffDetect", {})
         if not isinstance(raw, dict):
             raise ValueError(f"Unexpected handoffDetect reply: {raw!r}")
         return HandoffDetection.from_wire(raw)
 
     def pause_handoff(self, *, reason: HandoffReason = "manual") -> HandoffPauseResult:
+        """Refuses every step until ``resume_handoff``, so that a person can act."""
         args: dict[str, Any] = {"reason": reason}
         raw = self.transport.call_op("handoffPause", args, idempotency_key=str(uuid.uuid4()))
         if not isinstance(raw, dict):
@@ -261,6 +253,7 @@ class BrowserSession:
         reviewed: bool = False,
         updated_state: dict[str, Any] | None = None,
     ) -> HandoffResumeResult:
+        """Gives control back to the steps. ``reviewed`` says that a person approved the page."""
         args: dict[str, Any] = {}
         if reviewed:
             args["reviewed"] = True
@@ -272,60 +265,121 @@ class BrowserSession:
         return HandoffResumeResult.from_wire(raw)
 
     def cancel_handoff(self) -> HandoffCancelResult:
+        """Ends a pause of your own that nobody acted in."""
         raw = self.transport.call_op("handoffCancel", {}, idempotency_key=str(uuid.uuid4()))
         if not isinstance(raw, dict):
             raise ValueError(f"Unexpected handoffCancel reply: {raw!r}")
         return HandoffCancelResult.from_wire(raw)
 
+    def register_secret(
+        self,
+        name: str,
+        value: str | None,
+        *,
+        allowed_origins: Sequence[str],
+        type: Literal["literal", "totp"] = "literal",
+        min_length: int | None = None,
+    ) -> SecretHandle:
+        """Gives this session a secret for steps such as ``{"op": "fill", "target": ..., "secret": name}``.
+
+        It is filled only on its ``allowed_origins``, sent nowhere else, and hidden in what the session returns.
+        ``os.environ.get("PW")`` that is not set is refused by name. ``type="totp"`` takes the seed of a one-time
+        code and fills today's code.
+        """
+        if not value:
+            raise ValueError(f"{name} is empty. Is its environment variable set?")
+        body: dict[str, Any] = {"name": name, "value": value, "allowedOrigins": list(allowed_origins), "type": type}
+        if min_length is not None:
+            body["minLength"] = int(min_length)
+        _, data, _ = self.transport.request_lease_json(
+            "POST", "/secrets", body=body, include_if_match=True, timeout=20.0
+        )
+        return SecretHandle.from_wire(data)
+
+    def list_secrets(self) -> list[SecretHandle]:
+        """The registered secrets, without their values."""
+        _, data, _ = self.transport.request_lease_json("GET", "/secrets", timeout=20.0)
+        return [SecretHandle.from_wire(raw) for raw in data["secrets"]]
+
+    def delete_secret(self, name: str) -> bool:
+        """Forgets a secret. False when there was none."""
+        path = f"/secrets/{urllib.parse.quote(name, safe='')}"
+        _, data, _ = self.transport.request_lease_json("DELETE", path, include_if_match=True, timeout=20.0)
+        return bool(data["deleted"])
+
     def list_downloads(self) -> list[DownloadEntry]:
+        """Every file the page has downloaded. Two of the same name stay apart."""
         _, data, _ = self.transport.request_lease_json("GET", "/downloads", timeout=20.0)
         raw_list = data.get("downloads") if isinstance(data, dict) else None
         if not isinstance(raw_list, list):
             return []
         return [DownloadEntry.from_wire(item) for item in raw_list if isinstance(item, dict)]
 
-    def download(self, filename: str, *, max_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES) -> bytes:
-        encoded_name = urllib.parse.quote(filename, safe="")
-        _, raw, _ = self.transport.request_lease_bytes(
-            "GET",
-            f"/downloads/{encoded_name}",
-            timeout=60.0,
-            max_bytes=max_bytes,
+    def wait_for_download(self, timeout: float = 10.0) -> DownloadEntry:
+        """The next finished download that no earlier call returned. ``download_file`` fetches it."""
+        raw = self.transport.call_op(
+            "waitForDownload",
+            {"timeoutMs": int(timeout * 1000)},
+            idempotency_key=str(uuid.uuid4()),
+            timeout=timeout + 15.0,
         )
-        return raw
+        return DownloadEntry.from_wire(raw)
 
-    def upload(self, filename: str, content: bytes | bytearray | memoryview) -> UploadReceipt:
+    def download_file(self, filename: str, dest_path: str | os.PathLike[str] | None = None) -> DownloadedFile:
+        """Fetches a download by its own name or the site's: into ``data``, or to ``dest_path``, however large."""
+        path = f"/downloads/{urllib.parse.quote(filename, safe='')}"
+        if dest_path is None:
+            _, data, _ = self.transport.request_lease_bytes("GET", path)
+            return DownloadedFile(filename, len(data), hashlib.sha256(data).hexdigest(), data=data)
+        dest = Path(dest_path)
+        draft = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}")
+        try:
+            with open(draft, "w+b") as file:
+                self.transport.request_lease_bytes("GET", path, into=file)
+                size = file.tell()
+                file.seek(0)
+                digest = hashlib.sha256()
+                while chunk := file.read(1 << 20):
+                    digest.update(chunk)
+            os.replace(draft, dest)
+        finally:
+            draft.unlink(missing_ok=True)
+        return DownloadedFile(filename, size, digest.hexdigest(), path=str(dest))
+
+    def upload_file(self, path: str | os.PathLike[str], content: bytes | None = None) -> UploadReceipt:
+        """Gives the session a file of yours, or ``content`` under that name.
+
+        An ``upload`` step takes the ``path`` this returns, and no other file:
+        ``session.act({"op": "upload", "target": "input[type=file]", "files": [receipt.path]})``.
+        """
+        source = Path(path)
         _, data, _ = self.transport.request_lease_json(
             "POST",
-            f"/uploads?filename={urllib.parse.quote(filename, safe='')}",
-            body=bytes(content),
+            f"/uploads?filename={urllib.parse.quote(source.name, safe='')}",
+            body=source.read_bytes() if content is None else bytes(content),
             timeout=60.0,
         )
-        if not isinstance(data, dict):
-            raise ValueError(f"Unexpected upload reply: {data!r}")
         return UploadReceipt.from_wire(data)
 
     def save_profile(
-        self,
-        profile_id: str,
-        *,
-        allowed_origins: Sequence[str] | None = None,
-        expected_version: int | None = None,
+        self, *, allowed_origins: Sequence[str] | None = None, expected_version: int | None = None
     ) -> ProfileMetadata:
-        body: dict[str, Any] = {"profileId": profile_id}
+        """Saves this session's login, encrypted, under the name it was opened with: ``open(profile="acct")``.
+
+        It keeps the cookies and storage of every site in ``allow`` and, with ``"*"``, of the site it is on.
+        ``allowed_origins`` names others. ``expected_version`` refuses when somebody saved it since that version.
+        """
+        if self.profile is None:
+            raise ValueError('This session has no profile to save: open it with open(profile="a-name")')
+        body: dict[str, Any] = {"profileId": self.profile.name}
         if allowed_origins is not None:
             body["allowedOrigins"] = list(allowed_origins)
         if expected_version is not None:
             body["expectedVersion"] = int(expected_version)
-        _, data, _ = self.transport.request_lease_json(
-            "POST",
-            "/profile/save",
-            body=body,
-            timeout=30.0,
-        )
-        if not isinstance(data, dict):
-            raise ValueError(f"Unexpected save_profile reply: {data!r}")
-        return ProfileMetadata.from_wire(data)
+        _, data, _ = self.transport.request_lease_json("POST", "/profile/save", body=body, timeout=30.0)
+        saved = ProfileMetadata.from_wire(data)
+        self.profile = OpenedProfile(self.profile.name, saved.version)
+        return saved
 
     def create_live_view_grant(
         self,
@@ -335,6 +389,7 @@ class BrowserSession:
         fps: int | None = None,
         idempotency_key: str | None = None,
     ) -> LiveViewGrant:
+        """A link to the live page, for a person. ``mode="interactive"`` lets them click and type."""
         body: dict[str, Any] = {"op": "issue", "scope": "live_view", "mode": mode}
         if ttl_ms is not None:
             body["ttlMs"] = int(ttl_ms)
@@ -383,6 +438,7 @@ class BrowserSession:
         *,
         timeout: float = 15.0,
     ) -> bytes | None:
+        """One picture from a live view, or ``None`` when there is none yet."""
         self.transport._ensure_open()
         token = grant_or_token.token if isinstance(grant_or_token, LiveViewGrant) else grant_or_token
         if isinstance(grant_or_token, LiveViewGrant) and grant_or_token.frame_path:
@@ -411,6 +467,7 @@ class BrowserSession:
         extensions: Sequence[str] | None = None,
         idempotency_key: str | None = None,
     ) -> CdpGrant:
+        """An address for a CDP driver. ``compatibility="playwright"`` lets an unmodified Playwright connect."""
         body: dict[str, Any] = {"op": "issue", "scope": scope}
         if ttl_ms is not None:
             body["ttlMs"] = int(ttl_ms)
@@ -456,6 +513,7 @@ class BrowserSession:
         )
 
     def revoke_grant(self, grant_id: str) -> None:
+        """Ends a live view or a CDP address before its time."""
         self.transport.control({"op": "revoke", "grantId": grant_id})
 
     def close(self, *, reason: str = "client_ended") -> None:
@@ -466,6 +524,8 @@ class BrowserSession:
 
 
 class Belljar:
+    """Opens sessions, on a server or on this machine. ``create_browser()`` makes one."""
+
     def __init__(
         self,
         *,
@@ -473,7 +533,6 @@ class Belljar:
         api_key: str | None = None,
         binary_path: str | os.PathLike[str] | None = None,
         runtime_dir: str | os.PathLike[str] | None = None,
-        allow_loopback_egress: bool = False,
         idle_shutdown_ms: int | None = None,
         stop_daemon_on_close: bool = False,
     ) -> None:
@@ -481,7 +540,6 @@ class Belljar:
         self._api_key = api_key.strip() if api_key else os.environ.get("BELLJAR_API_KEY", "").strip() or None
         self._binary_path = binary_path
         self._runtime_dir = runtime_dir
-        self._allow_loopback_egress = allow_loopback_egress
         self._idle_shutdown_ms = idle_shutdown_ms
         self._stop_daemon_on_close = stop_daemon_on_close
         self._resolved: ResolvedEndpoint | None = None
@@ -500,13 +558,12 @@ class Belljar:
             return self._resolved, self._http
         if self._endpoint:
             if not self._api_key:
-                raise ValueError("Remote endpoint requires api_key or BELLJAR_API_KEY")
+                raise ValueError(f"{self._endpoint} needs a key: set BELLJAR_API_KEY or pass api_key")
             resolved = ResolvedEndpoint(endpoint=self._endpoint, api_key=self._api_key, is_local=False)
         else:
             resolved = resolve_or_start_local_daemon(
                 binary_path=self._binary_path,
                 runtime_dir=self._runtime_dir,
-                allow_loopback_egress=self._allow_loopback_egress,
                 idle_shutdown_ms=self._idle_shutdown_ms,
             )
         http = HttpClient(resolved.endpoint)
@@ -515,6 +572,7 @@ class Belljar:
         return resolved, http
 
     def version(self) -> dict[str, Any]:
+        """What the server runs."""
         _, http = self._ensure_endpoint()
         _, data, _ = http.request_json("GET", "/v1/version", timeout=10.0)
         return data
@@ -524,18 +582,24 @@ class Belljar:
         *,
         allow: Sequence[str] | None = None,
         egress: dict[str, Any] | None = None,
-        ttl_ms: int = 60_000,
+        ttl_ms: int = 300_000,
         capability: Literal["read", "interact", "full"] = "full",
         ready_timeout_s: float = 30.0,
-        profile: str | ProfileOptions | dict[str, Any] | None = None,
-        profile_allowed_origins: Sequence[str] | None = None,
+        profile: str | None = None,
     ) -> BrowserSession:
+        """Opens a session that reaches only the sites in ``allow``, or the public internet with ``["*"]``.
+
+        ``profile`` names a saved login, such as ``"acct"``. The session starts with its cookies and storage, or empty
+        the first time: ``session.profile.is_new`` says which, and ``session.save_profile()`` saves it. The session
+        ends after ``ttl_ms`` at the latest.
+        """
         resolved, http = self._ensure_endpoint()
         payload: dict[str, Any] = {"ttlMs": int(ttl_ms)}
         merged_egress = _split_egress(allow, egress)
         if merged_egress is not None:
             payload["egress"] = merged_egress
-        payload.update(_resolve_profile_fields(profile, profile_allowed_origins))
+        if profile is not None:
+            payload["profileId"] = profile
         held = HeldSession(http, resolved.api_key, payload, self._held)
         created = held.open()
         try:
@@ -597,7 +661,7 @@ class Belljar:
             handle=handle,
             generation=grant_gen,
             transport=transport,
-            profile_version=status_obj.get("profileVersion"),
+            profile=OpenedProfile(**opened) if (opened := status_obj.get("profile")) else None,
         )
 
     def close(self) -> None:
@@ -631,16 +695,20 @@ def create_browser(
     api_key: str | None = None,
     binary_path: str | os.PathLike[str] | None = None,
     runtime_dir: str | os.PathLike[str] | None = None,
-    allow_loopback_egress: bool = False,
     idle_shutdown_ms: int | None = None,
     stop_daemon_on_close: bool = False,
 ) -> Belljar:
+    """Opens sessions on the server that ``endpoint`` or ``BELLJAR_ENDPOINT`` names, or else on this machine.
+
+    A server wants the key in ``api_key`` or ``BELLJAR_API_KEY``. On this machine a private server of your own starts
+    with the first session and ends a minute after the last; it runs this clone of Belljar or the ``belljar`` on
+    ``PATH``, or what ``binary_path`` or ``BELLJAR_BIN`` names.
+    """
     return Belljar(
         endpoint=endpoint,
         api_key=api_key,
         binary_path=binary_path,
         runtime_dir=runtime_dir,
-        allow_loopback_egress=allow_loopback_egress,
         idle_shutdown_ms=idle_shutdown_ms,
         stop_daemon_on_close=stop_daemon_on_close,
     )

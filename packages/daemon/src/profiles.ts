@@ -6,6 +6,7 @@ import {
   type EncryptedProfileStore,
   type LoadedProfile,
   ProfileAuthError,
+  ProfileError,
   ProfileVersionConflictError,
 } from "@belljar/runtime";
 import { forbidden } from "./auth.ts";
@@ -53,24 +54,46 @@ export function artifactProfiles(store: ArtifactStore): AsyncProfileStorage {
 }
 
 export function profileRefusal(error: unknown): unknown {
-  if (error instanceof ProfileVersionConflictError)
-    return new HttpError(409, "stale_generation", "profile_version_conflict");
+  if (error instanceof ProfileError) {
+    const { reason, message } = error;
+    const isOurs = reason === "key_missing" || reason === "key_invalid";
+    // Where things are on this machine is for whoever runs it.
+    if (isOurs) console.error(`belljar-daemon: ${message}`);
+    return new HttpError(
+      isOurs ? 500 : 409,
+      isOurs ? "internal_error" : "bad_request",
+      `profile_${reason}`,
+      undefined,
+      {
+        retryable: false,
+        message: isOurs
+          ? "The server has no good key for its saved logins; its log says which file"
+          : message,
+      },
+    );
+  }
   return error instanceof ProfileAuthError ? forbidden(`profile_${error.reason}`) : error;
 }
 
-/** Someone else's profile answers like one that does not exist. */
+/** Undefined when nothing was saved under that name yet. Someone else's answers the same. */
 export async function loadProfile(
   store: EncryptedProfileStore | undefined,
   audit: AuditLog,
   principalId: string,
   profileId: string,
-  allowedOrigins?: readonly string[],
-): Promise<LoadedProfile> {
+): Promise<LoadedProfile | undefined> {
   if (!store) throw badRequest("profile_store_unavailable");
-  const loaded = await store.loadAsync({ principalId, profileId, allowedOrigins }).catch((error: unknown) => {
+  const loaded = await store.loadAsync({ principalId, profileId }).catch((error: unknown) => {
     throw profileRefusal(error);
   });
-  if (!loaded) throw new HttpError(404, "not_found", "profile_not_found");
+  if (!loaded) return undefined;
   audit.record({ event: "profile.loaded", principalId, resourceId: profileId, outcome: "ok" });
+  return loaded;
+}
+
+/** For a request that is about that login. */
+export async function requireProfile(...asked: Parameters<typeof loadProfile>): Promise<LoadedProfile> {
+  const loaded = await loadProfile(...asked);
+  if (!loaded) throw new HttpError(404, "not_found", "profile_not_found");
   return loaded;
 }

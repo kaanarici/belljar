@@ -302,28 +302,25 @@ class CatalogUnitTest(unittest.TestCase):
         try:
             os.environ.pop(ENV_SESSION_OWNERS, None)
             args_off = build_daemon_start_args(
-                "/bin/belljar",
+                ["/bin/belljar"],
                 idle_shutdown_ms=60_000,
                 key_path=key,
                 locator_path=locator,
                 journal_path=journal,
-                allow_loopback_egress=True,
             )
             self.assertNotIn("--owner-dir", args_off)
             self.assertIn("--allow-loopback-egress", args_off)
 
             os.environ[ENV_SESSION_OWNERS] = "1"
             args_on = build_daemon_start_args(
-                "/bin/belljar",
+                ["/bin/belljar"],
                 idle_shutdown_ms=60_000,
                 key_path=key,
                 locator_path=locator,
                 journal_path=journal,
-                allow_loopback_egress=False,
             )
             idx = args_on.index("--owner-dir")
             self.assertEqual(args_on[idx + 1], str(rt / DAEMON_OWNER_DIR))
-            self.assertNotIn("--allow-loopback-egress", args_on)
         finally:
             if prev is None:
                 os.environ.pop(ENV_SESSION_OWNERS, None)

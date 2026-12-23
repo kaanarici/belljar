@@ -40,6 +40,7 @@ const ONCE: ReadonlySet<Contracts.OpName> = new Set([
   "tabOpen",
   "tabSwitch",
   "tabClose",
+  "waitForDownload",
   "setDialogPolicy",
   "handoffPause",
   "handoffResume",
@@ -82,7 +83,6 @@ export interface RemoteSessionState {
 
 export class RemoteSession implements Backend.SessionBackend {
   readonly isRemote = true;
-  readonly downloadDirectory = null;
   readonly handle: string;
   readonly lease: Contracts.ReadyLease;
   readonly readiness: Contracts.ReadinessReceipt;
@@ -90,7 +90,7 @@ export class RemoteSession implements Backend.SessionBackend {
   readonly humanize?: boolean | Contracts.HumanizeOptions;
   readonly renderProfile?: Contracts.RenderProfile;
   readonly egressPolicy?: Contracts.EgressPolicy;
-  readonly profileVersion?: number;
+  readonly profile?: Contracts.OpenedProfile;
   readonly capability: Contracts.ControlCapability;
   readonly secrets?: Backend.SessionSecrets;
   readonly #files: RemoteFiles;
@@ -122,7 +122,7 @@ export class RemoteSession implements Backend.SessionBackend {
     this.humanize = ready.humanize;
     this.renderProfile = ready.persona?.renderProfile ?? renderProfile;
     this.egressPolicy = status.egress;
-    this.profileVersion = status.profileVersion;
+    this.profile = status.profile;
     this.capability = grant.capability;
     this.#meta = meta;
     this.#access = {
@@ -397,8 +397,8 @@ export class RemoteSession implements Backend.SessionBackend {
 
   // Files
 
-  enableDownloads = async (): Promise<null> => null;
-  downloads = (): Contracts.DownloadReceipt[] => [];
+  waitForDownload = (timeoutMs?: number): Promise<Contracts.LeaseDownloadEntry> =>
+    this.#call("waitForDownload", { timeoutMs });
   listDownloads = (): Promise<Contracts.LeaseDownloadEntry[]> => this.#files.downloads();
   downloadFile = (filename: string, destPath?: string): Promise<Contracts.DownloadedFile> =>
     this.#files.download(filename, destPath);
@@ -458,7 +458,7 @@ export class RemoteSession implements Backend.SessionBackend {
 
   #secrets(): Backend.SessionSecrets {
     return {
-      register: (name, value, { principalId: _, ...scope }) =>
+      register: (name, value, scope) =>
         this.#json("/secrets", { method: "POST", json: { ...scope, name, value } }),
       list: async () => [...(await this.#json<Contracts.ListLeaseSecretsReply>("/secrets")).secrets],
       delete: async (name) => {
@@ -471,8 +471,11 @@ export class RemoteSession implements Backend.SessionBackend {
     this.#json("/proxy", { method: "POST", json: request });
   setRequestHook = refused("setRequestHook");
   cookieHeader = refused("cookieHeader");
-  waitForDownload = refused("waitForDownload");
-  captureProfileData = refused("captureProfileData");
+  saveProfile = (
+    profileId: string,
+    options: Backend.SaveProfileOptions,
+  ): Promise<Contracts.EncryptedProfileMetadata> =>
+    this.#json("/profile/save", { method: "POST", json: { profileId, ...options } });
   exportRecording(): never {
     throw new UnsupportedRemoteOperationError("exportRecording");
   }

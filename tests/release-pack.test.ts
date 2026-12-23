@@ -28,7 +28,7 @@ test("the packed CLI is healthy and runs sessions in processes of their own", as
   execFileSync("tar", ["-xzf", join(out, `belljar-cli-${version}.tgz`), "-C", install]);
   const belljar = join(install, "package/bin/belljar");
   const [key, locator] = ["belljar_sk_packed_0123456789", join(work, "locator.json")];
-  const env = { ...process.env, BELLJAR_HOME: home, BELLJAR_DAEMON_API_KEY: key };
+  const env = { ...process.env, BELLJAR_HOME: home, BELLJAR_API_KEY: key };
   const doctor = Bun.spawnSync([process.execPath, belljar, "doctor", "--json"], {
     cwd: work,
     env,

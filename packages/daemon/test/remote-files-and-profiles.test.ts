@@ -223,7 +223,7 @@ describe("remote lease files and encrypted profiles", () => {
   const profileDir = mkdtempSync(join(tmpdir(), "belljar-profiles-"));
   const profileArtifacts = localArtifacts(profileDir);
   afterAll(() => rmSync(profileDir, { recursive: true, force: true }));
-  const startNode = (encryptionKey?: Uint8Array, onControl?: (control: QuietBrowserControl) => void) => {
+  const startNode = (masterKey?: Uint8Array, onControl?: (control: QuietBrowserControl) => void) => {
     const provider = new LocalLeaseProvider({ warmPoolSize: 0, maxConcurrent: 2 });
     if (onControl) {
       const acquire = provider.acquire.bind(provider);
@@ -248,7 +248,8 @@ describe("remote lease files and encrypted profiles", () => {
         { keyId: "key-b", key: API_KEY_B, principalId: "tenant-beta", allowLoopbackOrigins: [fixtureOrigin] },
       ],
       capacityReaderKeys: [CAP_KEY],
-      ...(encryptionKey ? { encryptionKey, artifacts: profileArtifacts } : {}),
+      profiles:
+        masterKey && new EncryptedProfileStore({ masterKey, storage: artifactProfiles(profileArtifacts) }),
     });
   };
   const egress = () => ({ egress: { allowLoopbackOrigins: [fixtureOrigin] } });
@@ -400,24 +401,26 @@ describe("remote lease files and encrypted profiles", () => {
       expect(await errorOf(stale)).toMatchObject({ status: 409, reason: "profile_version_conflict" });
       await deleteLease(first);
 
-      // Another principal cannot load the profile, and saving the same id creates its own.
-      const crossLoad = await fetch(`${daemon.origin}/v1/leases`, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${API_KEY_B}`,
-          "content-type": "application/json",
-          "idempotency-key": "p2",
-        },
-        body: JSON.stringify({ ttlMs: 60_000, ...egress(), profileId: "acct" }),
-      });
-      expect(await errorOf(crossLoad)).toMatchObject({ status: 404, reason: "profile_not_found" });
-      const beta = await createLease(daemon.origin, API_KEY_B, "p3", egress());
+      // For another principal the name is new, and saving under it creates its own.
+      const beta = await createLease(daemon.origin, API_KEY_B, "p3", { ...egress(), profileId: "acct" });
+      const betaAuth = { headers: { authorization: `Bearer ${API_KEY_B}` } };
+      const status = await fetch(`${daemon.origin}/v1/leases/${enc(beta.handle)}`, betaAuth);
+      expect(((await status.json()) as LeaseStatus).profile).toEqual({ name: "acct", version: 0 });
       const betaSession = (
         await control<ControlAttachReply>(beta, beta.owner, { op: "attach", capability: "full" })
       ).grant.token;
+      const blank = await leaseFetch(beta, "/profile/save", betaSession, {
+        method: "POST",
+        body: JSON.stringify({ profileId: "acct" }),
+      });
+      expect(blank.status).toBe(409);
+      expect(((await blank.json()) as { error: object }).error).toMatchObject({
+        reason: "profile_no_page",
+        message: expect.stringContaining("Open the site and sign in first"),
+      });
       await op(beta, betaSession, {
         op: "goto",
-        args: { url: `${fixtureOrigin}/`, options: { waitUntil: "load" } },
+        args: { url: `${fixtureOrigin}/set`, options: { waitUntil: "load" } },
       });
       const crossSave = await leaseFetch(beta, "/profile/save", betaSession, {
         method: "POST",
@@ -434,7 +437,6 @@ describe("remote lease files and encrypted profiles", () => {
       const second = await createLease(daemon.origin, API_KEY_A, "p4", {
         ...egress(),
         profileId: "acct",
-        profileAllowedOrigins: [fixtureOrigin],
       });
       const session2 = (
         await control<ControlAttachReply>(second, second.owner, { op: "attach", capability: "full" })
@@ -518,7 +520,6 @@ describe("remote lease files and encrypted profiles", () => {
           ttlMs: 60_000,
           ...egress(),
           profileId: "race",
-          profileAllowedOrigins: [fixtureOrigin],
         }),
       });
       const reply = (await res.json()) as CreateReply;
@@ -614,7 +615,6 @@ describe("remote lease files and encrypted profiles", () => {
       const restored = await createLease(routerOrigin, API_KEY_A, "r2", {
         ...egress(),
         profileId: "routed",
-        profileAllowedOrigins: [fixtureOrigin],
       });
       const session2 = (
         await control<ControlAttachReply>(restored, restored.owner, { op: "attach", capability: "full" })

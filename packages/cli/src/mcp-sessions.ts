@@ -179,7 +179,8 @@ export class McpSessions {
   }
   get browser(): BelljarBrowser {
     const { maxSessions = DEFAULT_MAX_SESSIONS, createBrowser: create } = this.limits;
-    this.#browser ??= create?.() ?? createBrowser({ warmPoolSize: 0, maxConcurrent: maxSessions });
+    this.#browser ??=
+      create?.() ?? createBrowser({ endpoint: "", warmPoolSize: 0, maxConcurrent: maxSessions });
     return this.#browser;
   }
   get all(): McpSession[] {
@@ -293,7 +294,6 @@ export class McpSessions {
     const session = await this.browser.open({
       allow,
       egressPolicy,
-      enableDownloads: true,
       enablePdfViewer,
       extensionIds,
       ttlMs,

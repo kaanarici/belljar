@@ -223,7 +223,7 @@ describe("downloads, uploads and PDF across SDK, CLI and MCP (real daemon + Chro
     async (domain) => {
       const browser = createBrowser({ warmPoolSize: 0, maxConcurrent: 1 });
       try {
-        const session = await browser.open({ allow: [origin], enableDownloads: true });
+        const session = await browser.open({ allow: [origin] });
         const ep = await session.openCdpEndpoint({ compatibility: "playwright" });
         const ws = new WebSocket(ep.wsEndpoint, { headers: { ...ep.headers } } as unknown as string[]);
         await once(ws as unknown as EventTarget, "open");
@@ -241,17 +241,12 @@ describe("downloads, uploads and PDF across SDK, CLI and MCP (real daemon + Chro
           .catch((e: { reason?: string }) => expect(e.reason).toBe("controller_busy"));
         await session.goto(`${origin}/`);
         await session.act({ op: "click", target: "#v1" });
-        await session.waitForDownload(10_000);
+        const first = await session.waitForDownload();
         await session.act({ op: "click", target: "#v2" });
-        const listed = await until(
-          () => session.listDownloads(),
-          (d) => d.length === 2,
-          "two same-name files on disk",
-        );
-        expect(new Set(listed.map((d) => d.sha256))).toEqual(EXPECTED.get("report.txt") as Set<string>);
-        expect(new Set(session.downloads().map((r) => r.sha256))).toEqual(
-          EXPECTED.get("report.txt") as Set<string>,
-        );
+        const second = await session.waitForDownload();
+        const hashes = EXPECTED.get("report.txt") as Set<string>;
+        expect(new Set([first.sha256, second.sha256])).toEqual(hashes);
+        expect(new Set((await session.listDownloads()).map((d) => d.sha256))).toEqual(hashes);
         await session.close();
       } finally {
         await browser.close();

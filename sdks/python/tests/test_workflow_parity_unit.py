@@ -7,28 +7,35 @@ import hashlib
 import http.server
 import io
 import json
+import os
+import re
+import tempfile
 import threading
 import unittest
 import urllib.error
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from belljar import (
+    ActionRefusalError,
+    Belljar,
     BelljarHttpError,
     BrowserSession,
     CdpGrant,
+    create_browser,
     DownloadEntry,
     HandoffCancelResult,
     HandoffDetection,
     HandoffPauseResult,
     HandoffResumeResult,
     LiveViewGrant,
+    OpenedProfile,
     ProfileMetadata,
-    ProfileOptions,
     ScreenshotResult,
+    Snapshot,
     TabInfo,
     UploadReceipt,
-    create_browser,
 )
 from belljar.held import HeldSession
 from belljar.transport import HttpClient, HttpSessionTransport, MAX_RESPONSE_BYTES
@@ -374,7 +381,7 @@ class WorkflowParityUnitTest(unittest.TestCase):
         srv = _StubServer(handle)
         try:
             sess = _make_session(srv.origin)
-            receipt = sess.upload("payload.bin", raw_blob)
+            receipt = sess.upload_file("payload.bin", raw_blob)
             self.assertEqual(
                 receipt,
                 UploadReceipt(
@@ -387,10 +394,16 @@ class WorkflowParityUnitTest(unittest.TestCase):
             )
             self.assertEqual(srv.requests[-1]["headers"]["authorization"], "Bearer sess_tok")
 
-            with self.assertRaises(BelljarHttpError) as bad_up:
-                sess.upload("../bad", b"x")
-            self.assertEqual(bad_up.exception.status, 400)
-            self.assertEqual(bad_up.exception.reason, "invalid_filename")
+            with tempfile.TemporaryDirectory() as tmp:
+                mine = Path(tmp) / "payload.bin"
+                mine.write_bytes(raw_blob)
+                self.assertEqual(sess.upload_file(mine), receipt)
+                with self.assertRaises(FileNotFoundError):
+                    sess.upload_file(Path(tmp) / "missing.bin")
+                saved = sess.download_file("report final.bin", Path(tmp) / "out.bin")
+                self.assertEqual((saved.bytes, saved.sha256, saved.data), (len(raw_blob), blob_sha, None))
+                self.assertEqual(Path(saved.path or "").read_bytes(), raw_blob)
+                self.assertEqual(sorted(os.listdir(tmp)), ["out.bin", "payload.bin"])
 
             entries = sess.list_downloads()
             self.assertEqual(
@@ -405,21 +418,16 @@ class WorkflowParityUnitTest(unittest.TestCase):
                 ],
             )
 
-            got = sess.download("report final.bin")
-            self.assertEqual(got, raw_blob)
-
-            with self.assertRaises(BelljarHttpError) as too_big:
-                sess.download("report final.bin", max_bytes=16)
-            self.assertEqual(too_big.exception.status, 413)
-            self.assertEqual(too_big.exception.code, "payload_too_large")
+            got = sess.download_file("report final.bin")
+            self.assertEqual((got.data, got.sha256), (raw_blob, blob_sha))
 
             with self.assertRaises(BelljarHttpError) as bad_dl:
-                sess.download("a/b")
+                sess.download_file("a/b")
             self.assertEqual(bad_dl.exception.status, 400)
             self.assertEqual(bad_dl.exception.reason, "invalid_filename")
 
             with self.assertRaises(BelljarHttpError) as missing_dl:
-                sess.download("missing.bin")
+                sess.download_file("missing.bin")
             self.assertEqual(missing_dl.exception.status, 404)
         finally:
             srv.close()
@@ -437,6 +445,7 @@ class WorkflowParityUnitTest(unittest.TestCase):
                             "ready": True,
                             "generation": 1,
                             "owner": {"token": "owner_tok"},
+                            "profile": {"name": "acct-1", "version": 0},
                         },
                     },
                 )
@@ -470,14 +479,13 @@ class WorkflowParityUnitTest(unittest.TestCase):
             with create_browser(endpoint=srv.origin, api_key="api-key") as browser:
                 with browser.open(
                     allow=["http://127.0.0.1:9000"],
-                    profile=ProfileOptions(profile_id="acct-1", allowed_origins=["http://127.0.0.1:9000"]),
+                    profile="acct-1",
                 ) as sess:
-                    create_req = srv.requests[0]
-                    self.assertEqual(create_req["body"]["profileId"], "acct-1")
-                    self.assertEqual(create_req["body"]["profileAllowedOrigins"], ["http://127.0.0.1:9000"])
+                    self.assertEqual(srv.requests[0]["body"]["profileId"], "acct-1")
+                    self.assertEqual(sess.profile, OpenedProfile("acct-1", 0))
+                    self.assertTrue(sess.profile.is_new)
 
                     meta = sess.save_profile(
-                        "acct-1",
                         allowed_origins=["http://127.0.0.1:9000"],
                         expected_version=1,
                     )
@@ -497,29 +505,45 @@ class WorkflowParityUnitTest(unittest.TestCase):
                     save_req = srv.requests[-1]
                     self.assertEqual(save_req["headers"]["authorization"], "Bearer sess_tok")
                     self.assertEqual(save_req["body"]["expectedVersion"], 1)
+                    self.assertEqual((sess.profile.version, sess.profile.is_new), (2, False))
 
                     with self.assertRaises(BelljarHttpError) as conflict:
-                        sess.save_profile("acct-1", expected_version=0)
+                        sess.save_profile(expected_version=0)
                     self.assertEqual(conflict.exception.status, 409)
                     self.assertEqual(conflict.exception.reason, "profile_version_conflict")
                     self.assertEqual(srv.requests[-1]["body"]["expectedVersion"], 0)
 
-                # String profile + profile_allowed_origins
-                srv.requests.clear()
-                with browser.open(profile="acct-2", profile_allowed_origins=["https://example.com"]):
-                    self.assertEqual(srv.requests[0]["body"]["profileId"], "acct-2")
-                    self.assertEqual(srv.requests[0]["body"]["profileAllowedOrigins"], ["https://example.com"])
-
-                # Dict profile form
-                srv.requests.clear()
-                with browser.open(profile={"profileId": "acct-3", "allowedOrigins": ["https://example.org"]}):
-                    self.assertEqual(srv.requests[0]["body"]["profileId"], "acct-3")
-                    self.assertEqual(srv.requests[0]["body"]["profileAllowedOrigins"], ["https://example.org"])
-
-                with self.assertRaises(ValueError):
-                    browser.open(profile_allowed_origins=["https://example.com"])
         finally:
             srv.close()
+
+    def test_a_secret_that_is_not_set_and_a_profile_that_was_not_named_say_so(self) -> None:
+        sess = _make_session("http://127.0.0.1:1")
+        for value in (None, ""):
+            with self.assertRaisesRegex(ValueError, "pw is empty"):
+                sess.register_secret("pw", value, allowed_origins=["https://example.com"])
+        with self.assertRaisesRegex(ValueError, "open it with open"):
+            sess.save_profile()
+
+    def test_find_means_the_one_that_has_exactly_this_name(self) -> None:
+        nodes = {
+            "@e1": {"ref": "@e1", "role": "button", "name": "Send"},
+            "@e2": {"ref": "@e2", "role": "button", "name": "Send later"},
+            "@e3": {"ref": "@e3", "role": "link", "name": "Go  home", "tag": "a"},
+        }
+        snap = Snapshot(tree="", nodes=nodes)
+        self.assertEqual(snap.find(role="button", name="send"), nodes["@e1"])
+        self.assertEqual(snap.find(name="go home"), nodes["@e3"])
+        self.assertEqual(snap.find(name=re.compile("later$")), nodes["@e2"])
+        self.assertIsNone(snap.find(role="button", name="Cancel"))
+        self.assertEqual(len(snap.find_all(role="button")), 2)
+        with self.assertRaisesRegex(ActionRefusalError, '2 elements match: button "Send" @e1') as several:
+            snap.find(role="button")
+        self.assertEqual(several.exception.reason, "ambiguous_ref")
+
+    def test_every_public_method_says_what_it_does(self) -> None:
+        for owner in (Belljar, BrowserSession, Snapshot):
+            silent = [name for name, one in vars(owner).items() if not name.startswith("_") and callable(one) and not one.__doc__]
+            self.assertEqual((owner.__name__, silent, bool(owner.__doc__)), (owner.__name__, [], True))
 
     def test_live_view_and_cdp_grants_frame_and_revoke(self) -> None:
         frame_calls = 0
@@ -671,9 +695,12 @@ class WorkflowParityUnitTest(unittest.TestCase):
             lambda: sess.resume_handoff(),
             lambda: sess.cancel_handoff(),
             lambda: sess.list_downloads(),
-            lambda: sess.download("a.bin"),
-            lambda: sess.upload("a.bin", b"hi"),
-            lambda: sess.save_profile("p1"),
+            lambda: sess.wait_for_download(),
+            lambda: sess.download_file("a.bin"),
+            lambda: sess.upload_file("a.bin", b"hi"),
+            lambda: sess.register_secret("pw", "longer", allowed_origins=[]),
+            lambda: sess.list_secrets(),
+            lambda: sess.delete_secret("pw"),
             lambda: sess.create_live_view_grant(),
             lambda: sess.fetch_live_frame("tok"),
             lambda: sess.create_cdp_grant(),

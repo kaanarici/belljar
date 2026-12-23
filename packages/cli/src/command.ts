@@ -54,6 +54,7 @@ export const FLAGS: AdviceWords = {
   look: `"belljar browse snapshot" shows what is on the page`,
   allow: (origin) => `Allow it with --allow ${origin}`,
   takeBack: `If this pause is yours, end it with "belljar browse resume"; if a person is reviewing the page, wait for them`,
+  giveFile: `Give it one with "belljar browse upload <file>", and use the path that prints`,
 };
 
 /** Any error as the end of a command. `otherwise` is the code of one that is not ours. */

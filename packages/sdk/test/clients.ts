@@ -27,7 +27,8 @@ export interface Said {
   readonly code?: string;
   readonly retryable?: boolean;
   readonly isCancelled?: boolean;
-  readonly profileVersion?: number;
+  /** Of the saved login it was opened with: 0 when it is new, and nothing without one. */
+  readonly profile?: number;
 }
 export interface Client {
   tell(word: Word): Promise<Said>;
@@ -56,7 +57,7 @@ export function typescript(endpoint: string, ...allow: string[]): Client {
       session = await browser.open({ allow });
     },
     "open-with-profile": async () => {
-      session = await browser.open({ allow, profile: { profileId: "work" } });
+      session = await browser.open({ allow, profile: "work" });
     },
     click: () => session?.act({ op: "click", target: "#go" }),
     "click-briefly": () => session?.act({ op: "click", target: "#go" }, { signal: AbortSignal.timeout(500) }),
@@ -69,7 +70,7 @@ export function typescript(endpoint: string, ...allow: string[]): Client {
     tell: async (word) => {
       try {
         await does[word]?.();
-        return { ok: true, profileVersion: session?.profileVersion };
+        return { ok: true, profile: session?.profile?.version };
       } catch (error) {
         const { code, retryable = false } = error as { code?: string; retryable?: boolean };
         return {

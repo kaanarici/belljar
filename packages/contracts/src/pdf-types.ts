@@ -31,11 +31,16 @@ export interface PdfResult {
 
 /** One file in a lease's download directories. */
 export interface LeaseDownloadEntry {
+  /** On the disk, and unique. `downloadFile` takes it. */
   filename: string;
   bytes: number;
   sha256: string;
-  suggestedFilename?: string;
+  /** What the site called it. */
+  suggestedFilename: string;
 }
+
+/** The longest one `waitForDownload` may take. */
+export const MAX_DOWNLOAD_WAIT_MS = 10 * 60_000;
 
 /** A file staged where `upload` steps can reach it. */
 export interface LeaseUploadReceipt {

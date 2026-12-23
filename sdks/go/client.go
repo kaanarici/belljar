@@ -73,11 +73,11 @@ type BrowserSession struct {
 	LeaseID    string
 	Handle     string
 	Generation int
-	// ProfileVersion is that of the saved profile it was opened with, or 0.
-	ProfileVersion int
-	Transport      *HTTPSessionTransport
-	Catalog        *CatalogClient
-	closed         atomic.Bool
+	// Profile is the saved login of OpenOptions.Profile, or nil.
+	Profile   *OpenedProfile
+	Transport *HTTPSessionTransport
+	Catalog   *CatalogClient
+	closed    atomic.Bool
 }
 
 // Goto goes to a page. The error is an *ActionRefusalError when it did not load, or when the session may not reach it.
@@ -165,35 +165,39 @@ func (s *BrowserSession) Close(ctx context.Context, reason string) error {
 }
 
 type Options struct {
-	Endpoint            string
-	APIKey              string
-	BinaryPath          string
-	RuntimeDir          string
-	AllowLoopbackEgress bool
-	IdleShutdownMs      int
-	StopDaemonOnClose   *bool
+	// Endpoint is a server's address. Default: BELLJAR_ENDPOINT, and without one a private server on this machine.
+	Endpoint string
+	// APIKey is the server's key. Default: BELLJAR_API_KEY.
+	APIKey            string
+	BinaryPath        string
+	RuntimeDir        string
+	IdleShutdownMs    int
+	StopDaemonOnClose *bool
 }
 
 type OpenOptions struct {
-	Allow        []string
-	Egress       map[string]any
+	// Allow lists the sites the session may reach, or "*" for the public internet.
+	Allow  []string
+	Egress map[string]any
+	// TTLMs is how long the session may last. Default: 5 minutes.
 	TTLMs        int
 	Capability   string
 	ReadyTimeout time.Duration
-	Profile      *ProfileOptions
+	// Profile names a saved login, such as "acct". The session starts with its cookies and storage, or empty the first
+	// time: session.Profile.IsNew() says which, and SaveProfile saves it.
+	Profile string
 }
 
 type Belljar struct {
-	endpoint            string
-	apiKey              string
-	binaryPath          string
-	runtimeDir          string
-	allowLoopbackEgress bool
-	idleShutdownMs      int
-	stopDaemonOnClose   *bool
-	resolved            *ResolvedEndpoint
-	http                *HTTPClient
-	sessions            holder
+	endpoint          string
+	apiKey            string
+	binaryPath        string
+	runtimeDir        string
+	idleShutdownMs    int
+	stopDaemonOnClose *bool
+	resolved          *ResolvedEndpoint
+	http              *HTTPClient
+	sessions          holder
 }
 
 func CreateBrowser(opts Options) *Belljar {
@@ -206,13 +210,12 @@ func CreateBrowser(opts Options) *Belljar {
 		apiKey = strings.TrimSpace(os.Getenv("BELLJAR_API_KEY"))
 	}
 	return &Belljar{
-		endpoint:            endpoint,
-		apiKey:              apiKey,
-		binaryPath:          opts.BinaryPath,
-		runtimeDir:          opts.RuntimeDir,
-		allowLoopbackEgress: opts.AllowLoopbackEgress,
-		idleShutdownMs:      opts.IdleShutdownMs,
-		stopDaemonOnClose:   opts.StopDaemonOnClose,
+		endpoint:          endpoint,
+		apiKey:            apiKey,
+		binaryPath:        opts.BinaryPath,
+		runtimeDir:        opts.RuntimeDir,
+		idleShutdownMs:    opts.IdleShutdownMs,
+		stopDaemonOnClose: opts.StopDaemonOnClose,
 	}
 }
 
@@ -230,16 +233,15 @@ func (b *Belljar) ensureEndpoint(ctx context.Context) (*ResolvedEndpoint, *HTTPC
 	var resolved *ResolvedEndpoint
 	if b.endpoint != "" {
 		if b.apiKey == "" {
-			return nil, nil, errors.New("remote endpoint requires APIKey or BELLJAR_API_KEY")
+			return nil, nil, fmt.Errorf("%s needs a key: set BELLJAR_API_KEY or Options.APIKey", b.endpoint)
 		}
 		resolved = &ResolvedEndpoint{Endpoint: b.endpoint, APIKey: b.apiKey, IsLocal: false}
 	} else {
 		var err error
 		resolved, err = ResolveOrStartLocalDaemon(ctx, LocalDaemonOptions{
-			BinaryPath:          b.binaryPath,
-			RuntimeDir:          b.runtimeDir,
-			AllowLoopbackEgress: b.allowLoopbackEgress,
-			IdleShutdownMs:      b.idleShutdownMs,
+			BinaryPath:     b.binaryPath,
+			RuntimeDir:     b.runtimeDir,
+			IdleShutdownMs: b.idleShutdownMs,
 		})
 		if err != nil {
 			return nil, nil, err
@@ -288,7 +290,7 @@ func (b *Belljar) Open(ctx context.Context, opts OpenOptions) (*BrowserSession, 
 	}
 	ttlMs := opts.TTLMs
 	if ttlMs <= 0 {
-		ttlMs = 60_000
+		ttlMs = 300_000
 	}
 	capability := opts.Capability
 	if capability == "" {
@@ -302,14 +304,8 @@ func (b *Belljar) Open(ctx context.Context, opts OpenOptions) (*BrowserSession, 
 	if merged := splitEgress(opts.Allow, opts.Egress); merged != nil {
 		payload["egress"] = merged
 	}
-	if opts.Profile != nil {
-		if strings.TrimSpace(opts.Profile.ProfileID) == "" {
-			return nil, errors.New("profile requires a non-empty ProfileID")
-		}
-		payload["profileId"] = opts.Profile.ProfileID
-		if len(opts.Profile.AllowedOrigins) > 0 {
-			payload["profileAllowedOrigins"] = opts.Profile.AllowedOrigins
-		}
+	if opts.Profile != "" {
+		payload["profileId"] = opts.Profile
 	}
 	held := b.sessions.hold(httpClient, resolved.APIKey, payload)
 	created, err := held.open(ctx)
@@ -377,16 +373,19 @@ func attach(ctx context.Context, resolved *ResolvedEndpoint, httpClient *HTTPCli
 		kind = "local"
 	}
 	transport := NewHTTPSessionTransport(httpClient, handle, grantGen, grantToken, kind)
-	profileVersion, _ := statusObj["profileVersion"].(float64)
+	var profile *OpenedProfile
+	if err := decodeWireValue(statusObj["profile"], &profile); err != nil {
+		return nil, fmt.Errorf("decode the session's profile: %w", err)
+	}
 	return &BrowserSession{
-		http:           httpClient,
-		held:           held,
-		LeaseID:        held.leaseID,
-		Handle:         handle,
-		Generation:     grantGen,
-		ProfileVersion: int(profileVersion),
-		Transport:      transport,
-		Catalog:        NewCatalogClient(transport),
+		http:       httpClient,
+		held:       held,
+		LeaseID:    held.leaseID,
+		Handle:     handle,
+		Generation: grantGen,
+		Profile:    profile,
+		Transport:  transport,
+		Catalog:    NewCatalogClient(transport),
 	}, nil
 }
 

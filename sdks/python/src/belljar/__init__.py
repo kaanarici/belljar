@@ -11,11 +11,13 @@ from ._generated import (
 from .client import Belljar, BrowserSession, create_browser
 from .errors import BelljarHttpError, CatalogOpError, SessionsLeftOpenError
 from .refusals import ActionRefusalError, EgressRefusedError
+from .snapshot import Snapshot
 from .transport import stop_local_daemon
 from .types import (
     CdpCompatibility,
     CdpGrant,
     CdpScope,
+    DownloadedFile,
     DownloadEntry,
     HandoffCancelResult,
     HandoffDetection,
@@ -27,9 +29,10 @@ from .types import (
     LiveViewGrant,
     LiveViewMode,
     LoopbackCdpTicket,
+    OpenedProfile,
     ProfileMetadata,
-    ProfileOptions,
     ScreenshotResult,
+    SecretHandle,
     TabInfo,
     UploadReceipt,
 )
@@ -49,6 +52,7 @@ __all__ = [
     "CdpGrant",
     "CdpScope",
     "DownloadEntry",
+    "DownloadedFile",
     "EgressRefusedError",
     "HandoffCancelResult",
     "HandoffDetection",
@@ -60,10 +64,12 @@ __all__ = [
     "LiveViewGrant",
     "LiveViewMode",
     "LoopbackCdpTicket",
+    "OpenedProfile",
     "ProfileMetadata",
-    "ProfileOptions",
     "ScreenshotResult",
+    "SecretHandle",
     "SessionsLeftOpenError",
+    "Snapshot",
     "TabInfo",
     "UploadReceipt",
     "create_browser",

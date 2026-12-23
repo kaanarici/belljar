@@ -10,6 +10,7 @@ export * from "./graduated-read.ts";
 export * from "./handoff.ts";
 export * from "./live-view.ts";
 export * from "./model/index.ts";
+export { openProfileFolder, type ProfilePlace, parseProfileKey } from "./profile-folder.ts";
 export * from "./profiles.ts";
 export * from "./receipts.ts";
 export * from "./recording-export.ts";

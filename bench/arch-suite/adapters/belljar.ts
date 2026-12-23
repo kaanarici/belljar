@@ -368,7 +368,6 @@ export class BelljarBaselineAdapter implements ArchAdapter {
       egress: { allowLoopbackOrigins: [...options.allowOrigins] },
     };
     if (options.profileId) bodyObj.profileId = options.profileId;
-    if (options.profileAllowedOrigins) bodyObj.profileAllowedOrigins = [...options.profileAllowedOrigins];
 
     const createRes = await this.trackedFetch(`${routerOrigin}/v1/leases?waitMs=15000`, {
       method: "POST",

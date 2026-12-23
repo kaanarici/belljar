@@ -50,6 +50,16 @@ export interface LiveViewEndpoint {
   close(): Promise<void>;
 }
 
+export interface SaveProfileOptions {
+  /**
+   * Whose cookies and storage to keep. Default: every site the session names in `allow` and, with `"*"`, the site it
+   * is on.
+   */
+  readonly allowedOrigins?: readonly string[];
+  /** Refuses with a version conflict when somebody saved it since this version. */
+  readonly expectedVersion?: number;
+}
+
 export interface SessionSecrets {
   register(
     name: string,
@@ -70,14 +80,10 @@ export interface SessionBackend
     RuntimeSession,
     | "act"
     | "apiExchanges"
-    | "captureProfileData"
     | "closeTab"
     | "cookieHeader"
     | "detectHandoff"
-    | "downloadDirectory"
     | "downloadFile"
-    | "downloads"
-    | "enableDownloads"
     | "exportApiSpec"
     | "exportRecording"
     | "exportRecordingVideo"
@@ -106,13 +112,14 @@ export interface SessionBackend
   readonly isRemote: boolean;
   /** As the server that has it says. */
   readonly egressPolicy?: Contracts.EgressPolicy;
-  readonly profileVersion?: number;
+  readonly profile?: Contracts.OpenedProfile;
   readonly lease: Contracts.ReadyLease;
   readonly readiness: Contracts.ReadinessReceipt;
   readonly persona?: Contracts.ResolvedPersona;
   readonly humanize?: boolean | Contracts.HumanizeOptions;
   readonly renderProfile?: Contracts.RenderProfile;
   readonly capability: Contracts.ControlCapability;
+  saveProfile(profileId: string, options: SaveProfileOptions): Promise<Contracts.EncryptedProfileMetadata>;
   /** Undefined when nothing here would catch a secret on its way out. */
   readonly secrets?: SessionSecrets;
   dialogs(): Contracts.JavaScriptDialogEvent[] | Promise<Contracts.JavaScriptDialogEvent[]>;

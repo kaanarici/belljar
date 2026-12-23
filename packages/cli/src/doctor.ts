@@ -290,6 +290,7 @@ export const DOCTOR: Command = {
     if (isThere && !permission.ok) checks.push(permission);
     if (isThere && permission.ok) {
       const browser = createBrowser({
+        endpoint: "",
         warmPoolSize: 0,
         maxConcurrent: 2,
         slotStartupTimeoutMs: LAUNCH_LIMIT_MS,

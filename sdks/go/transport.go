@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -145,6 +146,8 @@ type RequestOptions struct {
 	Body     any
 	Timeout  time.Duration
 	MaxBytes int
+	// Into gets the answer instead, however large it is.
+	Into io.Writer
 }
 
 type HTTPClient struct {
@@ -247,6 +250,12 @@ func (c *HTTPClient) RequestBytes(ctx context.Context, method, path string, opts
 		}
 		return resp.StatusCode, nil, resp.Header, decodeHTTPError(resp.StatusCode, errRaw, resp.Header.Get("Retry-After"))
 	}
+	if opts.Into != nil {
+		if _, err := io.Copy(opts.Into, resp.Body); err != nil {
+			return 0, nil, resp.Header, &HTTPError{Code: "network_error", Retryable: true, Reason: err.Error(), Cause: err}
+		}
+		return resp.StatusCode, nil, resp.Header, nil
+	}
 	raw, err := readBoundedBody(resp.Body, maxBytes)
 	if err != nil {
 		return 0, nil, resp.Header, err
@@ -330,13 +339,15 @@ func resolveRuntimeDir(override string) (string, error) {
 	return filepath.Join(home, ".belljar", "run"), nil
 }
 
-func resolveBinaryPath(override string) (string, error) {
-	checkFile := func(p, label string) (string, error) {
+// resolveCommand says how to run belljar: what was named, the clone of the repository this was built in, or the one on
+// PATH.
+func resolveCommand(override string) ([]string, error) {
+	checkFile := func(p, label string) ([]string, error) {
 		st, err := os.Stat(p)
 		if err != nil || st.IsDir() {
-			return "", fmt.Errorf("%s not found: %s", label, p)
+			return nil, fmt.Errorf("%s not found: %s", label, p)
 		}
-		return p, nil
+		return []string{p}, nil
 	}
 	if strings.TrimSpace(override) != "" {
 		return checkFile(override, "Belljar binary")
@@ -344,11 +355,21 @@ func resolveBinaryPath(override string) (string, error) {
 	if v := strings.TrimSpace(os.Getenv(envBin)); v != "" {
 		return checkFile(v, "BELLJAR_BIN")
 	}
+	needs := "the belljar program on PATH"
+	if _, here, _, ok := runtime.Caller(0); ok && strings.HasSuffix(filepath.ToSlash(here), "/sdks/go/transport.go") {
+		cli := filepath.Join(filepath.Dir(here), "..", "..", "packages", "cli", "src", "cli.ts")
+		if _, err := os.Stat(cli); err == nil {
+			if bun, err := exec.LookPath("bun"); err == nil {
+				return []string{bun, cli}, nil
+			}
+			needs = "Bun, which runs this clone of Belljar"
+		}
+	}
 	found, err := exec.LookPath("belljar")
 	if err != nil {
-		return "", errors.New("could not find installed `belljar` binary on PATH; install belljar or pass BinaryPath / set BELLJAR_BIN")
+		return nil, fmt.Errorf("a browser on this machine needs %s. Install it, name the program in BELLJAR_BIN, or set BELLJAR_ENDPOINT and BELLJAR_API_KEY to use a server", needs)
 	}
-	return found, nil
+	return []string{found}, nil
 }
 
 func resolveIdleShutdownMs(override int) int {
@@ -437,11 +458,10 @@ func cleanLocalEnv() []string {
 }
 
 type LocalDaemonOptions struct {
-	BinaryPath          string
-	RuntimeDir          string
-	AllowLoopbackEgress bool
-	IdleShutdownMs      int
-	StartupTimeout      time.Duration
+	BinaryPath     string
+	RuntimeDir     string
+	IdleShutdownMs int
+	StartupTimeout time.Duration
 }
 
 type daemonLocator struct {
@@ -506,7 +526,7 @@ func ResolveOrStartLocalDaemon(ctx context.Context, opts LocalDaemonOptions) (*R
 			}
 		}
 
-		binary, binErr := resolveBinaryPath(opts.BinaryPath)
+		command, binErr := resolveCommand(opts.BinaryPath)
 		if binErr != nil {
 			return binErr
 		}
@@ -516,10 +536,16 @@ func ResolveOrStartLocalDaemon(ctx context.Context, opts LocalDaemonOptions) (*R
 		}
 		_ = os.Remove(locatorPath)
 
-		allowLoopback := opts.AllowLoopbackEgress || os.Getenv(envAllowLoopbackEgress) == "1"
-		args := buildDaemonStartArgs(idleMs, keyPath, locatorPath, journalPath, allowLoopback)
-		cmd := exec.Command(binary, args...)
+		args := buildDaemonStartArgs(idleMs, keyPath, locatorPath, journalPath)
+		cmd := exec.Command(command[0], append(command[1:], args...)...)
 		cmd.Env = cleanLocalEnv()
+		logPath := filepath.Join(rtDir, daemonLogFile)
+		logFile, logErr := os.OpenFile(logPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		if logErr != nil {
+			return logErr
+		}
+		defer logFile.Close()
+		cmd.Stderr = logFile
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 		if startErr := cmd.Start(); startErr != nil {
 			return startErr
@@ -534,7 +560,8 @@ func ResolveOrStartLocalDaemon(ctx context.Context, opts LocalDaemonOptions) (*R
 			select {
 			case waitErr := <-done:
 				_ = os.Remove(locatorPath)
-				return fmt.Errorf("local belljar daemon exited early: %v", waitErr)
+				said, _ := os.ReadFile(logPath)
+				return fmt.Errorf("the local Belljar daemon ended at once: %v. %s", waitErr, strings.TrimSpace(string(said)))
 			case <-ctx.Done():
 				killStartupChild(cmd.Process.Pid, done)
 				_ = os.Remove(locatorPath)
@@ -556,7 +583,7 @@ func ResolveOrStartLocalDaemon(ctx context.Context, opts LocalDaemonOptions) (*R
 							DaemonPID:   pid,
 							LocatorPath: locatorPath,
 							RuntimeDir:  rtDir,
-							BinaryPath:  binary,
+							BinaryPath:  strings.TrimSpace(opts.BinaryPath),
 							StartedByUs: true,
 							done:        done,
 						}
@@ -582,11 +609,11 @@ func StopLocalDaemon(ctx context.Context, opts LocalDaemonOptions) (CLIDaemonSto
 	if err != nil {
 		return CLIDaemonStopResult{}, err
 	}
-	binary, err := resolveBinaryPath(opts.BinaryPath)
+	command, err := resolveCommand(opts.BinaryPath)
 	if err != nil {
 		return CLIDaemonStopResult{}, err
 	}
-	return runCLIDaemonStop(ctx, binary, rtDir, cleanLocalEnv(), daemonStopCommandTimeout)
+	return runCLIDaemonStop(ctx, command, rtDir, cleanLocalEnv(), daemonStopCommandTimeout)
 }
 
 type CallOpOptions struct {

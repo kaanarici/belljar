@@ -4,12 +4,17 @@ package belljar
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -187,57 +192,143 @@ func (s *BrowserSession) ListDownloads(ctx context.Context) ([]DownloadEntry, er
 	return envelope.Downloads, nil
 }
 
-func (s *BrowserSession) Download(ctx context.Context, filename string) ([]byte, error) {
-	return s.DownloadWithLimit(ctx, filename, DefaultMaxDownloadBytes)
-}
-
-func (s *BrowserSession) DownloadWithLimit(ctx context.Context, filename string, maxBytes int) ([]byte, error) {
-	_, raw, _, err := s.Transport.RequestLeaseBytes(ctx, http.MethodGet, "/downloads/"+url.PathEscape(filename), RequestOptions{
-		Timeout:  60 * time.Second,
-		MaxBytes: maxBytes,
+// WaitForDownload returns the next finished download that no earlier call returned. DownloadFile fetches it. A timeout of
+// 0 means 10 seconds.
+func (s *BrowserSession) WaitForDownload(ctx context.Context, timeout time.Duration) (DownloadEntry, error) {
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	raw, err := s.Transport.CallOpRaw(ctx, "waitForDownload", map[string]any{"timeoutMs": timeout.Milliseconds()}, &CallOpOptions{
+		IdempotencyKey: newUUID(),
+		Timeout:        timeout + 15*time.Second,
 	})
 	if err != nil {
-		return nil, err
+		return DownloadEntry{}, err
 	}
-	return raw, nil
+	var entry DownloadEntry
+	if err := decodeWireValue(raw, &entry); err != nil {
+		return DownloadEntry{}, fmt.Errorf("decode waitForDownload reply: %w", err)
+	}
+	return entry, nil
 }
 
-func (s *BrowserSession) Upload(ctx context.Context, filename string, data []byte) (UploadReceipt, error) {
-	path := "/uploads?filename=" + url.QueryEscape(filename)
-	_, respData, _, err := s.Transport.RequestLeaseJSON(ctx, http.MethodPost, path, RequestOptions{
-		Body:    data,
-		Timeout: 60 * time.Second,
-	}, false)
+// DownloadFile fetches a download by its own name or the site's: into Data, or to destPath, however large.
+func (s *BrowserSession) DownloadFile(ctx context.Context, filename, destPath string) (DownloadedFile, error) {
+	path := "/downloads/" + url.PathEscape(filename)
+	opts := RequestOptions{Timeout: 60 * time.Second}
+	digest := sha256.New()
+	if destPath == "" {
+		_, data, _, err := s.Transport.RequestLeaseBytes(ctx, http.MethodGet, path, opts)
+		if err != nil {
+			return DownloadedFile{}, err
+		}
+		digest.Write(data)
+		return DownloadedFile{Filename: filename, Bytes: int64(len(data)), SHA256: hex.EncodeToString(digest.Sum(nil)), Data: data}, nil
+	}
+	draft, err := os.CreateTemp(filepath.Dir(destPath), "."+filepath.Base(destPath)+".*")
+	if err != nil {
+		return DownloadedFile{}, err
+	}
+	defer os.Remove(draft.Name())
+	defer draft.Close()
+	opts.Into = io.MultiWriter(draft, digest)
+	if _, _, _, err := s.Transport.RequestLeaseBytes(ctx, http.MethodGet, path, opts); err != nil {
+		return DownloadedFile{}, err
+	}
+	info, err := draft.Stat()
+	if err == nil {
+		err = draft.Close()
+	}
+	if err == nil {
+		err = os.Rename(draft.Name(), destPath)
+	}
+	if err != nil {
+		return DownloadedFile{}, err
+	}
+	return DownloadedFile{Filename: filename, Bytes: info.Size(), SHA256: hex.EncodeToString(digest.Sum(nil)), Path: destPath}, nil
+}
+
+// UploadFile gives the session a file of yours. An "upload" step takes the Path this returns, and no other file.
+func (s *BrowserSession) UploadFile(ctx context.Context, path string) (UploadReceipt, error) {
+	content, err := os.ReadFile(path)
 	if err != nil {
 		return UploadReceipt{}, err
 	}
-	var receipt UploadReceipt
-	if err := decodeWireValue(respData, &receipt); err != nil {
-		return UploadReceipt{}, fmt.Errorf("decode upload receipt: %w", err)
-	}
-	return receipt, nil
+	return s.UploadBytes(ctx, filepath.Base(path), content)
 }
 
+// UploadBytes is UploadFile for what is not in a file.
+func (s *BrowserSession) UploadBytes(ctx context.Context, filename string, content []byte) (UploadReceipt, error) {
+	path := "/uploads?filename=" + url.QueryEscape(filename)
+	var receipt UploadReceipt
+	err := s.requestInto(ctx, http.MethodPost, path, content, &receipt)
+	return receipt, err
+}
+
+// RegisterSecret gives this session a secret for steps such as {"op": "fill", "target": ..., "secret": name}. It is
+// filled only on its AllowedOrigins, sent nowhere else, and hidden in what the session returns. os.Getenv of a variable
+// that is not set is refused by name.
+func (s *BrowserSession) RegisterSecret(ctx context.Context, name, value string, opts SecretOptions) (SecretHandle, error) {
+	if value == "" {
+		return SecretHandle{}, fmt.Errorf("%s is empty. Is its environment variable set?", name)
+	}
+	body := struct {
+		Name  string `json:"name"`
+		Value string `json:"value"`
+		SecretOptions
+	}{name, value, opts}
+	var handle SecretHandle
+	err := s.requestInto(ctx, http.MethodPost, "/secrets", body, &handle)
+	return handle, err
+}
+
+// ListSecrets returns the registered secrets, without their values.
+func (s *BrowserSession) ListSecrets(ctx context.Context) ([]SecretHandle, error) {
+	var reply struct {
+		Secrets []SecretHandle `json:"secrets"`
+	}
+	err := s.requestInto(ctx, http.MethodGet, "/secrets", nil, &reply)
+	return reply.Secrets, err
+}
+
+// DeleteSecret forgets a secret. It returns false when there was none.
+func (s *BrowserSession) DeleteSecret(ctx context.Context, name string) (bool, error) {
+	var reply struct {
+		Deleted bool `json:"deleted"`
+	}
+	err := s.requestInto(ctx, http.MethodDelete, "/secrets/"+url.PathEscape(name), nil, &reply)
+	return reply.Deleted, err
+}
+
+// SaveProfile saves this session's login, encrypted, under the name it was opened with: OpenOptions{Profile: "acct"}.
 func (s *BrowserSession) SaveProfile(ctx context.Context, opts SaveProfileOptions) (ProfileMetadata, error) {
-	body := map[string]any{"profileId": opts.ProfileID}
+	if s.Profile == nil {
+		return ProfileMetadata{}, errors.New(`this session has no profile to save: open it with OpenOptions{Profile: "a-name"}`)
+	}
+	body := map[string]any{"profileId": s.Profile.Name}
 	if len(opts.AllowedOrigins) > 0 {
 		body["allowedOrigins"] = opts.AllowedOrigins
 	}
 	if opts.ExpectedVersion != nil {
 		body["expectedVersion"] = *opts.ExpectedVersion
 	}
-	_, data, _, err := s.Transport.RequestLeaseJSON(ctx, http.MethodPost, "/profile/save", RequestOptions{
-		Body:    body,
-		Timeout: 30 * time.Second,
-	}, false)
-	if err != nil {
+	var saved ProfileMetadata
+	if err := s.requestInto(ctx, http.MethodPost, "/profile/save", body, &saved); err != nil {
 		return ProfileMetadata{}, err
 	}
-	var meta ProfileMetadata
-	if err := decodeWireValue(data, &meta); err != nil {
-		return ProfileMetadata{}, fmt.Errorf("decode profile metadata: %w", err)
+	s.Profile = &OpenedProfile{Name: s.Profile.Name, Version: saved.Version}
+	return saved, nil
+}
+
+func (s *BrowserSession) requestInto(ctx context.Context, method, path string, body, into any) error {
+	_, data, _, err := s.Transport.RequestLeaseJSON(ctx, method, path, RequestOptions{Body: body, Timeout: 60 * time.Second}, true)
+	if err != nil {
+		return err
 	}
-	return meta, nil
+	if err := decodeWireValue(data, into); err != nil {
+		return fmt.Errorf("decode the reply of %s: %w", path, err)
+	}
+	return nil
 }
 
 type wireControlIssueReply struct {

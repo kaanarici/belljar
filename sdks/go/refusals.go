@@ -47,6 +47,8 @@ func adviceFor(reason, detail string, target any, rawURL string) string {
 		return "A ref is good until the page changes. " + look
 	case "expect_unmet":
 		return "The step was sent, so look before you repeat it. " + look
+	case "upload_path_refused":
+		return "Give it one with UploadFile, and use the Path that returns"
 	case "controller_busy":
 		if detail != "Session is paused for handoff" {
 			return ""

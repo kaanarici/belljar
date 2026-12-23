@@ -6,17 +6,22 @@ import {
   LeaseRefusedError,
   MAX_EXTENSIONS_PER_LEASE,
   narrowEgressPolicy,
-  SecretVaultError,
+  profileName,
 } from "@belljar/contracts";
 import {
   type ChromeBinaryInfo,
   LocalLeaseProvider,
   readExtension,
-  SecretVault,
   type StagedExtension,
   stageExtension,
 } from "@belljar/engine";
-import { type FetchPageOptions, fetchPage, type LoadedProfile, resolveSessionRender } from "@belljar/runtime";
+import {
+  type FetchPageOptions,
+  fetchPage,
+  LOCAL_PRINCIPAL,
+  openProfileFolder,
+  resolveSessionRender,
+} from "@belljar/runtime";
 import type { SessionBackend } from "./backend.ts";
 import { SessionClosedError, SessionsLeftOpenError } from "./errors.ts";
 import { allOrNothing, capture, hydrate } from "./fork-state.ts";
@@ -28,13 +33,13 @@ import {
 import type { Held } from "./held-session.ts";
 import { LocalSession } from "./local-session.ts";
 import {
-  assertRemoteOptions,
   assertRemoteSession,
   type CreateBrowserOptions,
   DEFAULT_SESSION_TTL_MS,
   mergeEgressPolicy,
   type OpenSessionOptions,
   type SessionSpec,
+  serverOf,
 } from "./open-options.ts";
 import {
   type AuditEventsQuery,
@@ -54,15 +59,14 @@ const DEFAULT_RENDER: Contracts.RenderProfile = {
 };
 const DEFAULT_RETRY_MS = 250;
 
-export interface BrowserFetchOptions extends FetchPageOptions {
+export interface BrowserFetchOptions extends Omit<FetchPageOptions, "profile"> {
   /** Public addresses as well as `allowedOrigins`. */
   readonly allowPublicInternet?: boolean;
-  /** Remote only: a saved profile whose cookies are sent. */
-  readonly profileId?: string;
+  /** A saved login whose cookies are sent, by the name `open({ profile })` knows it by. */
+  readonly profile?: string;
 }
 /** What a server decides, or cannot be sent to it. */
 const LOCAL_FETCH_ONLY = [
-  "profile",
   "upstreamProxy",
   "fallbackUpstreamProxies",
   "caBundlePem",
@@ -72,7 +76,6 @@ export class BelljarBrowser {
   readonly #options: CreateBrowserOptions;
   readonly #local?: LocalLeaseProvider;
   readonly #remote?: RemoteBrowsers;
-  readonly #vault: SecretVault;
   /** Every session that is not known to be gone, also while it is being asked for. */
   readonly #held = new Set<Held>();
   #localReads?: GraduatedReadsClient;
@@ -82,14 +85,11 @@ export class BelljarBrowser {
 
   constructor(options: CreateBrowserOptions = {}) {
     this.#options = options;
-    this.#vault = options.secretVault ?? new SecretVault();
-    const { endpoint, apiKey, fetch } = options;
-    if (endpoint?.trim()) {
-      assertRemoteOptions(options);
-      this.#remote = new RemoteBrowsers({ endpoint, apiKey, fetch });
-    } else {
+    const server = serverOf(options);
+    if (server) this.#remote = new RemoteBrowsers(server);
+    else {
       const defaultRenderProfile = options.defaultRenderProfile ?? DEFAULT_RENDER;
-      this.#local = new LocalLeaseProvider({ ...options, defaultRenderProfile, secretVault: this.#vault });
+      this.#local = new LocalLeaseProvider({ ...options, defaultRenderProfile });
     }
   }
 
@@ -113,31 +113,12 @@ export class BelljarBrowser {
     await this.#local?.warmup(profile, count);
   }
 
-  /** For `fillSecret` and `secret` steps in every session. On a daemon, register it on the session instead. */
-  registerSecret(name: string, value: string, options: Contracts.SecretScopeOptions): Contracts.SecretHandle {
-    if (this.#remote)
-      throw new SecretVaultError("tripwire_unavailable", "on a daemon, use session.registerSecret() instead");
-    return this.#vault.register(name, value, options);
-  }
-  deleteSecret(name: string): boolean {
-    return this.#vault.delete(name);
-  }
-  listSecrets(): Contracts.SecretHandle[] {
-    return this.#vault.list();
-  }
-
   // Sessions
 
   async open(options: OpenSessionOptions = {}): Promise<BrowserSession> {
     this.#assertOpen();
-    const { profile, allow, egressPolicy, ttlMs = DEFAULT_SESSION_TTL_MS, ...rest } = options;
+    const { allow, egressPolicy, ttlMs = DEFAULT_SESSION_TTL_MS, ...rest } = options;
     if (this.#remote) assertRemoteSession(options);
-    else if (profile && !profile.store)
-      throw new Error("open({ profile }) on a local browser needs the store that has it");
-    if (profile?.store && !options.principalId?.trim())
-      throw new Error(
-        "open({ profile }) requires an explicit principalId so encrypted profiles can be reloaded across sessions",
-      );
     if (options.extensions?.length && this.#remote)
       throw new ExtensionValidationError(
         "local_extensions_unsupported_remote: upload with browser.extensions.upload(id, source), then open({ extensionIds })",
@@ -150,14 +131,11 @@ export class BelljarBrowser {
           "(or allow: [] to keep deny-all and silence this warning).",
       );
     }
-    const principalId = options.principalId?.trim() || `principal-${randomUUID().slice(0, 8)}`;
-    let loaded: LoadedProfile | undefined;
-    if (profile?.store) {
-      const { store, profileId, allowedOrigins, required } = profile;
-      loaded = store.load({ principalId, profileId, allowedOrigins }) ?? undefined;
-      if (required && !loaded)
-        throw new Error(`Required encrypted profile "${profileId}" not found for principal "${principalId}"`);
-    }
+    const principalId = options.principalId?.trim() || LOCAL_PRINCIPAL;
+    const { profile: profileId } = options;
+    if (profileId !== undefined && !profileName(profileId))
+      throw new Error("A profile's name is 1 to 128 letters, digits, dots, dashes and underscores");
+    const isSaved = profileId && !this.#remote;
     return this.#launch({
       ...rest,
       principalId,
@@ -168,8 +146,7 @@ export class BelljarBrowser {
       renderProfile:
         options.renderProfile ??
         (options.persona === undefined && !options.stealth ? this.#options.defaultRenderProfile : undefined),
-      profile: loaded,
-      serverProfile: profile?.store ? undefined : profile,
+      loaded: isSaved ? (openProfileFolder().load({ principalId, profileId }) ?? undefined) : undefined,
     });
   }
 
@@ -207,7 +184,7 @@ export class BelljarBrowser {
 
   readonly #openLocal = async (spec: SessionSpec, requestId: string): Promise<LocalSession> => {
     const provider = this.#local as LocalLeaseProvider;
-    const { extensions = [], principalId, egressPolicy, deadlineMs, upstreamProxy, profile } = spec;
+    const { extensions = [], principalId, egressPolicy, deadlineMs, upstreamProxy, profile, loaded } = spec;
     if (extensions.length > MAX_EXTENSIONS_PER_LEASE)
       throw new ExtensionValidationError("too_many_extensions");
     const render =
@@ -224,7 +201,7 @@ export class BelljarBrowser {
     let browser: ReturnType<LocalLeaseProvider["acquire"]> | undefined;
     try {
       for (const source of extensions) staged.push(stageExtension(source));
-      const { capability, uploadRoots } = spec;
+      const { capability } = spec;
       const stagedExtensionDirs = staged.map(({ dir }) => dir);
       const { renderProfile } = render;
       browser = provider.acquire(
@@ -241,9 +218,15 @@ export class BelljarBrowser {
       );
       void browser.gone.then(cleanup);
       const ready = await browser.ready;
-      const session = new LocalSession({ browser, ready, browserVault: this.#vault, render, uploadRoots });
-      if (spec.enableDownloads) await session.enableDownloads();
-      if (profile) await session.restoreProfileData(profile.data, profile.metadata.allowedOrigins);
+      const version = loaded?.metadata.version ?? 0;
+      const session = new LocalSession({
+        browser,
+        ready,
+        render,
+        profile: profile === undefined ? undefined : { name: profile, version },
+      });
+      if (capability !== "read") await session.enableDownloads();
+      if (loaded) await session.restoreProfileData(loaded.data, loaded.metadata.allowedOrigins);
       return session;
     } catch (error) {
       if (browser) await browser.end(this.#isClosed ? "pool_shutdown" : "engine_crash").catch(() => {});
@@ -260,7 +243,6 @@ export class BelljarBrowser {
     const session = new BrowserSession(on, {
       egressPolicy: spec.egressPolicy,
       forkMetadata,
-      profileVersion: spec.profile?.metadata.version ?? on.profileVersion,
       fork: (parent, count, options) => this.#fork(parent, spec, count, options),
       onClosed: (closed) => void this.#held.delete(closed),
     });
@@ -273,7 +255,7 @@ export class BelljarBrowser {
 
   async #fork(
     parent: BrowserSession,
-    { profile: _, serverProfile: _theirs, requestId: _once, waitMs: _wait, ...spec }: SessionSpec,
+    { profile: _, loaded: _login, requestId: _once, waitMs: _wait, ...spec }: SessionSpec,
     count: number,
     { egressPolicy, ttlMs = DEFAULT_SESSION_TTL_MS }: Contracts.ForkSessionOptions,
   ): Promise<BrowserSession[]> {
@@ -310,17 +292,19 @@ export class BelljarBrowser {
   async fetch(url: string, options: BrowserFetchOptions = {}): Promise<Contracts.RemoteFetchReply> {
     this.#assertOpen();
     if (!this.#remote) {
-      const { allowPublicInternet, profileId, allowedOrigins = [], ...rest } = options;
-      if (profileId) throw new Error("profileId requires a remote endpoint or local options.profile");
+      const { allowPublicInternet, profile: profileId, allowedOrigins = [], ...rest } = options;
+      const profile = profileId
+        ? { store: openProfileFolder(), profileId, principalId: LOCAL_PRINCIPAL }
+        : undefined;
       const { upstreamProxy, caBundlePem } = this.#options;
       const origins = allowPublicInternet ? [...allowedOrigins, "*"] : allowedOrigins;
-      return fetchPage(url, { upstreamProxy, caBundlePem, ...rest, allowedOrigins: origins });
+      return fetchPage(url, { upstreamProxy, caBundlePem, ...rest, allowedOrigins: origins, profile });
     }
-    const { signal, ...request } = options;
+    const { signal, profile: profileId, ...request } = options;
     const refused = LOCAL_FETCH_ONLY.find((option) => options[option] !== undefined);
     if (refused) throw new Error(`Remote fetch does not take "${refused}": the server has its own`);
     if (request.body instanceof Uint8Array) throw new Error("Remote fetch takes a body as text");
-    return this.#remote.fetch({ url, ...request } as Contracts.RemoteFetchRequest, signal);
+    return this.#remote.fetch({ url, profileId, ...request } as Contracts.RemoteFetchRequest, signal);
   }
 
   /** Plans qualified from a trace, run again over plain HTTP: on the server, or here for a local browser. */

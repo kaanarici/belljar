@@ -29,6 +29,7 @@ import {
   matchCdpDiscoveryPath,
   object,
   parseIfMatchGeneration,
+  profileName,
   readJson,
   serveLeaseArchive,
   text,
@@ -428,7 +429,7 @@ const rotateProxy: Route = async (call) => {
 
 const profileSave = object<{ profileId: string; allowedOrigins?: string[]; expectedVersion?: number }>(
   {
-    profileId: text(128, /^[\w.-]+$/),
+    profileId: profileName,
     allowedOrigins: list(text(2048), 64),
     expectedVersion: int(0, Number.MAX_SAFE_INTEGER),
   },
@@ -443,12 +444,13 @@ const saveProfile: Route = async (call) => {
   const { managed, runtime } = Live.openFiles(call, true);
   if (!profiles) throw badRequest("profile_store_unavailable");
   const { principalId, leaseId } = managed;
-  const captured = await runtime.captureProfileData(allowedOrigins);
-  const saved = await profiles
-    .saveAsync({ principalId, profileId, ...captured, expectedVersion })
-    .catch((error: unknown) => {
-      throw profileRefusal(error);
-    });
+  const save = async () => {
+    const captured = await runtime.captureProfileData(allowedOrigins);
+    return profiles.saveAsync({ principalId, profileId, ...captured, expectedVersion });
+  };
+  const saved = await save().catch((error: unknown) => {
+    throw profileRefusal(error);
+  });
   audit.record({ event: "profile.saved", principalId, leaseId, resourceId: profileId, outcome: "ok" });
   return jsonReply(200, saved, call.requestId);
 };

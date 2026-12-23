@@ -127,7 +127,7 @@ export type ActionRefusalReason =
   /** The caller's expected writer turn is no longer current: another writer acted or a handoff began. */
   | "stale_turn"
   | "secret_origin_refused"
-  /** An `upload` file is outside every allowed upload root, traverses with `..`, or is not a regular file. */
+  /** An `upload` file is not one of the session's own: those it was given with `uploadFile`, and its downloads. */
   | "upload_path_refused"
   /** Why the network policy refused, or what went wrong. */
   | (string & {});
@@ -222,7 +222,7 @@ export type ActionStep =
   | {
       op: "upload";
       target: ActionTarget;
-      /** Absolute paths inside an allowed upload root; `..` segments are refused. */
+      /** What `uploadFile` returned as `path`. Other files of the machine are refused. */
       files: string[];
       snapshotId?: number;
       timeoutMs?: number;

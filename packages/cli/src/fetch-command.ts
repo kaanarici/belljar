@@ -1,47 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // `belljar fetch`: reads a URL without a browser.
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { decodeUpstreamProxyConfig, parsePemCertificates } from "@belljar/contracts";
-import {
-  EncryptedProfileStore,
-  type FetchPageOptions,
-  FetchPolicyError,
-  FileProfileStorage,
-  fetchPage,
-} from "@belljar/sdk";
+import { type FetchPageOptions, fetchPage, LOCAL_PRINCIPAL, openProfileFolder } from "@belljar/sdk";
 import { parseAllow, policyFor } from "./allow.ts";
 import { badRequest, type Command, type Flags, flag, option, repeated } from "./command.ts";
 
-/** A key as 32 bytes, in hex, or in base64. */
-function readMasterKey(path: string): Uint8Array {
-  if (!existsSync(path))
-    throw new FetchPolicyError("fetch_failed", `Profile master key file not found: ${path}`);
-  const raw = readFileSync(path);
-  const text = raw.toString("utf8").trim();
-  const key = raw.length === 32 ? raw : Buffer.from(text, /^[0-9a-f]{64}$/i.test(text) ? "hex" : "base64");
-  if (key.length === 32) return new Uint8Array(key);
-  throw new Error(
-    `Invalid profile master key file ${path}: expected 32 raw bytes, 64 hex chars, or 32-byte base64`,
-  );
-}
-
 /** A saved login of this user. */
-function profileFrom(flags: Flags, profileId: string): FetchPageOptions["profile"] {
-  const home = process.env.BELLJAR_HOME?.trim() || join(homedir(), ".belljar");
-  const dir = flags.text("profile-dir", "BELLJAR_PROFILE_DIR") ?? join(home, "profiles");
-  const keyFile = flags.text("profile-key-file", "BELLJAR_PROFILE_KEY_FILE") ?? join(dir, "master.key");
-  const store = new EncryptedProfileStore({
-    masterKey: readMasterKey(keyFile),
-    storage: new FileProfileStorage(dir),
-  });
-  return {
-    store,
-    profileId,
-    principalId: flags.text("principal", "BELLJAR_DAEMON_PRINCIPAL") ?? "local-user",
-  };
-}
+const profileFrom = (flags: Flags, profileId: string): FetchPageOptions["profile"] => ({
+  store: openProfileFolder({ dir: flags.text("profile-dir"), keyFile: flags.text("profile-key-file") }),
+  profileId,
+  principalId: flags.text("principal", "BELLJAR_DAEMON_PRINCIPAL") ?? LOCAL_PRINCIPAL,
+});
 
 function proxyFrom(url: string) {
   const proxy = decodeUpstreamProxyConfig({ url });

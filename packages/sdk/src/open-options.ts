@@ -2,36 +2,20 @@
 import type * as Contracts from "@belljar/contracts";
 import { isLoopbackHost } from "@belljar/contracts";
 import { type LocalLeaseProviderOptions, parseTargetUrl } from "@belljar/engine";
-import type { EncryptedProfileStore, LoadedProfile, SessionRender } from "@belljar/runtime";
+import type { LoadedProfile, SessionRender } from "@belljar/runtime";
 import { UnsupportedRemoteOperationError } from "./remote-http.ts";
 
 /** Default session lease TTL: 5 minutes (300,000 ms). */
 export const DEFAULT_SESSION_TTL_MS = 5 * 60_000;
 
-/** A login in a store of yours. Local sessions only. */
-export interface OpenSessionProfileOptions {
-  store: EncryptedProfileStore;
-  profileId: string;
-  allowedOrigins?: readonly string[];
-  required?: boolean;
-}
-
-/** A login the server keeps for your API key's tenant. Remote sessions only: without it, nothing opens. */
-export interface ServerProfileOptions {
-  store?: undefined;
-  profileId: string;
-  /** Must be the origins it was saved for. */
-  allowedOrigins?: readonly string[];
-}
-
 export interface OpenSessionOptions extends Contracts.SessionStealthOptions {
-  /** Tenant or caller identifier. Required with a `profile` from a store. A server goes by the API key instead. */
+  /** Whose session and saved logins these are, on this machine. A server goes by the API key instead. */
   principalId?: string;
   capability?: Contracts.ControlCapability;
   renderProfile?: Contracts.RenderProfile;
   /**
-   * Chrome's built-in PDF viewer (default `true`). `false` downloads `application/pdf` navigations instead,
-   * so pair it with `enableDownloads`. Shorthand for `renderProfile.enablePdfViewer`, which it overrides.
+   * Chrome's built-in PDF viewer (default `true`). `false` downloads `application/pdf` navigations instead.
+   * Shorthand for `renderProfile.enablePdfViewer`, which it overrides.
    * Pages then see `navigator.pdfViewerEnabled === false` and no plugins, which stock Chrome never reports.
    */
   enablePdfViewer?: boolean;
@@ -56,13 +40,12 @@ export interface OpenSessionOptions extends Contracts.SessionStealthOptions {
   waitMs?: number;
   deadlineMs?: number;
   requestId?: string;
-  enableDownloads?: boolean;
   /**
-   * Directories `upload` steps may read files from (symlinks resolved). The download directory, once
-   * enabled, is always allowed; with neither, every upload is refused. Local sessions only; forks inherit it.
+   * A name for a saved login, such as `"acct"`. The session starts with its cookies and storage, or empty the first
+   * time: `session.profile.isNew` says which. `session.saveProfile()` saves it. It is kept encrypted, in
+   * `~/.belljar/profiles` on this machine and by the server otherwise.
    */
-  uploadRoots?: readonly string[];
-  profile?: OpenSessionProfileOptions | ServerProfileOptions;
+  profile?: string;
   /** Remote only: stage this persistent workspace's files in the lease's uploads dir before it is ready. */
   workspaceId?: string;
   /** Searchable metadata for remote sessions. */
@@ -77,21 +60,25 @@ export interface OpenSessionOptions extends Contracts.SessionStealthOptions {
 }
 
 /** `open()` options with the gaps filled. A fork opens with its parent's. */
-export interface SessionSpec extends Omit<OpenSessionOptions, "profile" | "allow"> {
+export interface SessionSpec extends Omit<OpenSessionOptions, "allow"> {
   principalId: string;
   egressPolicy: Contracts.EgressPolicy;
   deadlineMs: number;
   /** The caller named the moment, so waiting for a browser uses up the session's own time. */
   isDeadlineFixed?: boolean;
-  profile?: LoadedProfile;
-  serverProfile?: ServerProfileOptions;
+  /** What was saved under `profile`, on this machine. */
+  loaded?: LoadedProfile;
   /** How the parent's browser looked. */
   render?: SessionRender;
 }
 
 export interface CreateBrowserOptions extends LocalLeaseProviderOptions {
-  /** A daemon's or router's address: HTTPS, or HTTP on this machine. Not together with local engine options. */
+  /**
+   * A daemon's or router's address: HTTPS, or HTTP on this machine. Not together with local engine options.
+   * Default: `BELLJAR_ENDPOINT`, and without one Chrome runs here. `""` runs it here whatever that says.
+   */
   endpoint?: string;
+  /** Default: `BELLJAR_API_KEY`. */
   apiKey?: string;
   /** Remote only: used for every request instead of the global one. */
   fetch?: typeof globalThis.fetch;
@@ -109,30 +96,33 @@ const LOCAL_ONLY: readonly (keyof CreateBrowserOptions)[] = [
   "admission",
   "upstreamProxy",
   "caBundlePem",
-  "secretVault",
   "onExfilAttempt",
 ];
 
-/** Throws on options that a server decides for itself, and without a key. */
-export function assertRemoteOptions(options: CreateBrowserOptions): void {
+/** Where the server is, or undefined for Chrome on this machine. Throws on options a server decides for itself. */
+export function serverOf(
+  options: CreateBrowserOptions,
+): { endpoint: string; apiKey: string; fetch?: typeof fetch } | undefined {
+  const endpoint = (options.endpoint ?? process.env.BELLJAR_ENDPOINT)?.trim();
+  if (!endpoint) return undefined;
+  const isNamed = options.endpoint !== undefined;
   for (const option of LOCAL_ONLY)
     if (options[option] !== undefined)
-      throw new Error(`createBrowser({ endpoint }) cannot be combined with local engine option "${option}"`);
-  if (!options.apiKey?.trim()) throw new Error("createBrowser({ endpoint }) requires apiKey");
+      throw new Error(
+        isNamed
+          ? `createBrowser({ endpoint }) cannot be combined with local engine option "${option}"`
+          : `BELLJAR_ENDPOINT is set, so the browser runs on ${endpoint}, which decides "${option}" itself. Leave it out, unset BELLJAR_ENDPOINT, or pass endpoint: "" to run Chrome here`,
+      );
+  const apiKey = (options.apiKey ?? process.env.BELLJAR_API_KEY)?.trim();
+  if (!apiKey) throw new Error(`${endpoint} needs a key: set BELLJAR_API_KEY or pass apiKey`);
+  return { endpoint, apiKey, fetch: options.fetch };
 }
 
 /** Throws on what would be left out of the request, so that no session claims to have it. */
-export function assertRemoteSession({
-  uploadRoots,
-  upstreamProxy,
-  profile,
-  egressPolicy = {},
-}: OpenSessionOptions) {
+export function assertRemoteSession({ upstreamProxy, egressPolicy = {} }: OpenSessionOptions) {
   const { allowedHosts, allowPrivateIps, spkiPins } = egressPolicy;
-  const local = { uploadRoots, upstreamProxy, "profile.store": profile?.store };
   const policy = { allowedHosts, allowPrivateIps, spkiPins };
-  for (const [name, value] of Object.entries(local))
-    if (value) throw new UnsupportedRemoteOperationError(`open({ ${name} })`);
+  if (upstreamProxy) throw new UnsupportedRemoteOperationError("open({ upstreamProxy })");
   for (const [name, value] of Object.entries(policy))
     if (value) throw new UnsupportedRemoteOperationError(`open({ egressPolicy: { ${name} } })`);
 }

@@ -23,7 +23,7 @@ export const OPEN: Command = {
     const timeoutMs = flags.whole("timeout-ms") ?? DEFAULT_TIMEOUT_MS;
     const looks = looksFrom(flags);
     try {
-      await using browser = createBrowser({ warmPoolSize: 0, maxConcurrent: 1 });
+      await using browser = createBrowser({ endpoint: "", warmPoolSize: 0, maxConcurrent: 1 });
       const ttlMs = Math.max(30_000, timeoutMs * 2);
       await using session = await browser.open({ allow, ...looks, ttlMs });
       const { url, status, navMs, receipt } = await session.goto(target, { waitUntil: "load", timeoutMs });

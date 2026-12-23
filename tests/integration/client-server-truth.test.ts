@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { formatGenerationEtag } from "@belljar/contracts";
 import { startDaemon } from "@belljar/daemon";
 import { startRouter } from "@belljar/fleet";
+import { EncryptedProfileStore } from "@belljar/runtime";
 import { ask, KEY, until } from "../../packages/daemon/test/harness.ts";
 import { buildGo, CLIENTS } from "../../packages/sdk/test/clients.ts";
 import { LossyNetwork } from "../../packages/sdk/test/lossy-network.ts";
@@ -31,7 +32,7 @@ const daemon = startDaemon({
   apiKeys: [{ keyId: "a", key: KEY, principalId: "tenant-a", allowAnyLoopback: true }],
   routerServiceTokens: [{ token: SERVICE, allowAnyLoopback: true }],
   capacityReaderKeys: [SERVICE],
-  encryptionKey: new Uint8Array(32).fill(7),
+  profiles: new EncryptedProfileStore({ masterKey: new Uint8Array(32).fill(7) }),
   local: { warmPoolSize: 0, maxConcurrent: 2 },
 });
 const router = startRouter({
@@ -105,13 +106,13 @@ describe.each(CLIENTS)("%s", (_name, connect) => {
   test("a session says which version of its saved profile it got", async () => {
     const client = connect(router.origin, origin);
     try {
-      expect((await client.tell("open")).profileVersion || undefined).toBeUndefined();
+      expect((await client.tell("open")).profile ?? undefined).toBeUndefined();
       const { post, op } = await besides();
       await op("goto", { url: `${origin}/` });
       const body = { profileId: "work", allowedOrigins: [origin] };
       const { version } = (await post("/profile/save", body)).body;
       expect((await post("/profile/save", body)).body.version).toBe(version + 1);
-      expect(await client.tell("open-with-profile")).toMatchObject({ ok: true, profileVersion: version + 1 });
+      expect(await client.tell("open-with-profile")).toMatchObject({ ok: true, profile: version + 1 });
     } finally {
       await client.tell("close");
       await client.stop();
