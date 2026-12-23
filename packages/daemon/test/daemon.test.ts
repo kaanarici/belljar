@@ -7,14 +7,19 @@ import { join } from "node:path";
 import {
   type ArtifactStore,
   formatGenerationEtag,
+  openDb,
+  type PendingLease,
+  type RetirementReceipt,
   ROUTER_PRINCIPAL_HEADER,
   signRouterPrincipalAssertion,
   zip,
 } from "@belljar/contracts";
 import { NetnsPolicyIncompatibleError } from "@belljar/sandbox";
 import { parseDaemonOptions } from "../src/index.ts";
+import { JOURNAL_TABLES, Journal } from "../src/journal.ts";
 import { Daemon, FakeBrowsers, KEY, OTHER_KEY, refusal, until } from "./harness.ts";
 
+const DAY = 24 * 60 * 60_000;
 const hold = () => Promise.withResolvers<void>();
 
 /** A store that finds an extension under any id, once `gate` opens. */
@@ -64,7 +69,11 @@ describe("creating", () => {
       "unauthorized",
       "invalid_api_key",
     ]);
-    expect(await refused({ ttlMs: 6_000 })).toEqual([400, "bad_request", "ttl_exceeds_policy_ceiling"]);
+    const { status, body } = await daemon.create(undefined, { ttlMs: 6_000 });
+    expect([status, body.error]).toMatchObject([
+      400,
+      { reason: "ttl_exceeds_policy_ceiling", message: expect.stringContaining("at most 5 seconds") },
+    ]);
     expect(await refused({ nonsense: 1 })).toEqual([400, "bad_request", "unknown_field:nonsense"]);
     expect(await refused({ engineDigest: "other" })).toEqual([400, "bad_request", "engine_digest_mismatch"]);
     expect(await refused({ workspaceId: "w" })).toEqual([400, "bad_request", "artifact_store_unavailable"]);
@@ -701,6 +710,43 @@ describe("draining and restarting", () => {
       expect(performance.now() - started).toBeLessThan(600);
       gate.resolve();
     }
+  });
+
+  test("a drain is over once nobody has used the last session for a while", async () => {
+    process.env.BELLJAR_TEST_IDLE_MS = "300";
+    try {
+      await using daemon = new Daemon();
+      const { leaseId } = await daemon.open({ ttlMs: DAY });
+      expect(await daemon.server.drain(20_000)).toEqual({ ok: true, timedOut: false, unreapedCount: 0 });
+      expect(daemon.browsers.leases.get(leaseId)?.retirement?.reason).toBe("idle_expired");
+    } finally {
+      delete process.env.BELLJAR_TEST_IDLE_MS;
+    }
+  });
+
+  test("a day-long session is remembered for a day after its end, and for as long as it runs", async () => {
+    const journal = new Journal(openDb(":memory:", JOURNAL_TABLES), "boot");
+    const now = Date.now();
+    const rows = { ended: now + DAY, running: undefined, unknown: undefined };
+    for (const [name, reapedAtMs] of Object.entries(rows)) {
+      const key = { principalId: "p", keyId: "k", idempotencyKey: name };
+      await journal.reserve(key, "hash");
+      if (name === "unknown") continue;
+      const retirement = reapedAtMs === undefined ? undefined : ({ reapedAtMs } as RetirementReceipt);
+      await journal.settle(key, { acquired: { leaseId: name } as PendingLease, retirement });
+    }
+    const known = async (at: number) => {
+      await journal.sweep(at);
+      const found = await Promise.all(
+        Object.keys(rows).map((idempotencyKey) =>
+          journal.find({ principalId: "p", keyId: "k", idempotencyKey }),
+        ),
+      );
+      return found.map((row) => row !== undefined);
+    };
+    expect(await known(now + DAY - 1_000)).toEqual([true, true, true]);
+    expect(await known(now + 2 * DAY - 1_000)).toEqual([true, true, false]);
+    expect(await known(now + 2 * DAY + 1_000)).toEqual([false, true, false]);
   });
 
   test("a daemon restarted on its journal knows how sessions went", async () => {

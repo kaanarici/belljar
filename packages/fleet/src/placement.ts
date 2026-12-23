@@ -119,7 +119,8 @@ export class Placement {
     if (status === 410) return this.intents.change(intent, { state: "lost" });
     // The request itself is refused, and would be anywhere else.
     await this.intents.drop(intent);
-    throw new HttpError(status, error.code, error.reason, error.retryAfterMs, { retryable: error.retryable });
+    const { message, retryable } = error;
+    throw new HttpError(status, error.code, error.reason, error.retryAfterMs, { retryable, message });
   }
 
   async #send(

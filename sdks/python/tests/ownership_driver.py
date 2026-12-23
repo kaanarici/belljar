@@ -16,6 +16,8 @@ for line in sys.stdin:
     try:
         if word == "open":
             session = browser.open(allow=sys.argv[3:])
+        elif word == "open-for":
+            session = browser.open(allow=sys.argv[3:], ttl_ms=int(given))
         elif word == "open-with-profile":
             session = browser.open(profile="work")
         elif word == "step":

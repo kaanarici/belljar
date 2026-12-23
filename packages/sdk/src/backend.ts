@@ -104,6 +104,12 @@ export interface SessionBackend
     | "watchPoll"
   > {
   readonly isRemote: boolean;
+  /** Why a local session is over, once it is. A server says so in its answers. */
+  readonly endedBy?: Contracts.RetirementReason;
+  /** Counts as use of a local session. A server counts for itself. */
+  touch?(): void;
+  /** Asks without using it. */
+  isOver(): Promise<boolean>;
   /** As the server that has it says. */
   readonly egressPolicy?: Contracts.EgressPolicy;
   readonly profileVersion?: number;

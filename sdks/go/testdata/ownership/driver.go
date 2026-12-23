@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,6 +30,11 @@ func main() {
 		var err error
 		var receipt map[string]any
 		word, given, _ := strings.Cut(lines.Text(), " ")
+		ttlMs := 0
+		if word == "open-for" {
+			ttlMs, err = strconv.Atoi(given)
+			word = "open"
+		}
 		switch word {
 		case "step":
 			var step map[string]any
@@ -36,7 +42,7 @@ func main() {
 				receipt, err = session.Act(ctx, step, nil)
 			}
 		case "open":
-			session, err = browser.Open(ctx, belljar.OpenOptions{Allow: os.Args[3:]})
+			session, err = browser.Open(ctx, belljar.OpenOptions{Allow: os.Args[3:], TTLMs: ttlMs})
 		case "open-with-profile":
 			session, err = browser.Open(ctx, belljar.OpenOptions{Profile: &belljar.ProfileOptions{ProfileID: "work"}})
 			if err == nil {

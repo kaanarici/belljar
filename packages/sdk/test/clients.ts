@@ -12,6 +12,7 @@ import { type BrowserSession, createBrowser } from "../src/index.ts";
 
 type Word =
   | "open"
+  | `open-for ${number}`
   | "open-briefly"
   | "act"
   | "act-cancelled"
@@ -53,10 +54,11 @@ export function typescript(endpoint: string, ...allow: string[]): Client {
   const browser = createBrowser({ endpoint, apiKey: KEY });
   let session: BrowserSession | undefined;
   const press = (signal?: AbortSignal) => session?.act({ op: "press", key: "Enter" }, { signal });
+  const open = async (ttlMs?: number) => {
+    session = await browser.open({ allow, ttlMs });
+  };
   const does: Partial<Record<Word, () => Promise<unknown> | undefined>> = {
-    open: async () => {
-      session = await browser.open({ allow });
-    },
+    open,
     "open-with-profile": async () => {
       session = await browser.open({ allow, profile: { profileId: "work" } });
     },
@@ -70,7 +72,8 @@ export function typescript(endpoint: string, ...allow: string[]): Client {
   return {
     tell: async (word) => {
       try {
-        await does[word]?.();
+        const [, ttlMs] = word.split("open-for ");
+        await (ttlMs ? open(Number(ttlMs)) : does[word]?.());
         return { ok: true, profileVersion: session?.profileVersion };
       } catch (error) {
         const { code, retryable = false } = error as { code?: string; retryable?: boolean };

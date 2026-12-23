@@ -6,6 +6,8 @@ import { ActionRefusalError, ControlAuthError, EgressRefusedError, ignored } fro
 import type { Params, QuietCdpClient } from "./cdp.ts";
 import { Dialogs } from "./dialogs.ts";
 import type { RawSnapshotResult, RefScope } from "./dom-snapshot.ts";
+import { MAX_RECEIPTS_PER_LEASE } from "./egress/lease-egress.ts";
+import { Ring } from "./egress/ring.ts";
 import { redactUrl } from "./egress.ts";
 import { hasPlainScreen } from "./identity.ts";
 import { navigate } from "./navigation.ts";
@@ -19,7 +21,7 @@ import { DOM, type PageModule, Worlds } from "./worlds.ts";
 import { WriterGate } from "./writer-gate.ts";
 
 const SELECTOR_POLL_MS = 25;
-const VIEW = `(({ pageLeft: x, pageTop: y, width, height }) => ({ ratio: devicePixelRatio, x, y, width, height }))(visualViewport)`;
+const VIEW = `({ ratio: devicePixelRatio, x: visualViewport.pageLeft, y: visualViewport.pageTop, width: innerWidth, height: innerHeight })`;
 
 /** Commands that change nothing. A session that may only look can send these and no others. */
 const READS: ReadonlySet<string> = new Set([
@@ -64,7 +66,8 @@ export class QuietBrowserControl {
   readonly #gate: RequestGate;
   readonly dialogs: Dialogs;
   readonly #startedAtMs = Date.now();
-  readonly #actions: Contracts.ActionReceipt[] = [];
+  /** The newest ones: a session can last a day. */
+  readonly actions = new Ring<Contracts.ActionReceipt>(MAX_RECEIPTS_PER_LEASE);
   readonly #cleanups = new Set<() => void>();
   #screencast?: Screencast;
   readonly #cover?: SecretCover;
@@ -123,6 +126,10 @@ export class QuietBrowserControl {
   }
   get isClosed(): boolean {
     return this.#isClosed || this.cdp.isClosed;
+  }
+  /** Counts as use of the session until what it returns is called. One that nobody uses ends. */
+  use(): () => void {
+    return this.options.use?.() ?? (() => {});
   }
   /** Throws once the lease is over, and when `verb` would change something in a session that may only look. */
   assertOpen(verb?: string): void {
@@ -309,7 +316,7 @@ export class QuietBrowserControl {
     this.assertOpen("navigate");
     if (this.#told < this.#wanted) await this.guarded();
     const went = await navigate(this, url, options);
-    this.#actions.push(went.receipt);
+    this.actions.push(went.receipt);
     return went;
   }
 
@@ -324,7 +331,7 @@ export class QuietBrowserControl {
     }
     if (this.#told < this.#wanted) await this.guarded();
     const went = await navigate(this, url, options, true);
-    this.#actions.push(went.receipt);
+    this.actions.push(went.receipt);
     return went;
   }
 
@@ -436,16 +443,17 @@ export class QuietBrowserControl {
 
   flightTrace(): Contracts.FlightTrace {
     const { leaseId, generation, principalId, readiness } = this.options;
+    const actions = this.actions.toArray();
     return {
       leaseId,
       generation,
       principalId,
       readiness,
       startedAtMs: this.#startedAtMs,
-      actions: [...this.#actions],
+      actions,
       network: this.networkReceipts(),
       bytesByResourceType: this.bytesByResourceType(),
-      terminalOutcome: this.#actions.at(-1)?.outcome ?? "ok",
+      terminalOutcome: actions.at(-1)?.outcome ?? "ok",
     };
   }
 
