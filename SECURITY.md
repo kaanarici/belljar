@@ -71,8 +71,8 @@ Screenshots from the SDK, CLI, MCP and raw CDP have a striped box over each line
 
 - **Covered**: fields, a password made visible, text in any case, grouped or split over elements, generated text, SVG text, open and closed shadow roots, frames of any site, and scrolled, clipped, zoomed and full-page pictures. If something moves while the picture is taken, its whole path is covered.
 - **Canvas**: a canvas can't be searched. While its document holds a secret in its text or in a field, even one that shows dots, the canvas is covered too, except where something opaque lies on it.
-- **Refused**: if the page can't be searched or the picture can't be painted over, there is no picture and the error says why. A JPEG or WebP can't be painted over, so raw CDP gets a refusal for one that would show a secret. A frame that doesn't answer is covered whole.
-- **Recordings** leave out every picture taken while a secret can be read; the video holds the picture before it. A raw CDP driver gets no screencast in a session with secrets.
+- **Refused**: if the page can't be searched or the picture can't be painted over, there is no picture and the error says why. The same goes for a picture that is not there within 30 seconds. A JPEG or WebP can't be painted over, so raw CDP gets a refusal for one that would show a secret. A frame that doesn't answer is covered whole.
+- **Recordings** leave out every picture taken while a secret can be read; the video holds the picture before it. If the page or Chrome does not answer within 5 seconds, that picture is left out too, and a stop waits no longer than that. `gaps` in the manifest says from when to when pictures are missing, and whether a secret was shown (`secret_shown`) or nobody could tell (`page_unanswered`). A raw CDP driver gets no screencast in a session with secrets.
 
 What can still be read:
 
