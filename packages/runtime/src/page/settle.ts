@@ -74,7 +74,7 @@ export interface Doing {
   /** Our input has set something in motion that can still do things. */
   readonly mayFollow: boolean;
 }
-const doingOf = (watched: Watched): Doing => ({
+export const doingOf = (watched: Watched): Doing => ({
   spans: watched.inputSpans,
   overAt: watched.turnOverAt,
   leftAt: watched.leftAt,
@@ -86,13 +86,19 @@ const doingOf = (watched: Watched): Doing => ({
     watched.others.some(({ isPress }) => isPress),
   mayFollow: mayFollow(watched),
 });
-/** Answered at once: a page on its way elsewhere has no time for more. */
-export function doing(): Doing | null {
-  const watched = current();
-  return watched && doingOf(watched);
-}
 /** Nothing shows that a page waits for its database, so what comes later on one that has any can be ours. */
-export async function hasDatabase(): Promise<boolean> {
+export async function doing(): Promise<Doing | null> {
+  const watched = current();
+  if (!watched) return null;
+  if (doingOf(watched).mayFollow || watched.leftAt !== undefined) return doingOf(watched);
+  const hasStores = await Promise.race([hasDatabase(), leaving(watched)]);
+  const own = doingOf(watched);
+  return { ...own, mayFollow: own.mayFollow || hasStores };
+}
+/** Chrome asks a page nothing more once it is leaving, so what is asked already has to be answered then. */
+const leaving = (watched: Watched): Promise<false> =>
+  new Promise((resolve) => watched.onLeaving.add(() => resolve(false)));
+async function hasDatabase(): Promise<boolean> {
   try {
     return (await indexedDB.databases()).length > 0;
   } catch {
@@ -172,20 +178,40 @@ export async function settle(wanted: SettleRequest): Promise<Settled> {
   };
 }
 
-/** Whether the page has shown what the input did, and has nothing going that could still add to it. */
-export async function isOver({ calmMs }: { readonly calmMs: number }): Promise<boolean> {
+export interface CalmRequest {
+  readonly calmMs: number;
+  /** Asked before the click, and about what comes after it. */
+  readonly isAhead?: boolean;
+}
+export interface Calm {
+  /** The page has shown what the input did, and has nothing going that could still add to it. */
+  readonly isOver: boolean;
+  readonly doing: Doing | null;
+}
+export async function isOver({ calmMs, isAhead }: CalmRequest): Promise<Calm> {
   const watched = current();
-  if (!watched || hasPending(watched)) return false;
-  // Nothing shows that a page waits for its database, so one that has any may. The first answer can come while one
-  // is still being made, but then it is slow, and the next answer waits for that.
-  const pause = () => new Promise<boolean>((resolve) => ownTimeout(() => resolve(true), calmMs / 2));
-  const half = pause();
-  if (await Promise.race([hasDatabase(), half])) return false;
-  await half;
-  await pause();
-  if (await Promise.race([hasDatabase(), pause()])) return false;
-  if (current() !== watched || hasPending(watched)) return false;
-  return performance.now() - watched.changedAt >= calmMs / 2 && hasLastingChange(watched);
+  if (!watched) return { isOver: false, doing: null };
+  let hasStores = false;
+  const isCalm = async () => {
+    if (isAhead && watched.owner && !watched.owner.isDone)
+      await new Promise<void>((resolve) => watched.onDone.add(() => resolve()));
+    if (hasPending(watched)) return false;
+    // Nothing shows that a page waits for its database, so one that has any may. The first answer can come while one
+    // is still being made, but then it is slow, and the next answer waits for that.
+    const pause = () => new Promise<boolean>((resolve) => ownTimeout(() => resolve(true), calmMs / 2));
+    const half = pause();
+    hasStores = await Promise.race([hasDatabase(), half]);
+    if (hasStores) return false;
+    await half;
+    await pause();
+    hasStores = await Promise.race([hasDatabase(), pause()]);
+    if (hasStores) return false;
+    if (current() !== watched || hasPending(watched)) return false;
+    return performance.now() - watched.changedAt >= calmMs / 2 && hasLastingChange(watched);
+  };
+  const isOver = await Promise.race([isCalm(), leaving(watched)]);
+  const doing = doingOf(watched);
+  return { isOver, doing: { ...doing, mayFollow: doing.mayFollow || hasStores } };
 }
 export async function rest({ timeoutMs }: { readonly timeoutMs: number }): Promise<boolean> {
   const drag = current()?.drag;

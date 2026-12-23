@@ -35,7 +35,7 @@ export { forgetHabits } from "./habits.ts";
 export { frameHit } from "./hits.ts";
 export { ready as target } from "./ready.ts";
 export { scroll } from "./scroll.ts";
-export { disconnect, doing, hasDatabase, isOver, rest, settle } from "./settle.ts";
+export { disconnect, doing, isOver, rest, settle } from "./settle.ts";
 export { waitPredicate } from "./waiting.ts";
 
 export interface Point {

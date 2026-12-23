@@ -2,6 +2,7 @@
 // Runs in the page. Elements that can be edited and are no form fields, such as rich text and code editors. What they
 // hold is in scripts of the page, which follow the selection and the input that Chrome tells them about.
 import { attempt, attr, ownerDocOf, parentOf, shownTextOf } from "@belljar/engine/page";
+import { ownTimeout } from "./pending.ts";
 
 const NOTICE_MS = 20;
 
@@ -38,7 +39,7 @@ function isAllSelected(el: Element, selection: Selection): boolean {
 export async function selectAllIn(el: Element): Promise<void> {
   const selection = (ownerDocOf(el) ?? document).getSelection();
   if (selection && !isAllSelected(el, selection)) attempt(() => selection.selectAllChildren(el));
-  await new Promise((resolve) => setTimeout(resolve, NOTICE_MS));
+  await new Promise((resolve) => ownTimeout(() => resolve(undefined), NOTICE_MS));
 }
 /** Without keys, which go to whatever has the focus. */
 export function writeInto(el: Element, text: string, isAppended: boolean): boolean {

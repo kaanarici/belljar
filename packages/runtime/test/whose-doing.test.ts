@@ -239,36 +239,49 @@ test("a link to a site that is not allowed is refused, every single time", async
   }
 }, 60_000);
 
-test("a page that goes elsewhere by itself is not ours, one that our click sends away is", async () => {
+describe("a page that goes elsewhere", () => {
   const leave = `location.href = "/next"`;
-  const cases = [
-    // It asks before the press, or was set to go before it.
-    [`onmousemove = () => { onmousemove = null; ${leave}; }`, "", false],
-    [`onmousemove = () => { onmousemove = null; setTimeout(() => { ${leave}; }, 30); }`, "", false],
-    ["", leave, true],
-    ["", `setTimeout(() => { ${leave}; }, 60)`, true],
-    ["", `Promise.resolve().then(() => { ${leave}; })`, true],
-    ["", `fetch("/log").then(() => { ${leave}; })`, true],
-  ] as const;
-  // At a person's pace a timer of 30 ms can fire just as our button comes up, and then nobody can tell.
-  for (const [script, onclick, isOurs] of cases)
-    for (const humanize of script.includes("setTimeout") ? [false] : [false, { speed: 4 }]) {
-      await session.goto(origin);
-      const html = `<button id=b style="position:fixed;left:40px;top:40px">Pay</button>`;
-      await session.act({
-        op: "eval",
-        fn: `() => { document.body.innerHTML = ${JSON.stringify(html)}; document.body.dataset.x = 1; }`,
-      });
-      const add = `(() => { const s = document.createElement("script"); s.textContent = ${JSON.stringify(
-        `document.getElementById("b").onclick = () => { ${onclick} }; ${script}`,
-      )}; document.head.append(s); })()`;
-      await control.evaluateIsolated(add);
-      const receipt = await session.act(click("#b"), { humanize });
-      expect([script, onclick, humanize, receipt.effect === "confirmed"]).toEqual([
-        script,
-        onclick,
-        humanize,
-        isOurs,
-      ]);
-    }
-}, 60_000);
+  const once = (then: string) => `onmousemove = () => { onmousemove = null; ${then}; }`;
+  const cases = {
+    "as the pointer arrives": [once(leave), "", false],
+    "30 ms after the pointer arrived": [once(`setTimeout(() => { ${leave}; }, 30)`), "", false],
+    "100 ms after the pointer arrived": [once(`setTimeout(() => { ${leave}; }, 100)`), "", false],
+    "at our click": ["", leave, true],
+    "after our click, by a promise": ["", `Promise.resolve().then(() => { ${leave}; })`, true],
+    "after our click, by a message": [
+      "",
+      `const { port1, port2 } = new MessageChannel(); port1.onmessage = () => { ${leave}; }; port2.postMessage(0)`,
+      true,
+    ],
+    "60 ms after our click": ["", `setTimeout(() => { ${leave}; }, 60)`, true],
+    "after an answer to our click": ["", `fetch("/log").then(() => { ${leave}; })`, true],
+    "after our click asked its database": [
+      `indexedDB.open("notes")`,
+      `indexedDB.open("notes").onsuccess = () => { ${leave}; }`,
+      true,
+    ],
+  } as const;
+  test.each(Object.entries(cases))(
+    "%s",
+    async (_when, [script, onclick, isOurs]) => {
+      // At a person's pace a timer of the page can fire just as our button comes up, and then nobody can tell.
+      const paces = script.includes("setTimeout") ? [false] : [false, { speed: 4 }];
+      for (const expect_ of [undefined, { urlContains: "/next" }])
+        for (const humanize of paces) {
+          await session.goto(origin);
+          const button = `<button id=b style="position:fixed;left:40px;top:40px">Pay</button>`;
+          const code = `document.getElementById("b").onclick = () => { ${onclick} }; ${script}`;
+          await control.evaluateIsolated(`(() => {
+          document.body.innerHTML = ${JSON.stringify(button)};
+          const added = document.createElement("script");
+          added.textContent = ${JSON.stringify(code)};
+          document.head.append(added);
+        })()`);
+          const receipt = await session.act({ op: "click", target: "#b", expect: expect_ }, { humanize });
+          const said = receipt.effect === "confirmed";
+          expect([Boolean(expect_), humanize, said]).toEqual([Boolean(expect_), humanize, isOurs]);
+        }
+    },
+    30_000,
+  );
+});

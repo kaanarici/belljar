@@ -12,7 +12,7 @@ import {
 import { type QuietBrowserControl, redactUrl } from "@belljar/engine";
 import type { SnapshotRequest } from "@belljar/engine/internal";
 import type { Before } from "../page/before.ts";
-import type { Doing, Settled } from "../page/settle.ts";
+import type { Calm, Doing, Settled } from "../page/settle.ts";
 import type { Call, Traffic } from "../traffic.ts";
 import { pause, until } from "../waiting.ts";
 import { describeExpectation, findExpected, type Match, observed } from "./expectations.ts";
@@ -26,7 +26,9 @@ const DEFAULT_MAX_MS = 2_000;
 const NOTICE_MS = 180;
 const NEW_TAB_MS = 1_000;
 /** A page with nothing left to do has been still for this long after the input. */
-const CALM_MS = 40;
+export const CALM_MS = 40;
+/** The page may never get a click of ours, and then it has nothing to say about it. */
+const CLICK_SEEN_MS = 60;
 /** A request that starts this long after the input was not sent by its handler. */
 const SAME_TURN_MS = 25;
 /** So much may the clocks of the page and of Chrome be apart. */
@@ -63,6 +65,8 @@ export interface Sent {
   readonly opensTab?: boolean;
   readonly frameId?: string;
   readonly point?: Point;
+  /** Whether it is over, asked before the click. */
+  readonly calm?: Promise<Calm | undefined>;
   readonly endedAtMs?: number;
   /** The page right after the input. It holds while the page asks nobody for anything. */
   readonly after?: After;
@@ -333,6 +337,7 @@ export class Settlement {
     this.#isPatient = on.run.settle !== false;
     this.#signals = [on.traffic.onChange, on.departure.onChange];
     if (on.sent.opensTab) on.departure.expectTab();
+    void on.sent.calm?.then((calm) => this.#learn(calm?.doing));
   }
 
   async settle(): Promise<StepResult> {
@@ -346,11 +351,8 @@ export class Settlement {
     return { effect: "unverifiable", evidence: { reason }, outcome, failure: reason, page: result.page };
   }
 
-  async #judge(): Promise<StepResult> {
-    const { departure, sent, step } = this.on;
-    // If the page goes elsewhere there may be no time to ask it later.
-    const mayAsk = !sent.isUnheard && !sent.before.targetHasNativeAction && !departure.isGone;
-    if (mayAsk && (step.op === "click" || step.op === "press")) await this.#ask(true);
+  #judge(): Promise<StepResult> {
+    const { step } = this.on;
     if ("expect" in step && step.expect) return this.#settleExpected(step.expect);
     if (step.op === "drag") return this.#settleDrop();
     return step.op === "click" || step.op === "press" ? this.#settleActivation() : this.#settleChange();
@@ -386,14 +388,16 @@ export class Settlement {
   /** The page went elsewhere, and our input neither asked for that nor set anything in motion that could have. */
   get #isGoneByItself(): boolean {
     const { departure, frameId, sent } = this.on;
-    if (!departure.isGone) return false;
     if (departure.isEarly) return true;
+    if (!departure.isGone) return false;
     // Whoever navigates from inside a frame of another site is not seen in the page around it.
     if (frameId !== undefined || sent.before.targetHasNativeAction) return false;
     // It was gone before it could be asked.
     if (!this.#doing) return !departure.isByInput;
     const { spans, leftAt, hasSubmitted } = this.#doing;
-    if (!spans.length || (leftAt !== undefined && this.#isInTime({ sentAtMs: leftAt }))) return false;
+    // Asked to leave before anything of ours had come.
+    if (!spans.length) return leftAt !== undefined;
+    if (leftAt !== undefined && this.#isInTime({ sentAtMs: leftAt })) return false;
     return !hasSubmitted && !this.#canFollow;
   }
   #leftByItself(after: After): StepResult {
@@ -457,8 +461,11 @@ export class Settlement {
       // Our click and somebody else's can send the same. Twice in one step then makes it no habit of the page.
       const isHabit = traffic.isHabit(call) && !(this.#meddling && this.#isInTurn(request));
       if (isApi && (isHabit || (isKnown && (isRead(method) || isLate)))) continue;
-      if (!end) sight.open.push(call);
-      else if (end.error === READ_ONLY_EGRESS_BLOCKED) sight.isKept = true;
+      // Chrome never tells the end of an answer that the page has not read when it leaves.
+      const isLeft = this.on.departure.isGone && isApi && answer !== undefined;
+      if (!end) {
+        if (!isLeft) sight.open.push(call);
+      } else if (end.error === READ_ONLY_EGRESS_BLOCKED) sight.isKept = true;
       else if (end.error && !end.isCanceled) sight.lost ??= call;
       if (!isApi || !answer) continue;
       if (answer.status >= 400) sight.rejected ??= call;
@@ -708,7 +715,7 @@ export class Settlement {
     let wasLeaving = false;
     for (;;) {
       // The page can say it only as long as it is there.
-      const isNews = departure.isLeaving && !wasLeaving;
+      const isNews = departure.isLeaving && !wasLeaving && this.#doing?.leftAt === undefined;
       wasLeaving ||= departure.isLeaving;
       const isUnclear = !this.#doing || traffic.caused.some((call) => !this.#isOurs(call));
       if (isNews || (isUnclear && traffic.caused.length)) await this.#ask();
@@ -753,21 +760,21 @@ export class Settlement {
       !control.targets.hasCompany &&
       place.frameIndex === undefined;
     if (!isAlone()) return false;
-    const isOver = await place.call("isOver", { calmMs: CALM_MS }).catch(ignored("settlement: still going"));
-    return isOver === true && isAlone();
+    const calm = await (sent.calm
+      ? Promise.race([sent.calm, pause(CALM_MS + CLICK_SEEN_MS).then(() => undefined)])
+      : place.call("isOver", { calmMs: CALM_MS }).catch(ignored("settlement: still going")));
+    this.#learn(calm?.doing);
+    return calm?.isOver === true && isAlone();
   }
 
   /** Asks the page whose doing things can be, before it is gone. */
-  async #ask(isEarly = false): Promise<void> {
+  async #ask(): Promise<void> {
     const { departure, place } = this.on;
     const gone = until(() => (departure.isGone ? 0 : Number.POSITIVE_INFINITY), this.#deadline, [
       departure.onChange,
     ]).then(() => undefined);
-    const ask = <T>(asked: Promise<T>) => Promise.race([asked.catch(ignored("settlement: doing")), gone]);
-    this.#learn(await ask(place.call("doing")));
-    // At first nothing has happened yet that a database could explain.
-    if (!isEarly && this.#doing && !this.#canFollow && !departure.isLeaving)
-      this.#isStirred ||= (await ask(place.call("hasDatabase"))) === true;
+    const asked = place.call("doing").catch(ignored("settlement: doing"));
+    this.#learn(await Promise.race([asked, gone]));
   }
   /** Something that can only have come of our own input. */
   #isShown(after: After, answered?: Call): boolean {
@@ -1049,9 +1056,11 @@ export class Settlement {
         over.signal,
       );
       const asked = { urlContains, textContains, timeoutMs: Math.max(1, this.#deadline - Date.now()) };
-      const shown = place
-        .call("waitPredicate", asked)
-        .then(({ matched }) => matched, ignored("settlement: expectation"));
+      const shown = place.call("waitPredicate", asked).then(({ matched, doing }) => {
+        this.#learn(doing);
+        // It is on its way to where that may be.
+        return doing ? undefined : matched;
+      }, ignored("settlement: expectation"));
       const isShown = await Promise.race([shown, interrupted.then(() => undefined)]);
       over.abort();
       if (typeof isShown === "boolean") return isShown;
