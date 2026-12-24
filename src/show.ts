@@ -29,7 +29,8 @@ export const showPage = () =>
 export const pipes = (onDone?: () => void) => ({
   maxPayloadLength: MAX_FRAME,
   backpressureLimit: MAX_FRAME,
-  idleTimeout: 0,
+  // Seconds in which a peer does not even answer a ping: a person whose computer went to sleep holds the browser no more.
+  idleTimeout: 300,
   open(socket: Bun.ServerWebSocket<Pipe>) {
     const { data } = socket;
     const room = new WebSocket(data.address);

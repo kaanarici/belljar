@@ -517,6 +517,24 @@ test("a room that only reads sends nothing that changes something, by any reques
   expect(err).toContain(`refused: ${ownUrl} (this room only reads)`);
 }, 30_000);
 
+test("a room that begins with a file is watched from its first page on, and so is what a script opens beside it", async () => {
+  const { run, record } = beside("file-first");
+  await run("open", `${ownUrl}/file`, "--read-only");
+  const from = got.length;
+  const send = `(url) => fetch(url, { method: "POST", mode: "no-cors", body: "x" }).then(() => "went out", () => "refused")`;
+  const said = await run(
+    "run",
+    "bun",
+    "-e",
+    `import { page } from "belljar"; const apart = await (await page.context().browser().newContext()).newPage(); const next = await page.context().newPage();
+for (const one of [page, apart, next]) console.log(one.url(), await one.evaluate(${send}, "${ownUrl}/write")); process.exit();`,
+  );
+  await run("close");
+  expect(said.split("\n")).toEqual(Array(3).fill("about:blank refused"));
+  expect(got.slice(from)).toEqual([]);
+  expect(record().filter(({ refused }) => refused === `POST ${ownUrl}/write`)).toHaveLength(3);
+}, 30_000);
+
 test("no request is too large to be stopped, written down and filled, and one that is ends the room", async () => {
   const send = (path: string, megabytes: number) =>
     `await page.evaluate(([path, size, pw]) => { const form = new FormData(); form.set("pw", pw); form.set("file", new Blob([new Uint8Array(size * 1e6)])); return fetch(path, { method: "POST", body: form }).then((r) => String(r.status), () => "refused"); }, ["${path}", ${megabytes}, process.env.SITE_PASSWORD ?? ""])`;

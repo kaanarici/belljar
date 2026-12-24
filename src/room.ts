@@ -179,12 +179,13 @@ export async function openRoom(options: RoomOptions) {
     saveDownloads,
   );
   putPackages(folder);
+  // Chrome's own first page was there before the door, which is not told of what that page asks for.
   const { targetInfos } = await line.send<{ targetInfos: { type: string; targetId: string }[] }>(
     "Target.getTargets",
   );
-  const first = targetInfos.find(({ type }) => type === "page");
-  const { targetId } =
-    first ?? (await line.send<{ targetId: string }>("Target.createTarget", { url: "about:blank" }));
+  const { targetId } = await line.send<{ targetId: string }>("Target.createTarget", { url: "about:blank" });
+  for (const { type, targetId: old } of targetInfos)
+    if (type === "page") await line.send("Target.closeTarget", { targetId: old });
   const page = await goToFirst(line, sockets.lines.get(targetId), options.start, record).catch((error) => {
     record.closed(error.message);
     throw error;
