@@ -53,6 +53,10 @@ A file that a site sends as a download is looked through too, unless it is large
 
 What a person types while they have the browser is typed into the page like anything else: a program that was already listening there could read it.
 
+## Seeing what happened
+
+`--film` keeps a picture whenever the page looks different, twice a second at most. `film/index.html` plays them beside the record: what was sent, when, and what the site said. Nothing in the room can change either. While a person has the browser, nothing is filmed.
+
 ## In an assistant without a shell
 
 Over the [Model Context Protocol](https://modelcontextprotocol.io) it is one tool, `run`. You decide in the settings what the room is:
@@ -93,12 +97,13 @@ curl -T job.ts "$LINK/files/job.ts"                       # write a file
 curl -X POST "$LINK/run?command=bun%20job.ts"             # run a command: lines of JSON with out, err, exit
 curl "$LINK/files/result.csv"                             # read a file
 open "$LINK/show"                                         # a person watches, or takes over
+curl -L "$LINK/film"                                      # what happened, if the room was opened with "film": true
 curl -X DELETE "$LINK"                                    # end it; its files can still be read for a week
 ```
 
 `BELLJAR_ROOM=$LINK belljar run bun job.ts` does the same from a shell. In the room, Bun and Node have Playwright ready; Python has it if the server does (`pip install playwright`).
 
-The call that opens a room also takes `allow` (a list of sites), `secrets` (a list of `{"name", "site", "value"}`), `login`, `requests` and `proxy` (`http://user:password@host:port`).
+The call that opens a room also takes `allow` (a list of sites), `secrets` (a list of `{"name", "site", "value"}`), `login`, `film`, `requests` and `proxy` (`http://user:password@host:port`).
 
 Rooms are processes of their own: the server can stop, be updated and start again while they go on. Put a proxy with TLS in front of it before you open it to a network.
 

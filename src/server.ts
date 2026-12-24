@@ -29,8 +29,12 @@ const digest = (text: string) => createHash("sha256").update(text).digest("base6
 /** A room's name on this computer. The link cannot be told from it. */
 const idOf = (token: string) => digest(token).slice(0, 16);
 const folderOf = (id: string) => join(HOME, "folders", id);
+/** Not in the room's folder: whoever watches is to see what the room made, not a program in it. */
+const filmOf = (id: string) => join(HOME, "films", id);
 /** Removes what a closed room left. */
-const forget = (id: string) => rmSync(folderOf(id), { recursive: true, force: true });
+const forget = (id: string) => {
+  for (const place of [folderOf(id), filmOf(id)]) rmSync(place, { recursive: true, force: true });
+};
 const DAY_MS = 24 * 3_600_000;
 const say = (status: number, error: string) => Response.json({ error }, { status });
 
@@ -111,6 +115,15 @@ async function files(shell: ShellOptions, path: string, request: Request): Promi
   );
 }
 
+/** The film, at …/film/ so that its pictures are beside it. */
+function film(id: string, name: string, url: URL): Response {
+  if (!existsSync(filmOf(id))) return say(404, "This room has no film");
+  if (!name && !url.pathname.endsWith("/")) return Response.redirect(`${url.pathname}/`, 302);
+  if (name === "record.jsonl") return new Response(Bun.file(join(folderOf(id), name)));
+  if (!/^(?:\d+\.jpg|\w+\.js)?$/.test(name)) return say(404, "Not found");
+  return new Response(Bun.file(join(filmOf(id), name || "index.html")));
+}
+
 export function serveRooms({ key, host, port, address, rooms, mayBePrivate, keep }: ServerOptions) {
   const isKey = (request: Request) => {
     const given = request.headers.get("authorization")?.replace(/^Bearer /i, "") ?? "";
@@ -153,7 +166,13 @@ export function serveRooms({ key, host, port, address, rooms, mayBePrivate, keep
     try {
       const folder = folderOf(id);
       mkdirSync(folder, { recursive: true, mode: 0o700 });
-      const { until, page } = await startRoom({ ...asked, folder, home: homeOf(id), mayBePrivate });
+      const { until, page } = await startRoom({
+        ...asked,
+        film: asked.film ? filmOf(id) : undefined,
+        folder,
+        home: homeOf(id),
+        mayBePrivate,
+      });
       const link = `${address ?? askedAt(request)}/r/${token}`;
       return Response.json(
         {
@@ -194,6 +213,7 @@ export function serveRooms({ key, host, port, address, rooms, mayBePrivate, keep
       const id = idOf(name);
       const state = findRoom(homeOf(id));
       const path = `./${rest.map(decodeURIComponent).join("/")}`;
+      if (what === "film") return film(id, rest.join("/"), url);
       if (!state) {
         const folder = folderOf(id);
         if (!existsSync(folder)) return say(404, "There is no such room");

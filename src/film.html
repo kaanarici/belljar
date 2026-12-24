@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Film of a room</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --ground: light-dark(#f4f4f2, #161616);
+      --bar: light-dark(#fff, #212121);
+      --line: light-dark(#dcdcd8, #383838);
+      --ink: light-dark(#1b1b1a, #ededeb);
+      --faint: light-dark(#6b6b66, #a3a39d);
+      --write: light-dark(#0b6b3a, #4cc38a);
+      --held: light-dark(#a3341f, #f0907a);
+    }
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      height: 100dvh;
+      display: grid;
+      grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr) minmax(280px, 26rem);
+      background: var(--ground);
+      color: var(--ink);
+      font: 14px/1.45 system-ui, sans-serif;
+    }
+    header,
+    footer {
+      grid-column: 1 / -1;
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      padding: 8px 16px;
+      background: var(--bar);
+      border: solid var(--line);
+      border-width: 0 0 1px;
+    }
+    footer {
+      border-width: 1px 0 0;
+    }
+    #address {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    time {
+      color: var(--faint);
+      font-variant-numeric: tabular-nums;
+    }
+    main {
+      display: grid;
+      place-items: start center;
+      padding: 16px;
+      min-height: 0;
+    }
+    #picture {
+      max-width: 100%;
+      max-height: 100%;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+    }
+    ol {
+      margin: 0;
+      padding: 8px 0;
+      list-style: none;
+      overflow: auto;
+      border-left: 1px solid var(--line);
+      background: var(--bar);
+    }
+    footer button {
+      font: inherit;
+      color: inherit;
+      background: var(--ground);
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      min-height: 36px;
+      min-width: 5rem;
+      cursor: pointer;
+    }
+    li button {
+      all: unset;
+      box-sizing: border-box;
+      display: grid;
+      grid-template-columns: 4.2rem 1fr auto;
+      gap: 8px;
+      width: 100%;
+      padding: 4px 16px;
+      cursor: pointer;
+      overflow-wrap: anywhere;
+    }
+    li button:focus-visible {
+      outline: 2px solid var(--write);
+      outline-offset: -2px;
+    }
+    li.later {
+      opacity: 0.4;
+    }
+    li.write {
+      color: var(--write);
+      font-weight: 600;
+    }
+    li.held {
+      color: var(--held);
+    }
+    input[type="range"] {
+      flex: 1;
+      accent-color: var(--write);
+    }
+    label {
+      white-space: nowrap;
+    }
+    @media (max-width: 760px) {
+      body {
+        grid-template: auto auto minmax(0, 1fr) auto / minmax(0, 1fr);
+      }
+      ol {
+        border: 0;
+      }
+    }
+  </style>
+  <header>
+    <span id="address"></span>
+    <time id="at"></time>
+  </header>
+  <main><img id="picture" alt="The page at this moment" /></main>
+  <ol id="list" aria-label="What left the room"></ol>
+  <footer>
+    <button id="play" type="button">Play</button>
+    <input id="time" type="range" min="0" value="0" aria-label="Time" />
+    <label><input id="all" type="checkbox" /> Every request</label>
+  </footer>
+  <script src="pictures.js"></script>
+  <script src="record.js"></script>
+  <script type="module">
+    const [picture, address, at, list, play, time, all] = ["picture", "address", "at", "list", "play", "time", "all"].map((id) =>
+      document.getElementById(id),
+    );
+    // On a server the record is there to be asked for. From a folder it is what the room wrote at its end.
+    const text = await fetch("record.jsonl").then((answer) => (answer.ok ? answer.text() : ""), () => "");
+    const lines = text ? text.split("\n").filter(Boolean).map((line) => JSON.parse(line)) : (globalThis.record ?? []);
+    const answers = new Map(lines.filter(({ answer }) => answer !== undefined).map(({ n, answer }) => [n, answer]));
+    const isRead = (method) => /^(?:GET|HEAD|OPTIONS)$/.test(method);
+    // What follows a ? is often longer than all the rest.
+    const short = (address) => address?.replace(/^https?:\/\//, "").replace(/\?.*$/, "?…");
+    const entries = lines
+      .filter(({ method, refused, person, room }) => method || refused || person || room)
+      .map(({ at, n, method, url, body, refused, why, person, room, start }) => ({
+        at: Date.parse(at),
+        kind: refused ? "held" : method && !isRead(method) ? "write" : method ? "read" : "note",
+        what: method ?? (refused ? "Refused" : person ? "Person" : "Room"),
+        about: short(url ?? refused?.split(" ")[1]) ?? person ?? `${room} at ${start}`,
+        more: [url ?? refused, why, body].filter(Boolean).join("\n\n"),
+        end: method ? (answers.get(n) ?? "") : "",
+      }));
+
+    // Time in which nothing changes is cut to two seconds.
+    const LONGEST = 2_000;
+    let sum = 0;
+    const clock = pictures.map(([, at], i) => (sum += i ? Math.min(LONGEST, at - pictures[i - 1][1]) : 0));
+    time.max = sum;
+    let shown = -1;
+    function show(ms) {
+      time.value = ms;
+      let i = clock.findLastIndex((one) => one <= ms);
+      if (i < 0) i = 0;
+      if (i === shown || !pictures[i]) return;
+      shown = i;
+      const [name, moment, url] = pictures[i];
+      picture.src = name;
+      address.textContent = url;
+      at.textContent = new Date(moment).toLocaleTimeString();
+      at.dateTime = new Date(moment).toISOString();
+      let last;
+      for (const item of list.children) {
+        const isLater = Number(item.dataset.at) > moment;
+        item.classList.toggle("later", isLater);
+        if (!isLater) last = item;
+      }
+      last?.scrollIntoView({ block: "nearest" });
+    }
+    function fill() {
+      const wanted = entries.filter(({ kind }) => all.checked || kind !== "read");
+      list.replaceChildren(
+        ...wanted.map(({ at, kind, what, about, end, more }) => {
+          const [item, button] = [document.createElement("li"), document.createElement("button")];
+          item.className = kind;
+          item.dataset.at = at;
+          button.type = "button";
+          if (more) button.title = more;
+          for (const part of [what, about, end]) button.append(Object.assign(document.createElement("span"), { textContent: part }));
+          button.onclick = () => {
+            const i = pictures.findIndex(([, moment]) => moment >= at);
+            show(clock[i < 0 ? clock.length - 1 : i]);
+          };
+          item.append(button);
+          return item;
+        }),
+      );
+      const now = shown;
+      shown = -1;
+      show(clock[now] ?? 0);
+    }
+    all.onchange = fill;
+    time.oninput = () => show(Number(time.value));
+    let last = 0;
+    let isPlaying = false;
+    function step(now) {
+      if (!isPlaying) return;
+      const next = Number(time.value) + (now - last) * 2;
+      last = now;
+      show(Math.min(next, sum));
+      if (next >= sum) toggle();
+      else requestAnimationFrame(step);
+    }
+    function toggle() {
+      isPlaying = !isPlaying;
+      play.textContent = isPlaying ? "Pause" : "Play";
+      if (!isPlaying) return;
+      if (Number(time.value) >= sum) show(0);
+      last = performance.now();
+      requestAnimationFrame(step);
+    }
+    play.onclick = toggle;
+    fill();
+    if (!pictures.length) address.textContent = "Nothing was filmed";
+  </script>
+</html>

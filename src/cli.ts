@@ -10,18 +10,19 @@ import { aboutRoom } from "./about.ts";
 import { HOME } from "./home.ts";
 import { serveMcp } from "./mcp.ts";
 import { sinceThen } from "./record.ts";
-import type { RoomOptions } from "./room.ts";
+import { FILM, type RoomOptions } from "./room.ts";
 import { endRoom, findRoom, homeOf, startRoom } from "./rooms.ts";
 import { serveRooms } from "./server.ts";
 import { inRoom } from "./shell.ts";
 import { showHere } from "./show.ts";
 
-const USAGE = `belljar open <url> [--allow <site>]... [--secret NAME@<site>]... [--login <name>] [--minutes 60] [--requests <n>]
+const USAGE = `belljar open <url> [--allow <site>]... [--secret NAME@<site>]... [--login <name>] [--film]
+    [--minutes 60] [--requests <n>]
   A browser at <url> and this folder, with a wall around both. It reaches the url's site and those of --allow, for
   example https://cdn.example or "*.example.com"; "*" is every public site. The value of a secret is taken from the
   variable NAME; it goes to addresses that begin with <site> only, so https://shop.example/login is safer than
   https://shop.example. An otpauth:// address there gives one-time codes. --login starts from a saved login, if there
-  is one, and saves it when the room ends. BELLJAR_PROXY=http://user:password@host:port is a proxy to go through.
+  is one, and saves it when the room ends. --film keeps pictures of the browser: film/index.html plays them. BELLJAR_PROXY=http://user:password@host:port is a proxy to go through.
 belljar run <command>
   Runs a command in the room: bun, node, python3, a shell line.
 belljar show
@@ -59,7 +60,10 @@ function readRoom(args: string[]): RoomOptions {
   const { positionals, values } = parseArgs({
     args,
     allowPositionals: true,
-    options: { allow: list, secret: list, login: text, minutes: text, requests: text, folder: text },
+    options: {
+      ...{ allow: list, secret: list, login: text, minutes: text, requests: text, folder: text },
+      film: { type: "boolean" },
+    },
   });
   const [start = "", ...more] = positionals;
   if (!URL.canParse(start)) fail(start ? `Not an address: ${start}. It begins with https://` : USAGE);
@@ -86,6 +90,7 @@ function readRoom(args: string[]): RoomOptions {
     allow: values.allow,
     secrets,
     login: values.login,
+    film: values.film ? join(folder, FILM) : undefined,
     proxy: process.env.BELLJAR_PROXY,
     minutes: number(values.minutes),
     requests: number(values.requests),

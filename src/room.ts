@@ -4,6 +4,7 @@ import { cpSync, existsSync, lstatSync, mkdirSync, rmSync, symlinkSync, unlinkSy
 import { basename, join, resolve } from "node:path";
 import { startChrome } from "./chrome.ts";
 import { Door } from "./door.ts";
+import { Film } from "./film.ts";
 import { Line } from "./line.ts";
 import { Login } from "./login.ts";
 import { RoomRecord } from "./record.ts";
@@ -25,6 +26,8 @@ export interface RoomOptions {
   readonly secrets?: readonly Secret[];
   /** The name of a saved login to start from and to save at the end. */
   readonly login?: string;
+  /** The folder for a film of the browser, if there shall be one. */
+  readonly film?: string;
   readonly minutes?: number;
   readonly requests?: number;
   /** A proxy to reach the sites through: http://user:password@host:port. */
@@ -49,6 +52,8 @@ function putPackages(folder: string): void {
   }
 }
 
+/** Where a film is in the folder of a room of this computer. */
+export const FILM = "film";
 const MAX_MINUTES = 30_000;
 /** Linux takes 107 characters for a socket file, and the longest name here is profile/control.sock. */
 const MAX_HOME = 107 - 21;
@@ -115,17 +120,30 @@ export async function openRoom(options: RoomOptions) {
   });
   let door: Door | undefined;
   let sockets: Sockets | undefined;
+  let film: Film | undefined;
   const line = await Line.open(chrome.address, (method, params, sessionId) => {
     if (method === "Fetch.requestPaused") door?.onPaused(params);
+    else if (method.startsWith("Page.")) film?.onEvent(method, params, sessionId);
     else sockets?.onEvent(method, params, sessionId);
   });
   door = new Door(line, sites, secrets, record, spent);
-  sockets = new Sockets(line, secrets, record, () => void (spent() && wall.cut()));
+  if (options.film) film = new Film(options.film, line);
+  sockets = new Sockets(
+    line,
+    secrets,
+    record,
+    () => void (spent() && wall.cut()),
+    (sessionId) => void film?.follow(sessionId).catch(() => {}),
+  );
   await line.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
   await sockets.watch();
   await login?.putCookies(line);
 
-  const shell: ShellOptions = { folder, readOnly: [record.path, downloads], env: secrets.env };
+  const shell: ShellOptions = {
+    folder,
+    readOnly: [record.path, downloads, join(folder, FILM)].filter((path) => existsSync(path)),
+    env: secrets.env,
+  };
   let copies = 0;
   const stage = async (path: string) => {
     copies += 1;
@@ -150,7 +168,10 @@ export async function openRoom(options: RoomOptions) {
     {
       ...{ chrome: chrome.address, folder, downloads, secrets, stage },
       socketFile: socketFile("browser"),
-      onPerson: (what) => record.person(what),
+      onPerson: (what) => {
+        record.person(what);
+        if (film) film.isPaused = what === "took over";
+      },
     },
     saveDownloads,
   );
@@ -189,6 +210,7 @@ export async function openRoom(options: RoomOptions) {
       await login
         ?.save(line, profile, chrome.ended)
         .catch((error) => console.error(`Login not saved: ${error.message}`));
+      film?.end(record.path);
       drop();
     },
   };

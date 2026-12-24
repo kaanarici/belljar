@@ -2,11 +2,11 @@
 // A room as somebody asks a server for it. What is wrong is said in a sentence.
 import type { RoomOptions } from "./room.ts";
 
-/** What they may decide. The rest is the server's. */
+/** What they may decide. The rest is the server's, such as where a film is kept. */
 export type Asked = Pick<
   RoomOptions,
   "start" | "allow" | "secrets" | "login" | "proxy" | "minutes" | "requests"
->;
+> & { readonly film?: boolean };
 
 const isText = (value: unknown): value is string => typeof value === "string" && value !== "";
 const isAddress = (value: unknown) => isText(value) && /^https?:\/\//.test(value) && URL.canParse(value);
@@ -19,6 +19,7 @@ const FIELDS: Record<keyof Asked, readonly [isRight: (value: unknown) => boolean
   secrets: [Array.isArray, 'a list of {"name", "site", "value"}'],
   login: [isText, "a name"],
   proxy: [isText, "http://user:password@host:port"],
+  film: [(value) => typeof value === "boolean", "true or false"],
   minutes: [isCount, "a number above 0"],
   requests: [isCount, "a number above 0"],
 };

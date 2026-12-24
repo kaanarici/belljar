@@ -5,7 +5,8 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends bubblewrap ca-certificates curl fonts-liberation fonts-noto-cjk fonts-noto-color-emoji unzip \
   && curl -fsSL -o /tmp/chrome.deb "https://dl.google.com/linux/direct/google-chrome-stable_current_$(dpkg --print-architecture).deb" \
   && apt-get install -y --no-install-recommends /tmp/chrome.deb \
-  && rm -rf /tmp/chrome.deb /var/lib/apt/lists/*
+  && rm -rf /tmp/chrome.deb /var/lib/apt/lists/* \
+  && install /usr/bin/bwrap /usr/local/bin/belljar-box
 COPY --from=oven/bun:1.4.4-slim /usr/local/bin/bun /usr/local/bin/bun
 WORKDIR /opt/belljar
 COPY package.json bun.lock ./

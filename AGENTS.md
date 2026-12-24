@@ -26,6 +26,7 @@ A room is one Chrome and one folder with a wall around both. The room keeps the 
 | `src/secrets.ts`                                 | stand-ins and real values                                                          |
 | `src/codes.ts`, `src/cookies.ts`, `src/login.ts` | one-time codes, HttpOnly cookies, saved logins                                     |
 | `src/show.ts`, `src/show.html`                   | the live view, and a person taking over                                            |
+| `src/film.ts`, `src/film.html`                   | a film of the browser, and the page that plays it                                  |
 | `src/record.ts`, `src/sockets.ts`                | what left                                                                          |
 | `src/rooms.ts`, `src/server.ts`, `src/cli.ts`    | rooms as processes, over HTTP, from a shell                                        |
 | `src/mcp.ts`, `src/about.ts`, `src/asked.ts`     | one tool for assistants, what an agent is told, what a server is asked             |
