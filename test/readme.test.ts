@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // The commands of the README, run as they stand there, with a site of this test in the place of the ones it names.
 import { afterAll, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { newBase } from "./help.ts";
 
-const base = realpathSync(mkdtempSync(join(tmpdir(), "belljar-")));
+const base = newBase();
 const signedIn: string[] = [];
 const site = Bun.serve({
   port: 0,

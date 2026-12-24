@@ -28,7 +28,7 @@ self.WebSocket = class WebSocket extends EventTarget {
   close() {}
 };`;
 
-export interface SocketsOptions {
+interface SocketsOptions {
   readonly line: Line;
   readonly secrets: StandIns;
   readonly record: RoomRecord;

@@ -31,7 +31,7 @@ const NEVER =
 const PAGES = /^(?:https?|about|data|blob):/i;
 const MAX_FRAME = 512 * 1024 * 1024;
 
-export interface RelayOptions {
+interface RelayOptions {
   readonly chrome: string;
   readonly folder: string;
   readonly downloads: string;
@@ -111,7 +111,7 @@ interface Client {
   turn: Promise<void>;
 }
 
-export interface Relay {
+interface Relay {
   /** As programs in the room know it. */
   readonly address: string;
   /** As this computer does, for programs elsewhere and for a person. */

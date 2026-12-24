@@ -1,25 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // The film of a room, watched in a browser of its own, from a folder and from a server.
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import {
-  copyFileSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Browser, chromium } from "playwright-core";
+import { CLI, newBase } from "./help.ts";
 
-const base = realpathSync(mkdtempSync(join(tmpdir(), "belljar-")));
+const base = newBase();
 const folder = join(base, "room");
 mkdirSync(folder);
 const KEY = "a-key-for-the-film";
 const env = { ...process.env, BELLJAR_HOME: join(base, "home"), BELLJAR_KEY: KEY };
-const CLI = join(import.meta.dir, "../src/cli.ts");
 const site = Bun.serve({
   port: 0,
   hostname: "127.0.0.1",

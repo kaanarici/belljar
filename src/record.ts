@@ -11,7 +11,7 @@ const SHOWN = 2_000;
 const short = (text = "") =>
   text.length > SHOWN ? `${text.slice(0, SHOWN)}… (${text.length} characters)` : text || undefined;
 
-export interface Entry {
+interface Entry {
   readonly at: string;
   readonly n?: number;
   readonly method?: string;

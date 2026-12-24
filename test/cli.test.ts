@@ -4,20 +4,18 @@ import { afterAll, expect, test } from "bun:test";
 import {
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
-  realpathSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { CLI, newBase } from "./help.ts";
 
-const base = realpathSync(mkdtempSync(join(tmpdir(), "belljar-")));
+const base = newBase();
 const env = { ...process.env, BELLJAR_HOME: join(base, "home") };
-const CLI = join(import.meta.dir, "../src/cli.ts");
 const site = Bun.serve({
   port: 0,
   hostname: "127.0.0.1",

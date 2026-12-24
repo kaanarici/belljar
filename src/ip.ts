@@ -57,7 +57,7 @@ export function ipBytes(raw: string): Uint8Array | undefined {
   return Uint8Array.from(groups.flatMap((group) => [group >> 8, group & 0xff]));
 }
 
-export const isIpLiteral = (host: string): boolean => isIP(bare(host)) !== 0;
+const isIpLiteral = (host: string): boolean => isIP(bare(host)) !== 0;
 export const isLoopbackIp = (raw: string): boolean => isIpLiteral(raw) && loopback(bare(raw));
 /** `localhost`, or a loopback address literal. */
 export const isLoopbackHost = (host: string): boolean =>

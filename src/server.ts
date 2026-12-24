@@ -14,7 +14,7 @@ import { readEntries, sinceThen } from "./record.ts";
 import { endRoom, findRoom, homeOf, type RoomState, startRoom } from "./rooms.ts";
 import { type Pipe, pipes, showPage } from "./show.ts";
 
-export interface ServerOptions {
+interface ServerOptions {
   /** Each opens rooms: with two, one can be replaced while the other still works. */
   readonly keys: readonly string[];
   readonly host: string;

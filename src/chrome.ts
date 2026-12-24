@@ -32,7 +32,7 @@ export interface Chrome {
   kill(): void;
 }
 
-export interface ChromeOptions {
+interface ChromeOptions {
   readonly profile: string;
   /** Where the wall listens: at a port, on Linux at a socket file. */
   readonly wall: number | string;

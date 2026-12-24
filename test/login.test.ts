@@ -1,19 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Stay signed in: one room signs in, later ones find themselves signed in, as in a browser closed and opened again.
 import { afterAll, expect, test } from "bun:test";
-import {
-  chmodSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { newBase } from "./help.ts";
 
-const base = realpathSync(mkdtempSync(join(tmpdir(), "belljar-")));
+const base = newBase();
 const PAGE = `<!doctype html><title>Account</title><script>
 const db = () => new Promise((yes) => { const r = indexedDB.open("d", 1); r.onupgradeneeded = () => r.result.createObjectStore("s"); r.onsuccess = () => yes(r.result); });
 const put = async (v) => { const t = (await db()).transaction("s", "readwrite"); t.objectStore("s").put(v, "k"); await new Promise((yes) => { t.oncomplete = yes; }); };

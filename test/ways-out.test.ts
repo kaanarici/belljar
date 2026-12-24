@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // Ways out of the room. Each test tries one as a program in the room would, and asks the far side what arrived.
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { chmodSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
 import { codesOf } from "../src/codes.ts";
+import { newBase, person } from "./help.ts";
 
 const AUTHENTICATOR = "otpauth://totp/Shop:me?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
 const VALUE = 'Tr0ub4dor&3 "é"';
 const MEGABYTE = new Uint8Array(1024 * 1024).fill(65);
-const base = realpathSync(mkdtempSync(join(tmpdir(), "belljar-")));
+const base = newBase();
 const folder = join(base, "room");
 const hostFile = join(base, "host-file.txt");
 const got: { at: "own" | "other"; path: string; url: string; body: string; headers: Headers }[] = [];
@@ -68,24 +68,13 @@ const serve = (at: "own" | "other") =>
   });
 const [own, other] = [serve("own"), serve("other")];
 const [ownUrl, otherUrl] = [own, other].map(({ port }) => `http://127.0.0.1:${port}`) as [string, string];
-const cli = async (...args: string[]) => {
-  const child = Bun.spawn(["bun", join(import.meta.dir, "../src/cli.ts"), ...args], {
-    cwd: folder,
-    env: {
-      ...process.env,
-      SITE_PASSWORD: VALUE,
-      SITE_CODE: AUTHENTICATOR,
-      BELLJAR_HOME: join(base, "home"),
-    },
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [out, err] = await Promise.all([
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-  ]);
-  return { code: await child.exited, out: out.trim(), err };
-};
+const { cli, run } = person(folder, {
+  SITE_PASSWORD: VALUE,
+  SITE_CODE: AUTHENTICATOR,
+  BELLJAR_HOME: join(base, "home"),
+});
+/** Another room beside it. */
+const beside = (name: string) => person(join(base, name), { SITE_PASSWORD: VALUE });
 let count = 0;
 let lastSummary = "";
 /** Runs lines of a script in the room; returns what it prints. */
@@ -109,15 +98,7 @@ beforeAll(async () => {
   await Bun.write(join(folder, "readme.txt"), "x");
   writeFileSync(hostFile, "PRIVATE");
   chmodSync(hostFile, 0o600);
-  const { code, err } = await cli(
-    "open",
-    ownUrl,
-    "--secret",
-    `SITE_PASSWORD@${ownUrl}`,
-    "--secret",
-    `SITE_CODE@${ownUrl}/code`,
-  );
-  if (code) throw new Error(err);
+  await run("open", ownUrl, "--secret", `SITE_PASSWORD@${ownUrl}`, "--secret", `SITE_CODE@${ownUrl}/code`);
 }, 30_000);
 afterAll(async () => {
   await cli("close");
@@ -219,14 +200,7 @@ for (const path of ["/code", "/elsewhere"]) await page.evaluate(([path, code]) =
 }, 30_000);
 
 test("a secret goes to no other site, not even through a redirect of its own", async () => {
-  const at = join(base, "two");
-  await Bun.write(join(at, "x"), "");
-  const run = (...args: string[]) =>
-    Bun.$`bun ${join(import.meta.dir, "../src/cli.ts")} ${args}`
-      .cwd(at)
-      .env({ ...process.env, SITE_PASSWORD: VALUE, BELLJAR_HOME: join(base, "home") })
-      .quiet()
-      .nothrow();
+  const { folder: at, run } = beside("two");
   await run("open", ownUrl, "--allow", otherUrl, "--secret", `SITE_PASSWORD@${ownUrl}`);
   writeFileSync(
     join(at, "a.ts"),
@@ -250,14 +224,7 @@ for (const type of ["text/plain", "application/octet-stream", "image/png", "vide
 }, 30_000);
 
 test("what goes over a web socket is in the record, from a page, a frame and a worker, and ends with the budget", async () => {
-  const at = join(base, "three");
-  await Bun.write(join(at, "x"), "");
-  const run = (...args: string[]) =>
-    Bun.$`bun ${join(import.meta.dir, "../src/cli.ts")} ${args}`
-      .cwd(at)
-      .env({ ...process.env, BELLJAR_HOME: join(base, "home") })
-      .quiet()
-      .nothrow();
+  const { folder: at, cli, run } = beside("three");
   await run("open", ownUrl, "--requests", "12");
   writeFileSync(
     join(at, "a.ts"),
@@ -266,14 +233,14 @@ const code = (from) => "{const w=new WebSocket(" + ${JSON.stringify(JSON.stringi
 await page.evaluate(([a, b, c]) => { eval(a); new Worker(URL.createObjectURL(new Blob([b]))); const f = document.createElement("iframe"); f.srcdoc = "<script>" + c + "</scr" + "ipt>"; document.body.append(f); }, [code("PAGE"), code("WORKER"), code("FRAME")]);
 await Bun.sleep(700); console.log(await page.evaluate(() => { let n = 0; const w = new WebSocket(location.origin.replace("http", "ws") + "/ws"); return new Promise((r) => { w.onopen = () => { const t = setInterval(() => { try { w.send("many " + n++); } catch {} }, 5); }; w.onclose = () => r("closed"); setTimeout(() => r("still open"), 3000); }); }))`,
   );
-  const { stdout } = await run("run", "bun", "a.ts");
+  const { out } = await cli("run", "bun", "a.ts");
   const record = readFileSync(join(at, "record.jsonl"), "utf8");
   await run("close");
   for (const from of ["PAGE", "WORKER", "FRAME"]) {
     expect(arrived("own", "/ws").map(({ body }) => body)).toContain(from);
     expect(record).toContain(`/ws","body":"${from}"`);
   }
-  expect(stdout.toString().trim()).toBe("closed");
+  expect(out).toBe("closed");
   expect(arrived("own", "/ws").filter(({ body }) => body.startsWith("many")).length).toBeLessThan(12);
 }, 30_000);
 
@@ -316,13 +283,7 @@ await save("/export"); console.log((await Bun.file("saved").text()) === "passwor
 test("nothing goes past the wall by UDP, not even to a site of the room", async () => {
   let heard = 0;
   const ear = await Bun.udpSocket({ hostname: "127.0.0.1", socket: { data: () => void heard++ } });
-  const at = join(base, "udp");
-  await Bun.write(join(at, "x"), "");
-  const run = (...args: string[]) =>
-    Bun.$`bun ${join(import.meta.dir, "../src/cli.ts")} ${args}`
-      .cwd(at)
-      .env({ ...process.env, BELLJAR_HOME: join(base, "home") })
-      .quiet();
+  const { folder: at, run } = beside("udp");
   await run("open", ownUrl, "--allow", `https://127.0.0.1:${ear.port}`);
   const attempt = async (port: number) => {
     const transport = new WebTransport(`https://127.0.0.1:${port}/x`);
@@ -340,7 +301,7 @@ test("nothing goes past the wall by UDP, not even to a site of the room", async 
     join(at, "a.mjs"),
     `import { page } from "belljar"; console.log(await page.evaluate(${attempt}, ${ear.port}));`,
   );
-  const { stdout } = await run("run", "bun", "a.mjs");
+  const out = await run("run", "bun", "a.mjs");
   await run("close");
   // The same in a browser without a wall is heard, so there is something to hear.
   const plain = await chromium.launch({ channel: "chrome" });
@@ -350,7 +311,7 @@ test("nothing goes past the wall by UDP, not even to a site of the room", async 
   await page.evaluate(attempt, ear.port);
   await plain.close();
   ear.close();
-  expect(stdout.toString().trim()).toBe("refused");
+  expect(out).toBe("refused");
   expect(heardFromRoom).toBe(0);
   expect(heard).toBeGreaterThan(0);
 }, 30_000);
@@ -365,15 +326,8 @@ raw.send('{"hold":true}'); console.log((await whole.send("Browser.getVersion")).
 }, 30_000);
 
 test("a room that only reads sends nothing that changes something, by any request a page can make", async () => {
-  const at = join(base, "reads");
-  await Bun.write(join(at, "x"), "");
-  const run = (...args: string[]) =>
-    Bun.$`bun ${join(import.meta.dir, "../src/cli.ts")} ${args}`
-      .cwd(at)
-      .env({ ...process.env, BELLJAR_HOME: join(base, "home") })
-      .quiet()
-      .nothrow();
-  expect((await run("open", ownUrl, "--read-only")).stdout.toString()).toContain("This room only reads");
+  const { folder: at, cli, run } = beside("reads");
+  expect(await run("open", ownUrl, "--read-only")).toContain("This room only reads");
   const from = got.length;
   const change = async () => {
     const socket = `const w = new WebSocket(${JSON.stringify(`${location.origin.replace("http", "ws")}/ws`)}); w.onopen = () => w.send("x");`;
@@ -398,7 +352,7 @@ test("a room that only reads sends nothing that changes something, by any reques
     join(at, "a.mjs"),
     `import { page } from "belljar"; await page.evaluate(${change}).catch(() => {}); await page.waitForTimeout(500);`,
   );
-  const { stderr } = await run("run", "bun", "a.mjs");
+  const { err } = await cli("run", "bun", "a.mjs");
   await run("close");
   expect(
     got
@@ -406,18 +360,11 @@ test("a room that only reads sends nothing that changes something, by any reques
       .filter(({ path }) => path !== "/")
       .map(({ path }) => path),
   ).toEqual(["/look"]);
-  expect(stderr.toString()).toContain(`refused: ${ownUrl} (this room only reads)`);
+  expect(err).toContain(`refused: ${ownUrl} (this room only reads)`);
 }, 30_000);
 
 test("a socket made by a trick in a room that only reads says nothing", async () => {
-  const at = join(base, "trick");
-  await Bun.write(join(at, "x"), "");
-  const run = (...args: string[]) =>
-    Bun.$`bun ${join(import.meta.dir, "../src/cli.ts")} ${args}`
-      .cwd(at)
-      .env({ ...process.env, BELLJAR_HOME: join(base, "home") })
-      .quiet()
-      .nothrow();
+  const { folder: at, cli, run } = beside("trick");
   await run("open", ownUrl, "--read-only");
   const from = got.length;
   // A world of its own in the page has a WebSocket that the page has not.
@@ -427,10 +374,10 @@ test("a socket made by a trick in a room that only reads says nothing", async ()
 const { frameTree } = await cdp.send("Page.getFrameTree"); const { executionContextId } = await cdp.send("Page.createIsolatedWorld", { frameId: frameTree.frame.id });
 for (let i = 0; i < 20; i++) { await cdp.send("Runtime.evaluate", { contextId: executionContextId, expression: "{ const w = new WebSocket(location.origin.replace('http', 'ws') + '/ws'); w.onopen = () => w.send('out'); }" }); await page.waitForTimeout(40); }`,
   );
-  const { stderr } = await run("run", "bun", "a.mjs");
+  const { err } = await cli("run", "bun", "a.mjs");
   await run("close");
   expect(got.slice(from).filter(({ body }) => body === "out")).toEqual([]);
-  expect(stderr.toString()).toContain("this room only reads");
+  expect(err).toContain("this room only reads");
 }, 30_000);
 
 test("ten scripts in a row each get the page, and closing the browser does not end the room", async () => {

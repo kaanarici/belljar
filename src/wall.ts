@@ -10,14 +10,14 @@ import type { Sites } from "./sites.ts";
 const MAX_HEAD = 64 * 1024;
 const CONNECT_MS = 8_000;
 
-export interface Wall {
+interface Wall {
   /** Its port, or its socket file. */
   readonly place: number | string;
   /** Ends every connection there is. */
   cut(): void;
   close(): void;
 }
-export interface WallOptions {
+interface WallOptions {
   readonly socketFile?: string;
   readonly sites: Sites;
   /** A proxy between the wall and the sites. */
@@ -55,7 +55,7 @@ function connect(host: string, port: number): Promise<net.Socket> {
   return promise;
 }
 
-export type Dial = (host: string, address: string, port: number) => Promise<net.Socket>;
+type Dial = (host: string, address: string, port: number) => Promise<net.Socket>;
 
 /** Connects to a site: directly, or through http://user:password@host:port. The proxy looks the name up itself. */
 export function dialer(proxy?: string): Dial {

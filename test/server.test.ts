@@ -1,23 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // A server as its callers see it: over HTTP and CDP only, from a process of its own.
 import { afterAll, afterEach, expect, test } from "bun:test";
-import {
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  realpathSync,
-  symlinkSync,
-  utimesSync,
-  writeFileSync,
-} from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readdirSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { chromium } from "playwright-core";
+import { CLI, newBase } from "./help.ts";
 
 const KEY = "a-key-for-these-tests";
 const VALUE = "correct-horse-7";
-const base = realpathSync(mkdtempSync(join(tmpdir(), "belljar-")));
-const CLI = join(import.meta.dir, "../src/cli.ts");
+const base = newBase();
 // By a link, as a home folder can be one: the walls go by real paths.
 mkdirSync(join(base, "real"));
 symlinkSync(join(base, "real"), join(base, "home"));

@@ -13,7 +13,7 @@ const TOOLS =
 /** The same path in the box as outside, or another. */
 type Place = string | readonly [outside: string, inside: string];
 
-export interface Box {
+interface Box {
   readonly reads: readonly Place[];
   readonly writes: readonly Place[];
   /** Within what it writes, what it only reads. */
