@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // A server as its callers see it: over HTTP and CDP only, from a process of its own.
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, test } from "bun:test";
 import {
   mkdirSync,
   mkdtempSync,
@@ -53,6 +53,7 @@ async function serve(port: number, ...more: string[]) {
   throw new Error("The server did not start");
 }
 interface Opened {
+  readonly secrets: Record<string, string>;
   readonly link: string;
   readonly browser: string;
 }
@@ -84,24 +85,28 @@ async function run(link: string, command: string, body?: string) {
 const end = (link: string) => fetch(link, { method: "DELETE" });
 
 let server = await serve(port, "--private", "--address", `${named}/`);
-afterAll(async () => {
+/** One test that fails must not take the rooms of the next. */
+afterEach(async () => {
   const headers = { authorization };
-  const rooms = (await (await fetch(`${at}/rooms`, { headers })).json()) as { id: string }[];
-  for (const { id } of rooms) await fetch(`${at}/rooms/${id}`, { method: "DELETE", headers });
+  const { rooms } = (await (await fetch(`${at}/rooms`, { headers })).json()) as { rooms: { id: string }[] };
+  await Promise.all(rooms.map(({ id }) => fetch(`${at}/rooms/${id}`, { method: "DELETE", headers })));
+});
+afterAll(() => {
   server.kill();
   site.stop(true);
 });
 
 test("a program elsewhere drives the room's browser with Playwright, and its secret stays out of reach", async () => {
-  const { link, browser: address } = await opened({
-    secrets: [{ name: "PASSWORD", site: start, value: VALUE }],
-  });
+  const room = await opened({ secrets: [{ name: "PASSWORD", site: start, value: VALUE }] });
+  const { link, browser: address } = room;
   expect([link.startsWith(`${named}/r/`), address.startsWith(named.replace("http", "ws"))]).toEqual([
     true,
     true,
   ]);
   const { out: standIn, err } = await run(link, "printf %s $PASSWORD");
   expect(standIn + err).toMatch(/^PASSWORD_\w+$/);
+  // Whoever types from elsewhere has it from the answer.
+  expect(room.secrets).toEqual({ PASSWORD: standIn });
   const browser = await chromium.connectOverCDP(address);
   const page = browser.contexts()[0]!.pages()[0]!;
   expect(await page.title()).toBe("Site /");
@@ -185,7 +190,7 @@ test("what is wrong with a request for a room is said in a sentence", async () =
     '"start" has to be an address that begins with https:// or http://',
   );
   expect(await said({ sites: ["https://x.example"] })).toBe(
-    'A room has no "sites". It has: start, allow, secrets, login, proxy, readOnly, film, minutes, requests',
+    'A room has no "sites". It has: start, allow, secrets, login, proxy, readOnly, film, minutes, requests, idle, note',
   );
   expect(await said({ allow: "https://x.example" })).toBe(
     '"allow" has to be a list such as ["https://cdn.example"]',
@@ -198,16 +203,74 @@ test("what is wrong with a request for a room is said in a sentence", async () =
 test("what a room left can be read after it, not changed, until somebody is done with it", async () => {
   const { link } = await opened();
   await fetch(`${link}/files/result.csv`, { method: "PUT", body: "1,2" });
-  await end(link);
+  expect((await fetch(`${link}/files`, { method: "DELETE" })).status).toBe(409);
+  // A service that always closes does no harm, however often it does.
+  for (let i = 0; i < 3; i++) expect((await end(link)).status).toBe(204);
   expect(await (await fetch(`${link}/files/result.csv`)).text()).toBe("1,2");
   expect(await (await fetch(`${link}/files/`)).text()).toContain("record.jsonl\n");
-  expect((await fetch(`${link}/files/result.csv`, { method: "PUT", body: "gone" })).status).toBe(410);
-  expect((await fetch(`${link}/run?command=true`, { method: "POST" })).status).toBe(410);
-  expect((await end(link)).status).toBe(204);
+  for (const [path, method] of [
+    ["/files/result.csv", "PUT"],
+    ["/run?command=true", "POST"],
+    ["", "GET"],
+  ] as const) {
+    const answer = await fetch(`${link}${path}`, { method });
+    expect([answer.status, await answer.json()]).toEqual([
+      410,
+      { error: "This room is closed: it was told to. Its files can still be read" },
+    ]);
+  }
+  expect((await fetch(`${link}/files`, { method: "DELETE" })).status).toBe(204);
   expect((await fetch(`${link}/files/result.csv`)).status).toBe(404);
   // Whoever has no link learns nothing, not even that there was a room.
   expect((await fetch(`${at}/r/none`)).status).toBe(404);
 });
+
+test("whoever opened rooms finds them again by their notes, and learns why one is over", async () => {
+  const headers = { authorization };
+  const [mine, late] = await Promise.all([opened({ note: "job 17" }), opened({ minutes: 0.03 })]);
+  const { rooms, most } = (await (await fetch(`${at}/rooms`, { headers })).json()) as {
+    rooms: { id: string; note?: string }[];
+    most: number;
+  };
+  expect([rooms.length, most]).toEqual([2, 2]);
+  const full = await open();
+  expect([full.status, full.headers.get("retry-after")]).toEqual([503, "10"]);
+  const { id } = rooms.find(({ note }) => note === "job 17")!;
+  expect((await fetch(`${at}/rooms/${id}`, { method: "DELETE", headers })).status).toBe(204);
+  expect((await fetch(mine.link)).status).toBe(410);
+  await Bun.sleep(2_500);
+  expect(await (await fetch(late.link)).json()).toEqual({
+    error: "This room is closed: its minutes are over. Its files can still be read",
+  });
+  expect((await fetch(at)).status).toBe(200);
+}, 30_000);
+
+test("a room nobody uses ends, and one that is used does not", async () => {
+  const [used, left] = await Promise.all([opened({ idle: 0.02 }), opened({ idle: 0.02 })]);
+  const browser = await chromium.connectOverCDP(used.browser);
+  await Bun.sleep(2_600);
+  expect(await (await fetch(left.link)).json()).toEqual({
+    error: "This room is closed: nobody used it for 0.02 minutes. Its files can still be read",
+  });
+  expect((await fetch(used.link)).status).toBe(200);
+  await browser.close();
+  await Bun.sleep(2_600);
+  expect((await fetch(used.link)).status).toBe(410);
+}, 30_000);
+
+test("saved logins are listed and forgotten with the key only", async () => {
+  const headers = { authorization };
+  await end((await opened({ login: "ada@shop" })).link);
+  expect(await (await fetch(`${at}/logins`, { headers })).json()).toEqual({ logins: ["ada@shop"] });
+  expect((await fetch(`${at}/logins`)).status).toBe(401);
+  for (const [name, status] of [
+    ["none", 404],
+    ["..%2Frooms", 404],
+    ["ada%40shop", 204],
+  ] as const)
+    expect((await fetch(`${at}/logins/${name}`, { method: "DELETE", headers })).status).toBe(status);
+  expect(await (await fetch(`${at}/logins`, { headers })).json()).toEqual({ logins: [] });
+}, 30_000);
 
 test("rooms outlast the server", async () => {
   const { link } = await opened();

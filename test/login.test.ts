@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Stay signed in: one room signs in, later ones find themselves signed in, as in a browser closed and opened again.
 import { afterAll, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -83,6 +83,40 @@ test("a room whose browser dies ends, and the login is as it was", async () => {
   await two("open", start, "--login", "ben");
   expect(await two("run", SEE)).toBe("session=ada; remember=ada | ada | ada");
   await two("close");
+}, 60_000);
+
+test("of two rooms with one login at once, the one that did nothing does not undo the other's sign-in", async () => {
+  const [one, two, three] = [folder("signs-in"), folder("looks-on"), folder("finds")];
+  await Promise.all([one("open", start, "--login", "eve"), two("open", start, "--login", "eve")]);
+  await one("run", SIGN_IN);
+  await one("close");
+  await two("close");
+  await three("open", start, "--login", "eve");
+  expect(await three("run", SEE)).toBe("session=ada; remember=ada | ada | ada");
+  // Signing out is something done.
+  await three(
+    "run",
+    `bun -e 'import { context } from "belljar"; await context.clearCookies({ name: "session" });'`,
+  );
+  await three("close");
+  await one("open", start, "--login", "eve");
+  expect(await one("run", SEE)).toBe("remember=ada | ada | ada");
+  await one("close");
+}, 60_000);
+
+test("a login that could not be saved is said, and the one before stays", async () => {
+  const one = folder("full");
+  await one("open", start, "--login", "kim");
+  await one("run", SIGN_IN);
+  await one("close");
+  await one("open", start, "--login", "kim");
+  const logins = join(base, "home", "logins");
+  chmodSync(logins, 0o500);
+  await expect(one("close")).rejects.toThrow("The login was not saved");
+  chmodSync(logins, 0o700);
+  await one("open", start, "--login", "kim");
+  expect(await one("run", SEE)).toBe("session=ada; remember=ada | ada | ada");
+  await one("close");
 }, 60_000);
 
 test("a name for a login is a name, not a path", async () => {

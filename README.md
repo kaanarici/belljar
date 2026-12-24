@@ -8,7 +8,7 @@ The agent gets a shell in the room and works as it likes, in Playwright, plain C
 - **Secrets.** A password never enters the room. The agent sees a stand-in; the real value is put in as the request leaves, for its own site only, and taken out of whatever comes back.
 - **Files.** Programs see the room's folder and the computer's tools, not your files.
 - **A record.** Every request is written down before it leaves, with the site's answer to each write. After a crash, the next run knows what was already sent.
-- **A budget.** Minutes, and requests if you like. When it is used up, nothing more leaves.
+- **A budget.** Minutes, and requests if you like. When it is used up, nothing more leaves. With `--read-only`, nothing leaves that is meant to change something.
 
 > This branch is Belljar rebuilt around that idea. It has not been released, and anything in it can change.
 
@@ -77,19 +77,21 @@ It takes the options of `belljar open`. A command that prints a picture shows it
 ## On a server
 
 ```bash
-BELLJAR_KEY=$(openssl rand -hex 24) belljar serve
+export BELLJAR_KEY=$(openssl rand -hex 24)
+belljar serve &
 ```
 
 One call opens a room, and the answer is all that anyone needs to use it:
 
 ```bash
 curl -X POST localhost:8790/rooms -H "Authorization: Bearer $BELLJAR_KEY" \
-  -d '{"start": "https://news.ycombinator.com", "minutes": 20}'
+  -d '{"start": "https://news.ycombinator.com", "minutes": 20, "idle": 2, "note": "job 17"}'
 # {"link": "http://localhost:8790/r/3v…", "browser": "ws://localhost:8790/r/3v…/browser", "about": "You have a browser…", …}
 ```
 
 - **`browser`** goes into `connectOverCDP` of Playwright (`connect_over_cdp` in Python), or `connect` of Puppeteer, from anywhere. There is no SDK to install.
-- **`about`** is what an agent has to know about its room, for your prompt.
+- **`about`** is what an agent has to know about its room, for your prompt. **`secrets`** is what to type for each.
+- **`page`** is where the browser is, with the status the site answered. A site that cannot be had opens no room, and the error says why.
 - **`link`** is all of the room. Whoever has it has that room and nothing else:
 
 ```bash
@@ -99,13 +101,25 @@ curl "$LINK/files/result.csv"                             # read a file
 open "$LINK/show"                                         # a person watches, or takes over
 curl -L "$LINK/film"                                      # what happened, if the room was opened with "film": true
 curl -X DELETE "$LINK"                                    # end it; its files can still be read for a week
+curl -X DELETE "$LINK/files"                              # and do away with them sooner
 ```
 
 `BELLJAR_ROOM=$LINK belljar run bun job.ts` does the same from a shell. In the room, Bun and Node have Playwright ready; Python has it if the server does (`pip install playwright`).
 
-The call that opens a room also takes `allow` (a list of sites), `secrets` (a list of `{"name", "site", "value"}`), `login`, `film`, `requests` and `proxy` (`http://user:password@host:port`).
+| When it opens, a room also takes |                                                                  |
+| -------------------------------- | ---------------------------------------------------------------- |
+| `allow`                          | sites besides that of `start`; `["*"]` is every public site      |
+| `secrets`                        | a list of `{"name", "site", "value"}`                            |
+| `login`                          | the name of a saved login                                        |
+| `readOnly`                       | `true`: nothing that is meant to change something leaves         |
+| `film`                           | `true`                                                           |
+| `minutes`, `idle`, `requests`    | its budget: how long at most, how long unused, how many requests |
+| `note`                           | your words, to find it again by                                  |
+| `proxy`                          | `http://user:password@host:port`                                 |
 
-Rooms are processes of their own: the server can stop, be updated and start again while they go on. Put a proxy with TLS in front of it before you open it to a network.
+With the key, `GET /rooms` lists the open rooms with their notes, `DELETE /rooms/<id>` ends one, and `GET /logins` and `DELETE /logins/<name>` are about saved logins. A full server answers 503.
+
+Rooms are processes of their own: the server can stop, be updated and start again while they go on. Programs that were connected from elsewhere connect again. Put a proxy with TLS in front of it before you open it to a network.
 
 **In a container:**
 
@@ -117,7 +131,7 @@ docker run -d --init -p 127.0.0.1:8790:8790 -v belljar:/data -e BELLJAR_KEY \
 
 The three options let it make the boxes its rooms run in. An Ubuntu host also has to allow that once: the first room that does not open says how.
 
-**Several servers** need nothing between them. Start each with `--address https://rooms-1.example`, its own name, and let any load balancer spread `POST /rooms` over them: the link leads to the server that has the room. One that is full answers 503.
+**Several servers** need nothing between them. Start each with `--address https://rooms-1.example`, its own name, and let any load balancer spread `POST /rooms` over them: the link leads to the server that has the room.
 
 All rooms of a server run as one user. The walls between them are Chrome's sandbox and Linux namespaces, not virtual machines: give customers who must not trust each other a server each.
 

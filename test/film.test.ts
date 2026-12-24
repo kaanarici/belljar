@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // The film of a room, watched in a browser of its own, from a folder and from a server.
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Browser, chromium } from "playwright-core";
@@ -90,6 +90,26 @@ test("a film from a folder shows each page, and what was sent when", async () =>
   expect((await watch(`file://${folder}/film/index.html`)).last).toBe(`${start}/four`);
 }, 60_000);
 
+test("the last picture is of the end, and no two are closer than half a second", async () => {
+  await cli("open", `${start}/end`, "--film");
+  // Something new all the time, and then a page that is there for a moment only.
+  await cli(
+    "run",
+    "bun",
+    "-e",
+    `import { page } from "belljar"; await page.evaluate(() => { setInterval(() => { document.body.style.background = "hsl(" + performance.now() + " 90% 60%)"; }, 16); }); await page.waitForTimeout(2600); await page.goto("${start}/result");`,
+  );
+  await cli("close");
+  const { pictures } = new Function(
+    `${readFileSync(join(folder, "film", "pictures.js"), "utf8")}; return { pictures };`,
+  )() as { pictures: [string, number, string][] };
+  const mine = pictures.slice(pictures.findIndex(([, , url]) => url.endsWith("/end")));
+  expect(mine.at(-1)?.[2]).toBe(`${start}/result`);
+  const gaps = mine.slice(1, -1).map(([, at], i) => at - (mine[i]?.[1] ?? 0));
+  expect(gaps.length).toBeGreaterThan(3);
+  expect(Math.min(...gaps)).toBeGreaterThan(450);
+}, 30_000);
+
 test("a film on a server is watched while it is made and after, and no program in the room can pass for it", async () => {
   const port = 30_000 + Math.floor(Math.random() * 9_000);
   const server = Bun.spawn(["bun", CLI, "serve", "--port", String(port), "--private"], {
@@ -117,7 +137,7 @@ test("a film on a server is watched while it is made and after, and no program i
   expect((await fetch(`${plain}/film/`)).status).toBe(404);
   await fetch(plain, { method: "DELETE" });
   // Done with for good, it is gone too.
-  await fetch(link, { method: "DELETE" });
+  await fetch(`${link}/files`, { method: "DELETE" });
   expect((await fetch(`${link}/film/`)).status).toBe(404);
   expect(existsSync(join(base, "home", "films")) && readdirSync(join(base, "home", "films"))).toEqual([]);
   server.kill();

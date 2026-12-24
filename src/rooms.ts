@@ -7,7 +7,7 @@ import { killChrome } from "./chrome.ts";
 import { HOME } from "./home.ts";
 import { stopPrograms } from "./programs.ts";
 import { readEntries } from "./record.ts";
-import { openRoom, RECORD, type RoomOptions } from "./room.ts";
+import { type FirstPage, openRoom, RECORD, type RoomOptions } from "./room.ts";
 import type { ShellOptions } from "./shell.ts";
 
 export interface RoomState {
@@ -21,7 +21,8 @@ export interface RoomState {
   /** The same for a person, who can make programs wait. */
   readonly person: string;
   /** Where the browser was when the room opened, unless the page took too long. */
-  readonly page?: { readonly url: string; readonly title: string };
+  readonly page?: FirstPage;
+  readonly note?: string;
   readonly shell: ShellOptions;
 }
 
@@ -127,9 +128,19 @@ async function live(): Promise<void> {
   setTimeout(end, room.until - Date.now(), "its minutes are over");
   const { owner } = options;
   if (owner) setInterval(() => isAlive(owner) || end("whoever opened it is gone"), 500);
+  if (options.idle) {
+    const most = options.idle * 60_000;
+    let last = Date.now();
+    setInterval(() => {
+      if (room.isUsed()) last = Date.now();
+      else if (Date.now() - last > most) end(`nobody used it for ${options.idle} minutes`);
+    }, 250);
+  }
   const { chromePid, until, browser, person, page, shell } = room;
-  const { home } = options;
-  const state: RoomState = { pid: process.pid, chromePid, home, until, browser, person, page, shell };
+  const { home, note } = options;
+  const state: RoomState = {
+    ...{ pid: process.pid, chromePid, home, until, browser, person, page, note, shell },
+  };
   writeFileSync(`${stateFile(home)}.new`, JSON.stringify(state), { mode: 0o600 });
   renameSync(`${stateFile(home)}.new`, stateFile(home));
 }

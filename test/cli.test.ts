@@ -159,3 +159,34 @@ test("an assistant without a shell has the same room, sees pictures, and leaves 
   expect(readdirSync(join(base, "home", "rooms"))).toEqual([]);
   expect(existsSync(join(at, "record.jsonl"))).toBe(true);
 }, 30_000);
+
+test("an assistant neither takes nor closes a room that is not its own, and has none once its time is over", async () => {
+  const at = join(base, "not-its-own");
+  mkdirSync(at);
+  const ask = async (more: string[], ...commands: (string | number)[]) => {
+    const child = Bun.spawn(["bun", CLI, "mcp", start, "--folder", at, ...more], {
+      env,
+      stdin: "pipe",
+      stdout: "pipe",
+    });
+    for (const [id, command] of commands.entries())
+      if (typeof command === "number") await Bun.sleep(command);
+      else
+        child.stdin.write(
+          `${JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "run", arguments: { command } } })}\n`,
+        );
+    await Bun.sleep(300);
+    child.stdin.end();
+    const lines = (await new Response(child.stdout).text()).trim().split("\n").filter(Boolean);
+    return lines.map((line) => JSON.parse(line).result.content[0].text.split("\n")[0]);
+  };
+  await said(at, "open", start);
+  expect(await ask([])).toEqual([]);
+  expect(await ask([], "echo mine")).toEqual(["This folder has a room already. `belljar close` ends it"]);
+  expect(await said(at, "run", "true")).toStartWith("0 ");
+  await said(at, "close");
+  expect(await ask(["--minutes", "0.03"], "echo one", 4_500, "echo two")).toEqual([
+    "one",
+    "The room is closed: its minutes are over",
+  ]);
+}, 40_000);

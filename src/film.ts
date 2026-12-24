@@ -29,6 +29,8 @@ interface Scene {
   /** The last picture that came during the pause: it may be the last for long. */
   next?: { readonly url: string; readonly data: string };
   isPausing: boolean;
+  /** When the last picture came. */
+  at: number;
 }
 
 /** Whether the folder can have a film: it is empty, or has one. */
@@ -64,7 +66,7 @@ export class Film {
       {},
       sessionId,
     );
-    this.#scenes.set(sessionId, { url: frameTree.frame.url, isPausing: false });
+    this.#scenes.set(sessionId, { url: frameTree.frame.url, isPausing: false, at: 0 });
     await this.line.send("Page.startScreencast", PICTURES, sessionId);
   }
 
@@ -75,7 +77,11 @@ export class Film {
       const { url, parentId } = params.frame as Frame;
       if (!parentId) scene.url = url;
     } else if (method === "Page.navigatedWithinDocument") scene.url = String(params.url);
-    else if (method === "Page.screencastFrame") {
+    else if (method === "Page.loadEventFired") {
+      const now = Date.now();
+      // Chrome does not always send one of a page that is through.
+      setTimeout(() => scene.at < now && this.#take(sessionId, scene).catch(() => {}), PAUSE_MS);
+    } else if (method === "Page.screencastFrame") {
       this.#onPicture(scene, { url: scene.url, data: String(params.data) });
       // Chrome waits for this before it sends more. A page that closes meanwhile has no more.
       setTimeout(
@@ -88,8 +94,24 @@ export class Film {
     }
   }
 
+  async #take(sessionId: string, scene: Scene): Promise<void> {
+    const { url } = scene;
+    const how = { format: PICTURES.format, quality: PICTURES.quality };
+    const { data } = await this.line.send<{ data: string }>("Page.captureScreenshot", how, sessionId);
+    this.#onPicture(scene, { url, data });
+  }
+  /** Of every page as it is at the end. */
+  async takeLast(): Promise<void> {
+    const all = [...this.#scenes].map(([sessionId, scene]) => {
+      scene.isPausing = false;
+      return this.#take(sessionId, scene);
+    });
+    await Promise.race([Promise.allSettled(all), Bun.sleep(PAUSE_MS * 2)]);
+  }
+
   #onPicture(scene: Scene, picture: NonNullable<Scene["next"]>): void {
     if (this.isPaused) return;
+    scene.at = Date.now();
     if (scene.isPausing) {
       scene.next = picture;
       return;

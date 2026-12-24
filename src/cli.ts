@@ -17,7 +17,7 @@ import { serveRooms } from "./server.ts";
 import { showHere } from "./show.ts";
 
 const USAGE = `belljar open <url> [--allow <site>]... [--secret NAME@<site>]... [--login <name>] [--read-only]
-    [--film] [--minutes 60] [--requests <n>]
+    [--film] [--minutes 60] [--idle <minutes>] [--requests <n>]
   A browser at <url> and this folder, with a wall around both. It reaches the url's site and those of --allow, for
   example https://cdn.example or "*.example.com"; "*" is every public site.
   --secret     the value is taken from the variable NAME and goes to addresses that begin with <site> only. An
@@ -25,6 +25,8 @@ const USAGE = `belljar open <url> [--allow <site>]... [--secret NAME@<site>]... 
   --login      starts from the saved login of that name, if there is one, and saves it when the room ends
   --read-only  nothing that is meant to change something leaves: no POST, PUT, PATCH or DELETE, no WebSocket
   --film       keeps pictures of the browser, which film/index.html plays
+  --minutes    after so many it closes, and with --idle after so many in which nobody used it
+  --requests   after so many nothing more leaves
   BELLJAR_PROXY=http://user:password@host:port is a proxy to go through.
 belljar run <command>
   Runs a command in the room: bun, node, python3, a shell line.
@@ -35,9 +37,9 @@ belljar close
 belljar mcp <url> [the same options] [--folder <path>]
   The same room for an assistant without a shell, over the Model Context Protocol on stdin and stdout.
 belljar serve [--port 8790] [--host 127.0.0.1] [--address <url>] [--rooms <n>] [--keep 7] [--private]
-  Rooms for others over HTTP. The variable BELLJAR_KEY is the key that opens them. A room's files stay for --keep days
-  after it. --address is where others reach this server, for its links. With --private rooms may name this computer
-  and addresses of its network as sites.
+  Rooms for others over HTTP. The variable BELLJAR_KEY is the key that opens them, or several with commas
+  between. A room's files stay for --keep days after it. --address is where others reach this server, for its links.
+  With --private rooms may name this computer and addresses of its network as sites.
   With BELLJAR_ROOM=<link>, run, show and close are about that room.`;
 
 const fail = (why: string): never => {
@@ -64,7 +66,7 @@ function readRoom(args: string[]): RoomOptions {
     args,
     allowPositionals: true,
     options: {
-      ...{ allow: list, secret: list, login: text, minutes: text, requests: text, folder: text },
+      ...{ allow: list, secret: list, login: text, minutes: text, idle: text, requests: text, folder: text },
       ...{ film: { type: "boolean" }, "read-only": { type: "boolean" } },
     },
   });
@@ -97,6 +99,7 @@ function readRoom(args: string[]): RoomOptions {
     film: values.film ? join(folder, FILM) : undefined,
     proxy: process.env.BELLJAR_PROXY,
     minutes: number(values.minutes),
+    idle: number(values.idle),
     requests: number(values.requests),
     mayBePrivate: true,
   };
@@ -186,8 +189,9 @@ async function serve(args: string[]): Promise<void> {
       private: { type: "boolean", default: false },
     },
   });
-  const key = process.env.BELLJAR_KEY ?? "";
-  if (key.length < 16) fail("Set BELLJAR_KEY to 16 characters or more, for example $(openssl rand -hex 24)");
+  const keys = (process.env.BELLJAR_KEY ?? "").split(",");
+  if (keys.some((key) => key.length < 16))
+    fail("Set BELLJAR_KEY to 16 characters or more, for example $(openssl rand -hex 24)");
   // Rooms on six well-known pages took 320 to 680 MB.
   const fits = Math.max(1, Math.min(Math.floor(totalmem() / 700e6), cpus().length * 8));
   const rooms = number(values.rooms) ?? fits;
@@ -197,7 +201,7 @@ async function serve(args: string[]): Promise<void> {
   if (address !== undefined && !/^https?:\/\//.test(address))
     fail(`Not an address: ${address}. It begins with https://`);
   const server = serveRooms({
-    key,
+    keys,
     host,
     port: number(values.port) ?? 8790,
     address,
@@ -209,6 +213,11 @@ async function serve(args: string[]): Promise<void> {
 }
 
 const [verb = "", ...rest] = process.argv.slice(2);
+// Not one that is meant for a command in the room.
+if (/^(?:-h|--help|help)$/.test(verb) || (verb !== "run" && rest.some((arg) => arg === "--help"))) {
+  console.log(USAGE);
+  process.exit(0);
+}
 const verbs: Record<string, (args: string[]) => Promise<void>> = { open, run, show, close, mcp, serve };
 try {
   await (verbs[verb] ?? (async () => fail(USAGE)))(rest);

@@ -38,6 +38,8 @@ export function readEntries(text: string): Entry[] {
 export class RoomRecord {
   /** By this room. */
   sent = 0;
+  /** What was refused last. */
+  lastHeld?: { readonly url: string; readonly why: string };
   #last = 0;
   #isClosed = false;
 
@@ -79,6 +81,7 @@ export class RoomRecord {
     this.#write({ person: what });
   }
   held(method: string, url: string, why: string): void {
+    this.lastHeld = { url, why };
     this.#write({ refused: `${method} ${url}`.trim(), why });
   }
   /** `login` is what became of the saved login. */
@@ -118,7 +121,7 @@ export function sinceThen(recordFile: string, size: number, until: number): stri
     ...several(standIns, 3),
     ...(refused.length ? [`[room] refused: ${several(refused, 5).join("; ")}`] : []),
     ...(held.some(({ why }) => why === NOT_A_SITE)
-      ? ["[room] Sites are added with --allow when a room is opened."]
+      ? ['[room] Sites are added when a room is opened: with --allow, or "allow" over HTTP.']
       : []),
   ].join("\n");
 }

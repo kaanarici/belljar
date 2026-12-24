@@ -5,7 +5,7 @@ import type { RoomOptions } from "./room.ts";
 /** What they may decide. The rest is the server's, such as where a film is kept. */
 export type Asked = Pick<
   RoomOptions,
-  "start" | "allow" | "secrets" | "login" | "proxy" | "readOnly" | "minutes" | "requests"
+  "start" | "allow" | "secrets" | "login" | "proxy" | "readOnly" | "minutes" | "requests" | "idle" | "note"
 > & { readonly film?: boolean };
 
 const isText = (value: unknown): value is string => typeof value === "string" && value !== "";
@@ -23,6 +23,8 @@ const FIELDS: Record<keyof Asked, readonly [isRight: (value: unknown) => boolean
   film: [(value) => typeof value === "boolean", "true or false"],
   minutes: [isCount, "a number above 0"],
   requests: [isCount, "a number above 0"],
+  idle: [isCount, "a number of minutes above 0"],
+  note: [isText, "some words"],
 };
 
 export function readAsked(asked: unknown): Asked {

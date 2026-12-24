@@ -76,16 +76,18 @@ test("an assistant's settings", () => {
 
 test("a server", async () => {
   const port = 41_000 + Math.floor(Math.random() * 9_000);
-  const at = (text: string) => text.replaceAll("8790", String(port));
-  const key = "BELLJAR_KEY=a-key-for-the-readme";
-  const server = Bun.spawn(["bash", "-c", `export ${key}; exec belljar serve --port ${port} --private`], {
-    env,
-    stdout: "ignore",
-  });
-  expect(block("belljar serve")).toContain("belljar serve");
-  while (!(await fetch(`http://localhost:${port}`).catch(() => undefined))) await Bun.sleep(20);
-  const opened = JSON.parse(await shell("server", `${key}\n${at(block("-X POST localhost"))}`));
-  expect(Object.keys(opened)).toEqual(expect.arrayContaining(["link", "browser", "about", "until"]));
+  // As it stands there, but at a port of this test's, and with sites on this computer.
+  const at = (text: string) =>
+    text
+      .replaceAll("8790", String(port))
+      .replace("belljar serve &", `belljar serve --port ${port} --private > /dev/null 2>&1 & echo $! > pid`);
+  const wait = `until curl -s localhost:${port} > /dev/null; do sleep 0.05; done`;
+  const opened = JSON.parse(
+    await shell("server", at([block("belljar serve &"), wait, block("-X POST localhost")].join("\n"))),
+  );
+  expect(Object.keys(opened)).toEqual(
+    expect.arrayContaining(["link", "browser", "about", "secrets", "page", "until"]),
+  );
   const script = 'import { page } from "belljar"; await Bun.write("result.csv", await page.title());';
   const said = await shell(
     "server",
@@ -94,6 +96,6 @@ test("a server", async () => {
   expect(said).toContain('"exit":0');
   expect(said).toContain("News");
   expect(said).toContain("<title>Browser of a room</title>");
-  expect((await fetch(opened.link)).status).toBe(410);
-  server.kill();
+  expect((await fetch(`${opened.link}/files/result.csv`)).status).toBe(404);
+  await shell("server", "kill $(cat pid)");
 }, 30_000);

@@ -1,7 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // A saved login: what a site keeps in a browser to know who is there. A room starts from it and saves it when it ends
 // in good order, as a browser does that is closed and opened again.
-import { cpSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { HOME } from "./home.ts";
 import type { Line, Params } from "./line.ts";
@@ -10,8 +20,15 @@ import type { Line, Params } from "./line.ts";
 const STORAGE = ["Local Storage", "IndexedDB", "WebStorage"];
 const COOKIES = "cookies.json";
 const CLOSING_MS = 5_000;
+const LOGINS = join(HOME, "logins");
+export const isLoginName = (name: string) => /^\w[\w@-]*(?:\.[\w@-]+)*$/.test(name) && name.length <= 80;
+export const listLogins = () =>
+  existsSync(LOGINS) ? readdirSync(LOGINS).filter((name) => !/\.(?:next|before)-\d+$/.test(name)) : [];
+export const forgetLogin = (name: string) => rmSync(join(LOGINS, name), { recursive: true, force: true });
 
 interface Cookie extends Params {
+  readonly name: string;
+  readonly value: string;
   readonly domain: string;
   readonly path: string;
   readonly secure: boolean;
@@ -26,6 +43,23 @@ function toSet({ domain, session, size, expires, ...cookie }: Cookie): Params {
   return { ...cookie, ...place, ...(session ? {} : { expires }) };
 }
 
+const keyOf = ({ name, domain, path, partitionKey }: Cookie) =>
+  JSON.stringify([name, domain, path, partitionKey]);
+const byKey = (cookies: readonly Cookie[]) => new Map(cookies.map((cookie) => [keyOf(cookie), cookie]));
+
+/** Several rooms may have the same login at once, and each saves only what it changed: one that never signed in does
+ * not sign out another that did. */
+export function mergeCookies(
+  before: readonly Cookie[],
+  mine: readonly Cookie[],
+  saved: readonly Cookie[],
+): Cookie[] {
+  const [was, is, all] = [byKey(before), byKey(mine), byKey(saved)];
+  for (const key of was.keys()) if (!is.has(key)) all.delete(key);
+  for (const [key, cookie] of is) if (was.get(key)?.value !== cookie.value) all.set(key, cookie);
+  return [...all.values()];
+}
+
 function copyStorage(from: string, to: string): void {
   for (const name of STORAGE)
     if (existsSync(join(from, name))) cpSync(join(from, name), join(to, name), { recursive: true });
@@ -33,34 +67,46 @@ function copyStorage(from: string, to: string): void {
 
 export class Login {
   readonly #folder: string;
+  /** Its cookies as this room found them. */
+  #before: Cookie[] = [];
+  #savedAt = 0;
 
   constructor(name: string) {
-    if (!/^\w[\w.@-]{0,80}$/.test(name)) throw new Error(`Not a name for a login: ${name}`);
-    this.#folder = join(HOME, "logins", name);
+    if (!isLoginName(name)) throw new Error(`Not a name for a login: ${name}`);
+    this.#folder = join(LOGINS, name);
   }
+
+  #read(): Cookie[] {
+    const file = join(this.#folder, COOKIES);
+    return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : [];
+  }
+  /** When it was last saved, by whichever room. */
+  #when = () => statSync(join(this.#folder, COOKIES), { throwIfNoEntry: false })?.mtimeMs ?? 0;
 
   /** Before Chrome starts. */
   putStorage(profile: string): void {
+    this.#savedAt = this.#when();
     copyStorage(this.#folder, join(profile, "Default"));
   }
   /** Before the first page. */
   async putCookies(line: Line): Promise<void> {
-    const file = join(this.#folder, COOKIES);
-    if (!existsSync(file)) return;
-    const cookies: Cookie[] = JSON.parse(readFileSync(file, "utf8"));
-    await line.send("Storage.setCookies", { cookies: cookies.map(toSet) });
+    await line.send("Storage.setCookies", { cookies: this.#read().map(toSet) });
+    this.#before = (await line.send<{ cookies: Cookie[] }>("Storage.getCookies")).cookies;
   }
 
   /** Closes Chrome, which then has written everything down. The old one goes only when the new one is in its place. */
   async save(line: Line, profile: string, ended: Promise<unknown>): Promise<void> {
-    const { cookies } = await line.send("Storage.getCookies");
+    const { cookies } = await line.send<{ cookies: Cookie[] }>("Storage.getCookies");
     line.send("Browser.close").catch(() => {});
     await Promise.race([ended, Bun.sleep(CLOSING_MS)]);
     const [next, before] = [`${this.#folder}.next-${process.pid}`, `${this.#folder}.before-${process.pid}`];
     try {
       mkdirSync(next, { recursive: true, mode: 0o700 });
-      writeFileSync(join(next, COOKIES), JSON.stringify(cookies), { mode: 0o600 });
-      copyStorage(join(profile, "Default"), next);
+      const all = mergeCookies(this.#before, cookies, this.#read());
+      writeFileSync(join(next, COOKIES), JSON.stringify(all), { mode: 0o600 });
+      // Page storage cannot be merged: that of a room which saved meanwhile stays.
+      const isNewer = this.#when() !== this.#savedAt;
+      copyStorage(isNewer ? this.#folder : join(profile, "Default"), next);
       if (existsSync(this.#folder)) renameSync(this.#folder, before);
       renameSync(next, this.#folder);
     } catch (error) {

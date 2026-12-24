@@ -6,6 +6,7 @@ import { isLoopbackIp, isPrivateOrReservedIp } from "./ip.ts";
 import type { Sites } from "./sites.ts";
 
 const MAX_HEAD = 64 * 1024;
+const CONNECT_MS = 8_000;
 
 export interface Wall {
   /** Its port, or its socket file. */
@@ -43,7 +44,10 @@ function readHead(socket: net.Socket): Promise<string> {
 
 function connect(host: string, port: number): Promise<net.Socket> {
   const { promise, resolve, reject } = Promise.withResolvers<net.Socket>();
-  const socket = net.connect({ host, port }, () => resolve(socket)).once("error", reject);
+  const socket = net.connect({ host, port, timeout: CONNECT_MS }, () => resolve(socket.setTimeout(0)));
+  socket.once("error", reject).once("timeout", () => {
+    socket.destroy(new Error(`${host}:${port} did not answer within ${CONNECT_MS / 1000} s`));
+  });
   return promise;
 }
 

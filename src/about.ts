@@ -9,7 +9,7 @@ export function aboutRoom(
   page?: RoomState["page"],
 ): string {
   const at = page
-    ? `The browser is at ${page.url}${page.title && `, "${page.title}"`}.`
+    ? `The browser is at ${page.url}${page.title && `, "${page.title}"`}${(page.status ?? 0) >= 400 ? `, which answered ${page.status}` : ""}.`
     : `The browser starts at ${start}.`;
   const reach = allow.includes("*")
     ? "every public site"

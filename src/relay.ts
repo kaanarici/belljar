@@ -117,6 +117,8 @@ export interface Relay {
   /** As this computer does, for programs elsewhere and for a person. */
   readonly outside: { readonly browser: string; readonly person: string };
   readonly place: NonNullable<ShellOptions["browser"]>;
+  /** Whether anyone has a line to the browser. */
+  isUsed(): boolean;
   close(): void;
 }
 
@@ -219,6 +221,7 @@ export function openRelay(options: RelayOptions, onLeft: () => void): Relay {
     address: `${inside}${path}`,
     outside: { browser: `${outside}${path}`, person: `${outside}${personPath}` },
     place: { port, socketFile },
+    isUsed: () => server.pendingWebSockets > 0,
     close: () => void server.stop(true),
   };
 }

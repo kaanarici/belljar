@@ -16,8 +16,8 @@ import { Door } from "./door.ts";
 import { canFilm, Film } from "./film.ts";
 import { Line } from "./line.ts";
 import { Login } from "./login.ts";
-import { makePlace, stopPrograms } from "./programs.ts";
-import { RoomRecord } from "./record.ts";
+import { hasPrograms, makePlace, stopPrograms } from "./programs.ts";
+import { NOT_A_SITE, RoomRecord } from "./record.ts";
 import { openRelay } from "./relay.ts";
 import { type Secret, StandIns } from "./secrets.ts";
 import { inRoom, PLAYWRIGHT, type ShellOptions } from "./shell.ts";
@@ -42,6 +42,10 @@ export interface RoomOptions {
   readonly film?: string;
   readonly minutes?: number;
   readonly requests?: number;
+  /** After how many minutes without a program in it, or a line to its browser, it closes. */
+  readonly idle?: number;
+  /** Words of whoever opens it, to know it again by. */
+  readonly note?: string;
   /** A proxy to reach the sites through: http://user:password@host:port. */
   readonly proxy?: string;
   /** The process it belongs to, if it shall not outlast it. */
@@ -90,17 +94,44 @@ const MAX_HOME = 107 - 21;
 const CHROMES_OWN = /(?:^|\.)(?:google|gstatic|googleapis)\.com(?::\d+)?$/;
 
 const FIRST_PAGE_MS = 10_000;
-const WHERE = `document.readyState !== "loading" && location.href !== "about:blank"
-  ? JSON.stringify({ url: location.href, title: document.title }) : ""`;
+const WHERE = `document.readyState !== "loading" && location.href !== "about:blank" ? JSON.stringify({
+  url: location.href, title: document.title, status: performance.getEntriesByType("navigation")[0]?.responseStatus,
+}) : ""`;
 
-/** Where the browser is once the first page can be read, so that nobody comes into a room before it. */
-async function firstPage(line: Line, targetId: string): Promise<{ url: string; title: string } | undefined> {
+export interface FirstPage {
+  readonly url: string;
+  readonly title: string;
+  /** What the site answered: 200, 404. */
+  readonly status?: number;
+}
+
+/** Goes to the first page and returns once it can be read, so that nobody comes into a room before it. Nothing if it
+ * takes too long; an error if it cannot be had, as nobody can do anything with a page of Chrome's that says so. */
+async function goToFirst(
+  line: Line,
+  targetId: string,
+  start: string,
+  record: RoomRecord,
+): Promise<FirstPage | undefined> {
   const { sessionId } = await line.send<{ sessionId: string }>("Target.attachToTarget", {
     targetId,
     flatten: true,
   });
+  const until = Date.now() + FIRST_PAGE_MS;
+  const going = line.send<{ errorText?: string; isDownload?: boolean }>(
+    "Page.navigate",
+    { url: start },
+    sessionId,
+  );
+  const went = await Promise.race([going, Bun.sleep(FIRST_PAGE_MS)]);
+  if (went?.errorText && !went.isDownload) {
+    const { url, why } = record.lastHeld ?? {};
+    if (why === NOT_A_SITE)
+      throw new Error(`${start} leads to ${url}, which is not a site of this room: allow it too`);
+    throw new Error(`${start} cannot be had: ${why ?? went.errorText}`);
+  }
   let found = "";
-  for (const until = Date.now() + FIRST_PAGE_MS; !found && Date.now() < until; await Bun.sleep(10)) {
+  for (; !found && !went?.isDownload && Date.now() < until; await Bun.sleep(10)) {
     // It fails while one document makes way for the next.
     const answer = await line
       .send<{ result: { value?: string } }>("Runtime.evaluate", { expression: WHERE }, sessionId)
@@ -212,9 +243,9 @@ export async function openRoom(options: RoomOptions) {
     "Target.getTargets",
   );
   const first = targetInfos.find(({ type }) => type === "page");
-  const { targetId } = await line.send<{ targetId: string }>("Target.createTarget", { url: options.start });
-  if (first) await line.send("Target.closeTarget", { targetId: first.targetId });
-  const page = await firstPage(line, targetId);
+  const { targetId } =
+    first ?? (await line.send<{ targetId: string }>("Target.createTarget", { url: "about:blank" }));
+  const page = await goToFirst(line, targetId, options.start, record);
   until = Date.now() + minutes * 60_000;
 
   /** At once, and nothing is saved. */
@@ -231,6 +262,7 @@ export async function openRoom(options: RoomOptions) {
     ended: chrome.ended,
     chromePid: chrome.pid,
     ...relay.outside,
+    isUsed: () => relay.isUsed() || hasPrograms(home),
     page,
     until,
     shell: {
@@ -243,6 +275,7 @@ export async function openRoom(options: RoomOptions) {
       // From here on nobody but this room has the browser.
       relay.close();
       stopPrograms(home);
+      await film?.takeLast();
       const saved = login?.save(line, profile, chrome.ended).then(
         () => `saved as ${options.login}`,
         (error) => `The login was not saved: ${error.message}`,

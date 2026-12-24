@@ -70,3 +70,5 @@ export function stopPrograms(home: string): void {
     if ((began.get(pid) ?? Number.POSITIVE_INFINITY) <= mtimeMs) stop(Number(pid));
   }
 }
+
+export const hasPrograms = (home: string) => readdirSync(placeOf(home)).length > 0;

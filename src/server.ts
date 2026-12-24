@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
-// Rooms for others, over HTTP. Whoever has the key opens rooms; each room is one link, and whoever has the link has that
+// Rooms for others, over HTTP. Whoever has a key opens rooms; each room is one link, and whoever has the link has that
 // room and nothing else. The server itself remembers nothing: rooms are processes of their own and outlast it.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { aboutRoom } from "./about.ts";
 import { type Asked, readAsked } from "./asked.ts";
 import { HOME } from "./home.ts";
+import { forgetLogin, isLoginName, listLogins } from "./login.ts";
 import { makePlace, startProgram, stop } from "./programs.ts";
-import { sinceThen } from "./record.ts";
+import { readEntries, sinceThen } from "./record.ts";
 import { RECORD } from "./room.ts";
 import { endRoom, findRoom, homeOf, type RoomState, startRoom } from "./rooms.ts";
 import { type Pipe, pipes, showPage } from "./show.ts";
 
 export interface ServerOptions {
-  readonly key: string;
+  /** Each opens rooms: with two, one can be replaced while the other still works. */
+  readonly keys: readonly string[];
   readonly host: string;
   readonly port: number;
   /** Where others reach this server, for its links. Without it they name the address they were asked at. */
@@ -118,17 +120,17 @@ function film(id: string, name: string, url: URL): Response {
   return new Response(Bun.file(join(filmOf(id), name || "index.html")));
 }
 
-export function serveRooms({ key, host, port, address, rooms, mayBePrivate, keep }: ServerOptions) {
+export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, keep }: ServerOptions) {
   const isKey = (request: Request) => {
-    const given = request.headers.get("authorization")?.replace(/^Bearer /i, "") ?? "";
-    return timingSafeEqual(Buffer.from(digest(given)), Buffer.from(digest(key)));
+    const given = digest(request.headers.get("authorization")?.replace(/^Bearer /i, "") ?? "");
+    return keys.some((key) => timingSafeEqual(Buffer.from(given), Buffer.from(digest(key))));
   };
   const all = () => {
     const place = join(HOME, "rooms");
     mkdirSync(place, { recursive: true, mode: 0o700 });
     return readdirSync(place).flatMap((id) => {
       const state = findRoom(homeOf(id));
-      return state ? [{ id, until: new Date(state.until).toISOString() }] : [];
+      return state ? [{ id, note: state.note, until: new Date(state.until).toISOString() }] : [];
     });
   };
   /** Files of rooms that ended long ago. A folder's time is that of its record, which its room wrote last. */
@@ -146,6 +148,20 @@ export function serveRooms({ key, host, port, address, rooms, mayBePrivate, keep
   const reading = join(HOME, "reading");
   makePlace(reading);
   setInterval(tidy, 3_600_000).unref();
+  /** What a closed room left can be read, until somebody is done with it or its days are over. */
+  const afterwards = (id: string, what: string | undefined, path: string, request: Request) => {
+    const { method } = request;
+    const folder = folderOf(id);
+    if (!existsSync(folder)) return say(404, "There is no such room");
+    if (what === "files" && method === "GET")
+      return files({ shell: { folder, readOnly: [folder], env: {} }, home: reading }, path, request);
+    const isDone = method === "DELETE" && (!what || what === "files");
+    // Ending it again changes nothing: only asking for that does away with its files.
+    if (what === "files" && isDone) forget(id);
+    if (isDone) return new Response(null, { status: 204 });
+    const last = readEntries(readFileSync(join(folder, RECORD), "utf8")).findLast(({ room }) => room);
+    return say(410, `This room is closed: ${last?.why ?? "it failed"}. Its files can still be read`);
+  };
   /** Rooms on their way: they are not in the list yet. */
   const opening = new Set<string>();
   const open = async (request: Request): Promise<Response> => {
@@ -156,14 +172,17 @@ export function serveRooms({ key, host, port, address, rooms, mayBePrivate, keep
       return say(400, (error as Error).message);
     }
     if (new Set([...all().map(({ id }) => id), ...opening]).size >= rooms)
-      return say(503, `All ${rooms} rooms are taken`);
+      return Response.json(
+        { error: `All ${rooms} rooms are taken` },
+        { status: 503, headers: { "retry-after": "10" } },
+      );
     const token = randomBytes(24).toString("base64url");
     const id = idOf(token);
     opening.add(id);
     try {
       const folder = folderOf(id);
       mkdirSync(folder, { recursive: true, mode: 0o700 });
-      const { until, page } = await startRoom({
+      const { until, page, shell } = await startRoom({
         ...asked,
         film: asked.film ? filmOf(id) : undefined,
         folder,
@@ -176,6 +195,8 @@ export function serveRooms({ key, host, port, address, rooms, mayBePrivate, keep
           link,
           browser: `${link.replace(/^http/, "ws")}/browser`,
           page,
+          // What to type for each secret: the variables of the room.
+          secrets: Object.fromEntries((asked.secrets ?? []).map(({ name }) => [name, shell.env[name]])),
           about: aboutRoom(asked, "The run command", page),
           until: new Date(until).toISOString(),
         },
@@ -197,29 +218,28 @@ export function serveRooms({ key, host, port, address, rooms, mayBePrivate, keep
       const url = new URL(request.url);
       const [, area, name = "", what, ...rest] = url.pathname.split("/");
       const { method } = request;
-      if (area === "rooms") {
+      if (!area) return new Response("Belljar\n");
+      if (area === "rooms" || area === "logins") {
         if (!isKey(request)) return say(401, "Send the server's key: Authorization: Bearer …");
-        if (method === "GET") return Response.json(all());
-        if (method === "POST") return open(request);
-        const state = method === "DELETE" && findRoom(homeOf(name));
-        if (!state) return say(404, "No such room");
-        return end(state);
+        if (method === "GET" && !name)
+          return Response.json(area === "rooms" ? { rooms: all(), most: rooms } : { logins: listLogins() });
+        if (area === "rooms" && method === "POST") return open(request);
+        if (method !== "DELETE" || !name) return say(404, "Not found");
+        if (area === "rooms") {
+          const state = findRoom(homeOf(name));
+          return state ? end(state) : say(404, "No such room is open");
+        }
+        const login = decodeURIComponent(name);
+        if (!isLoginName(login) || !listLogins().includes(login)) return say(404, "No such login");
+        forgetLogin(login);
+        return new Response(null, { status: 204 });
       }
       if (area !== "r") return say(404, "Not found");
       const id = idOf(name);
       const state = findRoom(homeOf(id));
       const path = `./${rest.map(decodeURIComponent).join("/")}`;
       if (what === "film") return film(id, rest.join("/"), url);
-      if (!state) {
-        const folder = folderOf(id);
-        if (!existsSync(folder)) return say(404, "There is no such room");
-        // What it left can be read, and be done with.
-        if (what === "files" && method === "GET")
-          return files({ shell: { folder, readOnly: [folder], env: {} }, home: reading }, path, request);
-        if (what || method !== "DELETE") return say(410, "This room is closed. Its files can still be read");
-        forget(id);
-        return new Response(null, { status: 204 });
-      }
+      if (!state) return afterwards(id, what, path, request);
       if (what === "show") return showPage();
       if (what === "browser" || what === "person") {
         const data: Pipe = { address: state[what], early: [] };
@@ -229,11 +249,13 @@ export function serveRooms({ key, host, port, address, rooms, mayBePrivate, keep
       }
       if (what === "run" && method === "POST")
         return run(state, url.searchParams.get("command") ?? "", request);
+      if (what === "files" && method === "DELETE") return say(409, "The room is still open: end it first");
       if (what === "files")
         return files({ ...state, shell: { ...state.shell, browser: undefined } }, path, request);
       if (what || !/^(?:GET|DELETE)$/.test(method)) return say(404, "Not found");
-      if (method === "GET") return Response.json({ until: new Date(state.until).toISOString() });
-      return end(state);
+      if (method === "DELETE") return end(state);
+      const { note, page, until } = state;
+      return Response.json({ note, page, until: new Date(until).toISOString() });
     },
     websocket: pipes(),
     // An address with a wrong % in it, for one.
