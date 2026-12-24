@@ -81,7 +81,7 @@ function readRoom(args: string[]): RoomOptions {
     folder,
     home: homeFor(folder),
     start,
-    sites: values.allow,
+    allow: values.allow,
     secrets,
     login: values.login,
     proxy: process.env.BELLJAR_PROXY,

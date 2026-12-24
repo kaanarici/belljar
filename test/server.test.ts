@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // A server as its callers see it: over HTTP and CDP only, from a process of its own.
 import { afterAll, expect, test } from "bun:test";
-import { mkdtempSync, realpathSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
@@ -10,6 +10,9 @@ const KEY = "a-key-for-these-tests";
 const VALUE = "correct-horse-7";
 const base = realpathSync(mkdtempSync(join(tmpdir(), "belljar-")));
 const CLI = join(import.meta.dir, "../src/cli.ts");
+// By a link, as a home folder can be one: the walls go by real paths.
+mkdirSync(join(base, "real"));
+symlinkSync(join(base, "real"), join(base, "home"));
 const env = { ...process.env, BELLJAR_HOME: join(base, "home"), BELLJAR_KEY: KEY };
 const got: string[] = [];
 const site = Bun.serve({
@@ -92,10 +95,7 @@ test("a program elsewhere drives the room's browser with Playwright, and its sec
   expect(got.at(-1)).toBe(VALUE);
   await browser.close();
   // The page is as it was left, for whoever comes next.
-  const again = await run(
-    link,
-    `bun -e 'import { page } from "./page.ts"; console.log(await page.title()); process.exit()'`,
-  );
+  const again = await run(link, `bun -e 'import { page } from "belljar"; console.log(await page.title())'`);
   expect(again.out).toBe("Site /\n");
   expect(again.exit).toBe(0);
   await end(link);
@@ -152,7 +152,7 @@ test("a server's own computer and network are no site of its rooms unless it say
     const answer = await fetch(`http://127.0.0.1:${port + 1}/rooms`, {
       method: "POST",
       headers: { authorization },
-      body: JSON.stringify({ start: place, sites: ["10.0.0.1", "169.254.169.254", "*"] }),
+      body: JSON.stringify({ start: place, allow: ["10.0.0.1", "169.254.169.254", "*"] }),
     });
     said.push(`${answer.status} ${((await answer.json()) as { error: string }).error}`);
   }
@@ -165,6 +165,22 @@ test("a server's own computer and network are no site of its rooms unless it say
   ]);
 }, 30_000);
 
+test("what is wrong with a request for a room is said in a sentence", async () => {
+  const said = async (body: object) => ((await (await open(body)).json()) as { error: string }).error;
+  expect(await said({ start: "news.ycombinator.com" })).toBe(
+    '"start" has to be an address that begins with https:// or http://',
+  );
+  expect(await said({ sites: ["https://x.example"] })).toBe(
+    'A room has no "sites". It has: start, allow, secrets, login, proxy, minutes, requests',
+  );
+  expect(await said({ allow: "https://x.example" })).toBe(
+    '"allow" has to be a list such as ["https://cdn.example"]',
+  );
+  expect(await said({ secrets: [{ name: "PW", site: start }] })).toBe('The secret PW has no "value"');
+  expect(await said({ minutes: 0 })).toBe('"minutes" has to be a number above 0');
+  expect(await said({ mayBePrivate: true })).toStartWith('A room has no "mayBePrivate"');
+});
+
 test("rooms outlast the server", async () => {
   const { link } = await opened();
   await fetch(`${link}/files/kept.txt`, { method: "PUT", body: "still here" });
@@ -172,10 +188,7 @@ test("rooms outlast the server", async () => {
   await server.exited;
   server = await serve(port, "--private");
   expect(await (await fetch(`${link}/files/kept.txt`)).text()).toBe("still here");
-  const { out } = await run(
-    link,
-    `bun -e 'import { page } from "./page.ts"; console.log(await page.title()); process.exit()'`,
-  );
+  const { out } = await run(link, `bun -e 'import { page } from "belljar"; console.log(await page.title())'`);
   expect(out).toBe("Site /\n");
   await end(link);
 }, 30_000);

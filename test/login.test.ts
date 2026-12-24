@@ -45,8 +45,8 @@ function folder(name: string) {
     return out.trim();
   };
 }
-const SEE = `bun -e 'import { page } from "./page.ts"; console.log(await page.evaluate(async () => [await (await fetch("/who")).text(), localStorage.who, await get()].join(" | "))); process.exit()'`;
-const SIGN_IN = `bun -e 'import { page } from "./page.ts"; await page.goto("${start}sign-in"); await page.evaluate(async () => { localStorage.who = "ada"; await put("ada"); }); process.exit()'`;
+const SEE = `bun -e 'import { page } from "belljar"; console.log(await page.evaluate(async () => [await (await fetch("/who")).text(), localStorage.who, await get()].join(" | ")))'`;
+const SIGN_IN = `bun -e 'import { page } from "belljar"; await page.goto("${start}sign-in"); await page.evaluate(async () => { localStorage.who = "ada"; await put("ada"); })'`;
 
 test("a login goes from room to room, and only to those that ask for it", async () => {
   const [one, two, three] = [folder("one"), folder("two"), folder("three")];
@@ -73,7 +73,7 @@ test("a room whose browser dies ends, and the login is as it was", async () => {
   await two("open", start, "--login", "ben");
   writeFileSync(
     join(base, "after", "a.ts"),
-    `import { context, page } from "./page.ts"; await context.clearCookies(); process.exit()`,
+    `import { context, page } from "belljar"; await context.clearCookies()`,
   );
   await two("run", "bun a.ts");
   const { chromePid } = JSON.parse(await Bun.$`cat ${join(base, "home", "rooms")}/*/room.json`.text());

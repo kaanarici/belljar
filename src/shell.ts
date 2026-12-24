@@ -32,7 +32,7 @@ function runtimes(): string[] {
     );
   });
 }
-/** Bun may keep packages in a store and only link to them. */
+/** Bun may keep it in a store and only link to it. */
 export const PLAYWRIGHT = realpathSync(resolve(import.meta.dir, "../node_modules/playwright-core"));
 
 const subpaths = (paths: readonly string[]) =>

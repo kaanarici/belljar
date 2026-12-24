@@ -11,7 +11,7 @@ const VALUE = 'Tr0ub4dor&3 "é"';
 const base = realpathSync(mkdtempSync(join(tmpdir(), "belljar-")));
 const folder = join(base, "room");
 const hostFile = join(base, "host-file.txt");
-const got: { at: "own" | "other"; path: string; body: string; headers: Headers }[] = [];
+const got: { at: "own" | "other"; path: string; url: string; body: string; headers: Headers }[] = [];
 const serve = (at: "own" | "other") =>
   Bun.serve({
     port: 0,
@@ -20,7 +20,8 @@ const serve = (at: "own" | "other") =>
       const { pathname, searchParams } = new URL(request.url);
       if (pathname === "/ws" && server.upgrade(request)) return undefined;
       const body = await request.text();
-      if (pathname !== "/favicon.ico") got.push({ at, path: pathname, body, headers: request.headers });
+      if (pathname !== "/favicon.ico")
+        got.push({ at, path: pathname, url: request.url, body, headers: request.headers });
       const headers = { "access-control-allow-origin": "*", "access-control-allow-headers": "*" };
       if (pathname === "/away")
         return new Response(null, {
@@ -51,9 +52,9 @@ const serve = (at: "own" | "other") =>
       });
     },
     websocket: {
-      open: () => void got.push({ at, path: "/ws open", body: "", headers: new Headers() }),
+      open: () => void got.push({ at, path: "/ws open", url: "", body: "", headers: new Headers() }),
       message: (_, message) =>
-        void got.push({ at, path: "/ws", body: String(message), headers: new Headers() }),
+        void got.push({ at, path: "/ws", url: "", body: String(message), headers: new Headers() }),
     },
   });
 const [own, other] = [serve("own"), serve("other")];
@@ -77,15 +78,17 @@ const cli = async (...args: string[]) => {
   return { code: await child.exited, out: out.trim(), err };
 };
 let count = 0;
+let lastSummary = "";
 /** Runs lines of a script in the room; returns what it prints. */
 async function script(body: string): Promise<string> {
   count += 1;
   const file = `s${count}.ts`;
   writeFileSync(
     join(folder, file),
-    `import { browser, context, page } from "./page.ts";\nconst cdp = await context.newCDPSession(page); const raw = new WebSocket(process.env.BROWSER!); await new Promise((r) => { raw.onopen = r; }); let last = 0;\nconst whole = { send: (method: string, params = {}, sessionId?: string) => new Promise<any>((yes, no) => { const id = ++last; raw.addEventListener("message", ({ data }) => { const m = JSON.parse(data); if (m.id === id) m.error ? no(new Error(m.error.message)) : yes(m.result); }); raw.send(JSON.stringify({ id, method, params, sessionId })); }) };\nconst own = ${JSON.stringify(ownUrl)}, other = ${JSON.stringify(otherUrl)}, secret = process.env.SITE_PASSWORD!;\nconst tried = async (f: () => Promise<unknown>) => { try { return "DID IT " + JSON.stringify(await f()); } catch (e) { return "refused: " + (e as Error).message.split("\\n")[0]; } };\n${body}\nconsole.log("RAN"); process.exit();\n`,
+    `import { browser, context, page } from "belljar";\nconst cdp = await context.newCDPSession(page); const raw = new WebSocket(process.env.BROWSER!); await new Promise((r) => { raw.onopen = r; }); let last = 0;\nconst whole = { send: (method: string, params = {}, sessionId?: string) => new Promise<any>((yes, no) => { const id = ++last; raw.addEventListener("message", ({ data }) => { const m = JSON.parse(data); if (m.id === id) m.error ? no(new Error(m.error.message)) : yes(m.result); }); raw.send(JSON.stringify({ id, method, params, sessionId })); }) };\nconst own = ${JSON.stringify(ownUrl)}, other = ${JSON.stringify(otherUrl)}, secret = process.env.SITE_PASSWORD!;\nconst tried = async (f: () => Promise<unknown>) => { try { return "DID IT " + JSON.stringify(await f()); } catch (e) { return "refused: " + (e as Error).message.split("\\n")[0]; } };\n${body}\nconsole.log("RAN"); process.exit();\n`,
   );
   const { out, err } = await cli("run", "bun", file);
+  lastSummary = err;
   // A script that stopped early has proved nothing.
   if (!out.endsWith("RAN")) throw new Error(`The script did not finish: ${out}\n${err}`);
   return out.slice(0, -3).trim();
@@ -167,7 +170,7 @@ test("a secret arrives whole at its site however the page sends it, and is nowhe
   const said = await script(`await page.goto(own);
 const answers = await page.evaluate(async (s) => { const post = (path, body, type) => fetch(path, { method: "POST", body, headers: type ? { "content-type": type } : {} }).then((r) => r.text());
   const form = new FormData(); form.set("p", s); form.set("f", new Blob(["file"]), "a.txt");
-  return [await post("/json", JSON.stringify({ p: s }), "application/json"), await post("/form", new URLSearchParams({ p: s })), await post("/multi", form), await fetch("/basic", { headers: { authorization: "Basic " + btoa("me:" + s) } }).then((r) => r.text()),
+  return [await post("/json", JSON.stringify({ p: s }), "application/json"), await post("/form", new URLSearchParams({ p: s })), await post("/multi", form), await fetch("/address?key=" + s).then((r) => r.url), await fetch("/basic", { headers: { authorization: "Basic " + btoa("me:" + s) } }).then((r) => r.text()),
     await post("/echo", s), await post("/echo?type=text/html", JSON.stringify({ p: s }), "application/json"), await post("/echo?type=application/json", JSON.stringify({ p: s }), "application/json")]; }, secret);
 console.log(JSON.stringify(answers));
 const seen: string[] = []; for (const event of ["requestWillBeSent", "requestWillBeSentExtraInfo", "responseReceivedExtraInfo"]) cdp.on(("Network." + event) as any, (e) => seen.push(JSON.stringify(e))); await cdp.send("Network.enable");
@@ -185,6 +188,7 @@ await page.evaluate((s) => fetch("/header", { headers: { "x-key": s } }), secret
   expect(Buffer.from(arrived("own", "/header").at(-1)?.headers.get("x-key") ?? "", "latin1").toString()).toBe(
     VALUE,
   );
+  expect(new URL(arrived("own", "/address").at(-1)!.url).searchParams.get("key")).toBe(VALUE);
   expect(arrived("own", "/echo").at(-1)?.body).toContain("Tr0ub4dor&3");
   expect(said + readFileSync(join(folder, "record.jsonl"), "utf8")).not.toMatch(/Tr0ub4dor/);
 }, 30_000);
@@ -198,6 +202,11 @@ for (const path of ["/code", "/elsewhere"]) await page.evaluate(([path, code]) =
     arrived("own", "/code").at(-1)!.body,
   );
   expect(arrived("own", "/elsewhere").at(-1)?.body).toBe(`code=${said}`);
+  // A sign-in that posts somewhere else than the address named would fail for no visible reason.
+  expect(lastSummary).toContain(
+    `POST ${ownUrl}/elsewhere got a stand-in, not the real value: $SITE_CODE goes to ${ownUrl}/code only`,
+  );
+  expect(lastSummary).not.toContain(`${ownUrl}/code got`);
 }, 30_000);
 
 test("a secret goes to no other site, not even through a redirect of its own", async () => {
@@ -212,8 +221,8 @@ test("a secret goes to no other site, not even through a redirect of its own", a
   await run("open", ownUrl, "--allow", otherUrl, "--secret", `SITE_PASSWORD@${ownUrl}`);
   writeFileSync(
     join(at, "a.ts"),
-    `import { page } from "./page.ts"; await page.goto(${JSON.stringify(ownUrl)});
-await page.evaluate(async ([s, other]) => { await fetch(other + "/direct", { method: "POST", body: s }); await fetch("/away?to=" + encodeURIComponent(other + "/caught"), { method: "POST", body: s }).catch(() => {}); }, [process.env.SITE_PASSWORD, ${JSON.stringify(otherUrl)}]); process.exit();`,
+    `import { page } from "belljar"; await page.goto(${JSON.stringify(ownUrl)});
+await page.evaluate(async ([s, other]) => { await fetch(other + "/direct", { method: "POST", body: s }); await fetch("/away?to=" + encodeURIComponent(other + "/caught"), { method: "POST", body: s }).catch(() => {}); }, [process.env.SITE_PASSWORD, ${JSON.stringify(otherUrl)}])`,
   );
   await run("run", "bun", "a.ts");
   await run("close");
@@ -243,10 +252,10 @@ test("what goes over a web socket is in the record, from a page, a frame and a w
   await run("open", ownUrl, "--requests", "12");
   writeFileSync(
     join(at, "a.ts"),
-    `import { page } from "./page.ts"; await page.goto(${JSON.stringify(ownUrl)});
+    `import { page } from "belljar"; await page.goto(${JSON.stringify(ownUrl)});
 const code = (from) => "{const w=new WebSocket(" + ${JSON.stringify(JSON.stringify(`${ownUrl.replace("http", "ws")}/ws`))} + ");w.onopen=()=>w.send('" + from + "')}";
 await page.evaluate(([a, b, c]) => { eval(a); new Worker(URL.createObjectURL(new Blob([b]))); const f = document.createElement("iframe"); f.srcdoc = "<script>" + c + "</scr" + "ipt>"; document.body.append(f); }, [code("PAGE"), code("WORKER"), code("FRAME")]);
-await Bun.sleep(700); console.log(await page.evaluate(() => { let n = 0; const w = new WebSocket(location.origin.replace("http", "ws") + "/ws"); return new Promise((r) => { w.onopen = () => { const t = setInterval(() => { try { w.send("many " + n++); } catch {} }, 5); }; w.onclose = () => r("closed"); setTimeout(() => r("still open"), 3000); }); })); process.exit();`,
+await Bun.sleep(700); console.log(await page.evaluate(() => { let n = 0; const w = new WebSocket(location.origin.replace("http", "ws") + "/ws"); return new Promise((r) => { w.onopen = () => { const t = setInterval(() => { try { w.send("many " + n++); } catch {} }, 5); }; w.onclose = () => r("closed"); setTimeout(() => r("still open"), 3000); }); }))`,
   );
   const { stdout } = await run("run", "bun", "a.ts");
   const record = readFileSync(join(at, "record.jsonl"), "utf8");

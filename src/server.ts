@@ -5,9 +5,9 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { aboutRoom } from "./about.ts";
+import { type Asked, readAsked } from "./asked.ts";
 import { HOME } from "./home.ts";
 import { sinceThen } from "./record.ts";
-import type { RoomOptions } from "./room.ts";
 import { endRoom, findRoom, homeOf, type RoomState, startRoom } from "./rooms.ts";
 import { inRoom } from "./shell.ts";
 import { type Pipe, pipes, showPage } from "./show.ts";
@@ -25,6 +25,7 @@ const digest = (text: string) => createHash("sha256").update(text).digest("base6
 /** A room's name on this computer. The link cannot be told from it. */
 const idOf = (token: string) => digest(token).slice(0, 16);
 const say = (status: number, error: string) => Response.json({ error }, { status });
+
 /** Starts a program in the room with what is sent as its input. It ends with the request, or with the room. */
 function start(state: RoomState, command: readonly string[], request: Request, withBrowser: boolean) {
   const { command: whole, env } = inRoom(
@@ -118,12 +119,12 @@ export function serveRooms({ key, host, port, rooms, mayBePrivate }: ServerOptio
   /** Rooms on their way: they are not in the list yet. */
   const opening = new Set<string>();
   const open = async (request: Request): Promise<Response> => {
-    const asked = (await request.json().catch(() => undefined)) as Partial<RoomOptions> | undefined;
-    if (!asked?.start || !URL.canParse(asked.start))
-      return say(
-        400,
-        'Send {"start": "https://…"}, and "sites", "secrets", "login", "proxy", "minutes", "requests" as you need them',
-      );
+    let asked: Asked;
+    try {
+      asked = readAsked(await request.json().catch(() => undefined));
+    } catch (error) {
+      return say(400, (error as Error).message);
+    }
     if (new Set([...all().map(({ id }) => id), ...opening]).size >= rooms)
       return say(503, `All ${rooms} rooms are taken`);
     const token = randomBytes(24).toString("base64url");
@@ -132,9 +133,7 @@ export function serveRooms({ key, host, port, rooms, mayBePrivate }: ServerOptio
     try {
       const folder = join(HOME, "folders", id);
       mkdirSync(folder, { recursive: true, mode: 0o700 });
-      const { start, sites = [], secrets, login, proxy, minutes, requests } = asked;
-      const wanted = { start, sites, secrets, login, proxy, minutes, requests, mayBePrivate };
-      const { until, page } = await startRoom({ folder, home: homeOf(id), ...wanted });
+      const { until, page } = await startRoom({ ...asked, folder, home: homeOf(id), mayBePrivate });
       // A proxy in front of this one may have taken the TLS off.
       const scheme = request.headers.get("x-forwarded-proto") ?? "http";
       const link = `${scheme}://${request.headers.get("host")}/r/${token}`;
@@ -143,7 +142,7 @@ export function serveRooms({ key, host, port, rooms, mayBePrivate }: ServerOptio
           link,
           browser: `${link.replace(/^http/, "ws")}/browser`,
           page,
-          about: aboutRoom(wanted, "The run command", page),
+          about: aboutRoom(asked, "The run command", page),
           until: new Date(until).toISOString(),
         },
         { status: 201 },

@@ -26,9 +26,8 @@ That prints what an agent needs to know, in a few lines. Then it works:
 
 ```bash
 cat > top.ts <<'EOF'
-import { page } from "./page.ts";
+import { page } from "belljar";
 console.log(await page.locator(".titleline > a").first().innerText());
-process.exit();
 EOF
 belljar run bun top.ts
 ```
@@ -39,10 +38,10 @@ The browser stays as the script left it, so the next command goes on from there.
 
 ```bash
 export SHOP_PASSWORD=...   # in your shell, not the agent's
-belljar open https://shop.example --secret SHOP_PASSWORD@https://shop.example/login --login shop
+belljar open https://shop.example --secret SHOP_PASSWORD@https://shop.example --login shop
 ```
 
-- **A password** is `$SHOP_PASSWORD` in the room, something like `SHOP_PASSWORD_hTr4kWzNx7`. A script types it into the form as if it were real. Name the sign-in address rather than the whole site, as above: then the value goes nowhere else on it either.
+- **A password** is `$SHOP_PASSWORD` in the room, something like `SHOP_PASSWORD_hTr4kWzNx7`. A script types it into the form as if it were real. A longer address narrows where it may go. That has to be the address the form posts to, which is often not the one of the page: `record.jsonl` shows it, and `belljar run` says so when a stand-in went out unfilled.
 - **A one-time code** works the same way. Give the variable the `otpauth://` address from the site's QR code: the room has a number, and the code of that moment is put in as it leaves.
 - **`--login shop`** starts from the saved login of that name, if there is one, and saves it when the room ends. Whoever can read `~/.belljar/logins` is signed in, so keep it as you keep a browser's profile.
 - **Session cookies** stay in the browser. The ones a site marks HttpOnly are sent as always, but no program in the room can read their value.
@@ -51,6 +50,23 @@ belljar open https://shop.example --secret SHOP_PASSWORD@https://shop.example/lo
 A page that checks or hashes the password itself, before it sends it, gets the stand-in and fails. There a person signs in once with `belljar show`, and `--login` keeps it.
 
 What a person types while they have the browser is typed into the page like anything else: a program that was already listening there could read it.
+
+## In an assistant without a shell
+
+Over the [Model Context Protocol](https://modelcontextprotocol.io) it is one tool, `run`. You decide in the settings what the room is:
+
+```json
+{
+  "mcpServers": {
+    "belljar": {
+      "command": "belljar",
+      "args": ["mcp", "https://news.ycombinator.com", "--folder", "/Users/me/room"]
+    }
+  }
+}
+```
+
+It takes the options of `belljar open`. A command that prints a picture shows it to the assistant, and the room ends with it.
 
 ## On a server
 
@@ -63,13 +79,24 @@ One call opens a room, and the answer is all that anyone needs to use it:
 ```bash
 curl -X POST localhost:8790/rooms -H "Authorization: Bearer $BELLJAR_KEY" \
   -d '{"start": "https://news.ycombinator.com", "minutes": 20}'
-# {"link": "http://localhost:8790/r/3v…", "browser": "ws://localhost:8790/r/3v…/browser", "until": "…"}
+# {"link": "http://localhost:8790/r/3v…", "browser": "ws://localhost:8790/r/3v…/browser", "about": "You have a browser…", …}
 ```
 
-- **`browser`** goes into `connectOverCDP` of Playwright, or `connect` of Puppeteer, in any language and from anywhere. There is no SDK to install.
-- **`link`** is the room: `POST …/run?command=…` runs a command in it, `…/files/…` reads and writes its files, `…/show` is the live view for a person, and `DELETE` ends it. Whoever has the link has that room and nothing else.
-- **More in the call that opens it:** `sites`, `secrets` (`[{"name", "site", "value"}]`), `login`, `requests`, and `proxy` (`http://user:password@host:port`).
-- `BELLJAR_ROOM=<link> belljar run …` is the same command line as at home.
+- **`browser`** goes into `connectOverCDP` of Playwright (`connect_over_cdp` in Python), or `connect` of Puppeteer, from anywhere. There is no SDK to install.
+- **`about`** is what an agent has to know about its room, for your prompt.
+- **`link`** is all of the room. Whoever has it has that room and nothing else:
+
+```bash
+curl -T job.ts "$LINK/files/job.ts"                       # write a file
+curl -X POST "$LINK/run?command=bun%20job.ts"             # run a command: lines of JSON with out, err, exit
+curl "$LINK/files/result.csv"                             # read a file
+open "$LINK/show"                                         # a person watches, or takes over
+curl -X DELETE "$LINK"                                    # end it
+```
+
+`BELLJAR_ROOM=$LINK belljar run bun job.ts` does the same from a shell. In the room, Bun and Node have Playwright ready; Python has it if the server does (`pip install playwright`).
+
+The call that opens a room also takes `allow` (a list of sites), `secrets` (a list of `{"name", "site", "value"}`), `login`, `requests` and `proxy` (`http://user:password@host:port`).
 
 Rooms are processes of their own: the server can stop, be updated and start again while they go on. Put a proxy with TLS in front of it before you open it to a network.
 

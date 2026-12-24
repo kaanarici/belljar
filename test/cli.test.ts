@@ -1,7 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // The command line where it says no, and the room as an assistant without a shell gets it.
 import { afterAll, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -28,6 +37,37 @@ test("a room is never opened over everything that is yours", async () => {
   for (const folder of ["/", homedir(), join(homedir(), ".."), base])
     expect(await said(folder, "open", start)).toMatch(/^2 A room in .* would have all that is yours in it/);
 });
+
+test("a room writes over no file of yours, and goes on with the record there is", async () => {
+  const at = join(base, "yours");
+  mkdirSync(at);
+  for (const [name, text] of [
+    ["record.jsonl", '{"song": "Low"}\n'],
+    ["record.jsonl", "notes"],
+  ] as const) {
+    writeFileSync(join(at, name), text);
+    expect(await said(at, "open", start)).toMatch(
+      /^2 The room did not open: .* is yours\. A room writes its record there: open it in another folder$/,
+    );
+    expect(readFileSync(join(at, name), "utf8")).toBe(text);
+    unlinkSync(join(at, name));
+  }
+  const numbers = () =>
+    readFileSync(join(at, "record.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .filter(({ method }) => method)
+      .map(({ n }) => n);
+  await said(at, "open", start);
+  await said(at, "close");
+  const before = numbers();
+  await said(at, "open", start);
+  await said(at, "close");
+  expect(numbers().slice(0, before.length)).toEqual(before);
+  expect(numbers()).toEqual([...new Set(numbers())].sort((a, b) => a - b));
+  expect(numbers().length).toBeGreaterThan(before.length);
+}, 30_000);
 
 test("what is wrong with a command is said in a sentence", async () => {
   const at = join(base, "wrong");
@@ -82,7 +122,7 @@ test("an assistant without a shell has the same room, sees pictures, and leaves 
   expect(tools[0].description).toContain(`The browser starts at ${start}`);
   writeFileSync(
     join(at, "a.ts"),
-    'import { page } from "./page.ts"; console.log(await page.title()); await page.screenshot({ path: "a.png" }); process.exit();',
+    'import { page } from "belljar"; console.log(await page.title()); await page.screenshot({ path: "a.png" })',
   );
   const first = await run("bun a.ts");
   expect(first.isError).toBe(false);
@@ -92,10 +132,20 @@ test("an assistant without a shell has the same room, sees pictures, and leaves 
   // The names people know it by, in every runtime there is.
   for (const runtime of ["bun", "node"].filter((name) => Bun.which(name)))
     for (const from of ["playwright", "playwright-core"]) {
-      const script = `import { chromium } from "${from}"; import { page } from "./page.ts"; console.log(chromium.name(), await page.title()); process.exit();`;
+      const script = `import { chromium } from "${from}"; import { page } from "belljar"; console.log(chromium.name(), await page.title())`;
       writeFileSync(join(at, "b.mjs"), script);
       expect((await run(`${runtime} b.mjs`)).content[0].text).toStartWith("chromium Site\n");
     }
+  // A script ends when it has nothing more to do, also one that waits for nobody to wait for it, and fails as others do.
+  const late =
+    'import { page } from "belljar"; const main = async () => { await new Promise((r) => setTimeout(r, 300)); await page.waitForTimeout(300); console.log(await page.title()); }; main();';
+  const wrong = 'import { page } from "belljar"; await page.click("#nope", { timeout: 200 });';
+  for (const runtime of ["bun", "node"].filter((name) => Bun.which(name))) {
+    writeFileSync(join(at, "c.mjs"), late);
+    expect((await run(`${runtime} c.mjs`, 5)).content[0].text).toStartWith("Site\n");
+    writeFileSync(join(at, "d.mjs"), wrong);
+    expect((await run(`${runtime} d.mjs`, 5)).content[0].text).toContain("Exit code 1.");
+  }
   expect((await run("cat /etc/hostname-of-nobody; exit 3")).content[0].text).toContain("Exit code 3.");
   expect((await run("sleep 30", 1)).content[0].text).toStartWith("Stopped after 1 s.");
   expect((await run("yes | head -c 100000")).content[0].text.length).toBeLessThan(31_000);

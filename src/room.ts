@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // A room: one browser and one folder, with a wall around both.
-import { existsSync, lstatSync, mkdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { cpSync, existsSync, lstatSync, mkdirSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
 import { startChrome } from "./chrome.ts";
 import { Door } from "./door.ts";
 import { Line } from "./line.ts";
@@ -20,7 +20,8 @@ export interface RoomOptions {
   /** Where the room keeps what they may not touch. */
   readonly home: string;
   readonly start: string;
-  readonly sites: readonly string[];
+  /** Sites besides that of `start`. */
+  readonly allow: readonly string[];
   readonly secrets?: readonly Secret[];
   /** The name of a saved login to start from and to save at the end. */
   readonly login?: string;
@@ -34,25 +35,18 @@ export interface RoomOptions {
   readonly mayBePrivate?: boolean;
 }
 
-const PAGE_FILE = `// The room's browser, as you left it. Playwright. End a script with process.exit().
-import { chromium, type Page } from "playwright-core";
-export const browser = await chromium.connectOverCDP(process.env.BROWSER!);
-export const context = browser.contexts()[0]!;
-/** When a page last went somewhere. One that does not answer, perhaps for an open dialog, comes last. */
-const since = (one: Page) =>
-  Promise.race([one.evaluate(() => performance.timeOrigin).catch(() => 0), new Promise<number>((done) => setTimeout(done, 500, 0))]);
-const pages = context.pages();
-const times = pages.length > 1 ? await Promise.all(pages.map(since)) : [0];
-/** With several open, the one that went somewhere last. The others are in context.pages(), in no order. */
-export const page = pages[times.indexOf(Math.max(...times))] ?? (await context.newPage());
-`;
+const OURS = resolve(import.meta.dir, "../page");
 
-/** Bun and Node both look for packages beside the script. One that is there already is left alone. */
-function putPackage(place: string): void {
-  mkdirSync(dirname(place), { recursive: true });
-  // The one of an earlier room may lead nowhere by now.
-  if (lstatSync(place, { throwIfNoEntry: false })?.isSymbolicLink()) unlinkSync(place);
-  if (!existsSync(place)) symlinkSync(PLAYWRIGHT, place);
+/** What scripts can import, whichever runtime they are for: "belljar", and Playwright by both of its names. */
+function putPackages(folder: string): void {
+  const packages = join(folder, "node_modules");
+  cpSync(OURS, join(packages, "belljar"), { recursive: true });
+  for (const name of ["playwright-core", "playwright"]) {
+    const place = join(packages, name);
+    // The link of an earlier room may lead nowhere by now. A package of your own stays.
+    if (lstatSync(place, { throwIfNoEntry: false })?.isSymbolicLink()) unlinkSync(place);
+    if (!existsSync(place)) symlinkSync(PLAYWRIGHT, place);
+  }
 }
 
 const MAX_MINUTES = 30_000;
@@ -92,11 +86,11 @@ export async function openRoom(options: RoomOptions) {
   const downloads = join(folder, "downloads");
   for (const path of [home, join(home, "staged"), downloads, join(folder, ".tmp")])
     mkdirSync(path, { recursive: true, mode: 0o700 });
-  const sites = new Sites([...new Set([new URL(options.start).origin, ...options.sites])], mayBePrivate);
+  const sites = new Sites([...new Set([new URL(options.start).origin, ...options.allow])], mayBePrivate);
   // A site that cannot be reached is better known now than from an empty page.
   await sites.addressOfUrl(new URL(options.start));
   const secrets = new StandIns(options.secrets ?? []);
-  const record = new RoomRecord(join(folder, "record.jsonl"));
+  const record = new RoomRecord(join(folder, "record.jsonl"), options.start);
   const spent = () => {
     if (Date.now() > until) return `the room's ${minutes} minutes are over`;
     return record.sent >= requests ? `all ${requests} requests are used` : undefined;
@@ -160,8 +154,7 @@ export async function openRoom(options: RoomOptions) {
     },
     saveDownloads,
   );
-  writeFileSync(join(folder, "page.ts"), PAGE_FILE);
-  for (const name of ["playwright-core", "playwright"]) putPackage(join(folder, "node_modules", name));
+  putPackages(folder);
   const { targetInfos } = await line.send<{ targetInfos: { type: string; targetId: string }[] }>(
     "Target.getTargets",
   );

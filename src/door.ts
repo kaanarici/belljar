@@ -2,7 +2,7 @@
 // The door: every request of the browser stops here last before the network, whoever made it: page, worker, frame,
 // beacon or a script's own interceptor. It is refused or written down, and gets its secrets.
 import type { Line, Params } from "./line.ts";
-import type { RoomRecord } from "./record.ts";
+import { NOT_A_SITE, type RoomRecord } from "./record.ts";
 import type { StandIns } from "./secrets.ts";
 import type { Sites } from "./sites.ts";
 
@@ -63,13 +63,12 @@ export class Door {
     // Latin-1 keeps every byte as it is.
     const body = parts.map((part) => Buffer.from(part ?? "", "base64").toString("latin1")).join("");
     const text = Buffer.from(body, "latin1").toString();
+    const all = `${url.href}\n${Object.values(headers).join("\n")}\n${text}`;
     const why =
       this.spent() ??
-      (this.sites.allowsUrl(url) ? undefined : "not a site of this room") ??
+      (this.sites.allowsUrl(url) ? undefined : NOT_A_SITE) ??
       // A redirect takes the filled body along.
-      (this.secrets.leaks(origin, `${url.href}\n${Object.values(headers).join("\n")}\n${text}`)
-        ? "a secret may not go there"
-        : undefined);
+      (this.secrets.leaks(origin, all) ? "a secret may not go there" : undefined);
     const shown = this.secrets.hide(url.href);
     if (why) {
       this.record.held(method, shown, why);
@@ -81,6 +80,8 @@ export class Door {
       const filled = this.secrets.fill(url, body, type);
       // Parts without bytes are files, which would be lost.
       if (filled !== undefined && parts.every((part) => part !== undefined)) change.postData = bytes(filled);
+      const address = this.secrets.fillAddress(url);
+      if (address) change.url = address;
       const own = Object.entries(headers).map(([name, value]) => ({
         name,
         value,
@@ -94,6 +95,7 @@ export class Door {
       method,
       shown,
       this.secrets.hide(text) || (request.hasPostData && !body ? "(a file)" : ""),
+      this.secrets.asStandIns(url, all),
     );
     if (interceptResponse) this.#open.set(requestId, READS.test(method) ? 0 : n);
     await this.line.send("Fetch.continueRequest", { requestId, interceptResponse, ...change });

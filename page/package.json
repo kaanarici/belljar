@@ -1,0 +1,6 @@
+{
+  "name": "belljar",
+  "type": "module",
+  "exports": "./index.js",
+  "private": true
+}

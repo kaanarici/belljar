@@ -25,7 +25,7 @@ const spawn = (...args: string[]) =>
   Bun.spawn(["bun", CLI, ...args], { cwd: folder, env, stdout: "pipe", stderr: "pipe" });
 async function run(script: string): Promise<string> {
   const file = `s${Bun.randomUUIDv7()}.ts`;
-  writeFileSync(join(folder, file), `import { context, page } from "./page.ts";\n${script}\nprocess.exit();`);
+  writeFileSync(join(folder, file), `import { context, page } from "belljar";\n${script}\nprocess.exit();`);
   const child = spawn("run", "bun", file);
   const [out, err] = await Promise.all([
     new Response(child.stdout).text(),

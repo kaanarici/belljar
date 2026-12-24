@@ -80,11 +80,22 @@ export class StandIns {
     this.#told.add(url.origin);
     return filled;
   }
+  /** The address itself, for keys that sites take there. The page does not see it change. */
+  fillAddress(url: URL): string | undefined {
+    return this.#swap(url, url.href, encodeURIComponent);
+  }
   fillHeader(url: URL, header: string): string | undefined {
     const [, basic] = /^Basic ([A-Za-z0-9+/=]+)$/i.exec(header) ?? [];
     if (!basic) return this.#swap(url, header, String);
     const filled = this.fill(url, Buffer.from(basic, "base64").toString("latin1"));
     return filled && `Basic ${Buffer.from(filled, "latin1").toString("base64")}`;
+  }
+
+  /** Secrets that go out as stand-ins, and where they would not. */
+  asStandIns(url: URL, text: string): string[] {
+    return this.#all
+      .filter(({ site, standIn }) => !url.href.startsWith(site) && text.includes(standIn))
+      .map(({ name, site }) => `$${name} goes to ${site} only`);
   }
 
   /** Whether a real value is on its way to a site that is not its own. */
