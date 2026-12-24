@@ -49,6 +49,8 @@ const browser = await localBrowser.connect({ cdpUrl: room.browser, extensionCdpU
 const stagehand = await Stagehand.create({ browser, model: { generate } });
 ```
 
+In Python these are `local_browser.connect(cdp_url=…, extension_cdp_url=…)`.
+
 `generate` is your own function that asks a model, from your program. With a `modelName` instead, Stagehand asks it from the browser: allow its site, such as `https://api.openai.com`, and give its key as a secret for that site. Then `apiKey` is the stand-in from `room.secrets`.
 
 Version 3 (tried: 3.7.5) and its Python version 0.5 (tried: 0.5.14) need no extension:
