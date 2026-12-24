@@ -36,3 +36,15 @@ jobs:
           echo "$said" | grep -A9 "allow it once" | grep -E "^ +(printf|sudo) " > allow.sh
           bash -e allow.sh
       - run: bun test
+
+  macos:
+    name: Tests on macOS with Google Chrome
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - run: bun install --frozen-lockfile
+      - run: bun test
