@@ -5,7 +5,7 @@ A room for an AI agent: a real Chrome and a folder, with a wall around both.
 The agent gets a shell in the room and works as it likes, in Playwright, plain CDP or anything else that runs there. Belljar keeps the boundary:
 
 - **Sites.** The browser reaches the sites you list and nothing else. The agent's own programs reach only the browser.
-- **Secrets.** A password never enters the room. The agent sees a stand-in; the real value is put in as the request leaves, for its own site only, and taken out of whatever that site sends back.
+- **Secrets.** The agent gets a stand-in for a password. The real value is put in as the request leaves, for its own site only and only into a field for secrets, and is taken out of whatever that site sends back.
 - **Files.** Programs see the computer's tools and what is in the room's folder, also what you had there before. None of your other files.
 - **A record.** Every request is written down before it leaves, even one that Chrome then answers from its cache, with the site's answer to each write: its status, and the beginning of its text as far as Chrome still has it, which it may not after very long answers. The record says where it is missing. A text in an old encoding that it does not name can have wrong letters there. What goes over a WebSocket is written down as it leaves. Its opening has two lines: one when a page asks for it, with the whole address, and one when the wall lets it through, whoever asked. A frame in a sandbox can be so quick that only the second is there, which has the site and not the whole address. After a crash, the next run knows what was already sent.
 - **A budget.** Minutes, and requests if you like. When it is used up, nothing more leaves. With `--read-only`, nothing leaves that is meant to change something.
@@ -41,7 +41,7 @@ export SHOP_PASSWORD=...   # in your shell, not the agent's
 belljar open https://shop.example --secret SHOP_PASSWORD@https://shop.example --login shop
 ```
 
-- **A password** is `$SHOP_PASSWORD` in the room, something like `SHOP_PASSWORD_hTr4kWzNx7`. A script types it into the form as if it were real. A longer address narrows where it may go. That has to be the address the form posts to, which is often not the one of the page: `record.jsonl` shows it, and `belljar run` says so when a stand-in went out unfilled.
+- **A password** is `$SHOP_PASSWORD` in the room, something like `SHOP_PASSWORD_hTr4kWzNx7`. A script types it into the form as if it were real. It goes into fields for passwords, keys and tokens, which their names tell: `password`, `user[pwd]`, `X-Api-Key`. In a comment or a search the site gets the stand-in, so nobody can be made to publish the password. If your site has another name for its field, put that behind a `#`: `SHOP_PASSWORD@https://shop.example#kod`. A longer address narrows further where it may go. That has to be the address the form posts to, which is often not the one of the page: `record.jsonl` shows it, and `belljar run` says so when a stand-in went out unfilled.
 - **A one-time code** works the same way. Give the variable the `otpauth://` address from the site's QR code: the room has a number, and the code of that moment is put in as it leaves.
 - **`--login shop`** starts from the saved login of that name, if there is one, and saves it when the room ends. Of two rooms with one login at once, each saves the cookies it changed, and the first to end saves the page storage. Whoever can read `~/.belljar/logins` is signed in, so keep it as you keep a browser's profile.
 - **Session cookies** stay in the browser. The ones a site marks HttpOnly are sent as always, but no program in the room can read their value.
@@ -136,6 +136,8 @@ The three options let it make the boxes its rooms run in. An Ubuntu host also ha
 - **Chrome's own services** are off, its list of dangerous sites among them: what would talk to its maker stays in the room.
 - **An upload** of more than some 200 MB cannot be looked through before it leaves, and closes the room. For a moment one takes some twelve times its size in memory.
 - **An answer that comes as a stream** (`text/event-stream` and lines of JSON) goes on as it comes, and is not looked through either. Nor is what comes over a WebSocket. Any other answer of a site that has a secret reaches the page in one piece, once it is complete, and one that is itself a piece (status 206) does not, unless it is a film or a picture.
+- **A site that shows a password it was given** has it hidden in any usual spelling, but not if it shows a part of it, or turns it round.
+- **A site where each request names its own fields**, as with GraphQL, can be asked to put what is called a password into a comment. Let a person sign in there with `belljar show`, and `--login` keeps it.
 - **Another site** that shows a secret is not looked through: only the one the secret is for.
 - **What a person types** while they have the browser goes into the page like anything else: a program that was already listening there could read it.
 - **`--read-only`** goes by the method of a request, so a site that changes something on a GET still does. Pages in such a room have no WebSockets. A program that goes out of its way can still open one on a site that takes them over HTTP/2; the record shows it.

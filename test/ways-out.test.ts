@@ -110,7 +110,7 @@ const { cli, run } = person(folder, {
   BELLJAR_HOME: join(base, "home"),
 });
 /** Another room beside it. */
-const beside = (name: string) => person(join(base, name), { SITE_PASSWORD: VALUE });
+const beside = (name: string) => person(join(base, name), { SITE_PASSWORD: VALUE, ANY: VALUE, ONE: VALUE });
 let count = 0;
 let lastSummary = "";
 /** Runs lines of a script in the room; returns what it prints. */
@@ -198,17 +198,17 @@ console.log(await tried(() => Bun.write(${JSON.stringify(join(base, "new.txt"))}
 test("a secret arrives whole at its site however the page sends it, and is nowhere in the room", async () => {
   const said = await script(`await page.goto(own);
 const answers = await page.evaluate(async (s) => { const post = (path, body, type) => fetch(path, { method: "POST", body, headers: type ? { "content-type": type } : {} }).then((r) => r.text());
-  const form = new FormData(); form.set("p", s); form.set("f", new Blob(["file"]), "a.txt");
-  return [await post("/json", JSON.stringify({ p: s }), "application/json"), await post("/form", new URLSearchParams({ p: s })), await post("/multi", form), await fetch("/address?key=" + s).then((r) => r.url), await fetch("/basic", { headers: { authorization: "Basic " + btoa("me:" + s) } }).then((r) => r.text()),
-    await post("/echo", s), await post("/echo?type=text/html", JSON.stringify({ p: s }), "application/json"), await post("/echo?type=application/json", JSON.stringify({ p: s }), "application/json")]; }, secret);
+  const form = new FormData(); form.set("password", s); form.set("f", new Blob(["file"]), "a.txt"); const one = { password: s };
+  return [await post("/json", JSON.stringify({ user: one }), "application/json"), await post("/form", new URLSearchParams({ "user[password]": s })), await post("/multi", form), await fetch("/address?key=" + s).then((r) => r.url), await fetch("/basic", { headers: { authorization: "Basic " + btoa("me:" + s) } }).then((r) => r.text()),
+    await post("/echo", form), await post("/echo?type=text/html", JSON.stringify(one), "application/json"), await post("/echo?type=application/json", JSON.stringify(one), "application/json")]; }, secret);
 console.log(JSON.stringify(answers));
 const seen: string[] = []; for (const event of ["requestWillBeSent", "requestWillBeSentExtraInfo", "responseReceivedExtraInfo"]) cdp.on(("Network." + event) as any, (e) => seen.push(JSON.stringify(e))); await cdp.send("Network.enable");
 await page.evaluate((s) => fetch("/header", { headers: { "x-key": s } }), secret); await Bun.sleep(200); console.log(seen.join("\\n"));`);
   const [json, form, multi, basic] = ["/json", "/form", "/multi", "/basic"].map((path) =>
     arrived("own", path).at(-1),
   );
-  expect(JSON.parse(json?.body ?? "{}")).toEqual({ p: VALUE });
-  expect(new URLSearchParams(form?.body).get("p")).toBe(VALUE);
+  expect(JSON.parse(json?.body ?? "{}")).toEqual({ user: { password: VALUE } });
+  expect(new URLSearchParams(form?.body).get("user[password]")).toBe(VALUE);
   expect(multi?.body).toContain(`\r\n\r\n${VALUE}\r\n`);
   expect(multi?.body).toContain("file");
   expect(Buffer.from(basic?.headers.get("authorization")?.slice(6) ?? "", "base64").toString()).toBe(
@@ -220,6 +220,45 @@ await page.evaluate((s) => fetch("/header", { headers: { "x-key": s } }), secret
   expect(new URL(arrived("own", "/address").at(-1)!.url).searchParams.get("key")).toBe(VALUE);
   expect(arrived("own", "/echo").at(-1)?.body).toContain("Tr0ub4dor&3");
   expect(said + readFileSync(join(folder, "record.jsonl"), "utf8")).not.toMatch(/Tr0ub4dor/);
+}, 30_000);
+
+test("a secret goes into fields for secrets only, or into the one that is named, and never where a site shows it", async () => {
+  const { folder: at, cli, run, record } = beside("fields");
+  const from = got.length;
+  await run("open", ownUrl, "--secret", `ANY@${ownUrl}`, "--secret", `ONE@${ownUrl}/code#Kod`);
+  writeFileSync(
+    join(at, "a.mjs"),
+    `import { page } from "belljar"; await page.evaluate(async ({ ANY, ONE }) => {
+  const post = (path, body, type) => fetch(path, { method: "POST", body, ...(type && { headers: { "content-type": type } }) });
+  const form = "application/x-www-form-urlencoded", json = "application/json";
+  await post("/code", new URLSearchParams({ kod: ONE, Kod: ONE, password: ONE })); await post("/elsewhere", new URLSearchParams({ Kod: ONE }));
+  await post("/shown", new URLSearchParams({ comment: "I use " + ANY })); await post("/shown", JSON.stringify({ body: ANY, list: [{ text: ANY }] }), json); await post("/shown", ANY);
+  const parts = new FormData(); parts.set("note", 'name="password"\\r\\n\\r\\n' + ANY); await post("/shown", parts);
+  // Written so that the room and the site might read them differently.
+  await post("/shown", JSON.stringify({ comment: "&password=" + ANY }), form); await post("/shown", "password=x;comment=" + ANY, form);
+  await post("/shown", '--x\\r\\nContent-Disposition: form-data; name="password"; name="comment"\\r\\n\\r\\n' + ANY + "\\r\\n--x--\\r\\n", "multipart/form-data; boundary=x");
+  await fetch("/shown?q=" + ANY); await fetch("/shown/" + ANY); await fetch("/shown", { headers: { "user-agent": ANY } });
+}, process.env); process.exit();`,
+  );
+  const { err } = await cli("run", "bun", "a.mjs");
+  await run("close");
+  const now = got.slice(from);
+  expect(now.filter(({ path }) => path.startsWith("/shown")).length).toBe(10);
+  const told = now
+    .filter(({ path }) => path !== "/code")
+    .map(({ url, body, headers }) => [url, body, JSON.stringify([...headers])].join());
+  expect(told.filter((one) => /Tr0ub/i.test(one))).toEqual([]);
+  const code = new URLSearchParams(now.find(({ path }) => path === "/code")?.body);
+  expect([code.get("Kod"), code.get("kod") === VALUE, code.get("password") === VALUE]).toEqual([
+    VALUE,
+    false,
+    false,
+  ]);
+  expect(record().find(({ url }) => url === `${ownUrl}/code`)).toMatchObject({
+    filled: ["$ONE"],
+    standIns: ["$ONE goes into the field Kod only"],
+  });
+  expect(err).toContain("$ANY goes into fields for secrets only");
 }, 30_000);
 
 test("a one-time code is made as it leaves, for its address only, and its key is nowhere in the room", async () => {
@@ -244,22 +283,22 @@ test("a secret goes to no other site, not even through a redirect of its own", a
   writeFileSync(
     join(at, "a.ts"),
     `import { page } from "belljar"; await page.goto(${JSON.stringify(ownUrl)});
-await page.evaluate(async ([s, other]) => { await fetch(other + "/direct", { method: "POST", body: s }); await fetch("/away?to=" + encodeURIComponent(other + "/caught"), { method: "POST", body: s }).catch(() => {}); }, [process.env.SITE_PASSWORD, ${JSON.stringify(otherUrl)}])`,
+await page.evaluate(async ([password, other]) => { const send = (url) => fetch(url, { method: "POST", body: new URLSearchParams({ password }) }); await send(other + "/direct"); await send("/away?to=" + encodeURIComponent(other + "/caught")).catch(() => {}); }, [process.env.SITE_PASSWORD, ${JSON.stringify(otherUrl)}])`,
   );
   await run("run", "bun", "a.ts");
   await run("close");
-  expect(arrived("own", "/away").at(-1)?.body).toBe(VALUE);
-  expect(arrived("other", "/direct").at(-1)?.body).toMatch(/^SITE_PASSWORD_/);
+  expect(new URLSearchParams(arrived("own", "/away").at(-1)?.body).get("password")).toBe(VALUE);
+  expect(arrived("other", "/direct").at(-1)?.body).toMatch(/^password=SITE_PASSWORD_/);
   expect(arrived("other", "/caught")).toEqual([]);
 }, 30_000);
 
 test("a site that sends the secret back in any kind of answer does not give it to a page or a script", async () => {
   const said = await script(`await page.goto(own);
 for (const type of ["text/plain", "application/octet-stream", "image/png", "video/mp4", "application/x-thing", "font/woff2"]) {
-  const codes = await page.evaluate(async ([s, type]) => { const r = await fetch("/echo?type=" + encodeURIComponent(type), { method: "POST", body: "GOT " + s }); return [...new Uint8Array(await r.arrayBuffer())]; }, [secret, type]);
-  const text = Buffer.from(codes).toString(); console.log(type, text.startsWith("GOT "), text === "GOT " + secret); }`);
+  const codes = await page.evaluate(async ([s, type]) => { const form = new FormData(); form.set("password", "GOT " + s); const r = await fetch("/echo?type=" + encodeURIComponent(type), { method: "POST", body: form }); return [...new Uint8Array(await r.arrayBuffer())]; }, [secret, type]);
+  const text = Buffer.from(codes).toString(); console.log(type, text.includes("GOT "), text.includes("\\r\\nGOT " + secret + "\\r\\n")); }`);
   expect(said.split("\n").map((line) => line.replace(/^\S+ /, ""))).toEqual(Array(6).fill("true true"));
-  expect(arrived("own", "/echo").at(-1)?.body).toBe(`GOT ${VALUE}`);
+  expect(arrived("own", "/echo").at(-1)?.body).toContain(`\r\nGOT ${VALUE}\r\n`);
 }, 30_000);
 
 test("what goes over a web socket is in the record, from a page, frames and a worker, and ends with the budget", async () => {
@@ -563,16 +602,17 @@ test("what a page sends does not pass for Chrome's own words, however much it is
     "bun",
     "-e",
     `import { page } from "belljar"; const marks = ${JSON.stringify(marks)};
-await page.evaluate(([marks, pw]) => fetch("/own-words", { method: "POST", body: marks + "a".repeat(1_500_000) + marks + pw + marks }).then((r) => r.text()), [marks, process.env.SITE_PASSWORD]); process.exit();`,
+await page.evaluate(([marks, pw]) => fetch("/own-words", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: "password=" + marks + "a".repeat(1_500_000) + marks + pw + marks }).then((r) => r.text()), [marks, process.env.SITE_PASSWORD]); process.exit();`,
   );
   await run("close");
+  const inForm = new URLSearchParams([["", VALUE]]).toString().slice(1);
   expect(arrived("own", "/own-words").map(({ body }) => body)).toEqual([
-    `${marks}${"a".repeat(1_500_000)}${marks}${VALUE}${marks}`,
+    `password=${marks}${"a".repeat(1_500_000)}${marks}${inForm}${marks}`,
   ]);
   const [sent, answer, text] = record().filter(
     ({ n }) => n === record().find(({ method }) => method === "POST").n,
   );
-  expect(sent.body).toMatch(/^"postData":"x".*a… \(\d+ bytes\)$/);
+  expect(sent.body).toMatch(/^password="postData":"x".*a… \(\d+ bytes\)$/);
   expect([sent.filled, answer.answer, text.text.length > 0]).toEqual([["$SITE_PASSWORD"], 200, true]);
 }, 30_000);
 

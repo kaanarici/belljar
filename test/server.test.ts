@@ -105,8 +105,11 @@ test("a program elsewhere drives the room's browser with Playwright, and its sec
   const browser = await chromium.connectOverCDP(address);
   const page = browser.contexts()[0]!.pages()[0]!;
   expect(await page.title()).toBe("Site /");
-  await page.evaluate((body) => fetch("/in", { method: "POST", body }), standIn);
-  expect(got.at(-1)).toBe(VALUE);
+  await page.evaluate(
+    (password) => fetch("/in", { method: "POST", body: new URLSearchParams({ password }) }),
+    standIn,
+  );
+  expect(got.at(-1)).toBe(`password=${VALUE}`);
   await browser.close();
   // The page is as it was left, for whoever comes next.
   const again = await run(link, `bun -e 'import { page } from "belljar"; console.log(await page.title())'`);

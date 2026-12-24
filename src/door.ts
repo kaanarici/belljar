@@ -105,37 +105,25 @@ export class Door {
       this.spent() ??
       (this.sites.allowsUrl(url) ? undefined : NOT_A_SITE) ??
       (this.isReadOnly && !READS.test(method) ? READ_ONLY : undefined) ??
-      // A redirect takes the filled body along.
       (this.secrets.leaks(origin, has) ? "a secret may not go there" : undefined);
     const shown = this.secrets.hide(url.href);
     if (why) {
       this.record.held(method, shown, why);
       return void (await this.#stop(requestId, "BlockedByClient"));
     }
-    const change: Params = {};
-    if (!redirectedRequestId) {
-      const type = Object.entries(headers).find(([name]) => name.toLowerCase() === "content-type")?.[1];
-      const filled = this.secrets.fill(url, body, type);
-      // Parts without bytes are files, which would be lost.
-      if (filled !== undefined && parts.every((part) => part !== undefined))
-        change.postData = filled.toString("base64");
-      const address = this.secrets.fillAddress(url);
-      if (address) change.url = address;
-      const own = Object.entries(headers).map(([name, value]) => ({
-        name,
-        value,
-        real: this.secrets.fillHeader(url, value),
-      }));
-      if (own.some(({ real }) => real))
-        change.headers = own.map(({ name, value, real }) => ({ name, value: real ?? value }));
-    }
+    // Parts without bytes are files.
+    const isWhole = parts.every((part) => part !== undefined);
+    const real = this.secrets.fill({ url, headers, body, isWhole });
+    const change: Params = redirectedRequestId
+      ? {}
+      : { url: real.url, headers: real.headers, postData: real.body?.toString("base64") };
     const interceptResponse = !READS.test(method) || this.secrets.isNeeded(origin);
     const n = this.record.left(
       method,
       shown,
       this.secrets.hide(body.toString("utf8", 0, BEGINNING)) ||
         (request.hasPostData && !body.length ? "(a file)" : ""),
-      this.secrets.sort(url, has),
+      real.secrets,
       body.length > BEGINNING ? body.length : undefined,
     );
     if (interceptResponse) this.#open.set(requestId, READS.test(method) ? 0 : n);

@@ -68,9 +68,9 @@ test("the start", async () => {
 
 test("signing in", async () => {
   await shell("sign-in", block("--login shop").replace("SHOP_PASSWORD=...", "SHOP_PASSWORD=opensesame"));
-  const typed = `import { page } from "belljar"; await page.evaluate((pw) => fetch("/", { method: "POST", body: pw }), process.env.SHOP_PASSWORD);`;
+  const typed = `import { page } from "belljar"; await page.evaluate((password) => fetch("/", { method: "POST", body: new URLSearchParams({ password }) }), process.env.SHOP_PASSWORD);`;
   await shell("sign-in", `belljar run bun -e '${typed}'; belljar close`);
-  expect(signedIn).toEqual(["opensesame"]);
+  expect(signedIn).toEqual(["password=opensesame"]);
   expect(readFileSync(join(base, "home/logins/shop/cookies.json"), "utf8")).toBe("[]");
 }, 30_000);
 
