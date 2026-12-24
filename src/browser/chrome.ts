@@ -1,8 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // One Chrome with its own profile. Everything it sends goes to the egress proxy; on Linux it can reach nothing else.
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import {
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, join } from "node:path";
 import type { Readable, Writable } from "node:stream";
 import type { Endpoint } from "../network/egress-proxy.ts";
 import { isSandboxRefused, linuxSandbox, SANDBOX_REFUSED } from "../sandbox/linux.ts";
@@ -15,6 +24,8 @@ const PLACES = [
   "/usr/bin/google-chrome",
   "/usr/bin/chromium",
 ];
+/** Where the Chrome of the room at `home` has its profile. */
+export const profileIn = (home: string) => join(home, "profile");
 const CONTROL = "control.sock";
 const ADDRESS_FILE = "DevToolsActivePort";
 const START_MS = 20_000;
@@ -123,8 +134,9 @@ async function launch(program: string, options: ChromeOptions): Promise<Chrome |
   const [first = "", ...rest] = [...sandboxFor(program, options), program, ...args];
   const { PATH, HOME, USER, LANG, TZ } = process.env;
   const log = join(profile, "chrome.log");
-  // The file of an earlier attempt has an address that no longer exists.
+  // What an earlier attempt left: the file has an address that no longer exists.
   rmSync(join(profile, ADDRESS_FILE), { force: true });
+  removeSocketOf(profile);
   const child = spawn(first, rest, {
     stdio: ["ignore", "ignore", openSync(log, "w"), "pipe", "pipe"],
     detached: true,
@@ -189,7 +201,7 @@ async function askSandboxed(controlFile: string): Promise<string | undefined> {
 export function stopChromeOf(home: string, isTheirs: () => boolean): void {
   let pid = 0;
   try {
-    pid = Number(readFileSync(join(home, "profile.pid"), "utf8"));
+    pid = Number(readFileSync(`${profileIn(home)}.pid`, "utf8"));
   } catch {
     // Chrome had not started yet, or another process is already removing the room.
     return;
@@ -201,8 +213,22 @@ export function stopChromeOf(home: string, isTheirs: () => boolean): void {
   for (let i = 0; i < 100 && isAlive(-pid); i++) Bun.sleepSync(10);
 }
 
+/** On macOS, Chrome keeps the socket that locks a profile in a folder of its own among the temporary files of the user,
+ * and leaves it there when it is killed. */
+function removeSocketOf(profile: string): void {
+  if (process.platform !== "darwin") return;
+  try {
+    const folder = dirname(readlinkSync(join(profile, "SingletonSocket")));
+    if (/^(?:com\.google\.Chrome|org\.chromium\.Chromium)\./.test(basename(folder)))
+      rmSync(folder, { recursive: true, force: true });
+  } catch {
+    // Chrome has not come that far.
+  }
+}
+
 /** Retries, because Chrome's helper processes still write for a moment after it has ended. */
 export function removeProfile(profile: string): void {
+  removeSocketOf(profile);
   for (let i = 0; i < 50 && existsSync(profile); i++)
     try {
       rmSync(profile, { recursive: true, force: true });

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 // The browser of a room: Chrome, and the parts that monitor it, control access to it or store what it produces.
-import { join } from "node:path";
 import type { Endpoint } from "../network/egress-proxy.ts";
 import type { Allowlist } from "../policy/allowlist.ts";
 import type { Secrets } from "../policy/secrets.ts";
@@ -188,5 +187,3 @@ export class RoomBrowser {
     this.#recorder?.end(logFile);
   }
 }
-
-export const profileIn = (home: string) => join(home, "profile");
