@@ -59,9 +59,9 @@ export function ipBytes(raw: string): Uint8Array | undefined {
 
 const isIpLiteral = (host: string): boolean => isIP(bare(host)) !== 0;
 export const isLoopbackIp = (raw: string): boolean => isIpLiteral(raw) && loopback(bare(raw));
-/** `localhost`, or a loopback address literal. */
+/** `localhost` and what is under it, or a loopback address literal. */
 export const isLoopbackHost = (host: string): boolean =>
-  /^localhost\.?$/i.test(host.trim()) || isLoopbackIp(host.replace(/\.$/, ""));
+  /^(?:.+\.)?localhost\.?$/i.test(host.trim()) || isLoopbackIp(host.replace(/\.$/, ""));
 
 /** True for everything that is not a public address, and for text that is no address at all. */
 export function isPrivateOrReservedIp(raw: string): boolean {

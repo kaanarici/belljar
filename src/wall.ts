@@ -61,18 +61,31 @@ function connect(host: string, port: number): Promise<net.Socket> {
   return promise;
 }
 
-type Dial = (host: string, address: string, port: number) => Promise<net.Socket>;
+/** At the first address that answers: a server of this computer often has only one of its two. */
+async function connectToOne(addresses: readonly string[], port: number): Promise<net.Socket> {
+  let trouble: unknown;
+  for (const address of addresses)
+    try {
+      return await connect(address, port);
+    } catch (error) {
+      trouble ??= error;
+    }
+  throw trouble ?? new Error("it has no address");
+}
+
+type Dial = (host: string, addresses: readonly string[], port: number) => Promise<net.Socket>;
 
 /** Connects to a site: directly, or through http://user:password@host:port. The proxy looks the name up itself. */
 export function dialer(proxy?: string): Dial {
-  if (proxy === undefined) return (_, address, port) => connect(address, port);
+  if (proxy === undefined) return (_, addresses, port) => connectToOne(addresses, port);
   const url = URL.parse(proxy);
   if (url?.protocol !== "http:") throw new Error("A proxy is written http://user:password@host:port");
   const [user, password] = [url.username, url.password].map(decodeURIComponent);
   const login = Buffer.from(`${user}:${password}`).toString("base64");
-  return async (host, address, port) => {
+  return async (host, addresses, port) => {
     // What is in here, the proxy cannot reach.
-    if (isLoopbackIp(address) || isPrivateOrReservedIp(address)) return connect(address, port);
+    if (addresses.some((one) => isLoopbackIp(one) || isPrivateOrReservedIp(one)))
+      return connectToOne(addresses, port);
     const socket = await connect(url.hostname, Number(url.port) || 80);
     const site = `${host}:${port}`;
     socket.write(
@@ -120,7 +133,7 @@ export async function buildWall({
     try {
       const why = spent();
       if (why) throw new Error(why);
-      const address = await sites.addressOf(url.hostname, port);
+      const addresses = await sites.addressesOf(url.hostname, port);
       let hello: Buffer | undefined;
       if (isTunnel) {
         client.write("HTTP/1.1 200 OK\r\n\r\n");
@@ -131,7 +144,7 @@ export async function buildWall({
         if (isReadOnly) throw new Error(`${READ_ONLY}, and this is a WebSocket`);
         onSocket(new URL(`${isTls(hello) ? "wss" : "ws"}://${target}`));
       } else if (!(await isAsked(placeOf(url)))) return refuse();
-      site = keep(await dial(url.hostname, address, port));
+      site = keep(await dial(url.hostname, addresses, port));
     } catch (error) {
       if (!client.destroyed) onRefused(url.host, (error as Error).message);
       return refuse();
