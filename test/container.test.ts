@@ -88,21 +88,19 @@ test.skipIf(!image)(
     const run = async (command: string) =>
       (await fetch(`${link}/run?command=${encodeURIComponent(command)}`, { method: "POST" })).text();
     expect(await run("echo kept > note.txt")).toContain('"exit":0');
-    const killServer = "grep -lz '^serve$' /proc/[0-9]*/cmdline | cut -d/ -f3 | xargs kill -9";
-    await docker("exec", name, "sh", "-c", killServer);
+    await docker("exec", name, "pkill", "-KILL", "-f", "cli.ts .* serve");
     for (let i = 0; i < 100 && !(await docker("logs", name)).includes('"event":"crashed"'); i++)
       await Bun.sleep(100);
     await hasStarted(name, at);
+    expect(await run("cat note.txt")).toContain("kept");
     const title = `bun -e 'import { page } from "belljar"; console.log(await page.title())'`;
-    expect(await run(`cat note.txt; ${title}`)).toContain("kept\\nShop");
+    expect(await run(title)).toContain("Shop");
 
     const running = run("touch begun; sleep 300").catch(() => "cut off");
     while (!(await fetch(`${link}/files/begun`)).ok) await Bun.sleep(50);
     expect((await fetch(link, { method: "DELETE" })).status).toBe(204);
     await running;
-    expect(await docker("exec", name, "sh", "-c", "cat /proc/[0-9]*/cmdline | tr '\\0' ' '")).not.toContain(
-      "sleep 300",
-    );
+    expect(await docker("exec", name, "ps", "-ef")).not.toContain("sleep 300");
   },
   120_000,
 );

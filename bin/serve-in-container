@@ -6,13 +6,8 @@ trap 'stopped=1; kill "$server"' TERM INT
 while :; do
   belljar serve --host 0.0.0.0 --close-rooms "$@" &
   server=$!
-  wait "$server"
-  code=$?
-  # A signal interrupts `wait`, but the server is still closing its rooms.
-  while kill -0 "$server" 2>/dev/null; do
-    wait "$server"
-    code=$?
-  done
+  # A signal interrupts `wait` while the server is still closing its rooms.
+  while wait "$server"; code=$?; kill -0 "$server" 2>/dev/null; do :; done
   # It has been stopped, or it has said why it cannot start.
   [ -z "$stopped" ] && [ "$code" -ne 0 ] && [ "$code" -ne 2 ] || exit "$code"
   echo "{\"at\":\"$(date -u +%FT%TZ)\",\"event\":\"crashed\",\"why\":\"exit code $code\"}"
