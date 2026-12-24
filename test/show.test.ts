@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: Apache-2.0
+// A person in a browser of their own watches the room's, takes it over and hands it back.
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { type Browser, chromium, type Page } from "playwright-core";
+import { CLI, newBase } from "./help.ts";
+
+const base = newBase();
+const folder = join(base, "room");
+mkdirSync(folder);
+const env = { ...process.env, BELLJAR_HOME: join(base, "home") };
+const site = Bun.serve({
+  port: 0,
+  hostname: "127.0.0.1",
+  fetch: (request) =>
+    new Response(
+      `<!doctype html><title>${new URL(request.url).pathname}</title><style>body{margin:0;height:3000px}input,button{position:fixed;left:100px;width:300px;height:60px}#a{top:100px}#b{top:200px}</style><input id="a"><button id="b" onclick="this.textContent = 'pressed'">Press</button>`,
+      { headers: { "content-type": "text/html" } },
+    ),
+});
+const start = `http://127.0.0.1:${site.port}/one`;
+const spawn = (...args: string[]) =>
+  Bun.spawn(["bun", CLI, ...args], { cwd: folder, env, stdout: "pipe", stderr: "pipe" });
+async function run(script: string): Promise<string> {
+  const file = `s${Bun.randomUUIDv7()}.ts`;
+  writeFileSync(join(folder, file), `import { context, page } from "belljar";\n${script}\nprocess.exit();`);
+  const child = spawn("run", "bun", file);
+  const [out, err] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
+  if (await child.exited) throw new Error(err);
+  return out.trim();
+}
+const values = () =>
+  run(`console.log(await page.evaluate(() => [a.value, b.textContent, Math.round(scrollY)].join("|")))`);
+
+let theirs: Browser;
+beforeAll(async () => {
+  [theirs] = await Promise.all([chromium.launch({ channel: "chrome" }), spawn("open", start).exited]);
+}, 30_000);
+afterAll(async () => {
+  await Promise.all([theirs.close(), spawn("close").exited]);
+  site.stop(true);
+});
+
+async function visit(): Promise<{
+  page: Page;
+  at: (x: number, y: number) => Promise<[number, number]>;
+  said: Promise<string>;
+  ended: Promise<number>;
+}> {
+  const child = spawn("show");
+  const reader = child.stdout.getReader();
+  const { value } = await reader.read();
+  const page = await theirs.newPage({ viewport: { width: 900, height: 700 } });
+  await page.goto(new TextDecoder().decode(value).trim());
+  await page.waitForFunction(() => (document.querySelector("#view") as HTMLImageElement).naturalWidth > 0);
+  // Where a point of the room's page (1280 wide) is on theirs.
+  const at = async (x: number, y: number): Promise<[number, number]> => {
+    const box = (await page.locator("#view").boundingBox())!;
+    const scale = box.width / 1280;
+    return [box.x + x * scale, box.y + y * scale];
+  };
+  const said = (async () => new TextDecoder().decode((await reader.read()).value).trim())();
+  return { page, at, said, ended: child.exited };
+}
+
+test("they watch without touching, take over while programs wait, and hand back", async () => {
+  const { page, at, said, ended } = await visit();
+  expect(await page.locator("#address").inputValue()).toBe(start);
+  await page.mouse.click(...(await at(250, 230)));
+  await page.keyboard.type("no");
+  expect(await values()).toBe("|Press|0");
+
+  await page.getByRole("button", { name: "Take over" }).click();
+  let isBack = false;
+  const program = values().then((seen) => {
+    expect(isBack).toBe(true);
+    return seen;
+  });
+  await page.mouse.click(...(await at(250, 130)));
+  await page.keyboard.type("Zoë 9");
+  await page.keyboard.press("Backspace");
+  // As an input method hands over a word.
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Input.insertText", { text: "日本" });
+  await page.mouse.click(...(await at(250, 230)));
+  await page.mouse.wheel(0, 400);
+  await Bun.sleep(1_000);
+  isBack = true;
+  await page.getByRole("button", { name: "Hand back" }).click();
+  expect(await program).toBe("Zoë 日本|pressed|400");
+  expect(await said).toBe("They have handed the browser back.");
+  expect(await ended).toBe(0);
+  const record = readFileSync(join(folder, "record.jsonl"), "utf8");
+  expect(record).toMatch(/"person":"took over"[\s\S]*"person":"handed back"/);
+  await page.close();
+}, 40_000);
+
+test("they see the page that opened last, and programs go on when their connection is lost", async () => {
+  const { page } = await visit();
+  await run(`const next = await context.newPage(); await next.goto("${start.replace("one", "two")}");`);
+  await page.waitForFunction(() =>
+    (document.querySelector("#address") as HTMLInputElement).value.endsWith("/two"),
+  );
+  await page.getByRole("button", { name: "Take over" }).click();
+  await page.waitForTimeout(200);
+  await page.close();
+  // For a program too that is the page.
+  expect(await values()).toBe("|Press|0");
+  await run("await context.pages().find((one) => one !== page)!.reload();");
+  expect(await run("console.log(new URL(page.url()).pathname)")).toBe("/one");
+}, 40_000);

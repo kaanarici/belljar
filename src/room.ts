@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: Apache-2.0
+// A room: one browser and one folder, with a wall around both.
+import { mkdirSync, rmSync } from "node:fs";
+import { basename, join } from "node:path";
+import { startChrome } from "./chrome.ts";
+import { Door } from "./door.ts";
+import { Film } from "./film.ts";
+import { goToFirst } from "./first-page.ts";
+import { lockFolder, ownPlaces, putPackages, RECORD } from "./folder.ts";
+import { Line } from "./line.ts";
+import { Login } from "./login.ts";
+import { lastRun, makePlace, stopPrograms } from "./programs.ts";
+import { RoomRecord } from "./record.ts";
+import { openRelay } from "./relay.ts";
+import { type Secret, StandIns } from "./secrets.ts";
+import { inRoom, type ShellOptions } from "./shell.ts";
+import { Sites } from "./sites.ts";
+import { Sockets } from "./sockets.ts";
+import { buildWall } from "./wall.ts";
+
+export interface RoomOptions {
+  /** Where the programs in the room work. */
+  readonly folder: string;
+  /** Where the room keeps what they may not touch. */
+  readonly home: string;
+  readonly start: string;
+  /** Sites besides that of `start`. */
+  readonly allow: readonly string[];
+  readonly secrets?: readonly Secret[];
+  /** The name of a saved login to start from and to save at the end. */
+  readonly login?: string;
+  /** Whether it may look only: no request that is meant to change something leaves. */
+  readonly readOnly?: boolean;
+  /** The folder for a film of the browser, if there shall be one. */
+  readonly film?: string;
+  readonly minutes?: number;
+  readonly requests?: number;
+  /** After how many minutes without a program in it, or a line to its browser, it closes. */
+  readonly idle?: number;
+  /** Words of whoever opens it, to know it again by. */
+  readonly note?: string;
+  /** A proxy to reach the sites through: http://user:password@host:port. */
+  readonly proxy?: string;
+  /** The process it belongs to, if it shall not outlast it. */
+  readonly owner?: number;
+  /** Whether a site may be this computer or in its network. A name that leads there never is by itself. */
+  readonly mayBePrivate?: boolean;
+}
+
+const MAX_MINUTES = 30_000;
+/** Linux takes 107 characters for a socket file, and the longest name here is profile/control.sock. */
+const MAX_HOME = 107 - 21;
+
+/** Chrome asks its maker for this and that. It is refused like the rest, but says nothing about the work. */
+const CHROMES_OWN = /(?:^|\.)(?:google|gstatic|googleapis)\.com(?::\d+)?$/;
+
+export async function openRoom(options: RoomOptions) {
+  const { folder, home, minutes = 60, requests = Number.POSITIVE_INFINITY } = options;
+  const { mayBePrivate = false, readOnly: isReadOnly = false } = options;
+  if (!(minutes > 0 && minutes <= MAX_MINUTES)) throw new Error(`minutes: from 1 to ${MAX_MINUTES}`);
+  /** They count from when the room can be used. */
+  let until = Number.POSITIVE_INFINITY;
+  const sites = new Sites([...new Set([new URL(options.start).origin, ...options.allow])], mayBePrivate);
+  // A site that cannot be reached is better known now than from an empty page.
+  await sites.addressOfUrl(new URL(options.start));
+  lockFolder(folder);
+  const record = new RoomRecord(join(folder, RECORD), options.start);
+  const downloads = join(folder, "downloads");
+  makePlace(home);
+  for (const path of [home, join(home, "staged"), downloads, join(folder, ".tmp")])
+    mkdirSync(path, { recursive: true, mode: 0o700 });
+  const secrets = new StandIns(options.secrets ?? []);
+  const isLate = () => (Date.now() > until ? `the room's ${minutes} minutes are over` : undefined);
+  const used = `all ${requests} requests are used`;
+  /** Before a request is counted, and after. */
+  const spent = () => isLate() ?? (record.sent >= requests ? used : undefined);
+  const overspent = () => isLate() ?? (record.sent > requests ? used : undefined);
+  if (process.platform === "linux" && home.length > MAX_HOME)
+    throw new Error(`${home} is too long a path for Linux: set BELLJAR_HOME to a shorter one`);
+  /** Linux has no ports between room and computer, only files. */
+  const socketFile = (name: string) =>
+    process.platform === "linux" ? join(home, `${name}.sock`) : undefined;
+  const wall = await buildWall({
+    ...{ sites, isReadOnly, spent: overspent, proxy: options.proxy, socketFile: socketFile("wall") },
+    onRefused: (what, why) => void (CHROMES_OWN.test(what) || record.held("CONNECT", what, why)),
+  });
+  const profile = join(home, "profile");
+  const login = options.login === undefined ? undefined : new Login(options.login);
+  login?.putStorage(profile);
+  const chrome = await startChrome({
+    profile,
+    wall: wall.place,
+    reads: [join(home, "staged")],
+    writes: [folder],
+  });
+  let door: Door | undefined;
+  let sockets: Sockets | undefined;
+  let film: Film | undefined;
+  const line = await Line.open(chrome.address, (method, params, sessionId) => {
+    if (method === "Fetch.requestPaused") door?.onPaused(params);
+    else if (method === "Network.loadingFinished")
+      door?.onThrough(String(params.requestId), sessionId).catch(() => {});
+    else if (method === "Network.loadingFailed") door?.onCut(String(params.requestId));
+    else if (method.startsWith("Page.")) film?.onEvent(method, params, sessionId);
+    else sockets?.onEvent(method, params, sessionId);
+  });
+  door = new Door(line, sites, secrets, record, spent, isReadOnly);
+  if (options.film) film = new Film(options.film, line);
+  sockets = new Sockets({
+    ...{ line, secrets, record, isReadOnly },
+    onSent: () => void (overspent() && wall.cut()),
+    onPage: (sessionId) => void film?.follow(sessionId).catch(() => {}),
+  });
+  await line.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
+  await sockets.watch();
+  await login?.putCookies(line);
+
+  const shell: ShellOptions = {
+    folder,
+    readOnly: ownPlaces(folder),
+    env: secrets.env,
+  };
+  let copies = 0;
+  const stage = async (path: string) => {
+    copies += 1;
+    const place = join(home, "staged", String(copies));
+    mkdirSync(place);
+    const copy = join(place, basename(path));
+    const { command, env } = inRoom({ ...shell, alsoWrites: place }, ["/bin/cp", path, copy]);
+    const { exitCode, stderr } = Bun.spawnSync(command, { env, cwd: folder, stderr: "pipe" });
+    if (exitCode) throw new Error(`${path} cannot be read in the room: ${stderr.toString().trim()}`);
+    return copy;
+  };
+  const saveDownloads = () =>
+    line
+      .send("Browser.setDownloadBehavior", {
+        behavior: "allowAndName",
+        downloadPath: downloads,
+        eventsEnabled: true,
+      })
+      .catch(() => {});
+  await saveDownloads();
+  const relay = openRelay(
+    {
+      ...{ chrome: chrome.address, folder, downloads, secrets, stage },
+      socketFile: socketFile("browser"),
+      onPerson: (what) => {
+        record.person(what);
+        if (film) film.isPaused = what === "took over";
+      },
+    },
+    saveDownloads,
+  );
+  putPackages(folder);
+  const { targetInfos } = await line.send<{ targetInfos: { type: string; targetId: string }[] }>(
+    "Target.getTargets",
+  );
+  const first = targetInfos.find(({ type }) => type === "page");
+  const { targetId } =
+    first ?? (await line.send<{ targetId: string }>("Target.createTarget", { url: "about:blank" }));
+  const page = await goToFirst(line, sockets.lines.get(targetId), options.start, record).catch((error) => {
+    record.closed(error.message);
+    throw error;
+  });
+  until = Date.now() + minutes * 60_000;
+
+  let isDropped = false;
+  /** At once, and nothing is saved. */
+  const drop = (why: string) => {
+    if (isDropped) return;
+    isDropped = true;
+    relay.close();
+    stopPrograms(home);
+    chrome.kill();
+    wall.close();
+    door?.end();
+    record.closed(why);
+    film?.end(record.path);
+    rmSync(home, { recursive: true, force: true });
+  };
+  return {
+    ended: chrome.ended,
+    chromePid: chrome.pid,
+    ...relay.outside,
+    lastUse: () => Math.max(relay.lastUse(), lastRun(home)),
+    page,
+    until,
+    shell: {
+      ...shell,
+      browser: relay.place,
+      env: { ...shell.env, BROWSER: relay.address },
+    } satisfies ShellOptions,
+    drop,
+    async close(why: string) {
+      // From here on nobody but this room has the browser.
+      relay.close();
+      stopPrograms(home);
+      await film?.takeLast();
+      const kept = await login?.save(line, profile, chrome.ended).then(
+        (how) => `saved as ${options.login}${how}`,
+        (error) => `The login was not saved: ${error.message}`,
+      );
+      door?.end();
+      record.closed(why, kept);
+      drop(why);
+    },
+  };
+}

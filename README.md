@@ -1,239 +1,144 @@
 # Belljar
 
-[![CI](https://github.com/kaanarici/belljar/actions/workflows/ci.yml/badge.svg)](https://github.com/kaanarici/belljar/actions/workflows/ci.yml)
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-3b82f6)](LICENSE)
+A room for an AI agent: a real Chrome and a folder, with a wall around both.
 
-Belljar gives your scripts and AI agents a real Chrome, on your laptop or on your own servers.
-It reaches only the sites you list, fills in passwords your agent never sees, and says whether each step worked.
-You drive it from TypeScript, [Python](sdks/python/README.md), [Go](sdks/go/README.md), the [shell](docs/AGENT-TOOLS.md#in-the-shell) or [MCP](docs/AGENT-TOOLS.md#over-mcp).
+The agent gets a shell in the room and works as it likes, in Playwright, plain CDP or anything else that runs there. Belljar keeps the boundary:
 
-**Take it** if an agent or a script works on sites with logins, and a wrong click or a leaked password would hurt.
-**Take [Playwright](https://playwright.dev)** to test your own site, or for Firefox and Safari. **Take a hosted service** if you don't want to run browsers, or need CAPTCHAs solved: Belljar solves none.
+- **Sites.** The browser reaches the sites you list and nothing else. The agent's own programs reach only the browser.
+- **Secrets.** A password never enters the room. The agent sees a stand-in; the real value is put in as the request leaves, for its own site only, and taken out of whatever that site sends back.
+- **Files.** Programs see the room's folder and the computer's tools, not your files.
+- **A record.** Every request is written down before it leaves, even one that Chrome then answers from its cache, with the site's answer to each write: its status, and the beginning of its text as far as Chrome still has it, which it may not after very long answers. The record says where it is missing. A text in an old encoding that it does not name can have wrong letters there. What goes over a WebSocket is written down as it leaves. After a crash, the next run knows what was already sent.
+- **A budget.** Minutes, and requests if you like. When it is used up, nothing more leaves. With `--read-only`, nothing leaves that is meant to change something.
 
-> Version 0.1, before the first release. It isn't on npm yet, and the API can still change.
+> Belljar has not been released yet, and anything in it can change.
 
 ## Start
 
-You need [Bun](https://bun.sh) 1.4.4 or later and [Google Chrome](https://www.google.com/chrome/), on Linux (x86_64) or macOS. CI tests Linux; use macOS for development.
+You need [Bun](https://bun.sh) 1.4.4 or later and [Google Chrome](https://www.google.com/chrome/), on macOS or Linux. On Linux also bubblewrap (`apt install bubblewrap`).
 
 ```bash
-git clone https://github.com/kaanarici/belljar.git && cd belljar
-bun install
-bun run belljar open https://news.ycombinator.com
+bun add -g github:kaanarici/belljar
+mkdir ~/try && cd ~/try
+belljar open https://news.ycombinator.com
 ```
 
-That opens the page in Chrome and prints it as text. `@e3` is the name of a link, to click it by:
-
-```text
-page "Hacker News" (https://news.ycombinator.com/)
-...
-  link @e3 "new" /newest
-  link @e4 "past" /front
-...
-```
-
-If it doesn't, `bun run doctor` says what is missing and how to fix it.
-
-**In your own project**, add the SDK from the clone. This builds the package and publishes nothing; run it again after an update:
+That prints what an agent needs to know, in a few lines. Then it works:
 
 ```bash
-bun run add-to ../my-project
+cat > top.ts <<'EOF'
+import { page } from "belljar";
+console.log(await page.locator(".titleline > a").first().innerText());
+EOF
+belljar run bun top.ts
 ```
 
-**For a coding agent**, run `claude mcp add belljar -- bun "$PWD/packages/cli/src/cli.ts" mcp` in the clone. [Other agents, and passwords for them](docs/AGENT-TOOLS.md#over-mcp).
+The browser stays as the script left it, so the next command goes on from there. `belljar close` ends the room; the folder is yours and stays.
 
-## Ten jobs
+## Signing in
 
-The samples run as they are, on a practice shop that comes with the clone: start it with `bun run shop` in another terminal. [CI runs each of them](tests/readme-examples.test.ts) on the same shop and compares what it prints.
-
-### 1. Read a page
-
-Save this as `first.ts`, in the clone or in your project, and run `bun first.ts`:
-
-```ts
-import { createBrowser } from "@belljar/sdk";
-
-const shop = "http://127.0.0.1:4000";
-await using browser = createBrowser();
-await using session = await browser.open({ allow: [shop] });
-
-await session.goto(shop);
-console.log((await session.snapshot()).tree);
+```bash
+export SHOP_PASSWORD=...   # in your shell, not the agent's
+belljar open https://shop.example --secret SHOP_PASSWORD@https://shop.example --login shop
 ```
 
-```text
-page "Practice shop" (http://127.0.0.1:4000/)
-...
-  text "[Desk lamp @e5 /item/lamp] $49"
-...
-```
+- **A password** is `$SHOP_PASSWORD` in the room, something like `SHOP_PASSWORD_hTr4kWzNx7`. A script types it into the form as if it were real. A longer address narrows where it may go. That has to be the address the form posts to, which is often not the one of the page: `record.jsonl` shows it, and `belljar run` says so when a stand-in went out unfilled.
+- **A one-time code** works the same way. Give the variable the `otpauth://` address from the site's QR code: the room has a number, and the code of that moment is put in as it leaves.
+- **`--login shop`** starts from the saved login of that name, if there is one, and saves it when the room ends. Of two rooms with one login at once, each saves the cookies it changed, and the first to end saves the page storage. Whoever can read `~/.belljar/logins` is signed in, so keep it as you keep a browser's profile.
+- **Session cookies** stay in the browser. The ones a site marks HttpOnly are sent as always, but no program in the room can read their value.
+- **What only a person can do**, such as a CAPTCHA or a code sent to their phone: `belljar show` prints an address where they see the browser live, take it over while programs wait, and hand it back.
 
-`allow` lists the sites the session may reach. Everything else is refused, and private addresses need to be listed by name. **Jobs 2 to 9 go below the `open` line**, in place of the last two.
+## Seeing what happened
 
-### 2. Fill in a form
+`--film` keeps a picture whenever a page looks different, twice a second at most of each, and one of the end. `film/index.html` plays them beside the record: what was sent, when, and what the site said. Nothing in the room can change either. While a person has the browser, nothing is filmed.
 
-```ts
-await session.goto(`${shop}/order`);
-await session.act({ op: "fill", target: { name: "Name" }, value: "Ada" });
-await session.act({ op: "click", target: { role: "button", name: "Send" } });
-console.log(await session.extract("h1")); // Thank you, Ada
-```
+## In an assistant without a shell
 
-A target is a control by its name, as a person would say it. A ref such as `@e3` or a CSS selector works too. [All steps](docs/STEPS.md): drag, select, keys, points on the screen and more.
+Over the [Model Context Protocol](https://modelcontextprotocol.io) it is one tool, `run`. You decide in the settings what the room is:
 
-### 3. Sign in without showing the password
-
-```ts
-await session.registerSecret("pw", process.env.PW, { allowedOrigins: [shop] });
-await session.goto(`${shop}/login`);
-await session.act({ op: "fill", target: { name: "User" }, value: "ada" });
-await session.act({ op: "fill", target: { name: "Password" }, secret: "pw" });
-await session.act({ op: "click", target: { role: "button", name: "Sign in" } });
-console.log(await session.extract("h1")); // Hello, ada
-```
-
-Run it with `PW="correct horse 9" bun first.ts`. The value is filled only on `allowedOrigins`, and hidden in the page text and pictures an agent gets. A request that carries it elsewhere is stopped if it is in [a form Belljar recognises](SECURITY.md#which-copies-of-a-secret-are-blocked).
-
-### 4. Stay signed in
-
-```ts
-await using mine = await browser.open({ allow: [shop], profile: "acct" });
-await mine.goto(`${shop}/account`);
-if (mine.profile?.isNew) {
-  await mine.registerSecret("pw", process.env.PW, { allowedOrigins: [shop] });
-  await mine.act({ op: "fill", target: { name: "User" }, value: "ada" });
-  await mine.act({ op: "fill", target: { name: "Password" }, secret: "pw" });
-  await mine.act({ op: "click", target: { role: "button", name: "Sign in" } });
-  await mine.saveProfile();
+```json
+{
+  "mcpServers": {
+    "belljar": {
+      "command": "belljar",
+      "args": ["mcp", "https://news.ycombinator.com", "--folder", "/Users/me/room"]
+    }
+  }
 }
-console.log(await mine.extract("h1")); // Hello, ada
 ```
 
-The second run is signed in from the start. The login is encrypted, with its key beside it: that protects a copied file, [not a stolen laptop](SECURITY.md#the-key-of-saved-logins).
+It takes the options of `belljar open`. A command that prints a picture shows it to the assistant, and the room ends with it.
 
-### 5. Upload and download
-
-```ts
-await Bun.write("resume.txt", "my resume");
-await session.goto(`${shop}/files`);
-const resume = await session.uploadFile("resume.txt");
-await session.act({ op: "upload", target: { name: "Resume" }, files: [resume.path] });
-await session.act({ op: "click", target: { name: "Get CSV" } });
-const file = await session.waitForDownload();
-const { bytes } = await session.downloadFile(file.filename, "./report.csv", { replace: true });
-console.log(file.filename, bytes); // report.csv 17
-```
-
-A step can send only files your program gave to `uploadFile`, so a model that writes the steps can't send another one.
-
-### 6. and 7. Get data, or a whole task done, with your own model
-
-Any OpenAI-compatible server will do. This one is [Ollama](https://ollama.com) on your machine, after `ollama pull qwen2.5:7b`:
-
-```ts
-import { createAgent, createOpenAICompatibleModel } from "@belljar/sdk";
-
-const model = createOpenAICompatibleModel({ baseUrl: "http://localhost:11434/v1", model: "qwen2.5:7b" });
-const agent = createAgent(session, model);
-await session.goto(shop);
-const { price } = await agent.extract<{ price: number }>("the price of the desk lamp", {
-  type: "object",
-  properties: { price: { type: "number" } },
-  required: ["price"],
-});
-console.log(price); // 49
-await agent.run("Open the order page", { maxSteps: 5 });
-console.log(await session.extract("h1")); // Order
-```
-
-The answer matches your schema or is refused, and a task that isn't finished throws. Whether it is the right price, or the task is really done, is still the model's word: check what matters, as the last line does. [What small models manage](docs/AGENT-TOOLS.md#with-your-own-model).
-
-### 8. Ask a person
-
-```ts
-await session.goto(`${shop}/pay`);
-const decision = await session.withHumanControl(async ({ url }) => {
-  console.log(`Pay at ${url} and press Enter here`); // Pay at http://127.0.0.1:... and press Enter here
-  for await (const _ of console) return "resume";
-  return "cancel";
-});
-console.log(decision); // resume
-```
-
-The person gets the live page, and the agent can do nothing until you return `"resume"`. [Giving control away safely](docs/LOGINS.md#ask-a-person).
-
-### 9. Use your Playwright code
-
-```ts
-import { chromium } from "playwright-core";
-
-const { wsEndpoint, headers, release } = await session.attach({ compatibility: "playwright" });
-const remote = await chromium.connectOverCDP(wsEndpoint, { headers });
-const page = remote.contexts()[0]!.pages()[0]!;
-await page.goto(shop);
-await release();
-await session.act({ op: "click", target: { name: "Order" } });
-console.log(await session.extract("h1")); // Order
-```
-
-`release()` gives control back, and Belljar goes on where Playwright stopped. [When its time runs out first](docs/SESSIONS.md#other-programs-on-the-same-browser).
-
-### 10. Run it on a server
+## On a server
 
 ```bash
-export BELLJAR_API_KEY=dev-secret
-bun run belljar daemon --allow-loopback-egress &   # the flag lets it reach the shop on this machine
-BELLJAR_ENDPOINT=http://127.0.0.1:8790 bun first.ts
+export BELLJAR_KEY=$(openssl rand -hex 24)
+belljar serve &
 ```
 
-```text
-...
-page "Practice shop" (http://127.0.0.1:4000/)
-...
+One call opens a room, and the answer is all that anyone needs to use it:
+
+```bash
+curl -X POST localhost:8790/rooms -H "Authorization: Bearer $BELLJAR_KEY" \
+  -d '{"start": "https://news.ycombinator.com", "minutes": 20, "idle": 2, "note": "job 17"}'
+# {"link": "http://localhost:8790/r/3v…", "browser": "ws://localhost:8790/r/3v…/browser", "about": "You have a browser…", …}
 ```
 
-The script is the same, only its environment changes. `kill %1` stops the server. [Docker, systemd, several machines and limits](docs/DEPLOYMENT.md).
+- **`browser`** goes into `connectOverCDP` of Playwright (`connect_over_cdp` in Python), or `connect` of Puppeteer, from anywhere. There is no SDK to install. Playwright uploads files from your side (Puppeteer only names one, which has to be in the room); a download stays in the room, as `$LINK/files/downloads/` and the last part of `await download.path()`.
+- **`about`** is what an agent has to know about its room, for your prompt. **`secrets`** is what to type for each.
+- **`page`** is where the browser is, with the status the site answered. A site that cannot be had opens no room, and the error says why. For one that takes more than ten seconds, or is a file, it is `null`.
+- **`link`** is all of the room. Whoever has it has that room and nothing else:
 
-## When a step is refused
-
-`goto()` and `act()` throw when something surely didn't happen, and say what to do about it. `agent.run()` throws when its task isn't finished.
-
-```ts
-await session.goto(`${shop}/order`);
-const wrong = { op: "click", target: { role: "button", name: "Sent" } } as const;
-await session.act(wrong).catch((error) => console.log(error.reason, error.message));
-await session.goto("https://example.com").catch((error) => console.log(error.reason, error.message));
+```bash
+curl -T job.ts "$LINK/files/job.ts"                       # write a file
+curl -X POST "$LINK/run?command=bun%20job.ts"             # run a command: lines of JSON with out, err, exit
+curl "$LINK/files/result.csv"                             # read a file
+open "$LINK/show"                                         # a person watches, or takes over
+curl -L "$LINK/film"                                      # what happened, if the room was opened with "film": true
+curl -X DELETE "$LINK"                                    # end it; its files can still be read for a week
+curl -X DELETE "$LINK/files"                              # and do away with them sooner
 ```
 
-```text
-target_not_found There is no button "Sent" on the page; there is button "Send". session.snapshot() shows what is on the page
-origin_not_allowed https://example.com is not in this session's allow list (origin_not_allowed). To allow it, open the session with allow: ["https://example.com", ...]
+`BELLJAR_ROOM=$LINK belljar run bun job.ts` does the same from a shell. In the room, Bun and Node have Playwright ready; Python has it if the server does (`pip install playwright`).
+
+| When it opens, a room also takes |                                                                  |
+| -------------------------------- | ---------------------------------------------------------------- |
+| `allow`                          | sites besides that of `start`; `["*"]` is every public site      |
+| `secrets`                        | a list of `{"name", "site", "value"}`                            |
+| `login`                          | the name of a saved login                                        |
+| `readOnly`                       | `true`: nothing that is meant to change something leaves         |
+| `film`                           | `true`                                                           |
+| `minutes`, `idle`, `requests`    | its budget: how long at most, how long unused, how many requests |
+| `note`                           | your words, to find it again by                                  |
+| `proxy`                          | `http://user:password@host:port`                                 |
+
+With the key, `GET /rooms` lists the open rooms with their notes, `DELETE /rooms/<id>` ends one, and `GET /logins` and `DELETE /logins/<name>` are about saved logins. A full server answers 503.
+
+Rooms are processes of their own: the server can stop, be updated and start again while they go on. Programs that were connected from elsewhere connect again. Put a proxy with TLS in front of it before you open it to a network.
+
+**In a container:**
+
+```bash
+docker build -t belljar https://github.com/kaanarici/belljar.git
+docker run -d --init -p 127.0.0.1:8790:8790 -v belljar:/data -e BELLJAR_KEY \
+  --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined belljar
 ```
 
-**What may have worked doesn't throw.** The receipt of a step has an `effect`. `confirmed` means that Belljar saw it work. After anything else, look at the page before you repeat the step. [Every outcome](docs/STEPS.md#did-it-work).
+The three options let it make the boxes its rooms run in. An Ubuntu host also has to allow that once: the first room that does not open says how.
 
-## Where it is weaker
+**Several servers** need nothing between them. Start each with `--address https://rooms-1.example`, its own name, and let any load balancer spread `POST /rooms` over them: the link leads to the server that has the room.
 
-The first two are measured on one machine, [with commands to repeat them](docs/BENCHMARKS.md). In the same runs Belljar was faster than Playwright: 556 ms against 811 for a whole order in a new browser, and 228 against 537 when both are kept running.
+## What it does not do
 
-- **It needs more memory.** Each session has a browser of its own: 229 MB for each further one, against 77 for a Playwright that shares one.
-- **Long pages are cut** at 500 lines and controls, and say so. On a long Wikipedia article 13% of the words were missing until `maxNodes` was raised.
-- **It is Chrome only,** and Windows is untested.
-- **Sessions on one machine are no wall between customers** who don't trust each other. The [microVM sandbox](docs/SANDBOX.md) is meant for that, and still experimental.
-- **Python and Go can't** record runs or work with a model.
+- **A page that checks or hashes the password itself**, before it sends it, gets the stand-in and fails. There a person signs in once with `belljar show`, and `--login` keeps it.
+- **It solves no CAPTCHAs** and does not pretend to be a person: `navigator.webdriver` is `true`. A site that turns away automated browsers turns this one away.
+- **A download** larger than 64 MB, or of a size the site does not say, is not looked through for secrets that the site might send back. A page of a site that has a secret cannot fetch that much itself, unless it is a film or a picture.
+- **An answer that comes as a stream** (`text/event-stream` and lines of JSON) goes on as it comes, and is not looked through either. Nor is what comes over a WebSocket. Any other answer of a site that has a secret reaches the page in one piece, once it is complete, and one that is itself a piece (status 206) does not, unless it is a film or a picture.
+- **Another site** that shows a secret is not looked through: only the one the secret is for.
+- **What a person types** while they have the browser goes into the page like anything else: a program that was already listening there could read it.
+- **`--read-only`** goes by the method of a request, so a site that changes something on a GET still does. Pages in such a room have no WebSockets. A program that goes out of its way can still open one on a site that takes them over HTTP/2; the record shows it.
+- **Rooms of one server** run as one user. The walls between them are Chrome's sandbox and Linux namespaces, not virtual machines: give customers who must not trust each other a server each.
+- **On macOS** Chrome has no box of its own, and a program that leaves its process group outlives its room, though without the browser. Run servers on Linux.
 
-## More
+## License
 
-| You want to                                       | Read                                                                                                                 |
-| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| Look up a name in the TypeScript package          | [API](docs/API.md)                                                                                                   |
-| Know every step, target and outcome               | [Steps](docs/STEPS.md)                                                                                               |
-| Keep, copy, limit or share a session              | [Sessions](docs/SESSIONS.md)                                                                                         |
-| Handle passwords, codes, logins and people        | [Logins](docs/LOGINS.md)                                                                                             |
-| Connect an agent, use the shell or your own model | [Agent tools](docs/AGENT-TOOLS.md), and the [skill](skills/belljar/SKILL.md) for agents                              |
-| Record a run and repeat it without a model        | [Recordings](docs/RECORDINGS.md)                                                                                     |
-| Run it for a company                              | [Deployment](docs/DEPLOYMENT.md), [threat model](docs/ARCHITECTURE.md#threat-model-summary), [security](SECURITY.md) |
-| Know how it looks to a site                       | [Stealth](docs/STEALTH.md)                                                                                           |
-| Change it                                         | [Architecture](docs/ARCHITECTURE.md), [contributing](CONTRIBUTING.md), [third parties](THIRD_PARTY.md)               |
-
-Belljar needs nothing from npm to run, which `bun run check:boundaries` enforces. It is made by the team behind [Peel](https://peel.sh) and needs none of its services. Apache License 2.0: [LICENSE](LICENSE), [NOTICE](NOTICE).
+[Apache 2.0](LICENSE). Google Chrome is yours to install, under Google's terms.

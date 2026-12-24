@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: Apache-2.0
+// The command line where it says no, and the room as an assistant without a shell gets it.
+import { afterAll, expect, test } from "bun:test";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import { CLI, newBase } from "./help.ts";
+
+const base = newBase();
+const env = { ...process.env, BELLJAR_HOME: join(base, "home") };
+const site = Bun.serve({
+  port: 0,
+  hostname: "127.0.0.1",
+  fetch: () =>
+    new Response("<title>Site</title><h1>hello</h1>", { headers: { "content-type": "text/html" } }),
+});
+const start = `http://127.0.0.1:${site.port}/`;
+afterAll(() => site.stop(true));
+
+async function said(cwd: string, ...args: string[]): Promise<string> {
+  const child = Bun.spawn(["bun", CLI, ...args], { cwd, env, stdout: "pipe", stderr: "pipe" });
+  const err = (await new Response(child.stderr).text()).trim();
+  return `${await child.exited} ${err}`;
+}
+
+test("a room is never opened over everything that is yours", async () => {
+  mkdirSync(join(base, "home"));
+  // A home may be reached by a link, as /tmp is on macOS.
+  const link = `${base}-link`;
+  symlinkSync(base, link);
+  const linked = { ...env, HOME: link, BELLJAR_HOME: join(tmpdir(), "belljar-elsewhere") };
+  const child = Bun.spawn(["bun", CLI, "open", start], { cwd: base, env: linked, stderr: "pipe" });
+  expect(await new Response(child.stderr).text()).toContain("would have all that is yours in it");
+  unlinkSync(link);
+  for (const folder of ["/", homedir(), join(homedir(), ".."), base])
+    expect(await said(folder, "open", start)).toMatch(/^2 A room in .* would have all that is yours in it/);
+}, 30_000);
+
+test("a room writes over no file of yours, and goes on with the record there is", async () => {
+  const at = join(base, "yours");
+  mkdirSync(at);
+  for (const [name, text] of [
+    ["record.jsonl", '{"song": "Low"}\n'],
+    ["record.jsonl", "notes"],
+  ] as const) {
+    writeFileSync(join(at, name), text);
+    expect(await said(at, "open", start)).toMatch(
+      /^2 .* is yours\. A room writes there: open it in another folder$/,
+    );
+    expect(readFileSync(join(at, name), "utf8")).toBe(text);
+    unlinkSync(join(at, name));
+  }
+  const numbers = () =>
+    readFileSync(join(at, "record.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .filter(({ method }) => method)
+      .map(({ n }) => n);
+  await said(at, "open", start);
+  await said(at, "close");
+  const before = numbers();
+  await said(at, "open", start);
+  await said(at, "close");
+  expect(numbers().slice(0, before.length)).toEqual(before);
+  expect(numbers()).toEqual([...new Set(numbers())].sort((a, b) => a - b));
+  expect(numbers().length).toBeGreaterThan(before.length);
+}, 30_000);
+
+test("what is wrong with a command is said in a sentence", async () => {
+  const at = join(base, "wrong");
+  mkdirSync(at);
+  expect(await said(at, "open", "news.ycombinator.com")).toBe(
+    "2 Not an address: news.ycombinator.com. It begins with https://",
+  );
+  expect(await said(at, "open", start, "--secret", "NOPE@https://x.example")).toBe(
+    "2 The variable NOPE is not set",
+  );
+  expect(await said(at, "open", start, "--secret", "NOPE")).toBe(
+    "2 --secret takes NAME@https://site, not NOPE",
+  );
+  expect(await said(at, "open", start, "--minutes", "soon")).toBe("2 Not a number above 0: soon");
+  expect(await said(at, "open", start, "--requests", "1.5")).toBe("2 Not a whole number: 1.5");
+  expect(await said(at, "run", "true")).toBe(
+    "2 No room is open in this folder. `belljar open <url>` opens one.",
+  );
+}, 30_000);
+
+test("an assistant without a shell has the same room, sees pictures, and leaves nothing behind", async () => {
+  const at = join(base, "mcp");
+  const child = Bun.spawn(["bun", CLI, "mcp", start, "--folder", at], {
+    cwd: "/",
+    env,
+    stdin: "pipe",
+    stdout: "pipe",
+  });
+  const lines = child.stdout.pipeThrough(new TextDecoderStream()).getReader();
+  let rest = "";
+  let last = 0;
+  // biome-ignore lint/suspicious/noExplicitAny: answers of many shapes
+  const ask = async (method: string, params: object = {}): Promise<any> => {
+    last += 1;
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: last, method, params })}\n`);
+    for (;;) {
+      const [line, ...more] = rest.split("\n");
+      if (line && more.length) {
+        rest = more.join("\n");
+        const { id, result, error } = JSON.parse(line);
+        expect(id).toBe(last);
+        return result ?? error;
+      }
+      rest += (await lines.read()).value;
+    }
+  };
+  const run = (command: string, seconds?: number) =>
+    ask("tools/call", { name: "run", arguments: { command, seconds } });
+  expect((await ask("initialize", { protocolVersion: "2025-06-18" })).protocolVersion).toBe("2025-06-18");
+  child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+  const { tools } = await ask("tools/list");
+  expect(tools.map(({ name }: { name: string }) => name)).toEqual(["run"]);
+  expect(tools[0].description).toContain(`The browser starts at ${start}`);
+  writeFileSync(
+    join(at, "a.ts"),
+    'import { page } from "belljar"; console.log(await page.title()); await page.screenshot({ path: "a.png" })',
+  );
+  const first = await run("bun a.ts");
+  expect(first.isError).toBe(false);
+  expect(first.content[0].text).toStartWith("Site\n");
+  const [image] = (await run("cat a.png")).content;
+  expect(image).toMatchObject({ type: "image", mimeType: "image/png" });
+  // The names people know it by, in every runtime there is.
+  for (const runtime of ["bun", "node"].filter((name) => Bun.which(name)))
+    for (const from of ["playwright", "playwright-core"]) {
+      const script = `import { chromium } from "${from}"; import { page } from "belljar"; console.log(chromium.name(), await page.title())`;
+      writeFileSync(join(at, "b.mjs"), script);
+      expect((await run(`${runtime} b.mjs`)).content[0].text).toStartWith("chromium Site\n");
+    }
+  // A script ends when it has nothing more to do, also one that waits for nobody to wait for it, and fails as others do.
+  const late =
+    'import { page } from "belljar"; const main = async () => { await new Promise((r) => setTimeout(r, 300)); await page.waitForTimeout(300); console.log(await page.title()); }; main();';
+  const wrong = 'import { page } from "belljar"; await page.click("#nope", { timeout: 200 });';
+  for (const runtime of ["bun", "node"].filter((name) => Bun.which(name))) {
+    writeFileSync(join(at, "c.mjs"), late);
+    expect((await run(`${runtime} c.mjs`, 5)).content[0].text).toStartWith("Site\n");
+    const waits = `import { page } from "belljar"; await page.goto(page.url()); const last = performance.now(); process.on("exit", () => console.log(performance.now() - last < 250));`;
+    writeFileSync(join(at, "e.mjs"), waits);
+    expect((await run(`${runtime} e.mjs`)).content[0].text).toStartWith("true\n");
+    writeFileSync(join(at, "d.mjs"), wrong);
+    expect((await run(`${runtime} d.mjs`, 5)).content[0].text).toContain("Exit code 1.");
+  }
+  expect((await run("cat /etc/hostname-of-nobody; exit 3")).content[0].text).toContain("Exit code 3.");
+  expect((await run("sleep 30", 1)).content[0].text).toStartWith("Stopped after 1 s.");
+  expect((await run("yes | head -c 100000")).content[0].text.length).toBeLessThan(31_000);
+  expect((await ask("prompts/list")).message).toBe("No method prompts/list");
+  // Assistants end their helpers without a word.
+  child.kill("SIGKILL");
+  for (let i = 0; i < 150 && readdirSync(join(base, "home", "rooms")).length; i++) await Bun.sleep(20);
+  expect(readdirSync(join(base, "home", "rooms"))).toEqual([]);
+  expect(existsSync(join(at, "record.jsonl"))).toBe(true);
+}, 30_000);
+
+test("an assistant neither takes nor closes a room that is not its own, and has none once its time is over", async () => {
+  const at = join(base, "not-its-own");
+  mkdirSync(at);
+  const ask = async (more: string[], ...commands: (string | number)[]) => {
+    const child = Bun.spawn(["bun", CLI, "mcp", start, "--folder", at, ...more], {
+      env,
+      stdin: "pipe",
+      stdout: "pipe",
+    });
+    for (const [id, command] of commands.entries())
+      if (typeof command === "number") await Bun.sleep(command);
+      else
+        child.stdin.write(
+          `${JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "run", arguments: { command } } })}\n`,
+        );
+    await Bun.sleep(300);
+    child.stdin.end();
+    const lines = (await new Response(child.stdout).text()).trim().split("\n").filter(Boolean);
+    return lines.map((line) => JSON.parse(line).result.content[0].text.split("\n")[0]);
+  };
+  await said(at, "open", start);
+  expect(await ask([])).toEqual([]);
+  expect(await ask([], "echo mine")).toEqual(["This folder has a room already. `belljar close` ends it"]);
+  expect(await said(at, "run", "true")).toStartWith("0 ");
+  await said(at, "close");
+  // Cancelled while the room was still opening: it is not run.
+  const hasty = Bun.spawn(["bun", CLI, "mcp", start, "--folder", at], { env, stdin: "pipe", stdout: "pipe" });
+  const send = (message: object) => hasty.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+  send({ id: 1, method: "tools/call", params: { name: "run", arguments: { command: "touch hasty" } } });
+  send({ method: "notifications/cancelled", params: { requestId: 1 } });
+  await Bun.sleep(3_000);
+  hasty.stdin.end();
+  expect(await new Response(hasty.stdout).text()).toContain("Cancelled before it began");
+  expect(existsSync(join(at, "hasty"))).toBe(false);
+  expect(await ask(["--minutes", "0.03"], "echo one", 4_500, "echo two")).toEqual([
+    "one",
+    "The room is closed: its minutes are over",
+  ]);
+}, 40_000);

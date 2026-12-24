@@ -33,29 +33,13 @@
   },
   "overrides": [
     {
-      "includes": ["packages/*/test/**", "tests/**"],
+      "includes": ["test/**"],
       "linter": {
         "rules": {
           "style": {
             "noNonNullAssertion": "off"
           }
         }
-      }
-    },
-    {
-      "includes": ["packages/*/src/page/**"],
-      "linter": {
-        "rules": {
-          "performance": {
-            "useDomNodeTextContent": "off"
-          }
-        }
-      }
-    },
-    {
-      "includes": ["skills/**/SKILL.md"],
-      "formatter": {
-        "enabled": false
       }
     }
   ],

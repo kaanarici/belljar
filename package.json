@@ -1,67 +1,34 @@
 {
   "name": "belljar",
-  "version": "0.1.0",
-  "description": "Real Chrome for AI agents, with origin-scoped secrets, deny-by-default egress, signed receipts and deterministic replays.",
+  "version": "0.2.0",
+  "description": "A room for an AI agent: a real Chrome and a folder, with a wall around both.",
   "private": true,
   "license": "Apache-2.0",
   "homepage": "https://github.com/kaanarici/belljar#readme",
   "repository": {
     "type": "git",
-    "url": "https://github.com/kaanarici/belljar.git"
+    "url": "git+https://github.com/kaanarici/belljar.git"
   },
-  "bugs": {
-    "url": "https://github.com/kaanarici/belljar/issues"
-  },
-  "keywords": [
-    "ai-agents",
-    "browser",
-    "chrome",
-    "cdp",
-    "mcp",
-    "sandbox",
-    "firecracker",
-    "egress",
-    "bun"
-  ],
   "type": "module",
   "packageManager": "bun@1.4.4",
   "engines": {
-    "bun": ">=1.4.4",
-    "node": ">=24"
+    "bun": ">=1.4.4"
   },
-  "workspaces": [
-    "packages/*"
-  ],
+  "bin": {
+    "belljar": "src/cli.ts"
+  },
   "scripts": {
-    "belljar": "bun packages/cli/src/cli.ts",
-    "build": "bun scripts/build-sdk.ts",
-    "build:binary": "bun scripts/build-binary.ts",
-    "pack:release": "bun scripts/pack-release.ts",
-    "type-check": "tsc --noEmit",
-    "lint": "biome check .",
-    "lint:fix": "biome check --write .",
-    "check:boundaries": "bun scripts/check-boundaries.ts",
-    "check:docs": "bun scripts/check-docs.ts",
-    "check:sdks": "bun scripts/check-sdks.ts",
-    "check:static": "bun run type-check && bun run lint && bun run check:boundaries && bun run check:docs && bun run check:sdks",
-    "check": "bun run check:static && bun run test",
-    "check:ci": "bun scripts/check-ci.ts",
-    "test": "bun test packages/ tests/",
-    "jobs": "bun scripts/customer-jobs.ts",
-    "shop": "bun examples/shop.ts",
-    "add-to": "bun scripts/add-to.ts",
-    "doctor": "bun packages/cli/src/cli.ts doctor",
-    "oracle": "bun packages/cli/src/cli.ts oracle",
-    "eval": "bun packages/cli/src/cli.ts eval",
-    "bench": "bun scripts/build-sdk.ts && node bench/compare.ts",
-    "mcp": "bun packages/cli/src/cli.ts mcp"
+    "belljar": "bun src/cli.ts",
+    "check:static": "tsc && biome check . && bun scripts/check-docs.ts",
+    "check": "bun run check:static && bun test"
+  },
+  "dependencies": {
+    "playwright-core": "1.66.1"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.4",
     "@types/bun": "1.4.4",
     "@types/node": "^26.6.6",
-    "playwright-core": "1.66.1",
-    "puppeteer-core": "26.3.0",
     "typescript": "^6.0.3"
   }
 }
