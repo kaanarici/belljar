@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // A room: one browser and one folder, with a wall around both.
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { existsSync, lstatSync, mkdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { startChrome } from "./chrome.ts";
 import { Door } from "./door.ts";
 import { Line } from "./line.ts";
@@ -9,7 +9,7 @@ import { Login } from "./login.ts";
 import { RoomRecord } from "./record.ts";
 import { openRelay } from "./relay.ts";
 import { type Secret, StandIns } from "./secrets.ts";
-import { inRoom, type ShellOptions } from "./shell.ts";
+import { inRoom, PLAYWRIGHT, type ShellOptions } from "./shell.ts";
 import { Sites } from "./sites.ts";
 import { Sockets } from "./sockets.ts";
 import { buildWall } from "./wall.ts";
@@ -28,6 +28,8 @@ export interface RoomOptions {
   readonly requests?: number;
   /** A proxy to reach the sites through: http://user:password@host:port. */
   readonly proxy?: string;
+  /** The process it belongs to, if it shall not outlast it. */
+  readonly owner?: number;
   /** Whether a site may be this computer or in its network. A name that leads there never is by itself. */
   readonly mayBePrivate?: boolean;
 }
@@ -44,6 +46,14 @@ const times = pages.length > 1 ? await Promise.all(pages.map(since)) : [0];
 /** With several open, the one that went somewhere last. The others are in context.pages(), in no order. */
 export const page = pages[times.indexOf(Math.max(...times))] ?? (await context.newPage());
 `;
+
+/** Bun and Node both look for packages beside the script. One that is there already is left alone. */
+function putPackage(place: string): void {
+  mkdirSync(dirname(place), { recursive: true });
+  // The one of an earlier room may lead nowhere by now.
+  if (lstatSync(place, { throwIfNoEntry: false })?.isSymbolicLink()) unlinkSync(place);
+  if (!existsSync(place)) symlinkSync(PLAYWRIGHT, place);
+}
 
 const MAX_MINUTES = 30_000;
 /** Linux takes 107 characters for a socket file, and the longest name here is profile/control.sock. */
@@ -151,6 +161,7 @@ export async function openRoom(options: RoomOptions) {
     saveDownloads,
   );
   writeFileSync(join(folder, "page.ts"), PAGE_FILE);
+  for (const name of ["playwright-core", "playwright"]) putPackage(join(folder, "node_modules", name));
   const { targetInfos } = await line.send<{ targetInfos: { type: string; targetId: string }[] }>(
     "Target.getTargets",
   );

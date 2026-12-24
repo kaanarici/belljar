@@ -89,6 +89,8 @@ async function live(): Promise<void> {
   for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.on(signal, end);
   void room.ended.then(end);
   setTimeout(end, room.until - Date.now());
+  const { owner } = options;
+  if (owner) setInterval(() => isAlive(owner) || end(), 500);
   const { chromePid, until, browser, page, shell } = room;
   const file = stateFile(options.home);
   writeFileSync(`${file}.new`, JSON.stringify({ pid: process.pid, chromePid, until, browser, page, shell }), {

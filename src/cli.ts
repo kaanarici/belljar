@@ -1,12 +1,16 @@
 #!/usr/bin/env bun
 // SPDX-License-Identifier: Apache-2.0
-// belljar open | run | show | close | serve
+// belljar open | run | show | close | mcp | serve
 import { createHash } from "node:crypto";
-import { realpathSync, statSync } from "node:fs";
-import { cpus, totalmem } from "node:os";
+import { mkdirSync, realpathSync, statSync } from "node:fs";
+import { cpus, homedir, totalmem } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
+import { aboutRoom } from "./about.ts";
+import { HOME } from "./home.ts";
+import { serveMcp } from "./mcp.ts";
 import { sinceThen } from "./record.ts";
+import type { RoomOptions } from "./room.ts";
 import { endRoom, findRoom, homeOf, startRoom } from "./rooms.ts";
 import { serveRooms } from "./server.ts";
 import { inRoom } from "./shell.ts";
@@ -19,41 +23,45 @@ const USAGE = `belljar open <url> [--allow <site>]... [--secret NAME@<site>]... 
   https://shop.example. An otpauth:// address there gives one-time codes. --login starts from a saved login, if there
   is one, and saves it when the room ends. BELLJAR_PROXY=http://user:password@host:port is a proxy to go through.
 belljar run <command>
-  Runs a command in the room: bun, node, python3, a shell line. With BELLJAR_ROOM=<link>, in that room of a server.
+  Runs a command in the room: bun, node, python3, a shell line.
 belljar show
   Prints an address where a person sees the browser live, and can take it over to sign in or to decide something.
   Programs in the room wait meanwhile. It ends when they hand the browser back.
 belljar close
+belljar mcp <url> [the same options] [--folder <path>]
+  The same room for an assistant without a shell, over the Model Context Protocol on stdin and stdout.
 belljar serve [--port 8790] [--host 127.0.0.1] [--rooms <n>] [--private]
   Rooms for others over HTTP. The variable BELLJAR_KEY is the key that opens them. With --private they may name this
-  computer and addresses of its network as sites.`;
+  computer and addresses of its network as sites. With BELLJAR_ROOM=<link>, run, show and close are about that room.`;
 
 const fail = (why: string): never => {
   console.error(why);
   process.exit(2);
 };
-const folder = realpathSync(process.cwd());
-const home = homeOf(createHash("sha256").update(folder).digest("base64url").slice(0, 16));
 const number = (text: string | undefined) => {
   if (text !== undefined && !(Number(text) > 0)) fail(`Not a number above 0: ${text}`);
   return text === undefined ? undefined : Number(text);
 };
+const link = process.env.BELLJAR_ROOM?.replace(/\/$/, "");
+const here = realpathSync(process.cwd());
+const homeFor = (folder: string) =>
+  homeOf(createHash("sha256").update(folder).digest("base64url").slice(0, 16));
+/** The room of this folder. */
+const mine = () =>
+  findRoom(homeFor(here)) ?? fail("No room is open in this folder. `belljar open <url>` opens one.");
 
-async function open(args: string[]): Promise<void> {
+/** A room as the options of a command line describe it. */
+function readRoom(args: string[]): RoomOptions {
+  const text = { type: "string" } as const;
+  const list = { type: "string", multiple: true, default: [] as string[] } as const;
   const { positionals, values } = parseArgs({
     args,
     allowPositionals: true,
-    options: {
-      allow: { type: "string", multiple: true, default: [] },
-      secret: { type: "string", multiple: true, default: [] },
-      login: { type: "string" },
-      minutes: { type: "string" },
-      requests: { type: "string" },
-    },
+    options: { allow: list, secret: list, login: text, minutes: text, requests: text, folder: text },
   });
-  const [start = ""] = positionals;
-  if (!URL.canParse(start)) fail(USAGE);
-  if (findRoom(home)) fail("This folder has a room already. `belljar close` ends it.");
+  const [start = "", ...more] = positionals;
+  if (!URL.canParse(start)) fail(start ? `Not an address: ${start}. It begins with https://` : USAGE);
+  if (more.length) fail(`One address opens a room. For ${more.join(", ")}, use --allow`);
   const secrets = values.secret.map((entry) => {
     const [, name = "", site = ""] =
       /^(\w+)@(https?:\/\/.+)$/.exec(entry) ?? fail(`--secret takes NAME@https://site, not ${entry}`);
@@ -63,33 +71,42 @@ async function open(args: string[]): Promise<void> {
       value: process.env[name] ?? fail(`The variable ${name} is not set`),
     };
   });
-  const [minutes, requests] = [number(values.minutes), number(values.requests)];
-  const { page } = await startRoom({
+  if (values.folder) mkdirSync(values.folder, { recursive: true });
+  const folder = values.folder ? realpathSync(values.folder) : here;
+  // All of the folder is in the room.
+  for (const kept of [homedir(), HOME])
+    if (`${kept}/`.startsWith(folder === "/" ? folder : `${folder}/`))
+      fail(`A room in ${folder} would have all that is yours in it. Make a folder for it and open it there.`);
+  return {
     folder,
-    home,
+    home: homeFor(folder),
     start,
     sites: values.allow,
     secrets,
     login: values.login,
     proxy: process.env.BELLJAR_PROXY,
-    minutes,
-    requests,
+    minutes: number(values.minutes),
+    requests: number(values.requests),
     mayBePrivate: true,
-  });
-  const about = secrets.map(({ name, site }) => `$${name} for ${site}`).join(", ");
-  const sites = [...new Set([new URL(start).origin, ...values.allow])].join(", ");
-  const at = page ? `${page.url}${page.title && `, "${page.title}"`}` : `${start}, which is still loading`;
-  console.log(`You have a browser and this folder, with a wall around both. The browser is at ${at}.
-\`belljar run <command>\` runs anything in there: bun, node, python3, a shell line. page.ts exports the browser's
-Playwright \`page\`; $BROWSER is its CDP address for anything else. The browser stays as you leave it between runs.
-It reaches ${values.allow.includes("*") ? "every public site" : `${sites} and nothing else`}, and only the browser does: a script's own fetch or page.request goes
-nowhere, a fetch inside the page does. Files outside this folder do not exist in there.${
-    about
-      ? `\nSecrets: ${about}. The variable holds a stand-in: use it like the real value, which is put in on its way out.`
-      : ""
-  }
-record.jsonl has every request the browser sent and what the site said to each write, also from before you came.
-How you work is up to you.`);
+  };
+}
+
+async function open(args: string[]): Promise<void> {
+  const options = readRoom(args);
+  if (findRoom(options.home)) fail("This folder has a room already. `belljar close` ends it.");
+  const { page } = await startRoom(options);
+  console.log(aboutRoom(options, "`belljar run <command>`", page));
+}
+
+async function mcp(args: string[]): Promise<void> {
+  const options = readRoom(args);
+  await serveMcp(
+    async () => findRoom(options.home) ?? startRoom({ ...options, owner: process.pid }),
+    aboutRoom(options, "This tool"),
+  );
+  // The assistant is done. When it ends without a word, the room notices by itself.
+  const state = findRoom(options.home);
+  if (state) await endRoom(state);
 }
 
 const quoted = (arg: string) => `'${arg.replaceAll("'", "'\\''")}'`;
@@ -120,28 +137,31 @@ async function runThere(link: string, command: string): Promise<never> {
 async function run(args: string[]): Promise<void> {
   const [first = "", ...more] = args;
   if (!first) fail(USAGE);
-  const link = process.env.BELLJAR_ROOM;
   if (link) return runThere(link, more.length ? args.map(quoted).join(" ") : first);
-  const state = findRoom(home) ?? fail("No room is open in this folder. `belljar open <url>` opens one.");
-  const recordFile = join(folder, "record.jsonl");
+  const state = mine();
+  const recordFile = join(here, "record.jsonl");
   const { size } = statSync(recordFile);
   const { command, env } = inRoom(state.shell, more.length ? args : ["/bin/sh", "-c", first]);
-  const child = Bun.spawn(command, { cwd: folder, env, stdio: ["inherit", "inherit", "inherit"] });
+  const child = Bun.spawn(command, { cwd: here, env, stdio: ["inherit", "inherit", "inherit"] });
   const code = await child.exited;
   console.error(sinceThen(recordFile, size, state.until));
   process.exit(code);
 }
 
 async function show(): Promise<void> {
-  const state = findRoom(home) ?? fail("No room is open in this folder.");
-  const { url, done } = showHere(state.browser);
+  if (link) return console.log(`${link}/show`);
+  const { url, done } = showHere(mine().browser);
   console.log(url);
   await done;
   console.log("They have handed the browser back.");
   process.exit(0);
 }
 
-const close = () => endRoom(findRoom(home) ?? fail("No room is open in this folder."));
+async function close(): Promise<void> {
+  if (!link) return endRoom(mine());
+  const { ok, status } = await fetch(link, { method: "DELETE" });
+  if (!ok) fail(`The room did not close: ${status}`);
+}
 
 async function serve(args: string[]): Promise<void> {
   const { values } = parseArgs({
@@ -155,21 +175,16 @@ async function serve(args: string[]): Promise<void> {
   });
   const key = process.env.BELLJAR_KEY ?? "";
   if (key.length < 16) fail("Set BELLJAR_KEY to 16 characters or more, for example $(openssl rand -hex 24)");
-  // A page of some weight takes about this much.
+  // Rooms on six well-known pages took 320 to 680 MB.
   const fits = Math.max(1, Math.min(Math.floor(totalmem() / 700e6), cpus().length * 8));
   const rooms = number(values.rooms) ?? fits;
-  const server = serveRooms({
-    key,
-    host: values.host,
-    port: number(values.port) ?? 8790,
-    rooms,
-    mayBePrivate: values.private,
-  });
+  const { host, private: mayBePrivate } = values;
+  const server = serveRooms({ key, host, port: number(values.port) ?? 8790, rooms, mayBePrivate });
   console.log(`Rooms at ${server.url}, ${rooms} at once at most.`);
 }
 
 const [verb = "", ...rest] = process.argv.slice(2);
-const verbs: Record<string, (args: string[]) => Promise<void>> = { open, run, show, close, serve };
+const verbs: Record<string, (args: string[]) => Promise<void>> = { open, run, show, close, mcp, serve };
 try {
   await (verbs[verb] ?? (async () => fail(USAGE)))(rest);
 } catch (error) {

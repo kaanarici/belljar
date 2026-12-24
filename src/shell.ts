@@ -32,10 +32,8 @@ function runtimes(): string[] {
     );
   });
 }
-/** The packages that come with the room, such as Playwright. */
-const PACKAGES = realpathSync(resolve(import.meta.dir, "../node_modules"));
-/** Bun may keep them in a store and only link to them. */
-const PLACES = [PACKAGES, realpathSync(resolve(PACKAGES, "playwright-core"))];
+/** Bun may keep packages in a store and only link to them. */
+export const PLAYWRIGHT = realpathSync(resolve(import.meta.dir, "../node_modules/playwright-core"));
 
 const subpaths = (paths: readonly string[]) =>
   paths.map((path) => `(subpath ${JSON.stringify(path)})`).join(" ");
@@ -50,7 +48,7 @@ function seatbelt({ folder, readOnly, browser, alsoWrites }: ShellOptions): stri
 (allow ipc-posix-sem)
 (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
 (allow file-read-metadata)
-(allow file-read* (literal "/") ${subpaths([...TOOLS, ...runtimes(), ...PLACES, ...writes])})
+(allow file-read* (literal "/") ${subpaths([...TOOLS, ...runtimes(), PLAYWRIGHT, ...writes])})
 (allow file-write* ${subpaths(writes)})
 (allow file-write-data (literal "/dev/null") (literal "/dev/tty") (literal "/dev/stdout") (literal "/dev/stderr") (subpath "/dev/fd"))
 (allow file-ioctl (literal "/dev/tty") (literal "/dev/null"))
@@ -71,7 +69,7 @@ export function inRoom(
     process.platform === "darwin"
       ? seatbelt(options)
       : box({
-          reads: [...runtimes(), ...PLACES, ...(socketFile ? [socketFile] : [])],
+          reads: [...runtimes(), PLAYWRIGHT, ...(socketFile ? [socketFile] : [])],
           writes: [folder, ...(alsoWrites ? [alsoWrites] : [])],
           keeps: readOnly,
           carries: port && socketFile ? [[port, socketFile]] : [],
@@ -79,6 +77,6 @@ export function inRoom(
         });
   return {
     command: [...walls, ...command],
-    env: { PATH, LANG, TERM, HOME: folder, TMPDIR: `${folder}/.tmp`, NODE_PATH: PACKAGES, ...options.env },
+    env: { PATH, LANG, TERM, HOME: folder, TMPDIR: `${folder}/.tmp`, ...options.env },
   };
 }

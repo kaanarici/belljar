@@ -4,6 +4,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { aboutRoom } from "./about.ts";
 import { HOME } from "./home.ts";
 import { sinceThen } from "./record.ts";
 import type { RoomOptions } from "./room.ts";
@@ -142,6 +143,7 @@ export function serveRooms({ key, host, port, rooms, mayBePrivate }: ServerOptio
           link,
           browser: `${link.replace(/^http/, "ws")}/browser`,
           page,
+          about: aboutRoom(wanted, "The run command", page),
           until: new Date(until).toISOString(),
         },
         { status: 201 },

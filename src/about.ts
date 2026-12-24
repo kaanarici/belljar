@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: Apache-2.0
+// What whoever works in a room has to know, and nothing on how to work.
+import type { RoomOptions } from "./room.ts";
+import type { RoomState } from "./rooms.ts";
+
+export function aboutRoom(
+  { start, sites, secrets = [] }: Pick<RoomOptions, "start" | "sites" | "secrets">,
+  how: string,
+  page?: RoomState["page"],
+): string {
+  const at = page
+    ? `The browser is at ${page.url}${page.title && `, "${page.title}"`}.`
+    : `The browser starts at ${start}.`;
+  const reach = sites.includes("*")
+    ? "every public site"
+    : `${[...new Set([new URL(start).origin, ...sites])].join(", ")} and nothing else`;
+  const names = secrets.map(({ name, site }) => `$${name} for ${site}`).join(", ");
+  const about = [
+    `You have a browser and a folder, with a wall around both. ${at}`,
+    `${how} runs anything in there: bun, node, python3, a shell line. page.ts exports the browser's
+Playwright \`page\`; $BROWSER is its CDP address for anything else. The browser stays as you leave it between runs.`,
+    `It reaches ${reach}, and only the browser does: a script's own fetch or
+page.request goes nowhere, a fetch inside the page does. Files outside the folder do not exist in there.`,
+    names &&
+      `Secrets: ${names}. The variable holds a stand-in: use it like the real value, which is put in on its way out.`,
+    `record.jsonl has every request the browser sent and what the site said to each write, also from before you came.`,
+    "How you work is up to you.",
+  ];
+  return about.filter(Boolean).join("\n");
+}
