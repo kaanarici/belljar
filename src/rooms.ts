@@ -89,7 +89,8 @@ async function live(): Promise<void> {
     isEnding = true;
   };
   for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const) process.on(signal, end);
-  void room.ended.then(end);
+  // A browser that died has nothing to say any more, least of all for a saved login.
+  void room.ended.then(() => isEnding || process.exit(1));
   setTimeout(end, room.until - Date.now());
   const { owner } = options;
   if (owner) setInterval(() => isAlive(owner) || end(), 500);

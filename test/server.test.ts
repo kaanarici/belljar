@@ -185,7 +185,7 @@ test("what is wrong with a request for a room is said in a sentence", async () =
     '"start" has to be an address that begins with https:// or http://',
   );
   expect(await said({ sites: ["https://x.example"] })).toBe(
-    'A room has no "sites". It has: start, allow, secrets, login, proxy, minutes, requests',
+    'A room has no "sites". It has: start, allow, secrets, login, proxy, film, minutes, requests',
   );
   expect(await said({ allow: "https://x.example" })).toBe(
     '"allow" has to be a list such as ["https://cdn.example"]',

@@ -190,6 +190,7 @@ export async function openRoom(options: RoomOptions) {
     relay.close();
     chrome.kill();
     wall.close();
+    film?.end(record.path);
     rmSync(home, { recursive: true, force: true });
   };
   return {
@@ -210,7 +211,6 @@ export async function openRoom(options: RoomOptions) {
       await login
         ?.save(line, profile, chrome.ended)
         .catch((error) => console.error(`Login not saved: ${error.message}`));
-      film?.end(record.path);
       drop();
     },
   };

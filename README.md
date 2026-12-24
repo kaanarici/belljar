@@ -107,6 +107,16 @@ The call that opens a room also takes `allow` (a list of sites), `secrets` (a li
 
 Rooms are processes of their own: the server can stop, be updated and start again while they go on. Put a proxy with TLS in front of it before you open it to a network.
 
+**In a container:**
+
+```bash
+docker build -t belljar https://github.com/kaanarici/belljar.git#room
+docker run -d --init -p 127.0.0.1:8790:8790 -v belljar:/data -e BELLJAR_KEY \
+  --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined belljar
+```
+
+The three options let it make the boxes its rooms run in. An Ubuntu host also has to allow that once: the first room that does not open says how.
+
 **Several servers** need nothing between them. Start each with `--address https://rooms-1.example`, its own name, and let any load balancer spread `POST /rooms` over them: the link leads to the server that has the room. One that is full answers 503.
 
 All rooms of a server run as one user. The walls between them are Chrome's sandbox and Linux namespaces, not virtual machines: give customers who must not trust each other a server each.
