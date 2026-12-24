@@ -50,7 +50,7 @@ test("sites are reached through the upstream proxy by name, and their first byte
   const refused: string[] = [];
   const proxy = await startEgressProxy({
     allowlist: new Allowlist(["https://news.ycombinator.com"]),
-    mayBePrivate: false,
+    allowsPrivate: false,
     upstream: `http://ada:p%40ss@127.0.0.1:${port}`,
     onRefused: (host, why) => void refused.push(`${host}: ${why}`),
   });

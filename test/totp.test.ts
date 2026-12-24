@@ -20,9 +20,9 @@ test.each([
   [20000000000, "SHA512", "47863826"],
 ] as const)("the code at second %i with %s matches the standard", (seconds, algorithm, code) => {
   setSystemTime(seconds * 1000);
-  expect(totpOf(`otpauth://totp/x?secret=${KEYS[algorithm]}&digits=8&algorithm=${algorithm}`)?.now()).toBe(
-    code,
-  );
+  expect(
+    totpOf(`otpauth://totp/x?secret=${KEYS[algorithm]}&digits=8&algorithm=${algorithm.toLowerCase()}`)?.now(),
+  ).toBe(code);
 });
 
 test("a code is valid for as long as its address says", () => {

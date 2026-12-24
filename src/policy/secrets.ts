@@ -127,7 +127,7 @@ export class Secrets {
       const totp = totpOf(value);
       if (!totp && value.length < MIN_LENGTH)
         throw new Error(
-          `${name} is shorter than ${MIN_LENGTH} characters: too short to be told from other text`,
+          `${name} is shorter than ${MIN_LENGTH} characters: too short to be distinguished from other text`,
         );
       // Forms validate input. A numeric field needs digits; mixed case with a digit satisfies most other rules.
       const length = totp?.digits ?? (/^\d+$/.test(value) ? value.length : 0);
@@ -176,7 +176,7 @@ export class Secrets {
     const inBody = present(text);
     let newBody = text;
     if (!isWhole)
-      for (const { name } of inBody) withheld.add(`$${name} is not put in where a file goes along`);
+      for (const { name } of inBody) withheld.add(`$${name} is not inserted into a request with a file`);
     else if (inBody.length) {
       const type = Object.entries(headers).find(([name]) => name.toLowerCase() === "content-type");
       const parsed = await parseBody(body, type?.[1] ?? "");
@@ -237,5 +237,5 @@ function whyWithheld(secret: KnownSecret, url: URL, fields: readonly string[]): 
   if (fields.length && wrong === undefined) return undefined;
   if (field) return `$${name} goes into the field ${field} only`;
   if (wrong === undefined) return `$${name} goes into a field for secrets only, and this request has none`;
-  return `$${name} goes into fields for secrets only, and ${wrong} does not sound like one. If it is, --secret ${name}@${prefix}#${wrong} says so`;
+  return `$${name} goes into fields for secrets only, and ${wrong} does not look like one. If it is, --secret ${name}@${prefix}#${wrong} says so`;
 }

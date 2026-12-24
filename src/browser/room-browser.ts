@@ -170,7 +170,7 @@ export class RoomBrowser {
         if (why) return why;
         // Usually Chrome itself has ended, so give that reason time to arrive first.
         await Bun.sleep(200);
-        return "it could not hear its browser any more";
+        return "the connection to its browser was lost";
       }),
     ]);
   }

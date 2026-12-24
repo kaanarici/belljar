@@ -18,7 +18,7 @@ const PLACES = [
 const CONTROL = "control.sock";
 const START_MS = 20_000;
 /** These send requests that are never offered for interception, some of them a minute later, or rewrite addresses. */
-const OFF = [
+const DISABLED_FEATURES = [
   ...["Translate", "OptimizationHints", "MediaRouter", "DialMediaRouteProvider", "HttpsUpgrades"],
   ...["HttpsFirstBalancedMode", "WebPaymentsJustInTimePaymentApp", "BackgroundFetch"],
   // These send requests on their own when a site asks for them in a header, bypassing the request gate.
@@ -56,7 +56,7 @@ interface ChromeOptions {
 }
 
 /** In its sandbox Chrome has all ports to itself. The paths are short because Linux limits those of socket files. */
-const BOXED = { proxyPort: 3128, controlPort: 9222, proxy: "/run/proxy.sock", profile: "/profile" };
+const IN_SANDBOX = { proxyPort: 3128, controlPort: 9222, proxy: "/run/proxy.sock", profile: "/profile" };
 
 export async function startChrome(options: ChromeOptions): Promise<Chrome> {
   const { profile, proxy, reads, writes, hasExtension } = options;
@@ -69,17 +69,17 @@ export async function startChrome(options: ChromeOptions): Promise<Chrome> {
   if (!major) throw new Error(`${program} is not a Chrome`);
   const system = process.platform === "darwin" ? "Macintosh; Intel Mac OS X 10_15_7" : "X11; Linux x86_64";
   const controlFile = join(profile, CONTROL);
-  const isBoxed = typeof proxy === "string";
-  const sandbox = isBoxed
+  const isSandboxed = typeof proxy === "string";
+  const sandbox = isSandboxed
     ? linuxSandbox({
-        reads: [dirname(realpathSync(program)), [proxy, BOXED.proxy], ...reads],
-        writes: [[profile, BOXED.profile], ...writes],
+        reads: [dirname(realpathSync(program)), [proxy, IN_SANDBOX.proxy], ...reads],
+        writes: [[profile, IN_SANDBOX.profile], ...writes],
         forwards: [
-          [BOXED.proxyPort, BOXED.proxy],
-          [`${BOXED.profile}/${CONTROL}`, BOXED.controlPort],
+          [IN_SANDBOX.proxyPort, IN_SANDBOX.proxy],
+          [`${IN_SANDBOX.profile}/${CONTROL}`, IN_SANDBOX.controlPort],
         ],
         pipes: [3, 4],
-        at: BOXED.profile,
+        at: IN_SANDBOX.profile,
       })
     : [];
   const [first = "", ...rest] = [
@@ -87,9 +87,9 @@ export async function startChrome(options: ChromeOptions): Promise<Chrome> {
     program,
     "--headless=new",
     "--remote-debugging-pipe",
-    `--remote-debugging-port=${isBoxed ? BOXED.controlPort : 0}`,
-    `--user-data-dir=${isBoxed ? BOXED.profile : profile}`,
-    `--proxy-server=http://127.0.0.1:${isBoxed ? BOXED.proxyPort : proxy}`,
+    `--remote-debugging-port=${isSandboxed ? IN_SANDBOX.controlPort : 0}`,
+    `--user-data-dir=${isSandboxed ? IN_SANDBOX.profile : profile}`,
+    `--proxy-server=http://127.0.0.1:${isSandboxed ? IN_SANDBOX.proxyPort : proxy}`,
     "--proxy-bypass-list=<-loopback>",
     "--webrtc-ip-handling-policy=disable_non_proxied_udp",
     ...["--no-first-run", "--no-default-browser-check", "--no-pings", "--disable-sync"],
@@ -104,7 +104,7 @@ export async function startChrome(options: ChromeOptions): Promise<Chrome> {
     // Provides WebGL on computers without a graphics card.
     ...["--enable-unsafe-swiftshader", "--window-size=1280,800", "--enable-automation"],
     ...(hasExtension ? ["--enable-unsafe-extension-debugging"] : []),
-    `--disable-features=${OFF.join(",")}`,
+    `--disable-features=${DISABLED_FEATURES.join(",")}`,
     "--enable-features=SkipListAccountsWithoutGaiaCookies",
     // Without a window, Chrome would identify itself as HeadlessChrome.
     `--user-agent=Mozilla/5.0 (${system}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`,
@@ -114,7 +114,9 @@ export async function startChrome(options: ChromeOptions): Promise<Chrome> {
   const child = spawn(first, rest, {
     stdio: ["ignore", "ignore", openSync(log, "w"), "pipe", "pipe"],
     detached: true,
-    env: isBoxed ? { PATH, HOME: BOXED.profile, LANG, TZ } : { PATH, HOME, USER, LANG, TZ, TMPDIR: profile },
+    env: isSandboxed
+      ? { PATH, HOME: IN_SANDBOX.profile, LANG, TZ }
+      : { PATH, HOME, USER, LANG, TZ, TMPDIR: profile },
   });
   const { pid } = child;
   const ended = new Promise((resolve) => child.once("exit", resolve).once("error", resolve));
@@ -128,7 +130,7 @@ export async function startChrome(options: ChromeOptions): Promise<Chrome> {
   process.once("exit", kill);
   const pipe = { to: child.stdio[3] as Writable, from: child.stdio[4] as Readable };
   for (const until = Date.now() + START_MS; Date.now() < until; await Bun.sleep(10)) {
-    const address = isBoxed ? await askBoxed(controlFile) : readAddress(profile);
+    const address = isSandboxed ? await askBoxed(controlFile) : readAddress(profile);
     if (address) return { pipe, address, pid, ended, kill };
     if (child.exitCode !== null) break;
   }

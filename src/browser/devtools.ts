@@ -53,7 +53,7 @@ export class DevTools {
       }
       if (rest.length) parts.push(rest);
       size += rest.length;
-      if (size > MAX_MESSAGE) this.#end("a page was to send more at once than a room can look through");
+      if (size > MAX_MESSAGE) this.#end("a page tried to upload more than a room can check");
     });
     for (const event of ["close", "error"]) {
       from.on(event, () => this.#end());

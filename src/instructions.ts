@@ -34,7 +34,7 @@ page.request goes nowhere, a fetch inside the page does. Files outside the folde
       (room?.login?.isNew
         ? `There is no saved login "${login}" yet: what you sign in to is saved under that name when the room ends.`
         : `It starts from the saved login "${login}"${room ? "" : ", if there is one"}, so you may be signed in already.`),
-    room?.login?.isMine === false &&
+    room?.login?.isSavedHere === false &&
       `Another open room has the login "${login}" too and will save it. What changes in it here is not saved.`,
     names &&
       `Secrets: ${names}. The variable holds a placeholder: use it like the real value, which takes

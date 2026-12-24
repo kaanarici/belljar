@@ -7,16 +7,16 @@ import { ipBytes, isLoopbackHost, isLoopbackIp, isPrivateOrReservedIp } from "..
 export interface Reach {
   readonly allowlist: Allowlist;
   /** Whether a site may be this computer or in its network, provided that the address itself is listed. */
-  readonly mayBePrivate: boolean;
+  readonly allowsPrivate: boolean;
 }
 
 /** Returns the addresses to try, in this order. Throws an error with the reason if there are none. */
 export async function resolve(rawHost: string, port: number, reach: Reach): Promise<readonly string[]> {
-  const { allowlist, mayBePrivate } = reach;
+  const { allowlist, allowsPrivate } = reach;
   const host = hostName(rawHost);
   if (!allowlist.allows(host, port)) throw new Error(NOT_ALLOWED);
   if (isLoopbackHost(host)) {
-    if (!mayBePrivate)
+    if (!allowsPrivate)
       throw new Error(`${host} is this computer. A server started with --private lets rooms reach it`);
     return ipBytes(host) ? [host] : ["127.0.0.1", "::1"];
   }
@@ -25,7 +25,7 @@ export async function resolve(rawHost: string, port: number, reach: Reach): Prom
   });
   for (const { address } of found) {
     const isPrivate = isPrivateOrReservedIp(address) || isLoopbackIp(address);
-    if (isPrivate && !(mayBePrivate && allowlist.listsHost(address)))
+    if (isPrivate && !(allowsPrivate && allowlist.listsHost(address)))
       throw new Error(`${host} ${address === host ? "is" : `leads to ${address},`} inside this network`);
   }
   return found.map(({ address }) => address);

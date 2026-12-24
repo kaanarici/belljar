@@ -23,7 +23,7 @@ interface ServerOptions {
   readonly address?: string;
   /** How many rooms may be open at once. */
   readonly rooms: number;
-  readonly mayBePrivate: boolean;
+  readonly allowsPrivate: boolean;
   /** For how many days the files of a room are kept after it has ended. */
   readonly keep: number;
 }
@@ -194,7 +194,7 @@ class ClosedRooms {
   }
 }
 
-export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, keep }: ServerOptions) {
+export function serveRooms({ keys, host, port, address, rooms, allowsPrivate, keep }: ServerOptions) {
   const closedRooms = new ClosedRooms(keep);
   /** Rooms that are still opening, which are not in the list yet. */
   const opening = new Set<string>();
@@ -230,7 +230,7 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
         ...(recording && { recordingFolder: recordingOf(id) }),
         folder,
         home: homeOf(id),
-        mayBePrivate,
+        allowsPrivate,
       });
       const { page, refused, sandbox } = room;
       const link = `${address ?? publicOrigin(request)}/r/${token}`;

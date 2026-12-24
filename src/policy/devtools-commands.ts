@@ -42,7 +42,7 @@ export function whyRefused({ method, params, isForBrowser, hasExtension }: Comma
     ? domain !== "Fetch" || !isForBrowser
     : BROWSER_COMMANDS.has(method);
   const isAboutExtension = hasExtension && method === "Extensions.getExtensions";
-  if (REFUSED.has(method) || !(isKnown || isAboutExtension)) return `${method} reaches out of the room`;
+  if (REFUSED.has(method) || !(isKnown || isAboutExtension)) return `${method} is not allowed in a room`;
   if (method === "Target.setAutoAttach" || method === "Target.attachToTarget") {
     const isDetaching = params.autoAttach === false;
     return params.flatten === true || isDetaching ? undefined : `${method} needs flatten: true`;

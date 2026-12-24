@@ -52,11 +52,11 @@ const nobody = `http://127.0.0.1:${closed.port}/`;
 closed.stop(true);
 
 test.each([
-  ["nothing listens at the address", nobody, `${nobody} cannot be had: connect ECONNREFUSED`],
+  ["nothing listens at the address", nobody, `${nobody} cannot be opened: connect ECONNREFUSED`],
   [
     "the certificate is not trusted",
     `https://127.0.0.1:${untrusted.port}/`,
-    "cannot be had: net::ERR_CERT_AUTHORITY_INVALID",
+    "cannot be opened: net::ERR_CERT_AUTHORITY_INVALID",
   ],
   [
     "it redirects to an unlisted site",

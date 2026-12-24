@@ -37,7 +37,7 @@ export function totpOf(text: string): Totp | undefined {
   };
   const digits = number("digits", 6);
   const seconds = number("period", 30);
-  const algorithm = searchParams.get("algorithm") ?? "SHA1";
+  const algorithm = (searchParams.get("algorithm") ?? "SHA1").toUpperCase();
   if (!ALGORITHMS.has(algorithm)) throw new Error(`Not known for one-time codes: algorithm=${algorithm}`);
   return {
     digits,

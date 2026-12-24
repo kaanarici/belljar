@@ -22,7 +22,7 @@ test("commands for a page are allowed, and commands that are not listed are refu
     "Brand.new",
     "toString",
   ])
-    expect([method, why(method)]).toEqual([method, `${method} reaches out of the room`]);
+    expect([method, why(method)]).toEqual([method, `${method} is not allowed in a room`]);
 });
 
 test("commands that bypass the request gate, accept any certificate or take over the gate are refused", () => {
@@ -33,8 +33,8 @@ test("commands that bypass the request gate, accept any certificate or take over
     "Security.setOverrideCertificateErrors",
     "Page.setDownloadBehavior",
   ])
-    expect(why(method)).toContain("reaches out of the room");
-  expect(why("Fetch.enable", {}, { isForBrowser: true })).toContain("reaches out of the room");
+    expect(why(method)).toContain("is not allowed in a room");
+  expect(why("Fetch.enable", {}, { isForBrowser: true })).toContain("is not allowed in a room");
 });
 
 test("a page can open only web addresses, and gets files only through its own file input", () => {

@@ -141,5 +141,5 @@ test("the live view ends with its room and says why, so that nobody waits foreve
   await child.stdout.getReader().read();
   await spawn("close").exited;
   expect(await child.exited).toBe(2);
-  expect((await new Response(child.stderr).text()).trim()).toBe("The room is closed: it was told to");
+  expect((await new Response(child.stderr).text()).trim()).toBe("The room is closed: it was asked to close");
 }, 20_000);

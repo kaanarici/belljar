@@ -83,13 +83,13 @@ export class SavedLogin {
   readonly #release?: () => void;
 
   constructor(private readonly name: string) {
-    if (!isLoginName(name)) throw new Error(`Not a name for a login: ${name}`);
+    if (!isLoginName(name)) throw new Error(`Not a valid name for a login: ${name}`);
     mkdirSync(LOGINS, { recursive: true, mode: 0o700 });
     this.#release = takeLock(writerLock(name));
     this.isNew = !existsSync(join(folderOf(name), COOKIES));
   }
   /** Whether this room saves the login when it ends. */
-  get isMine(): boolean {
+  get isSavedHere(): boolean {
     return this.#release !== undefined;
   }
 

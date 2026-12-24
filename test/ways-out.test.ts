@@ -573,7 +573,7 @@ test("a large request is still checked, logged and given its secrets, and one th
       `await page.evaluate(() => { let n = 0; setInterval(() => fetch("/tick?" + n++).catch(() => {}), 5); }); console.log(${send("/too-large", 90)});`,
     ),
   );
-  expect(err).toContain("The room is closed: a page was to send more at once than a room can look through.");
+  expect(err).toContain("The room is closed: a page tried to upload more than a room can check.");
   expect(arrived("own", "/too-large")).toEqual([]);
   const ticks = arrived("own", "/tick").map(({ url }) => url);
   const logged = new Set(record().map(({ url }) => url));

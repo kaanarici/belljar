@@ -14,7 +14,7 @@ function checkOurs(file: string): void {
   const isYours =
     (statSync(file, { throwIfNoEntry: false })?.size ?? 0) > 0 ||
     ["-journal", "-wal", "-shm"].some((end) => existsSync(file + end));
-  if (isYours) throw new Error(`${file} is yours. A room writes there: open it in another folder`);
+  if (isYours) throw new Error(`${file} is not a room's, and a room writes there. Open it in another folder`);
 }
 
 function attempt(file: string, how: string, waitMs: number): Database | undefined {

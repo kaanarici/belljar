@@ -201,7 +201,7 @@ test("a room does not open if it would overwrite files of the user's", async () 
     mkdirSync(join(file, ".."), { recursive: true });
     writeFileSync(file, text);
     const { code, err } = await cli("open", start, "--recording");
-    expect([code, err]).toEqual([2, expect.stringContaining("is yours. A room writes")]);
+    expect([code, err]).toEqual([2, expect.stringContaining("is not a room's, and a room writes")]);
     expect(readFileSync(file, "utf8")).toBe(text);
     await Bun.$`mv ${file} ${`${folder}-${name.replaceAll("/", "-")}`} && rm -rf ${join(folder, name.split("/")[0] ?? "x")}`.quiet();
   }

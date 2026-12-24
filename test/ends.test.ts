@@ -74,7 +74,9 @@ test("a room's programs end with it, and so do their child processes", async () 
   await begun(folder);
   await run("close");
   expect(await child.exited).not.toBe(0);
-  expect(await new Response(child.stderr).text()).toContain("[room] The room is closed: it was told to.");
+  expect(await new Response(child.stderr).text()).toContain(
+    "[room] The room is closed: it was asked to close.",
+  );
   await Bun.sleep(3_000);
   expect(["late", "late-child"].filter((name) => existsSync(join(folder, name)))).toEqual([]);
 }, 30_000);
@@ -137,7 +139,7 @@ test("a database of the user's with the name of a lock file is not changed, nor 
   yours.run("PRAGMA journal_mode = WAL");
   yours.run("CREATE TABLE songs (name TEXT)");
   yours.run("INSERT INTO songs VALUES ('Low')");
-  expect((await cli("open", start)).err).toContain("room.lock is yours. A room writes there");
+  expect((await cli("open", start)).err).toContain("room.lock is not a room's, and a room writes there");
   expect(yours.query("SELECT name FROM songs").all()).toEqual([{ name: "Low" }]);
   expect(yours.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
   yours.close();
@@ -183,7 +185,7 @@ test("a killed room is cleaned up even while others open the folder, and their r
       .record()
       .filter(({ room }) => room && room !== "closing")
       .map(({ room, why }) => why ?? room);
-    expect(said).toEqual(["opened", "it was killed", "opened", "it was told to"]);
+    expect(said).toEqual(["opened", "it was killed", "opened", "it was asked to close"]);
     expect(one.rooms()).toEqual([]);
   }
 }, 60_000);
@@ -210,7 +212,7 @@ test("a file of the user's with the name of a lock file is not changed, and no r
   for (const name of ["room.lock", "opening.lock"]) {
     const { folder, cli } = place(`own-${name}`);
     await Bun.write(join(folder, ".tmp", name), "my own words, longer than any number");
-    expect((await cli("open", start)).err).toContain(`${name} is yours. A room writes there`);
+    expect((await cli("open", start)).err).toContain(`${name} is not a room's, and a room writes there`);
     expect(await Bun.file(join(folder, ".tmp", name)).text()).toBe("my own words, longer than any number");
   }
 }, 30_000);
@@ -222,7 +224,7 @@ test("a room ends if the process that opens it is killed before the room is read
   await Bun.sleep(300);
   opener.kill("SIGKILL");
   expect(await until(() => !rooms().length, 15_000)).toBe(true);
-  expect(record().at(-1)).toMatchObject({ room: "closed", why: "whoever opened it is gone" });
+  expect(record().at(-1)).toMatchObject({ room: "closed", why: "the process that opened it has exited" });
   await run("open", start);
   await run("close");
 }, 40_000);

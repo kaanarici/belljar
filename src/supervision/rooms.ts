@@ -170,5 +170,5 @@ export async function endRoom({ pid, sandbox, login }: RoomState): Promise<strin
   while (isAlive(pid)) await Bun.sleep(10);
   const outcome = lastRoomIn(join(sandbox.folder, REQUEST_LOG))?.login;
   // If another room saves the login, the user was told when this one opened.
-  return !login?.isMine || outcome?.isSaved ? undefined : `The login was not saved: ${outcome?.why}`;
+  return !login?.isSavedHere || outcome?.isSaved ? undefined : `The login was not saved: ${outcome?.why}`;
 }

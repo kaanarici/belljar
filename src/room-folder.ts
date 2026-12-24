@@ -27,7 +27,7 @@ export function checkNames(folder: string, recording?: string): void {
   if (!isLog(join(folder, REQUEST_LOG))) places.push(join(folder, REQUEST_LOG));
   if (recording && !canRecordIn(recording)) places.push(recording);
   const [first] = places;
-  if (first) throw new Error(`${first} is yours. A room writes there: open it in another folder`);
+  if (first) throw new Error(`${first} is not a room's, and a room writes there. Open it in another folder`);
 }
 
 /** The path of one of the room's own files, which programs must not touch. */

@@ -12,7 +12,7 @@ A room is one Chrome and one folder with a sandbox around both. The room sets th
 2. **Nothing leaves the room unchecked.** A new way for bytes to leave (a CDP command, a Chrome feature, a file) has to pass the request gate or the egress proxy, and gets a test in `test/ways-out.test.ts` that checks at the receiving server what arrived.
 3. **The real value of a secret never enters the room.** Not in a variable, an argument, a file or an event.
 4. **Nothing is left behind.** No Chrome, process or profile outlives its room.
-5. **Say what happened.** A refusal names the site and the reason, and an error says what to do next. Code never depends on the wording of such a message.
+5. **Say what happened.** A refusal names the site and the reason, and an error says what to do next. Code that has to recognize a reason compares constants, never wording.
 6. **Each rule is in one place, and does no input or output.** That place is `src/policy/`, and the rule is tested without a browser.
 
 ## How a request leaves the room

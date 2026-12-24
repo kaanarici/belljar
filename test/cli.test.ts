@@ -42,10 +42,12 @@ test("a room does not open in a folder that contains the home folder or Belljar'
   symlinkSync(base, link);
   const linked = { ...env, HOME: link, BELLJAR_HOME: join(tmpdir(), "belljar-elsewhere") };
   const child = Bun.spawn(["bun", CLI, "open", start], { cwd: base, env: linked, stderr: "pipe" });
-  expect(await new Response(child.stderr).text()).toContain("would have all that is yours in it");
+  expect(await new Response(child.stderr).text()).toContain("would give its programs your whole home folder");
   unlinkSync(link);
   for (const folder of ["/", homedir(), join(homedir(), ".."), base])
-    expect(await said(folder, "open", start)).toMatch(/^2 A room in .* would have all that is yours in it/);
+    expect(await said(folder, "open", start)).toMatch(
+      /^2 A room in .* would give its programs your whole home folder/,
+    );
 }, 30_000);
 
 test("a room reports what it can read, its limits and why it ended, and leaves no caches behind", async () => {
@@ -72,7 +74,7 @@ test("a room reports what it can read, its limits and why it ended, and leaves n
   expect(readdirSync(at).sort()).toEqual([".env", ".tmp", "downloads", "node_modules", "requests.jsonl"]);
   expect(readdirSync(outside)).toEqual(["theirs"]);
   expect(await all("run", "true")).toBe(
-    "The room of this folder is closed: it was told to. `belljar open <url>` opens one.\n",
+    "The room of this folder is closed: it was asked to close. `belljar open <url>` opens one.\n",
   );
   expect(await all("open", start)).not.toContain("[room]");
   await all("close");
@@ -87,7 +89,7 @@ test("a room does not overwrite the user's files, and continues a log that is al
   ] as const) {
     writeFileSync(join(at, name), text);
     expect(await said(at, "open", start)).toMatch(
-      /^2 .* is yours\. A room writes there: open it in another folder$/,
+      /^2 .* is not a room's, and a room writes there\. Open it in another folder$/,
     );
     expect(readFileSync(join(at, name), "utf8")).toBe(text);
     unlinkSync(join(at, name));

@@ -54,7 +54,7 @@ test("the placeholder stays in a comment, next to a comment and outside any fiel
     const { changes, withheld } = await send(body, "application/json");
     expect(changes).toEqual({});
     expect(withheld[0]).toContain(
-      "comment does not sound like one. If it is, --secret PW@https://shop.example/#comment",
+      "comment does not look like one. If it is, --secret PW@https://shop.example/#comment",
     );
   }
   // It is unknown which of the two values the site uses.

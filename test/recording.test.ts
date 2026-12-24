@@ -73,7 +73,7 @@ test("a recording that is opened from a folder shows each page, and what was sen
     listed: [
       `Room opened 127.0.0.1:${site.port}/`,
       `POST 127.0.0.1:${site.port}/order 200`,
-      "Room closed it was told to",
+      "Room closed it was asked to close",
     ],
     last: `${start}/three`,
     atOrder: expect.stringMatching(/two|three/),

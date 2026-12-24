@@ -26,7 +26,7 @@ export interface RoomOptions extends Omit<RoomRequest, "recording" | "extension"
   /** The folder of a browser extension. No programs run in such a room, as they could use all of its permissions. */
   readonly extensionFolder?: string;
   /** Whether a site may be this computer or in its network. A name that merely resolves to one is always refused. */
-  readonly mayBePrivate: boolean;
+  readonly allowsPrivate: boolean;
   /** The process that the room belongs to, if the room has to end with it. */
   readonly owner?: number;
 }
@@ -67,7 +67,7 @@ export class Room {
   readonly until: number;
   /** Sites that the first page requested but the room does not allow, the most requested first. */
   readonly refused: readonly string[];
-  readonly login?: { readonly isNew: boolean; readonly isMine: boolean };
+  readonly login?: { readonly isNew: boolean; readonly isSavedHere: boolean };
   readonly chromePid: number;
   /** The addresses of the browser for the client that opened the room, and for a person in the live view. */
   readonly ownerAddress: string;
@@ -84,7 +84,7 @@ export class Room {
     const { login, proxy } = browser;
     this.until = Date.now() + (options.minutes ?? DEFAULT_MINUTES) * 60_000;
     this.refused = [...log.refusedSites].sort(([, a], [, b]) => b - a).map(([origin]) => origin);
-    this.login = login && { isNew: login.isNew, isMine: login.isMine };
+    this.login = login && { isNew: login.isNew, isSavedHere: login.isSavedHere };
     this.chromePid = browser.pid;
     this.ownerAddress = proxy.owner;
     this.personAddress = proxy.person;
@@ -114,10 +114,10 @@ export class Room {
     stopPrograms(options.home);
     log.closed(why, await browser.close());
     await runInside(sandbox, ["/bin/sh", "-c", "/bin/rm -rf .tmp/* .tmp/.[!.]*"]);
-    this.drop(why);
+    this.terminate(why);
   }
   /** Ends the room at once and saves nothing. */
-  drop(why: string): void {
+  terminate(why: string): void {
     if (this.#isOver) return;
     this.#isOver = true;
     const { options, log, logFile, egress, browser } = this.parts;
@@ -131,9 +131,9 @@ export class Room {
 }
 
 export async function openRoom(options: RoomOptions): Promise<Room> {
-  const { folder, home, start, recordingFolder, extensionFolder, mayBePrivate } = options;
+  const { folder, home, start, recordingFolder, extensionFolder, allowsPrivate } = options;
   const allowlist = new Allowlist([new URL(start).origin, ...(options.allow ?? [])]);
-  await check(options, { allowlist, mayBePrivate });
+  await check(options, { allowlist, allowsPrivate });
 
   lockFolder(folder);
   const logFile = join(folder, REQUEST_LOG);
@@ -151,7 +151,7 @@ export async function openRoom(options: RoomOptions): Promise<Room> {
 
   const egress = await startEgressProxy({
     allowlist,
-    mayBePrivate,
+    allowsPrivate,
     upstream: options.proxy,
     socketFile: socketFile("proxy"),
     onRefused: (host, why) => void (CHROMES_OWN.test(host) || log.refused("CONNECT", host, why)),

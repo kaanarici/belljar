@@ -65,7 +65,7 @@ function checkFolder(folder: string): void {
   for (const kept of [realpathSync(homedir()), HOME])
     if (`${kept}/`.startsWith(folder === "/" ? folder : `${folder}/`))
       throw new UsageError(
-        `A room in ${folder} would have all that is yours in it. Make a folder for it and open it there.`,
+        `A room in ${folder} would give its programs your whole home folder. Create a folder for it and open it there.`,
       );
 }
 function localOptions({ recording, extension, ...request }: RoomRequest, folder: string): RoomOptions {
@@ -74,7 +74,7 @@ function localOptions({ recording, extension, ...request }: RoomRequest, folder:
     ...request,
     folder,
     home: homeFor(folder),
-    mayBePrivate: true,
+    allowsPrivate: true,
     ...(recording && { recordingFolder: join(folder, RECORDING) }),
   };
 }
@@ -208,7 +208,7 @@ async function serve(args: string[]): Promise<void> {
     port: positive("port", values.port, true) ?? DEFAULTS.port,
     address: values.address?.replace(/\/$/, ""),
     rooms,
-    mayBePrivate: values.private ?? false,
+    allowsPrivate: values.private ?? false,
     keep: positive("keep", values.keep) ?? DEFAULTS.keep,
   });
   console.log(`Rooms at ${server.url}, ${rooms} at once at most.`);

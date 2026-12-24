@@ -36,7 +36,7 @@ export const isSandboxRefused = (said: string) =>
   );
 const OWN = "belljar-box";
 const OWN_PATH = `/usr/local/bin/${OWN}`;
-export const SANDBOX_REFUSED = `This Linux does not let a browser run in a box. On Ubuntu, allow it once, for Belljar's own copy of bubblewrap:
+export const SANDBOX_REFUSED = `This Linux does not let a browser run in a sandbox. On Ubuntu, allow it once, for Belljar's own copy of bubblewrap:
   sudo install /usr/bin/bwrap ${OWN_PATH}
   printf 'abi <abi/4.0>,\\ninclude <tunables/global>\\nprofile ${OWN} ${OWN_PATH} flags=(unconfined) {\\n  userns,\\n}\\n' | sudo tee /etc/apparmor.d/${OWN}
   sudo apparmor_parser -r /etc/apparmor.d/${OWN}`;

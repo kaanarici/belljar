@@ -240,7 +240,7 @@ test("an invalid request for a room gets an error that says what is wrong", asyn
   expect(await said({ minutes: 0 })).toBe('"minutes" has to be a number above 0');
   expect(await said({ requests: 1.5 })).toBe('"requests" has to be a whole number above 0');
   expect(await said({ secrets: [null] })).toBe('Each of "secrets" needs a "name" of letters, digits and _');
-  expect(await said({ mayBePrivate: true })).toStartWith('A room has no "mayBePrivate"');
+  expect(await said({ allowsPrivate: true })).toStartWith('A room has no "allowsPrivate"');
 });
 
 test("the files of a closed room can be read but not changed, until they are deleted", async () => {
@@ -259,7 +259,7 @@ test("the files of a closed room can be read but not changed, until they are del
     const answer = await fetch(`${link}${path}`, { method });
     expect([answer.status, await answer.json()]).toEqual([
       410,
-      { error: "This room is closed: it was told to. Its files can still be read" },
+      { error: "This room is closed: it was asked to close. Its files can still be read" },
     ]);
   }
   expect((await fetch(`${link}/files/result.csv`, { method: "DELETE" })).status).toBe(410);

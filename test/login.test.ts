@@ -136,5 +136,5 @@ test("a login that could not be saved is reported, and the previous version stay
 test("the name of a login cannot be a path", async () => {
   const one = folder("name");
   for (const name of ["../x", "a/b", "."])
-    await expect(one("open", start, "--login", name)).rejects.toThrow("Not a name for a login");
+    await expect(one("open", start, "--login", name)).rejects.toThrow("Not a valid name for a login");
 }, 30_000);

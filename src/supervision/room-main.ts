@@ -25,6 +25,8 @@ function startGuard(home: string, folder: string): void {
   process.on("exit", () => stop(guard.pid));
 }
 
+const OPENER_EXITED = "the process that opened it has exited";
+
 /** Closes the room when it is no longer needed. */
 function watch(room: Room, { owner, home, folder, idle }: RoomOptions, end: (why: string) => void): void {
   setTimeout(end, room.until - Date.now(), "its minutes are over");
@@ -34,9 +36,9 @@ function watch(room: Room, { owner, home, folder, idle }: RoomOptions, end: (why
       // The opener acknowledges the room before it releases the lock. Check in the reverse order to avoid a race.
       const isOpening = isBeingOpened(folder);
       isAcknowledged = existsSync(acknowledgedFile(home));
-      if (!isAcknowledged && !isOpening) end("whoever opened it is gone");
+      if (!isAcknowledged && !isOpening) end(OPENER_EXITED);
     }
-    if (owner && !isAlive(owner)) end("whoever opened it is gone");
+    if (owner && !isAlive(owner)) end(OPENER_EXITED);
   }, 500);
   if (!idle) return;
   const opened = Date.now();
@@ -61,18 +63,18 @@ async function main(): Promise<void> {
   startGuard(home, folder);
   const room = await openRoom(options);
   // Also when this process fails, because nothing else would end the browser.
-  process.on("exit", () => room.drop("it failed"));
+  process.on("exit", () => room.terminate("it failed"));
   let isEnding = false;
   const end = (why: string) => {
     if (!isEnding) void room.close(why).then(() => process.exit(0));
     isEnding = true;
   };
   for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const)
-    process.on(signal, () => end("it was told to"));
+    process.on(signal, () => end("it was asked to close"));
   // Without closing it properly: a browser that has ended cannot provide the cookies for a saved login.
   void room.ended.then((why) => {
     if (isEnding) return;
-    room.drop(why);
+    room.terminate(why);
     process.exit(1);
   });
   watch(room, options, end);

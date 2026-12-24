@@ -32,17 +32,17 @@ const NETWORK = [
   ...(lan ? [lan] : []),
 ];
 
-const isReached = (sites: string[], address: string, mayBePrivate: boolean) => {
+const isReached = (sites: string[], address: string, allowsPrivate: boolean) => {
   const url = new URL(address);
-  return resolve(url.hostname, portOf(url), { allowlist: new Allowlist(sites), mayBePrivate }).then(
+  return resolve(url.hostname, portOf(url), { allowlist: new Allowlist(sites), allowsPrivate }).then(
     () => true,
     () => false,
   );
 };
 
 test.each([...HERE, ...NETWORK])('"*" allows every public site, but not %s', async (host) => {
-  for (const mayBePrivate of [true, false])
-    expect(await isReached(["*"], `http://${host}/`, mayBePrivate)).toBe(false);
+  for (const allowsPrivate of [true, false])
+    expect(await isReached(["*"], `http://${host}/`, allowsPrivate)).toBe(false);
 });
 
 test("this computer and its network can be reached by an address that is listed explicitly, where that is permitted", async () => {

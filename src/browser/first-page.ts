@@ -37,7 +37,7 @@ export async function goToFirst(
     const { url, why } = log.lastRefused ?? {};
     if (why === NOT_ALLOWED)
       throw new Error(`${start} leads to ${url}, which is not a site of this room: allow it too`);
-    throw new Error(`${start} cannot be had: ${why ?? result.errorText}`);
+    throw new Error(`${start} cannot be opened: ${why ?? result.errorText}`);
   }
   let found = "";
   for (; !found && !result?.isDownload && Date.now() < until; await Bun.sleep(10)) {
