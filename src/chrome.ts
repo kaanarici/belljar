@@ -20,7 +20,8 @@ const START_MS = 20_000;
 const OFF = [
   ...["Translate", "OptimizationHints", "MediaRouter", "DialMediaRouteProvider", "HttpsUpgrades"],
   ...["HttpsFirstBalancedMode", "WebPaymentsJustInTimePaymentApp", "BackgroundFetch"],
-  ...["Reporting", "DocumentReporting", "NetworkErrorLogging"],
+  // These send by themselves what a site asks for in a header, past the door.
+  ...["Reporting", "NetworkErrorLogging", "DeviceBoundSessions"],
   // Chrome's own calls to its maker. The wall stops them, but not where a page has gone to the same place.
   ...["NetworkTimeServiceQuerying", "AimEnabled", "PreconnectToSearch", "AutofillServerCommunication"],
 ];

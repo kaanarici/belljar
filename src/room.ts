@@ -64,7 +64,7 @@ export async function openRoom(options: RoomOptions) {
   let until = Number.POSITIVE_INFINITY;
   const sites = new Sites([...new Set([new URL(options.start).origin, ...options.allow])], mayBePrivate);
   // What cannot be reached is better known now than from an empty page or a sign-in that fails.
-  await sites.addressOfUrl(new URL(options.start));
+  await sites.addressesOfUrl(new URL(options.start));
   for (const { name, site } of options.secrets ?? []) {
     const { origin } = new URL(site);
     if (!sites.allowsUrl(new URL(site)))

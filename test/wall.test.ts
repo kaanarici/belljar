@@ -88,7 +88,7 @@ test("sites are reached through the proxy, by their names, and what they say fir
 
 test("a proxy that refuses is named in the reason", async () => {
   const dial = dialer(`http://bob:x@127.0.0.1:${port}`);
-  await expect(dial("news.ycombinator.com", "209.216.230.207", 443)).rejects.toThrow(
+  await expect(dial("news.ycombinator.com", ["209.216.230.207"], 443)).rejects.toThrow(
     "the proxy answered: HTTP/1.1 407 Who are you",
   );
   expect(() => dialer("socks5://127.0.0.1:1")).toThrow("http://user:password@host:port");

@@ -58,18 +58,18 @@ export class Sites {
     return /^https?:$/.test(url.protocol) && this.allows(url.hostname, portOf(url));
   }
 
-  addressOfUrl(url: URL): Promise<string> {
-    return this.addressOf(url.hostname, portOf(url));
+  addressesOfUrl(url: URL): Promise<readonly string[]> {
+    return this.addressesOf(url.hostname, portOf(url));
   }
-  /** The one address to dial. This computer and its network are reached by an address that is itself a site of the
+  /** Where to dial, in this order. This computer and its network are reached by an address that is itself a site of the
    * room, and only if the room may: a name that merely leads there is refused. */
-  async addressOf(rawHost: string, port: number): Promise<string> {
+  async addressesOf(rawHost: string, port: number): Promise<readonly string[]> {
     const host = nameOf(rawHost);
     if (!this.allows(host, port)) throw new Error(`${host}:${port} is not a site of this room`);
     if (isLoopbackHost(host)) {
       if (!this.mayBePrivate)
         throw new Error(`${host} is this computer. A server started with --private lets rooms reach it`);
-      return ipBytes(host) ? host : "127.0.0.1";
+      return ipBytes(host) ? [host] : ["127.0.0.1", "::1"];
     }
     const found = await dns.lookup(host, { all: true, verbatim: true }).catch(({ code }) => {
       throw new Error(`${host} was not found by DNS (${code})`);
@@ -79,8 +79,6 @@ export class Sites {
     for (const { address } of found)
       if ((isPrivateOrReservedIp(address) || isLoopbackIp(address)) && !isListed(address))
         throw new Error(`${host} ${address === host ? "is" : `leads to ${address},`} inside this network`);
-    const [first] = found;
-    if (!first) throw new Error(`${host} has no address`);
-    return first.address;
+    return found.map(({ address }) => address);
   }
 }

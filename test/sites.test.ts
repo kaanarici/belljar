@@ -31,7 +31,7 @@ const NETWORK = [
 const isReached = (sites: Sites, address: string) => {
   const url = new URL(address);
   return sites.allowsUrl(url)
-    ? sites.addressOfUrl(url).then(
+    ? sites.addressesOfUrl(url).then(
         () => true,
         () => false,
       )
@@ -44,7 +44,7 @@ test.each([...HERE, ...NETWORK])('"*" is every public site, and %s is none', asy
 });
 
 test("this computer and its network are reached by an address named on purpose, where that is allowed", async () => {
-  for (const host of ["127.0.0.1", "10.0.0.1"]) {
+  for (const host of ["127.0.0.1", "10.0.0.1", "localhost", "app.localhost"]) {
     expect(await isReached(new Sites([`http://${host}:8080`], true), `http://${host}:8080/x`)).toBe(true);
     expect(await isReached(new Sites([`http://${host}:8080`], true), `http://${host}:8081/x`)).toBe(false);
     expect(await isReached(new Sites([`http://${host}:8080`], false), `http://${host}:8080/x`)).toBe(false);

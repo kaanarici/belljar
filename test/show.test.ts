@@ -114,6 +114,28 @@ test("they see the page that opened last, and programs go on when their connecti
   expect(await run("console.log(new URL(page.url()).pathname)")).toBe("/one");
 }, 40_000);
 
+test("a page's question is theirs to answer while they have the browser, and the room's while they only look on", async () => {
+  await run(`await page.goto("${start}"); await page.evaluate(() => {
+  b.onclick = () => { b.textContent = prompt("Who?", "nobody"); };
+  setTimeout(() => { a.value = String(confirm("Sure?")); }, 1500); });`);
+  const { page, at, ended } = await visit();
+  const asked: string[] = [];
+  page.on("dialog", (one) => {
+    asked.push(one.message());
+    void one.accept("Zoë");
+  });
+  await Bun.sleep(2_000);
+  expect(await values()).toBe("false|Press|0");
+  await page.getByRole("button", { name: "Take over" }).click();
+  await page.mouse.click(...(await at(250, 230)));
+  while (!asked.length) await Bun.sleep(20);
+  await page.getByRole("button", { name: "Hand back" }).click();
+  expect(await values()).toBe("false|Zoë|0");
+  expect(asked).toEqual(["Who?"]);
+  await page.close();
+  await ended;
+}, 40_000);
+
 test("the live view ends with its room and says why, so that nobody waits for good", async () => {
   const child = spawn("show");
   await child.stdout.getReader().read();
