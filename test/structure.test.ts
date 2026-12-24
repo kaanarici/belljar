@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-// Which part of the code may know of which: a rule that needs a browser, or a loop, shows here first.
+// Which part of the code may import which. This fails first if a rule comes to need a browser, or imports form a cycle.
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { dirname, join, normalize } from "node:path";
 
 const SRC = join(import.meta.dir, "../src");
-/** What each part may import besides its own files: the table in AGENTS.md. The ways in may import everything. */
+/** What each part may import besides its own files, see the table in AGENTS.md. The entry points may import all. */
 const MAY_IMPORT: Record<string, readonly string[]> = {
   policy: [],
   storage: ["policy"],
@@ -46,7 +46,7 @@ test("each part imports only what the table in AGENTS.md allows", () => {
   expect(wrong).toEqual([]);
 });
 
-test("no file leads back to itself", () => {
+test("no file imports itself, directly or through others", () => {
   const next = Map.groupBy(imports, ({ file }) => file);
   const reaches = (from: string, seen = new Set<string>()): Set<string> => {
     for (const { to } of next.get(from) ?? [])
@@ -59,13 +59,13 @@ test("no file leads back to itself", () => {
   expect(files.filter((file) => reaches(file).has(file))).toEqual([]);
 });
 
-test("a rule has neither files nor network nor browser", () => {
+test("the rules in policy/ use neither files nor the network nor a browser", () => {
   const text = files
     .filter((file) => file.startsWith("policy/"))
     .map((file) => readFileSync(join(SRC, file), "utf8"));
   const from = text.flatMap((one) =>
     [...one.matchAll(/from "(node:[^"]+|bun[^"]*)"/g)].map(([, name]) => name),
   );
-  // node:net only for telling an address from a name.
+  // node:net only tells an IP address from a name.
   expect([...new Set(from)].sort()).toEqual(["node:crypto", "node:net"]);
 });

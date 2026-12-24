@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// The rooms of this computer. Each lives in a process of its own, room-main.ts, so it outlasts whoever opened it, and is
-// found again by the file it writes about itself.
+// The rooms on this computer. Each runs in a separate process, room-main.ts, so it outlives the process that opened it.
+// Others find it through the state file that it writes.
 import {
   existsSync,
   mkdirSync,
@@ -19,13 +19,13 @@ import { isLocked, takeLock } from "../storage/file-lock.ts";
 import { HOME } from "../storage/home.ts";
 import { lastRoomIn, noteKilledRoom, REQUEST_LOG } from "../storage/request-log.ts";
 
-/** What others have to know of an open room. */
+/** What other processes have to know about an open room. */
 export type RoomState = Pick<
   Room,
   "until" | "page" | "refused" | "login" | "sandbox" | "chromePid" | "ownerAddress" | "personAddress"
 > & {
   readonly pid: number;
-  /** Where it keeps what programs may not touch. */
+  /** The folder for data that programs in the room must not touch. */
   readonly home: string;
   readonly note?: string;
   readonly hasExtension: boolean;
@@ -34,16 +34,16 @@ export type RoomState = Pick<
 
 export const homeOf = (id: string) => join(HOME, "rooms", id);
 export const stateFile = (home: string) => join(home, "room.json");
-/** The room has it as long as it lives. */
+/** Held by the room's process for as long as it runs. */
 export const lockOf = (home: string) => join(home, "room.lock");
-/** Written once whoever opened the room has got it. */
+/** Written once the process that opened the room has received its state. */
 export const acknowledgedFile = (home: string) => join(home, "acknowledged");
-/** Opening takes less, even on a slow computer. */
+/** Longer than it takes to open a room, even on a slow computer. */
 const OPENING_MS = 120_000;
 
-/** After the name of a room that is being removed, before the number of the process that does it. */
+/** Comes between the name of a room that is being removed and the ID of the process that removes it. */
 const REMOVED = ".removed-";
-/** Tells a room from the one before it, which had the same place. */
+/** Tells a room from an earlier one with the same home folder. */
 export const idFile = (home: string) => join(home, "id");
 function readId(home: string): string {
   try {
@@ -53,22 +53,23 @@ function readId(home: string): string {
   }
 }
 
-/** An open room; undefined if there is none here, or one that was killed. */
+/** Returns the open room, or undefined if there is none or it was killed. */
 export function findRoom(home: string): RoomState | undefined {
   if (!existsSync(stateFile(home)) || !isLocked(lockOf(home))) return undefined;
   try {
     return JSON.parse(readFileSync(stateFile(home), "utf8"));
   } catch {
-    // It ended just now.
+    // The room ended just now.
     return undefined;
   }
 }
 
-/** Removes a room that no process has any more, with its programs, its Chrome and the cookies in it. Several may want to
- * at once, also while a new one is opened in its place: it is whoever renames it first, and a new one is put back. */
+/** Removes a room whose process is gone, with its programs, its Chrome and the cookies in it. Several processes may try
+ * at once, even while a new room opens in the same place. The first to rename the folder removes it. If that turns out
+ * to be the folder of a new room, it is moved back. */
 function removeRoom(home: string, id = readId(home)): void {
   const renamed = `${home}${REMOVED}${process.pid}`;
-  // First its Chrome, which would make its folder anew where it was. A new room has another id before it has a Chrome.
+  // Stop Chrome first, or it would recreate its folder at the old path. A new room has another id before its Chrome.
   stopChromeOf(home, () => readId(home) === id);
   try {
     renameSync(home, renamed);
@@ -83,37 +84,37 @@ function removeRenamed(home: string): void {
   removeProfile(home);
 }
 
-/** Rooms that had this place, were renamed, and are still there. */
+/** Folders of this room that were renamed for removal and still exist. */
 const renamedFrom = (home: string) =>
   readdirSync(dirname(home))
     .filter((name) => name.startsWith(`${basename(home)}${REMOVED}`))
     .map((name) => join(dirname(home), name));
 
-/** What the guard of a room does once its process is gone. */
+/** What the guard of a room does once the room's process is gone. */
 export function cleanUpAfter(home: string, folder: string, id: string): void {
   if (readId(home) === id) removeRoom(home, id);
-  // Or somebody else moved it away first, who may have been killed before the rest.
+  // Another process may have renamed the folder first, and been killed before it could remove it.
   for (const place of renamedFrom(home)) if (readId(place) === id) removeRenamed(place);
-  // Unless a new room has the folder already, and has said so itself.
+  // Not if a new room has the folder already: that room has logged the end of this one.
   const release = takeLock(lockFile(folder));
   if (release) noteKilledRoom(join(folder, REQUEST_LOG));
   release?.();
 }
 
-/** The rooms that are open, by the names of their places. */
+/** The open rooms, each with the name of its home folder as the id. */
 export function listRooms(): [id: string, state: RoomState][] {
   const place = homeOf(".");
   mkdirSync(place, { recursive: true, mode: 0o700 });
   return readdirSync(place).flatMap((id) => {
     const home = homeOf(id);
     if (id.includes(REMOVED)) {
-      // Whoever was clearing it away may have been killed too.
+      // The process that was removing it may have been killed too.
       removeRenamed(home);
       return [];
     }
     const state = findRoom(home);
     if (state) return [[id, state]];
-    // One that was killed, or that never got to be open. Its guard removes it, unless that was killed too.
+    // The room was killed or never finished opening. Its guard removes it, unless the guard was killed too.
     const { mtimeMs } = statSync(home, { throwIfNoEntry: false }) ?? { mtimeMs: Date.now() };
     const isOver = existsSync(stateFile(home)) || Date.now() - mtimeMs > OPENING_MS;
     if (isOver && !isLocked(lockOf(home))) removeRoom(home);
@@ -128,13 +129,13 @@ export async function startRoom(options: RoomOptions): Promise<RoomState> {
   const release = lockOpening(folder);
   try {
     if (findRoom(home)) throw new Error("This folder has a room already. `belljar close` ends it");
-    // What a room that never opened left there.
+    // Remove what a room that never opened has left there.
     removeRoom(home);
     mkdirSync(home, { recursive: true, mode: 0o700 });
     const log = Bun.file(join(home, "room.log"));
     const isSecret = (value = "") => secrets.some((secret) => secret.value === value);
     const child = Bun.spawn([process.execPath, resolve(import.meta.dir, "room-main.ts")], {
-      // Through a pipe: arguments and variables of a process can be read by others.
+      // Through a pipe, because other processes can read the arguments and environment variables of a process.
       stdin: new Blob([JSON.stringify(options)]),
       stdout: log,
       stderr: log,
@@ -163,11 +164,11 @@ export async function startRoom(options: RoomOptions): Promise<RoomState> {
   }
 }
 
-/** Returns once nothing of it runs any more, with what went wrong in saving its login, if so. */
+/** Ends a room and waits until its process is gone. Returns an error message if its login was not saved. */
 export async function endRoom({ pid, sandbox, login }: RoomState): Promise<string | undefined> {
   process.kill(pid, "SIGTERM");
   while (isAlive(pid)) await Bun.sleep(10);
   const outcome = lastRoomIn(join(sandbox.folder, REQUEST_LOG))?.login;
-  // That another room saves it was said when this one was opened.
+  // If another room saves the login, the user was told when this one opened.
   return !login?.isMine || outcome?.isSaved ? undefined : `The login was not saved: ${outcome?.why}`;
 }

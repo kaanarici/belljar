@@ -1,27 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
-// What somebody decides who opens a room. Each option has one entry here, which the command line, the assistant's
-// settings and the server all read, so that they take the same things and say the same about them.
+// The options for opening a room. Each has one entry here, which the command line, the MCP server and the HTTP server
+// all read, so that they accept the same values and describe them in the same way.
 import { type ParseArgsOptionDescriptor, parseArgs } from "node:util";
 import type { Secret } from "./policy/secrets.ts";
 
 export interface RoomRequest {
   /** The first page. */
   readonly start: string;
-  /** Sites besides that of `start`. */
+  /** Sites to allow in addition to that of `start`. */
   readonly allow?: readonly string[];
   readonly secrets?: readonly Secret[];
   /** The name of a saved login to start from and to save at the end. */
   readonly login?: string;
   readonly recording?: boolean;
   readonly minutes?: number;
-  /** After how many minutes in which nobody used it the room ends. */
+  /** After how many minutes without use the room ends. */
   readonly idle?: number;
   readonly requests?: number;
   /** A proxy to reach the sites through: http://user:password@host:port. */
   readonly proxy?: string;
-  /** The name of an extension that the server has. */
+  /** The name of an extension that is installed on the server. */
   readonly extension?: string;
-  /** Words to know the room again by. */
+  /** Free text to recognize the room by. */
   readonly note?: string;
 }
 
@@ -29,14 +29,14 @@ type Environment = Readonly<Record<string, string | undefined>>;
 interface Option {
   readonly isRight: (value: unknown) => boolean;
   readonly expects: string;
-  /** On the command line; what is left out here is for servers only. */
+  /** Options without a flag are for servers only, except `proxy`: the command line reads it from BELLJAR_PROXY. */
   readonly flag?: {
     readonly name: string;
-    /** What follows it; nothing for one that is on or off. */
+    /** How the help text shows the flag's value; undefined for a flag that takes none. */
     readonly value?: string;
     readonly isRepeatable?: boolean;
     readonly about: string;
-    /** What it means, if that is not the text itself. */
+    /** Converts what was given, unless the text itself is the value. */
     readonly read?: (given: unknown, env: Environment) => unknown;
   };
 }
@@ -46,10 +46,10 @@ const isText = (value: unknown): value is string => typeof value === "string" &&
 const isAddress = (value: unknown) => isText(value) && /^https?:\/\//i.test(value) && URL.canParse(value);
 const isPositive = (value: unknown) => typeof value === "number" && value > 0;
 
-/** NAME@https://site, with the value from the variable NAME. */
+/** Parses NAME@https://site, and takes the value from the environment variable NAME. */
 function readSecret(text: string, env: Environment): Secret {
   const [, name = "", site = ""] = /^(\w+)@(https?:\/\/.+)$/.exec(text) ?? [];
-  // The text itself is not repeated: somebody may have given the password.
+  // The error does not repeat the text, because the user may have typed the password itself.
   if (!name)
     throw new Error(
       "--secret takes the name of a variable and an address with https:// or http://: PASSWORD@https://site",
@@ -59,7 +59,7 @@ function readSecret(text: string, env: Environment): Secret {
   return { name, site: new URL(site).href, value };
 }
 
-/** How long a room is open if nobody says. */
+/** How long a room stays open by default. */
 export const DEFAULT_MINUTES = 60;
 
 const OPTIONS: Record<keyof RoomRequest, Option> = {
@@ -140,7 +140,7 @@ function checkSecret(secret: Partial<Secret> | null): void {
   if (!isText(value)) throw new Error(`The secret ${name} has no "value"`);
 }
 
-/** A room as a program asks a server for it. What is wrong is said in a sentence. */
+/** Validates a program's request to a server for a room. Throws an error that says what is wrong. */
 export function parseRequest(asked: unknown): RoomRequest {
   if (!asked || typeof asked !== "object" || !("start" in asked))
     throw new Error(`Send {"start": "https://…"}, and as you need them: ${NAMES.slice(1).join(", ")}`);
@@ -155,7 +155,7 @@ export function parseRequest(asked: unknown): RoomRequest {
   return request;
 }
 
-/** What --help says about each flag. */
+/** The part of --help about the flags. */
 export const FLAGS_HELP = NAMES.flatMap((name) => {
   const { flag } = OPTIONS[name];
   if (!flag) return [];
@@ -165,7 +165,7 @@ export const FLAGS_HELP = NAMES.flatMap((name) => {
 
 type Flags = Readonly<Record<string, string | boolean | readonly string[] | undefined>>;
 
-/** A room as a command line asks for it: `more` are flags that the command has besides. */
+/** Parses the command line that opens a room. `more` are the flags that the command takes in addition. */
 export function parseCommandLine(
   args: readonly string[],
   env: Environment,

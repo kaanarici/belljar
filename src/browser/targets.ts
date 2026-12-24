@@ -1,24 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
-// Attaches the room to every page, frame and worker before anything runs in it, so that it hears of what they do.
-// WebSockets are known only this way: they do not pass the request gate. The proxy holds them to the room's sites.
+// Attaches the room to every page, frame and worker before any script runs in it, so that the room receives its events.
+// WebSockets are only seen here, as they bypass the request gate. The egress proxy limits them to the room's sites.
 import type { Secrets } from "../policy/secrets.ts";
 import type { RequestLog } from "../storage/request-log.ts";
 import type { DevTools, Params } from "./devtools.ts";
 
-/** What Chrome keeps of answers for a while, so that the log can have the text of those to writes. */
+/** How much of the responses Chrome keeps for a while, so that the text of responses to writes can be logged. */
 const KEEP = { maxTotalBufferSize: 10_000_000, maxResourceBufferSize: 5_000_000, maxPostDataSize: 0 };
 
 interface TargetsOptions {
   readonly devtools: DevTools;
   readonly secrets: Secrets;
   readonly log: RequestLog;
-  /** The address of the room's own browser: an extension that drives it does not leave the room by that. */
+  /** The address of the room's own browser. An extension's connection to it stays in the room and is not logged. */
   readonly ownAddress: () => string;
   readonly onPage: (sessionId: string) => void;
 }
 
 export class Targets {
-  /** The room's session with each page, by the page's target. */
+  /** The room's session with each page, by target ID. */
   readonly pages = new Map<string, string>();
 
   constructor(private readonly options: TargetsOptions) {
@@ -35,7 +35,7 @@ export class Targets {
     log.sent({ method, url: secrets.redact(url) });
   }
 
-  /** Of the browser, or of a target: a page has frames and workers of its own. */
+  /** Attaches to the targets of the browser, or to those of another target: a page has its own frames and workers. */
   attachToAll(sessionId?: string): Promise<unknown> {
     const how = { autoAttach: true, waitForDebuggerOnStart: true, flatten: true };
     return this.options.devtools.send("Target.setAutoAttach", how, sessionId);
@@ -46,9 +46,9 @@ export class Targets {
     const sessionId = String(params.sessionId);
     const { type, targetId } = params.targetInfo as { type: string; targetId: string };
     if (type === "page") this.pages.set(targetId, sessionId);
-    // The browser told of a service worker already, and each of its pages does so again.
+    // The browser has reported this service worker already, and each of its pages reports it again.
     const isKnown = type === "service_worker" && !isByBrowser;
-    // All at once: a service worker or a popup answers nothing before it runs. Some kinds of target do not know all.
+    // Send all at once: a service worker or a popup answers only after it runs. Some targets reject some commands.
     await Promise.allSettled([
       ...(isKnown
         ? []

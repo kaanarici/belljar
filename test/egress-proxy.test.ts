@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// The proxy that Chrome goes through, against another proxy behind it that says what reached it.
+// The egress proxy, with an upstream proxy behind it that records what reaches it.
 import { afterAll, expect, test } from "bun:test";
 import net from "node:net";
 import { dialer, type EgressProxy, startEgressProxy } from "../src/network/egress-proxy.ts";
 import { Allowlist } from "../src/policy/allowlist.ts";
 
 const heads: string[] = [];
-/** Takes ada's password only, and leads every site to the echo below. */
+/** Accepts only ada's password, and answers for every site with the echo below. */
 const upstream = net.createServer((client) => {
   client.on("error", () => {});
   client.once("data", (chunk) => {
@@ -14,7 +14,7 @@ const upstream = net.createServer((client) => {
     heads.push(head[0] ?? "");
     const isAda = head.includes(`Proxy-Authorization: Basic ${btoa("ada:p@ss")}`);
     if (!isAda) return client.end("HTTP/1.1 407 Who are you\r\n\r\n");
-    // The first words of the site come in the same packet: they must not be lost.
+    // The first bytes from the site arrive in the same packet and must not be lost.
     client.write("HTTP/1.1 200 OK\r\n\r\nwelcome ");
     client.on("data", (said) => client.write(said));
   });
@@ -23,7 +23,7 @@ await new Promise<void>((ready) => upstream.listen(0, "127.0.0.1", ready));
 const { port } = upstream.address() as net.AddressInfo;
 afterAll(() => upstream.close());
 
-/** Says a line to the proxy as Chrome does and gives what comes back. */
+/** Sends a request to the proxy, as Chrome does, and returns the response. */
 async function through({ endpoint }: EgressProxy, first: string, then = ""): Promise<string> {
   const socket = net.connect(Number(endpoint), "127.0.0.1");
   let got = "";
@@ -32,7 +32,7 @@ async function through({ endpoint }: EgressProxy, first: string, then = ""): Pro
     got += chunk;
   });
   socket.write(`${first}\r\n\r\n`);
-  // Until it is closed, or has said something and then nothing for a while. Its name has to be looked up first.
+  // Wait until it is closed, or has sent something and then paused. Resolving the name comes first and takes time.
   let isClosed = false;
   socket.once("close", () => {
     isClosed = true;
@@ -46,7 +46,7 @@ async function through({ endpoint }: EgressProxy, first: string, then = ""): Pro
   return got;
 }
 
-test("sites are reached through the proxy, by their names, and what they say first is not lost", async () => {
+test("sites are reached through the upstream proxy by name, and their first bytes are not lost", async () => {
   const refused: string[] = [];
   const proxy = await startEgressProxy({
     allowlist: new Allowlist(["https://news.ycombinator.com"]),
@@ -65,7 +65,7 @@ test("sites are reached through the proxy, by their names, and what they say fir
   proxy.close();
 }, 20_000);
 
-test("a proxy that refuses is named in the reason", async () => {
+test("the error for an upstream proxy that refuses contains its response", async () => {
   const dial = dialer(`http://bob:x@127.0.0.1:${port}`);
   await expect(dial("news.ycombinator.com", ["209.216.230.207"], 443)).rejects.toThrow(
     "the proxy answered: HTTP/1.1 407 Who are you",

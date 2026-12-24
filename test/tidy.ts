@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Runs around all tests of a process: what they put into the system's temporary folder goes with them.
+// Loaded before all tests of a process: deletes their temporary folders at the end.
 import { afterAll } from "bun:test";
 import { rmSync } from "node:fs";
 import { bases } from "./help.ts";

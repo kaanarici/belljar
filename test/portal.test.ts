@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// A customer's month, from outside and over HTTP and CDP only: the same export from the same portal, again and again.
-// Every step is one that another service does for them today, and each answer is checked against the portal itself.
+// A customer's monthly job, over HTTP and CDP only: the same export from the same portal, again and again. Each step is
+// one that another service does for customers today, and each result is checked against the portal itself.
 import { afterAll, expect, test } from "bun:test";
 import { join } from "node:path";
 import { chromium, type Page } from "playwright-core";
@@ -10,7 +10,7 @@ const PASSWORD = "correct-horse-7";
 const base = newBase();
 const env = { ...process.env, BELLJAR_HOME: join(base, "home"), BELLJAR_KEY: "a-key-for-these-tests" };
 
-/** What the portal knows. A statement is another one each time, and always called "Q4#1.csv". */
+/** The state of the portal. Every statement has new content, but its file is always called "Q4#1.csv". */
 const portal = {
   sessions: new Set<string>(),
   signIns: 0,
@@ -42,7 +42,7 @@ const site = Bun.serve({
       const account = searchParams.get("account") ?? "";
       const text = `account,amount\n${account},${1 + Math.floor(Math.random() * 1e9)}\n`;
       portal.statements.set(account, text);
-      // It takes its time over them.
+      // The portal takes a moment to generate a statement.
       await Bun.sleep(150);
       return new Response(text, {
         headers: { "content-disposition": 'attachment; filename="Q4#1.csv"' },
@@ -95,14 +95,14 @@ const connect = async ({ browser }: Room) => {
   return { page, leave: () => far.close() };
 };
 const file = async ({ link }: Room, path: string) => (await fetch(`${link}/files/${path}`)).text();
-/** As docs/moving.md has it. */
+/** The same steps as in docs/moving.md. */
 async function statement(room: Room, page: Page, account: string): Promise<string> {
   const [download] = await Promise.all([page.waitForEvent("download"), page.click(`#${account}`)]);
   expect(await download.failure()).toBeNull();
   return file(room, `downloads/${download.suggestedFilename()}`);
 }
 
-test("the same export every month: signed in once, each statement the right one, and what failed can be told", async () => {
+test("a monthly export signs in only once, gets the right statement each time, and shows which one failed", async () => {
   const first = await open();
   const one = await connect(first);
   await one.page.fill("[name=password]", first.secrets.PORTAL);
@@ -113,7 +113,7 @@ test("the same export every month: signed in once, each statement the right one,
   await one.leave();
   await fetch(first.link, { method: "DELETE" });
 
-  // Next month nobody types a password, and the server is restarted in the middle of it.
+  // In the next month nobody types a password, and the server restarts in the middle.
   const second = await open();
   const two = await connect(second);
   expect(await two.page.title()).toBe("Accounts");
@@ -127,7 +127,7 @@ test("the same export every month: signed in once, each statement the right one,
   expect(await file(second, "downloads/Q4_1.csv")).toBe(before);
   expect(await statement(second, three.page, "north")).toBe(portal.statements.get("north") ?? "");
 
-  // The portal is down for one statement: the script hears of it, and the record says why, also afterwards.
+  // The portal fails for one statement: the script sees that, and the log still shows it after the room has closed.
   portal.isDown = true;
   await three.page.click("#south");
   await three.page.waitForURL("**/statement?account=south");

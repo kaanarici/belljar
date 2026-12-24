@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// The log of a room: a line of JSON for every request its browser sends, written before it leaves. The status that the
-// site answered is a second line with the same number, for writes and for reads that failed. A write without one may or
-// may not have arrived. A folder has one log, whatever rooms it had, so the next one knows what was sent already.
+// The log of a room: a line of JSON for every request its browser sends, written before the request leaves. The status
+// of the response is a second line with the same number, for writes and for reads that failed. A write without one may
+// or may not have arrived. A folder has one log for all its rooms, so that the next room knows what was already sent.
 import { appendFileSync, existsSync, readFileSync, statSync } from "node:fs";
 import { NOT_ALLOWED } from "../policy/allowlist.ts";
 
 export const REQUEST_LOG = "requests.jsonl";
-/** Whether a request may have changed something at its site. A connection that is opened has not yet. */
+/** Whether a request may have changed something at its site. Opening a WebSocket or WebTransport alone does not. */
 export const isWrite = (method = "") => !/^(?:GET|HEAD|OPTIONS|SOCKET|TRANSPORT)$/.test(method);
 const MAX_TEXT = 2_000;
 const short = (text: string) => (text.length > MAX_TEXT ? `${text.slice(0, MAX_TEXT)}…` : text);
@@ -19,21 +19,21 @@ export interface Entry {
   readonly body?: string;
   /** Secrets that were put into the request, by name. */
   readonly secrets?: readonly string[];
-  /** Why others were not. */
+  /** The reasons why other secrets were not put in. */
   readonly withheld?: readonly string[];
-  /** What the site answered, or why nothing came. */
+  /** The status of the response, or why there was none. */
   readonly status?: number | string;
-  /** The beginning of its answer to a write: a site may say no with a status that says yes. */
+  /** The beginning of the response to a write: a site may report an error with a status of 200. */
   readonly text?: string;
   readonly refused?: string;
   readonly why?: string;
   readonly download?: string;
-  /** Why a download is not in the folder although Chrome had it. */
+  /** Why a download is not in the folder, although Chrome completed it. */
   readonly lost?: string;
   readonly person?: string;
-  /** Closing takes a moment, for the login and the last pictures. What a program hears then is that it is over. */
+  /** Closing takes a moment, to save the login and take the last pictures. The room counts as closed from then on. */
   readonly room?: "opened" | "closing" | "closed";
-  /** What became of the saved login when the room closed. */
+  /** Whether the login was saved when the room closed. */
   readonly login?: LoginOutcome;
 }
 export interface LoginOutcome {
@@ -42,7 +42,7 @@ export interface LoginOutcome {
   readonly why?: string;
 }
 
-/** The entries in a text. A line that was cut off when the power went is none. */
+/** The entries in a text. Skips a line that was cut off, for example by a power failure. */
 export function parseLog(text: string): Entry[] {
   return text.split("\n").flatMap((line) => {
     try {
@@ -56,10 +56,10 @@ export function parseLog(text: string): Entry[] {
 export const readLog = (path: string): Entry[] =>
   existsSync(path) ? parseLog(readFileSync(path, "utf8")) : [];
 
-/** How the last room of a log ended; undefined if there was none. */
+/** The last entry about a room opening or closing; undefined if there is none. */
 export const lastRoomIn = (path: string) => readLog(path).findLast(({ room }) => room);
 
-/** Whether a file can be used as a log: it is not there, or empty, or is one. */
+/** Whether a file can be used as a log: it does not exist, is empty, or is one already. */
 export function isLog(path: string): boolean {
   const [first = ""] = existsSync(path) ? readFileSync(path, "utf8").split("\n") : [];
   return !first || parseLog(first).length > 0;
@@ -74,9 +74,9 @@ interface SentRequest {
 }
 
 export class RequestLog {
-  /** Requests of this room. */
+  /** How many requests this room has sent. */
   count = 0;
-  /** Sites that were asked for and are not allowed, and how often. */
+  /** Origins that were requested but are not allowed, and how often. */
   readonly refusedSites = new Map<string, number>();
   lastRefused?: { readonly url: string; readonly why: string };
   #n: number;
@@ -96,7 +96,7 @@ export class RequestLog {
     appendFileSync(this.path, `${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`);
   }
 
-  /** Returns the number of the request. */
+  /** Returns the number of the request in the log. */
   sent({ method, url, body = "", secrets = [], withheld = [] }: SentRequest): number {
     this.count += 1;
     this.#n += 1;
@@ -139,7 +139,7 @@ export class RequestLog {
   }
 }
 
-/** For a room that could not say so itself. */
+/** Logs the end of a room that was killed and could not do so itself. */
 export function noteKilledRoom(path: string): void {
   const last = lastRoomIn(path);
   if (!last || last.room === "closed") return;
@@ -149,7 +149,7 @@ export function noteKilledRoom(path: string): void {
 
 const unique = (texts: readonly string[], most: number) => [...new Set(texts)].slice(0, most);
 
-/** To be called before a command runs. What it returns says afterwards, in a few lines, what the room did meanwhile. */
+/** Call this before a command runs. The function it returns summarizes in a few lines what the room did since then. */
 export function summaryFrom(path: string): (until: number) => Promise<string> {
   const { size } = statSync(path, { throwIfNoEntry: false }) ?? { size: 0 };
   return async (until) => summarize(parseLog(await Bun.file(path).slice(size).text()), until);
@@ -160,7 +160,7 @@ function summarize(entries: readonly Entry[], until: number): string {
   const writes = requests.filter(({ method }) => isWrite(method));
   const statuses = new Map(entries.flatMap(({ n, status }) => (status === undefined ? [] : [[n, status]])));
   const inWords = ({ n, method, url }: Entry) => `${method} ${url} (${statuses.get(n) ?? "no answer yet"})`;
-  // The same one many times over is one line: pages count their visitors.
+  // Identical requests share a line: pages often repeat the same analytics request.
   const shown = [...new Set(writes.map(inWords))];
   const list = shown.length ? `: ${shown.length > 5 ? "… " : ""}${shown.slice(-5).join(", ")}` : "";
   const failed = requests.filter(({ n, method }) => !isWrite(method) && statuses.has(n)).map(inWords);
@@ -177,7 +177,7 @@ function summarize(entries: readonly Entry[], until: number): string {
     return refused ? [`${/^https?:/.test(url) ? new URL(url).origin : url} (${why})`] : [];
   });
   const lines = [
-    // "Left" would read as what remains, and other programs may have run at the same time.
+    // "While this ran", because other programs may have sent requests too. "Left" could be read as "remaining".
     `While this ran, the browser sent ${requests.length} requests, ${writes.length} of them writes${list}.`,
     closed ? `The room is closed: ${closed.why}.` : `The room stays open for ${minutes} more minutes.`,
     downloads.length > 0 && `Downloaded: ${downloads.join(", ")}`,

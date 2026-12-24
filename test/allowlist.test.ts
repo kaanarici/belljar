@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Which sites a room reaches, and that no spelling of this computer or its network is one of them by accident.
+// Which sites a room reaches, and that no spelling of a local or private address is allowed by accident.
 import { expect, test } from "bun:test";
 import { networkInterfaces } from "node:os";
 import { resolve } from "../src/network/resolve.ts";
@@ -26,7 +26,7 @@ const NETWORK = [
   "[fe80::1]",
   "[fd00::1]",
   "100.64.0.1",
-  // The cloud's metadata and this computer, as a network that translates IPv6 to IPv4 would reach them.
+  // The cloud's metadata service and this computer, as a network with NAT64 would reach them.
   "[64:ff9b::a9fe:a9fe]",
   "[64:ff9b::7f00:1]",
   ...(lan ? [lan] : []),
@@ -40,12 +40,12 @@ const isReached = (sites: string[], address: string, mayBePrivate: boolean) => {
   );
 };
 
-test.each([...HERE, ...NETWORK])('"*" is every public site, and %s is none', async (host) => {
+test.each([...HERE, ...NETWORK])('"*" allows every public site, but not %s', async (host) => {
   for (const mayBePrivate of [true, false])
     expect(await isReached(["*"], `http://${host}/`, mayBePrivate)).toBe(false);
 });
 
-test("this computer and its network are reached by an address named on purpose, where that is allowed", async () => {
+test("this computer and its network can be reached by an address that is listed explicitly, where that is permitted", async () => {
   for (const host of ["127.0.0.1", "10.0.0.1", "localhost", "app.localhost"]) {
     expect(await isReached([`http://${host}:8080`], `http://${host}:8080/x`, true)).toBe(true);
     expect(await isReached([`http://${host}:8080`], `http://${host}:8081/x`, true)).toBe(false);
@@ -67,10 +67,10 @@ test.each([
   ["*", "https://anything.example:8443/", true],
   ["*", "ftp://anything.example/", false],
   ["*", "file:///etc/passwd", false],
-])("with %s, %s is %p", (site, address, isAllowed) => {
+])("the entry %s allows %s: %p", (site, address, isAllowed) => {
   expect(new Allowlist([site]).allowsUrl(new URL(address))).toBe(isAllowed);
 });
 
-test.each(["https://shop.example/path", "", "http://"])("%p is not a site", (entry) => {
+test.each(["%p is not a valid site", "", "http://"])("%p is not a site", (entry) => {
   expect(() => new Allowlist([entry])).toThrow("Not a site");
 });

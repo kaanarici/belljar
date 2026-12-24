@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// The process of a room: opens it, says so in a file, and ends it when it is told to, when its time is over, or when
-// whoever it belongs to is gone.
+// The process of a room. It opens the room, publishes its state in a file, and closes it on a signal, when its time is
+// over, or when the process that it belongs to is gone.
 import { randomUUID } from "node:crypto";
 import { existsSync, renameSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -10,8 +10,8 @@ import { isAlive, stop } from "../sandbox/programs.ts";
 import { takeLock } from "../storage/file-lock.ts";
 import { acknowledgedFile, idFile, lockOf, type RoomState, stateFile } from "./rooms.ts";
 
-/** If this process is killed outright, somebody has to end the browser and the programs. The guard hears of it by its
- * input ending, and is a shell until then, as that is small. */
+/** If this process is killed, another one has to end the browser and the programs. The guard notices because its stdin
+ * closes. Until then it is only a shell, which needs little memory. */
 function startGuard(home: string, folder: string): void {
   const id = randomUUID();
   writeFileSync(idFile(home), id);
@@ -25,13 +25,13 @@ function startGuard(home: string, folder: string): void {
   process.on("exit", () => stop(guard.pid));
 }
 
-/** Ends the room when nobody has a use for it any more. */
+/** Closes the room when it is no longer needed. */
 function watch(room: Room, { owner, home, folder, idle }: RoomOptions, end: (why: string) => void): void {
   setTimeout(end, room.until - Date.now(), "its minutes are over");
   let isAcknowledged = false;
   setInterval(() => {
     if (!isAcknowledged) {
-      // Whoever opens a room acknowledges it before letting go of the lock, so in this order neither is missed.
+      // The opener acknowledges the room before it releases the lock. Check in the reverse order to avoid a race.
       const isOpening = isBeingOpened(folder);
       isAcknowledged = existsSync(acknowledgedFile(home));
       if (!isAcknowledged && !isOpening) end("whoever opened it is gone");
@@ -46,7 +46,7 @@ function watch(room: Room, { owner, home, folder, idle }: RoomOptions, end: (why
   }, 250);
 }
 
-/** Makes the room known to others, all at once. */
+/** Publishes the state of the room atomically. */
 function publish(state: RoomState): void {
   const file = stateFile(state.home);
   writeFileSync(`${file}.new`, JSON.stringify(state), { mode: 0o600 });
@@ -56,11 +56,11 @@ function publish(state: RoomState): void {
 async function main(): Promise<void> {
   const options: RoomOptions = await Bun.stdin.json();
   const { home, folder, note } = options;
-  // Somebody may be looking just now whether it is taken.
+  // Another process may be testing the lock at this moment, so wait for a second.
   if (!takeLock(lockOf(home), 1_000)) throw new Error("This room is open already");
   startGuard(home, folder);
   const room = await openRoom(options);
-  // Also when this process fails: a browser without its room is not looked after by anyone.
+  // Also when this process fails, because nothing else would end the browser.
   process.on("exit", () => room.drop("it failed"));
   let isEnding = false;
   const end = (why: string) => {
@@ -69,7 +69,7 @@ async function main(): Promise<void> {
   };
   for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const)
     process.on(signal, () => end("it was told to"));
-  // A browser that died has nothing to say any more, least of all for a saved login.
+  // Without closing it properly: a browser that has ended cannot provide the cookies for a saved login.
   void room.ended.then((why) => {
     if (isEnding) return;
     room.drop(why);

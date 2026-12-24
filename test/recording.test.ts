@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// The recording of a room, watched in a browser of its own, from a folder and from a server.
+// The recording of a room, played in a separate browser, from a folder and from a server.
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -32,7 +32,7 @@ async function cli(...args: string[]): Promise<string> {
   if (await child.exited) throw new Error(out + err);
   return out.trim();
 }
-/** Three pages, long enough on each to have a picture, and an order on the second. */
+/** Visits three pages, each long enough to have a picture, and sends an order from the second. */
 const WORK = `import { page } from "belljar"; for (const at of ["one", "two", "three"]) { await page.goto("${start}/" + at); await page.waitForTimeout(700); if (at === "two") await page.evaluate(() => fetch("/order", { method: "POST", body: "2 lamps" })); }`;
 
 let browser: Browser;
@@ -44,7 +44,7 @@ afterAll(async () => {
   site.stop(true);
 }, 30_000);
 
-/** What somebody sees who opens it, plays it to the end, and then clicks the order. */
+/** Opens the recording, plays it to the end and then clicks the order. Returns what a person would see. */
 async function watch(address: string) {
   const page = await browser.newPage();
   const wrong: string[] = [];
@@ -63,7 +63,7 @@ async function watch(address: string) {
   return { listed: listed.map((line) => line.replace(/\s+/g, " ")), last, atOrder, isShown, wrong };
 }
 
-test("a recording from a folder shows each page, and what was sent when", async () => {
+test("a recording that is opened from a folder shows each page, and what was sent at what time", async () => {
   await cli("open", `${start}/`, "--recording");
   await cli("run", "bun", "-e", WORK);
   await expect(cli("run", "echo mine > recording/index.html")).rejects.toThrow();
@@ -80,7 +80,7 @@ test("a recording from a folder shows each page, and what was sent when", async 
     isShown: true,
     wrong: [],
   });
-  // A second room goes on with it, and one that does not record leaves it alone.
+  // A second recorded room continues the recording, and a room without one does not change it.
   const before = readdirSync(join(folder, "recording")).length;
   await cli("open", `${start}/four`, "--recording");
   await cli("run", "bun", "-e", 'import { page } from "belljar"; await page.waitForTimeout(700);');
@@ -92,9 +92,9 @@ test("a recording from a folder shows each page, and what was sent when", async 
   expect((await watch(`file://${folder}/recording/index.html`)).last).toBe(`${start}/four`);
 }, 60_000);
 
-test("a page has two pictures a second at most and one as it was left, and one that keeps loading again no more", async () => {
+test("a page is recorded at most twice a second and once as it was left, even if it keeps reloading", async () => {
   await cli("open", `${start}/end`, "--recording");
-  // Something new all the time, and then a page that is there for a moment only.
+  // A page that changes all the time, and then one that is open only briefly.
   await cli(
     "run",
     "bun",
@@ -117,7 +117,7 @@ test("a page has two pictures a second at most and one as it was left, and one t
   expect(again.length).toBeLessThanOrEqual(seconds * 2.2 + 2);
 }, 30_000);
 
-test("while a person has the browser, nothing they do is recorded", async () => {
+test("nothing is recorded while a person has taken over the browser", async () => {
   await cli("open", `${start}/shared`, "--recording");
   await cli(
     "run",
@@ -142,7 +142,7 @@ test("while a person has the browser, nothing they do is recorded", async () => 
   await cli("close");
 }, 30_000);
 
-test("a recording on a server is watched while it is made and after, and no program in the room can pass for it", async () => {
+test("a recording on a server can be watched while the room is open and afterwards, and no program can fake it", async () => {
   const port = 30_000 + Math.floor(Math.random() * 9_000);
   const server = Bun.spawn(["bun", CLI, "serve", "--port", String(port), "--private"], {
     env,
@@ -164,7 +164,7 @@ test("a recording on a server is watched while it is made and after, and no prog
   const during = await watch(`${link}/recording`);
   expect([during.last, during.wrong, during.isShown]).toEqual([`${start}/three`, [], true]);
   await fetch(link, { method: "DELETE" });
-  // The power may go in the middle of a line, and what came before it is shown all the same.
+  // A power failure can cut off a line. Everything before it is still shown.
   const [log = ""] = [...new Bun.Glob("home/folders/*/requests.jsonl").scanSync(base)].filter((file) =>
     readFileSync(join(base, file), "utf8").includes("/three"),
   );
@@ -178,7 +178,7 @@ test("a recording on a server is watched while it is made and after, and no prog
   await fetch(`${plain}/files/recording/index.html`, { method: "PUT", body: "<script>alert(1)</script>" });
   expect((await fetch(`${plain}/recording/`)).status).toBe(404);
   await fetch(plain, { method: "DELETE" });
-  // Done with for good, it is gone too.
+  // The recording is deleted with the room's files.
   await fetch(`${link}/files`, { method: "DELETE" });
   expect((await fetch(`${link}/recording/`)).status).toBe(404);
   expect(

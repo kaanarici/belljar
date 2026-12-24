@@ -6,11 +6,11 @@ The agent gets a shell in the room and works as it likes, in Playwright, plain C
 
 - **Sites.** The browser reaches the sites you list and nothing else. The agent's own programs reach only the browser.
 - **Secrets.** The agent gets a placeholder for a password. The real value takes its place after the request has left the page, for its own site only and only in a field for passwords, keys or tokens.
-- **Files.** Programs see the computer's tools and what is in the room's folder, also what you had there before. None of your other files.
-- **A log.** Every request of the browser is written down before it leaves, with what the site said to each write and to a read that failed. After a crash, the next run knows what was already sent.
-- **A budget.** Minutes, and requests if you like. When it is used up, nothing more leaves.
+- **Files.** Programs can read the computer's tools and everything in the room's folder, including what was there before, but none of your other files.
+- **A log.** Every request of the browser is logged before it leaves, with the site's response to each write and to each read that failed. After a crash, the next run knows what was already sent.
+- **A budget.** A number of minutes, and of requests if you like. When either is used up, nothing more leaves the room.
 
-[Where the sandbox ends](docs/boundary.md) has the exact limits of each. Coming from Browserbase, Stagehand or Browser Use? [Moving](docs/moving.md) says what becomes of your code.
+[Where the sandbox ends](docs/boundary.md) has the exact limits of each. Coming from Browserbase, Stagehand or Browser Use? [Moving](docs/moving.md) shows what changes in your code.
 
 > Belljar has not been released yet, and anything in it can change.
 
@@ -36,7 +36,7 @@ EOF
 belljar run bun top.ts
 ```
 
-The browser stays as the script left it, so the next command goes on from there. What it downloads is in `downloads/`, under the name its site gives it; a second `report.csv` is `report (1).csv`. `belljar close` ends the room; the folder is yours and stays.
+The browser stays as the script left it, so the next command continues from there. Downloaded files are in `downloads/`, under the name that the site gives them; a second `report.csv` becomes `report (1).csv`. `belljar close` ends the room; the folder is yours and stays.
 
 ## Signing in
 
@@ -45,19 +45,19 @@ export SHOP_PASSWORD=...   # in your shell, not the agent's
 belljar open https://shop.example --secret SHOP_PASSWORD@https://shop.example --login shop
 ```
 
-- **A password** is `$SHOP_PASSWORD` in the room, something like `SHOP_PASSWORD_hTr4kWzNx7`. A script types it into the form as if it were real. It goes into fields with names such as `password`, `user[pwd]` or `X-Api-Key`. In a comment or a search the site gets the placeholder, so nobody can be made to publish the password. If your site has another name for its field, put that behind a `#`: `SHOP_PASSWORD@https://shop.example#kod`. A longer address narrows further where it may go. That has to be the address the form posts to, which is often not the one of the page: `requests.jsonl` shows it, and `belljar run` says so when a placeholder went out as it is.
-- **A one-time code** works the same way. Give the variable the `otpauth://` address from the site's QR code: the room has a number, and the code of that moment is put in as it leaves.
-- **`--login shop`** starts from the saved login of that name, if there is one, and saves it when the room ends. Of several rooms with one login at once, the first saves it and the others are told that they do not. Whoever can read `~/.belljar/logins` is signed in, so keep it as you keep a browser's profile.
+- **A password** is `$SHOP_PASSWORD` in the room, something like `SHOP_PASSWORD_hTr4kWzNx7`. A script types it into the form as if it were real. It goes into fields with names such as `password`, `user[pwd]` or `X-Api-Key`. In a comment or a search the site gets the placeholder, so an agent cannot be tricked into publishing the password. If your site uses another name for the field, add it after a `#`: `SHOP_PASSWORD@https://shop.example#kod`. A longer address limits further where the password may go. Use the address that the form posts to, which is often not that of the page: `requests.jsonl` shows it, and `belljar run` tells you when a placeholder was sent without being replaced.
+- **A one-time code** works the same way. Give the variable the `otpauth://` address from the site's QR code: programs in the room get a placeholder number, and the current code replaces it as the request leaves.
+- **`--login shop`** starts from the saved login of that name, if there is one, and saves it when the room ends. If several rooms use one login at the same time, the first saves it, and the others say when they open that they do not. Whoever can read `~/.belljar/logins` is signed in, so protect it as you would a browser profile.
 - **Session cookies** stay in the browser. The ones a site marks HttpOnly are sent as always, but no program in the room can read their value.
 - **What only a person can do**, such as a CAPTCHA or a code sent to their phone: `belljar show` prints an address where they see the browser live, take it over while programs wait, and hand it back.
 
 ## Seeing what happened
 
-`--recording` keeps a picture whenever a page looks different, twice a second at most. `recording/index.html` plays them beside the log: what was sent, when, and what the site said. Nothing in the room can change either. While a person has the browser, nothing is recorded.
+`--recording` saves a picture whenever a page changes, at most twice a second. `recording/index.html` plays them next to the log: what was sent, when, and how the site responded. No program in the room can change the pictures or the log. While a person has taken over the browser, nothing is recorded.
 
 ## In an assistant without a shell
 
-Over the [Model Context Protocol](https://modelcontextprotocol.io) it is one tool, `run`. You decide in the settings what the room is:
+Over the [Model Context Protocol](https://modelcontextprotocol.io) Belljar has one tool, `run`. You choose the room's options in the assistant's settings:
 
 ```json
 {
@@ -70,7 +70,7 @@ Over the [Model Context Protocol](https://modelcontextprotocol.io) it is one too
 }
 ```
 
-It takes the options of `belljar open`. A command that prints a picture shows it to the assistant, and the room ends with it.
+It takes the options of `belljar open`. If a command prints a picture, the assistant sees it. The room ends when the assistant does.
 
 ## On a server
 
@@ -79,7 +79,7 @@ export BELLJAR_KEY=$(openssl rand -hex 24)
 belljar serve &
 ```
 
-One call opens a room, and the answer is all that anyone needs to use it:
+One call opens a room, and the response has everything that is needed to use it:
 
 ```bash
 curl -X POST localhost:8790/rooms -H "Authorization: Bearer $BELLJAR_KEY" \
@@ -87,11 +87,11 @@ curl -X POST localhost:8790/rooms -H "Authorization: Bearer $BELLJAR_KEY" \
 # {"link": "http://localhost:8790/r/3v…", "browser": "ws://localhost:8790/r/3v…/browser", "instructions": "You have a browser…", …}
 ```
 
-- **`browser`** goes into `connectOverCDP` of Playwright (`connect_over_cdp` in Python), or `connect` of Puppeteer, from anywhere. There is no SDK to install. Playwright uploads files from your side (Puppeteer only names one, which has to be in the room).
-- **Downloads** are at `$LINK/files/downloads/` and the name your script hears, `download.suggestedFilename()`. Wait until one is complete: `await download.failure()` says `null` then. `saveAs` looks for the file on your side, where it is not.
-- **`instructions`** is what an agent has to know about its room, for your prompt. **`secrets`** is what to type for each.
-- **`page`** is where the browser is, with the status the site answered. A site that cannot be had opens no room, and the error says why. For one that takes more than ten seconds, or is a file, it is `null`. **`refused`** has the sites it asked for that are none of the room's: if the page is empty or broken, `allow` those too.
-- **`link`** is all of the room. Whoever has it has that room and nothing else:
+- **`browser`** goes into `connectOverCDP` of Playwright (`connect_over_cdp` in Python), or `connect` of Puppeteer, from anywhere. There is no SDK to install. Playwright uploads files from your computer. Puppeteer sends only the path of a file, which has to be in the room.
+- **Downloads** are at `$LINK/files/downloads/` followed by `download.suggestedFilename()`. Wait until one is complete: `await download.failure()` returns `null` then. `saveAs` does not work here, because it looks for the file on your computer.
+- **`instructions`** is what an agent has to know about its room, for your prompt. **`secrets`** has the placeholder to type for each secret.
+- **`page`** is the page that the browser is on, with the status of the response. If the site cannot be loaded, no room opens, and the error says why. If it takes more than ten seconds, or is a file, `page` is `null`. **`refused`** has the sites that the page requested but the room does not allow: if the page is empty or broken, `allow` those too.
+- **`link`** gives full access to this room, and to nothing else:
 
 ```bash
 curl -T job.ts "$LINK/files/job.ts"                       # write a file
@@ -103,7 +103,7 @@ curl -X DELETE "$LINK"                                    # end it; its files ca
 curl -X DELETE "$LINK/files"                              # and do away with them sooner
 ```
 
-`BELLJAR_ROOM=$LINK belljar run bun job.ts` does the same from a shell. In the room, Bun and Node have Playwright ready; Python has it if the server was started with a Python that does: activate its environment first.
+`BELLJAR_ROOM=$LINK belljar run bun job.ts` does the same from a shell. In the room, Bun and Node have Playwright ready; Python has it if the environment that was active when you started the server has it.
 
 | When it opens, a room also takes |                                                                                                                                                                       |
 | -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -112,13 +112,13 @@ curl -X DELETE "$LINK/files"                              # and do away with the
 | `login`                          | the name of a saved login                                                                                                                                             |
 | `recording`                      | `true`                                                                                                                                                                |
 | `minutes`, `idle`, `requests`    | its budget: how long at most, how long unused, how many requests                                                                                                      |
-| `note`                           | your words, to find it again by                                                                                                                                       |
+| `note`                           | your own text, to find the room by                                                                                                                                    |
 | `proxy`                          | `http://user:password@host:port`                                                                                                                                      |
 | `extension`                      | the name of a Chrome extension that the server's owner put into `~/.belljar/extensions/`, for [Stagehand 4](docs/moving.md#stagehand). No programs run in such a room |
 
 With the key, `GET /rooms` lists the open rooms with their notes, `DELETE /rooms/<id>` ends one, and `GET /logins` and `DELETE /logins/<name>` are about saved logins. A full server answers 503.
 
-Rooms are processes of their own: the server can stop, be updated and start again while they go on. Programs that were connected from elsewhere connect again. Put a proxy with TLS in front of it before you open it to a network.
+Each room is a separate process: you can stop, update and restart the server while rooms keep running. Remote programs then have to reconnect. Put a proxy with TLS in front of it before you open it to a network.
 
 **In a container:**
 
@@ -128,18 +128,18 @@ docker run -d --init -p 127.0.0.1:8790:8790 -v belljar:/data -e BELLJAR_KEY \
   --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined belljar
 ```
 
-The three options let it make the boxes its rooms run in. An Ubuntu host also has to allow that once: the first room that does not open says how.
+The three options let the container create the sandboxes for its rooms. An Ubuntu host has to allow that once as well: the error of the first room that does not open says how.
 
-**Several servers** need nothing between them. Start each with `--address https://rooms-1.example`, its own name, and let any load balancer spread `POST /rooms` over them: the link leads to the server that has the room. Saved logins and the files of closed rooms are on the server that made them, so send jobs with the same `login` to the same one.
+**Several servers** do not have to share anything. Start each with its own address, such as `--address https://rooms-1.example`, and let any load balancer distribute `POST /rooms` among them: the link leads to the server that has the room. Saved logins and the files of closed rooms are on the server that made them, so send jobs with the same `login` to the same one.
 
 ## What it does not do
 
 - **It solves no CAPTCHAs** and does not pretend to be a person: `navigator.webdriver` is `true`. A site that turns away automated browsers turns this one away.
-- **It does not look through what a site answers.** A site that shows a password it was given shows it to the page, and so to the agent.
-- **A page that checks or hashes the password itself**, before it sends it, gets the placeholder and fails. There a person signs in once with `belljar show`, and `--login` keeps it.
+- **It does not search responses for secrets.** If a site displays a password that it received, the page has it, and so does the agent.
+- **A page that checks or hashes the password itself**, before it sends it, gets the placeholder and fails. In that case a person signs in once with `belljar show`, and `--login` keeps it.
 - **What a person types** while they have the browser goes into the page like anything else: a program that was already listening there could read it.
-- **Rooms of one server** run as one user. The walls between them are Chrome's sandbox and Linux namespaces, not virtual machines: give customers who must not trust each other a server each.
-- **On macOS** Chrome has no sandbox of ours. Run servers on Linux.
+- **Rooms of one server** run as one user. They are separated by Chrome's sandbox and Linux namespaces, not by virtual machines: give customers who must not trust each other a server each.
+- **On macOS** Belljar puts no sandbox of its own around Chrome. Run servers on Linux.
 
 ## License
 

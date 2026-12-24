@@ -50,7 +50,7 @@
     input {
       flex: 1;
       min-width: 0;
-      /* A phone zooms into anything smaller. */
+      /* Phones zoom in on a field with smaller text. */
       font-size: 16px;
     }
     button {
@@ -87,7 +87,7 @@
     .mine #view {
       border-color: var(--mine);
     }
-    /* Takes what is typed, also by a phone's keyboard or an input method. */
+    /* Receives what is typed, also with a phone's keyboard or an input method. */
     #keys {
       position: absolute;
       opacity: 0;
@@ -144,7 +144,7 @@
       await show(found[times.indexOf(Math.max(...times))]?.targetId);
       await call("Target.setDiscoverTargets", { discover: true, filter: [{ type: "page" }] }, null);
     };
-    /** When a page last went somewhere: that is where the work is. */
+    /** When a page last navigated: the most recent one is where the work is. */
     async function since(targetId) {
       const { sessionId } = await call("Target.attachToTarget", { targetId, flatten: true }, null);
       const answer = call("Runtime.evaluate", { expression: "performance.timeOrigin" }, sessionId);
@@ -182,7 +182,7 @@
       if (type !== "page") return;
       const isNew = !pages.has(targetId);
       pages.set(targetId, { url, title });
-      // The page opened last is what everyone is waiting to see.
+      // Show a page that has just opened, because it is the one that people are waiting for.
       if (isNew) void show(targetId);
       list();
     }
@@ -225,7 +225,7 @@
       if (!isMine) return setMine(true);
       isOver = true;
       setMine(false);
-      // Told apart from a page that was merely closed.
+      // This code tells it apart from a page that was merely closed.
       socket.close(4000, "done");
     };
     tabs.onchange = () => void show(tabs.value);
@@ -288,14 +288,14 @@
       { passive: false },
     );
 
-    // A plain key goes as that key. What an input method, a dead key or a phone makes of keys goes as its text.
+    // A plain key is sent as a key. What an input method, a dead key or a phone's keyboard produces is sent as text.
     const EDITS = { a: "selectAll", z: "undo", y: "redo" };
     const CODES = { Enter: 13, Tab: 9, Backspace: 8, Escape: 27, Delete: 46, " ": 32, PageUp: 33, PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40 };
     const isPlain = (event) =>
       !event.isComposing && !["Unidentified", "Process", "Dead"].includes(event.key) && (event.key.length === 1 || event.key in CODES);
     const press = (type, event) => {
       const isCommand = event.ctrlKey || event.metaKey;
-      // Paste comes as its own event, with the text.
+      // Paste arrives as a separate event, with the text.
       if (!isPlain(event) || (isCommand && "vcx".includes(event.key.toLowerCase()))) return;
       event.preventDefault();
       const text = isCommand ? "" : event.key === "Enter" ? "\r" : event.key.length === 1 ? event.key : "";

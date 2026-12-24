@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Stay signed in: one room signs in, later ones find themselves signed in, as in a browser closed and opened again.
+// Staying signed in: one room signs in, and later rooms are signed in too, like a browser that is closed and reopened.
 import { afterAll, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -48,7 +48,7 @@ function folder(name: string) {
 const SEE = `bun -e 'import { page } from "belljar"; console.log(await page.evaluate(async () => [await (await fetch("/who")).text(), localStorage.who, await get()].join(" | ")))'`;
 const SIGN_IN = `bun -e 'import { page } from "belljar"; await page.goto("${start}sign-in"); await page.evaluate(async () => { localStorage.who = "ada"; await put("ada"); })'`;
 
-test("a login goes from room to room, and only to those that ask for it", async () => {
+test("a login is passed on to later rooms, but only to those that ask for it", async () => {
   const [one, two, three] = [folder("one"), folder("two"), folder("three")];
   await one("open", start, "--login", "ada");
   expect(await one("run", SEE)).toBe("nobody |  |");
@@ -58,14 +58,14 @@ test("a login goes from room to room, and only to those that ask for it", async 
   expect(await two("run", SEE)).toBe("session=ada; remember=ada | ada | ada");
   expect(await three("run", SEE)).toBe("nobody |  |");
   await Promise.all([two("close"), three("close")]);
-  // Whoever reads it is signed in: that is this user only.
+  // Whoever can read these files is signed in, so only this user may read them.
   const place = join(base, "home", "logins", "ada");
   expect(
     [place, join(place, "cookies.json")].map((path) => (statSync(path).mode & 0o777).toString(8)),
   ).toEqual(["700", "600"]);
 }, 60_000);
 
-test("a room whose browser dies ends, and the login is as it was", async () => {
+test("a room ends when its browser is killed, and the saved login does not change", async () => {
   const [one, two] = [folder("dies"), folder("after")];
   await one("open", start, "--login", "ben");
   await one("run", SIGN_IN);
@@ -85,14 +85,14 @@ test("a room whose browser dies ends, and the login is as it was", async () => {
   await two("close");
 }, 60_000);
 
-test("of rooms with one login the first saves it, and the others say from the start that they do not", async () => {
+test("if several rooms use one login, the first saves it, and the others say when they open that they do not", async () => {
   const [one, two, three] = [folder("first"), folder("second"), folder("third")];
   expect(await one("open", start, "--login", "eve")).toContain('There is no saved login "eve" yet');
   const second = await two("open", start, "--login", "eve");
   expect(second).toContain('Another open room has the login "eve" too and will save it');
   await one("run", SIGN_IN);
   await one("close");
-  // Nobody signed in here, and it ends last.
+  // Nobody signed in here, and this room ends last.
   await two("close");
   const log = readFileSync(join(base, "second", "requests.jsonl"), "utf8")
     .trim()
@@ -106,7 +106,7 @@ test("of rooms with one login the first saves it, and the others say from the st
   await three("close");
 }, 60_000);
 
-test("a login whose saving was cut off between old and new is whole again", async () => {
+test("a login is restored if saving it was interrupted between the old and the new version", async () => {
   const one = folder("cut");
   await one("open", start, "--login", "zoe");
   await one("run", SIGN_IN);
@@ -118,7 +118,7 @@ test("a login whose saving was cut off between old and new is whole again", asyn
   await one("close");
 }, 60_000);
 
-test("a login that could not be saved is said, and the one before stays", async () => {
+test("a login that could not be saved is reported, and the previous version stays", async () => {
   const one = folder("full");
   await one("open", start, "--login", "kim");
   await one("run", SIGN_IN);
@@ -133,7 +133,7 @@ test("a login that could not be saved is said, and the one before stays", async 
   await one("close");
 }, 60_000);
 
-test("a name for a login is a name, not a path", async () => {
+test("the name of a login cannot be a path", async () => {
   const one = folder("name");
   for (const name of ["../x", "a/b", "."])
     await expect(one("open", start, "--login", name)).rejects.toThrow("Not a name for a login");

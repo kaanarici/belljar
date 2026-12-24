@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// The room's own connection to Chrome: a pipe with the DevTools protocol, on which a message ends with a zero byte.
-// Chrome lets every request pass once nobody listens there, so when this connection ends, the room has to end too.
+// The room's own connection to Chrome: the DevTools protocol over a pipe, with a zero byte after each message. Without
+// this connection Chrome no longer holds requests back, so when it ends, the room has to end too.
 import type { Readable, Writable } from "node:stream";
 
 export type Params = Record<string, unknown>;
@@ -14,14 +14,14 @@ interface Waiting {
   readonly reject: (error: Error) => void;
 }
 
-/** A request with an upload of some 200 MB. More would not fit into the memory of a small server. */
+/** Allows a request with an upload of some 200 MB. More would not fit into the memory of a small server. */
 const MAX_MESSAGE = 512 * 1024 * 1024;
 const LARGE = 1024 * 1024;
 
-/** Chrome tells what a request carries as text and as bytes. For large ones the bytes will do, for half the memory. */
+/** Chrome reports the body of a request as text and as bytes. For large ones, dropping the text halves the memory. */
 function withoutText(message: Buffer): Buffer {
   if (message.length < LARGE || !message.subarray(0, 40).includes("Fetch.requestPaused")) return message;
-  // Neither can be in what a page wrote: there the quotes are escaped.
+  // A page cannot fake these markers, because quotes in its own text are escaped.
   const [before, after] = ['"postData":"', '","hasPostData":'];
   const from = message.indexOf(before);
   const to = message.indexOf(after, from);
@@ -33,7 +33,7 @@ export class DevTools {
   readonly #listeners: Listener[] = [];
   readonly #waiting = new Map<number, Waiting>();
   readonly #ended = Promise.withResolvers<string | undefined>();
-  /** Once it is over; with the reason, if that is not Chrome's end. */
+  /** Resolves when the connection ends, with the reason if that is not the end of Chrome. */
   readonly ended = this.#ended.promise;
   #isOver = false;
   #lastId = 0;
@@ -61,7 +61,7 @@ export class DevTools {
     }
   }
 
-  /** Every event of the browser and of each target it is attached to. */
+  /** Receives every event of the browser and of each target that the room is attached to. */
   listen(listener: Listener): void {
     this.#listeners.push(listener);
   }

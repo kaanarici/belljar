@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
-// Which sites a room reaches. "https://shop.example" is that origin, "shop.example" the site on http and https,
-// "*.shop.example" everything under it too, "*" every public site.
+// The sites a room may reach. "https://shop.example" allows only that origin, "shop.example" the host on http and
+// https, "*.shop.example" the host and all its subdomains, and "*" every public site.
 import { isLoopbackHost } from "./ip.ts";
 
 interface Site {
   readonly host: string;
   readonly isWild: boolean;
-  /** None for both of the web's own. */
+  /** Undefined allows both default ports, 80 and 443. */
   readonly port?: number;
 }
 
 export const portOf = (url: URL) => Number(url.port) || (url.protocol === "https:" ? 443 : 80);
-/** A host as one name: without the brackets of IPv6, capitals and the last dot. */
+/** Normalizes a host: lowercase, without the brackets of IPv6 and without a trailing dot. */
 export const hostName = (host: string) =>
   host
     .toLowerCase()
@@ -19,7 +19,7 @@ export const hostName = (host: string) =>
     .replace(/\.$/, "");
 
 const EVERY = "*";
-/** Why a site is refused that is not on the list. Whoever hears it can be told how to add one. */
+/** The reason given when a site is not on the list. Callers compare with it, to explain how to add the site. */
 export const NOT_ALLOWED = "not a site of this room";
 
 function parseSite(entry: string): Site {
@@ -50,7 +50,7 @@ export class Allowlist {
         (host === site.host || (site.isWild && host.endsWith(`.${site.host}`))),
     );
   }
-  /** Whether this host itself is listed, and not only covered by a pattern. */
+  /** Whether this exact host is listed, and not only matched by a wildcard. */
   listsHost(host: string): boolean {
     return this.#sites.some((site) => !site.isWild && site.host === hostName(host));
   }

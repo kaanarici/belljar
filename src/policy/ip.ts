@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Which addresses are public. Whatever dials out asks here about every resolved address.
+// Which addresses are public. Everything that opens a connection checks each resolved address here.
 import { BlockList, isIP, isIPv4 } from "node:net";
 
 function addresses(...ranges: readonly string[]): (ip: string) => boolean {
@@ -8,7 +8,7 @@ function addresses(...ranges: readonly string[]): (ip: string) => boolean {
     const [start = "", bits] = range.split("/");
     list.addSubnet(start, Number(bits), isIPv4(start) ? "ipv4" : "ipv6");
   }
-  // An IPv4-mapped IPv6 address is held against the IPv4 ranges.
+  // BlockList checks an IPv4-mapped IPv6 address against the IPv4 ranges.
   return (ip) => list.check(ip, isIPv4(ip) ? "ipv4" : "ipv6");
 }
 
@@ -36,7 +36,7 @@ const reserved = addresses(
   "ff00::/8",
 );
 
-/** Drops the brackets and zone of a URL host. */
+/** Strips the brackets and the zone from a URL host. */
 const bare = (raw: string) =>
   raw
     .trim()
@@ -49,7 +49,7 @@ export function ipBytes(raw: string): Uint8Array | undefined {
   const ip = bare(raw);
   if (isIPv4(ip)) return Uint8Array.from(ip.split("."), Number);
   if (!isIP(ip)) return undefined;
-  // A URL host is the canonical form: hex groups only, at most one `::`.
+  // URL normalizes the address: hex groups only, at most one `::`.
   const sides = new URL(`http://[${ip}]`).hostname.slice(1, -1).split("::");
   const [head = [], tail = []] = sides.map((side) => (side ? side.split(":") : []));
   const zeros = Array<string>(8 - head.length - tail.length).fill("0");
@@ -59,11 +59,11 @@ export function ipBytes(raw: string): Uint8Array | undefined {
 
 const isIpLiteral = (host: string): boolean => isIP(bare(host)) !== 0;
 export const isLoopbackIp = (raw: string): boolean => isIpLiteral(raw) && loopback(bare(raw));
-/** `localhost` and what is under it, or a loopback address literal. */
+/** `localhost`, any name under it, or a loopback address. */
 export const isLoopbackHost = (host: string): boolean =>
   /^(?:.+\.)?localhost\.?$/i.test(host.trim()) || isLoopbackIp(host.replace(/\.$/, ""));
 
-/** True for everything that is not a public address, and for text that is no address at all. */
+/** True for every address that is not public, and for text that is not an address at all. */
 export function isPrivateOrReservedIp(raw: string): boolean {
   const bytes = ipBytes(raw);
   if (!bytes) return true;

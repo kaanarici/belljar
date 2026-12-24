@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// One Chrome with a profile of its own. Everything it sends goes to the egress proxy; on Linux it reaches nothing else.
+// One Chrome with its own profile. Everything it sends goes to the egress proxy; on Linux it can reach nothing else.
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -17,13 +17,13 @@ const PLACES = [
 ];
 const CONTROL = "control.sock";
 const START_MS = 20_000;
-/** They send requests that no interceptor is told of, some of them a minute later, or change addresses on the way. */
+/** These send requests that are never offered for interception, some of them a minute later, or rewrite addresses. */
 const OFF = [
   ...["Translate", "OptimizationHints", "MediaRouter", "DialMediaRouteProvider", "HttpsUpgrades"],
   ...["HttpsFirstBalancedMode", "WebPaymentsJustInTimePaymentApp", "BackgroundFetch"],
-  // These send by themselves what a site asks for in a header, past the request gate.
+  // These send requests on their own when a site asks for them in a header, bypassing the request gate.
   ...["Reporting", "NetworkErrorLogging", "DeviceBoundSessions"],
-  // Chrome's own calls to its maker. The proxy stops them, unless the room may go to the same place.
+  // Chrome's own requests to Google. The proxy stops them, unless the room allows the same site.
   ...["NetworkTimeServiceQuerying", "AimEnabled", "PreconnectToSearch", "AutofillServerCommunication"],
 ];
 const PREFERENCES = {
@@ -36,9 +36,9 @@ const PREFERENCES = {
 };
 
 export interface Chrome {
-  /** The room's own connection. When the room is gone Chrome ends with it. */
+  /** The room's own connection. When the room's process is gone, Chrome ends too. */
   readonly pipe: Pipe;
-  /** Where the connections of programs begin, for the room only. */
+  /** Where the connections for programs lead. Only the room may use it directly. */
   readonly address: string;
   readonly pid: number;
   readonly ended: Promise<unknown>;
@@ -47,15 +47,15 @@ export interface Chrome {
 
 interface ChromeOptions {
   readonly profile: string;
-  /** Where the egress proxy listens; on Linux at a socket file. */
+  /** Where the egress proxy listens; on Linux, a socket file. */
   readonly proxy: Endpoint;
-  /** On Linux: the folders of its uploads and its downloads. */
+  /** On Linux: the folders it may read for uploads, and write for downloads. */
   readonly reads: readonly string[];
   readonly writes: readonly string[];
   readonly hasExtension: boolean;
 }
 
-/** In its sandbox Chrome has every port to itself, and short paths: Linux takes no long ones for sockets. */
+/** In its sandbox Chrome has all ports to itself. The paths are short because Linux limits those of socket files. */
 const BOXED = { proxyPort: 3128, controlPort: 9222, proxy: "/run/proxy.sock", profile: "/profile" };
 
 export async function startChrome(options: ChromeOptions): Promise<Chrome> {
@@ -95,18 +95,18 @@ export async function startChrome(options: ChromeOptions): Promise<Chrome> {
     ...["--no-first-run", "--no-default-browser-check", "--no-pings", "--disable-sync"],
     ...["--use-mock-keychain", "--password-store=basic", "--disable-breakpad"],
     ...["--disable-background-networking", "--disable-component-update", "--disable-domain-reliability"],
-    // With pages kept for going back to, Playwright's page.goBack() never ends.
+    // With the back/forward cache, Playwright's page.goBack() never returns.
     "--disable-back-forward-cache",
-    // They take a quarter of its memory, and nobody in a room has a use for them.
+    // These take a quarter of Chrome's memory and are of no use in a room.
     "--disable-component-extensions-with-background-pages",
-    // A page behind another would nearly stand still on a busy computer.
+    // Otherwise a page in the background nearly stops on a busy computer.
     ...["--disable-renderer-backgrounding", "--disable-background-timer-throttling"],
-    // WebGL for computers without a graphics card.
+    // Provides WebGL on computers without a graphics card.
     ...["--enable-unsafe-swiftshader", "--window-size=1280,800", "--enable-automation"],
     ...(hasExtension ? ["--enable-unsafe-extension-debugging"] : []),
     `--disable-features=${OFF.join(",")}`,
     "--enable-features=SkipListAccountsWithoutGaiaCookies",
-    // Without a window Chrome calls itself something else.
+    // Without a window, Chrome would identify itself as HeadlessChrome.
     `--user-agent=Mozilla/5.0 (${system}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`,
     "about:blank",
   ];
@@ -119,7 +119,7 @@ export async function startChrome(options: ChromeOptions): Promise<Chrome> {
   const { pid } = child;
   const ended = new Promise((resolve) => child.once("exit", resolve).once("error", resolve));
   if (!pid) throw new Error(`Chrome did not start: ${program}`);
-  // For whoever has to end it when this process cannot.
+  // Lets another process end Chrome if this one cannot.
   writeFileSync(`${profile}.pid`, String(pid));
   const kill = () => {
     stop(pid);
@@ -137,7 +137,7 @@ export async function startChrome(options: ChromeOptions): Promise<Chrome> {
   throw new Error(isSandboxRefused(said) ? SANDBOX_REFUSED : `Chrome did not start.\n${said}`);
 }
 
-/** Chrome writes down the port it chose. */
+/** Chrome writes the port that it chose into a file. */
 function readAddress(profile: string): string | undefined {
   const file = join(profile, "DevToolsActivePort");
   const [port, path] = existsSync(file) ? readFileSync(file, "utf8").split("\n") : [];
@@ -151,23 +151,23 @@ async function askBoxed(controlFile: string): Promise<string | undefined> {
   return `ws+unix://${controlFile}:${new URL(webSocketDebuggerUrl).pathname}`;
 }
 
-/** Ends the Chrome of a room at `home` whose process is gone, if it still `isTheirs`. Returns once nothing of it runs. */
+/** Ends the Chrome of the room at `home`, whose process is gone, if `isTheirs` still holds. Waits up to a second. */
 export function stopChromeOf(home: string, isTheirs: () => boolean): void {
   let pid = 0;
   try {
     pid = Number(readFileSync(join(home, "profile.pid"), "utf8"));
   } catch {
-    // It had none yet, or somebody else is clearing it away.
+    // Chrome had not started yet, or another process is already removing the room.
     return;
   }
-  // The number may be somebody else's by now, but not with the room's place in its command.
+  // The process ID may have been reused, but not by a command that contains the path of this room.
   const { stdout } = Bun.spawnSync(["ps", "-ww", "-o", "command=", "-p", String(pid)]);
   if (!stdout.toString().includes(home) || !isTheirs()) return;
   stop(pid);
   for (let i = 0; i < 100 && isAlive(-pid); i++) Bun.sleepSync(10);
 }
 
-/** Its helpers write for a moment after it is gone. */
+/** Retries, because Chrome's helper processes still write for a moment after it has ended. */
 export function removeProfile(profile: string): void {
   for (let i = 0; i < 50 && existsSync(profile); i++)
     try {

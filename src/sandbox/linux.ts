@@ -1,35 +1,35 @@
 // SPDX-License-Identifier: Apache-2.0
-// The sandbox on Linux: namespaces of its own, made by bubblewrap. In it are the folders it is given and no network but
-// the connections it is given. The programs of a room run in one, and its Chrome in another.
+// The sandbox on Linux: separate namespaces, created by bubblewrap. It has only the folders it is given, and no network
+// except the connections it is given. The programs of a room run in one sandbox, and its Chrome in another.
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import type { Forward } from "./port-forwarder.ts";
 
-/** Where programs, their libraries and what every program asks for are. */
+/** Where programs, their libraries and the configuration files that every program reads are. */
 const TOOLS =
   `/usr /bin /sbin /lib /lib64 /etc/alternatives /etc/fonts /etc/group /etc/ld.so.cache /etc/ld.so.conf
   /etc/ld.so.conf.d /etc/localtime /etc/nsswitch.conf /etc/passwd /etc/ssl`.split(/\s+/);
 
-/** The same path in the sandbox as outside, or another. */
+/** A path that is the same inside the sandbox as outside, or a pair of different ones. */
 type Place = string | readonly [outside: string, inside: string];
 
 interface LinuxSandbox {
   readonly reads: readonly Place[];
   readonly writes: readonly Place[];
-  /** Within what it writes, what it only reads. */
+  /** Paths within `writes` that are read-only. */
   readonly keeps?: readonly string[];
   readonly forwards: readonly Forward[];
-  /** Files that are open for the command, by number: 3, 4 and so on. */
+  /** The file descriptors to pass to the command: 3, 4 and so on. */
   readonly pipes?: readonly number[];
   readonly at: string;
 }
 
-/** Links on the way to a tool: those among the system's tools are there already. */
+/** Recreates a symbolic link to a tool, unless it is among the system's tools, which are mounted already. */
 const link = (path: string) =>
   TOOLS.some((tools) => path.startsWith(`${tools}/`)) ? [] : ["--symlink", realpathSync(path), path];
 const isLink = (place: Place) => typeof place === "string" && lstatSync(place).isSymbolicLink();
 
-/** Ubuntu lets only programs it knows make boxes, and newer ones bubblewrap too, but no browser in its box. */
+/** Ubuntu restricts which programs may create namespaces. Newer versions allow bubblewrap, but no browser inside it. */
 export const isSandboxRefused = (said: string) =>
   /^bwrap: .*(?:RTM_NEWADDR|uid map|new namespace|not permitted)|SUID sandbox helper|No usable sandbox/m.test(
     said,
@@ -45,7 +45,7 @@ const outside = (place: Place) => (typeof place === "string" ? place : place[0])
 const bind = (how: string, places: readonly Place[]) =>
   places.flatMap((place) => (typeof place === "string" ? [how, place, place] : [how, ...place]));
 
-/** What to put before a command so that it runs in the sandbox. */
+/** Returns the arguments that go before a command to run it in the sandbox. */
 export function linuxSandbox({
   reads,
   writes,

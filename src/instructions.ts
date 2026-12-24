@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// What whoever works in a room has to know, and nothing on how to work.
+// What an agent or a person has to know to work in a room, without advice on how to work.
 import type { RoomRequest } from "./options.ts";
 import { REQUEST_LOG } from "./storage/request-log.ts";
 import type { RoomState } from "./supervision/rooms.ts";
 
-/** `runner` is how a command is run in the room. Without a room yet, it says what one will be. */
+/** `runner` says how to run a command in the room. Without a `room`, the text describes one that is not open yet. */
 export function instructions(
   { start, allow = [], secrets = [], requests, login }: RoomRequest,
   runner: string,

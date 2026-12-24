@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// The parts around Chrome without Chrome: in its place is a stand-in that says and refuses what a test wants, also what
-// the real one does once in a long while.
+// The parts around Chrome, tested without Chrome: a fake returns and rejects whatever a test needs, including what the
+// real one does only rarely.
 import { expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -41,7 +41,7 @@ const paused = (url: string, headers = {}) => ({
   request: { url, method: "GET", headers },
 });
 
-test("a request goes on only once it is in the log", async () => {
+test("a request is sent only after it has been logged", async () => {
   const { log, read } = newLog();
   let logged = "";
   const { devtools, sent, say } = standIn((method) => {
@@ -60,7 +60,7 @@ test("a request goes on only once it is in the log", async () => {
   expect(logged).toContain(`"url":"${SITE}/order"`);
 });
 
-test("a request does not go on if anything fails while it is looked at", async () => {
+test("a request is not sent if checking it fails", async () => {
   const { log } = newLog();
   const { devtools, sent, say } = standIn();
   const secrets = new Secrets([]);
@@ -70,7 +70,7 @@ test("a request does not go on if anything fails while it is looked at", async (
   expect(sent).toEqual(["Fetch.failRequest"]);
 });
 
-test("nor if Chrome does not take what was changed in it", async () => {
+test("a request is not sent if Chrome rejects the changes to it", async () => {
   const { log } = newLog();
   const { devtools, sent, say } = standIn((method) => {
     if (method === "Fetch.continueRequest") throw new Error("Invalid header");
@@ -87,7 +87,7 @@ test("nor if Chrome does not take what was changed in it", async () => {
   expect(sent).toEqual(["Fetch.continueRequest", "Fetch.failRequest"]);
 });
 
-test("nothing is recorded while a person has the browser", async () => {
+test("a paused recorder saves no pictures", async () => {
   const { devtools, say } = standIn(() => ({ frameTree: { frame: { url: SITE } } }));
   const folder = join(base, "recording");
   const recorder = new Recorder(folder, devtools);
@@ -97,13 +97,13 @@ test("nothing is recorded while a person has the browser", async () => {
   await say("Page.screencastFrame", { data: "", sessionId: 1 });
   expect(pictures()).toBe(0);
   recorder.isPaused = false;
-  // One of what they left may still wait to be kept: the next change of the page is theirs no more.
+  // Wait for the pause between two pictures, so that the next one is no longer from the person's time.
   await Bun.sleep(600);
   await say("Page.screencastFrame", { data: "", sessionId: 2 });
   expect(pictures()).toBe(1);
 });
 
-test("a site chooses neither where a download goes nor the name of one that is there", async () => {
+test("a site can neither choose where a download is stored nor overwrite an existing file", async () => {
   const folder = join(base, "downloads");
   await Bun.write(join(folder, "report.csv"), "an older one");
   const filed: string[] = [];
@@ -122,7 +122,7 @@ test("a site chooses neither where a download goes nor the name of one that is t
   expect(names.at(-1)).toMatch(/^report \(\d\)\.csv$/);
   writeFileSync(join(folder, "6"), "a new one");
   await say("Browser.downloadProgress", { guid: "6", state: "completed" });
-  // Chrome says that it is there, and it is not.
+  // Chrome reports that this file is complete, but it does not exist.
   await say("Browser.downloadProgress", { guid: "4", state: "completed" });
   expect(filed).toEqual([`downloads/${names.at(-1)}`, "downloads/Q4_1_.csv lost"]);
   expect(readFileSync(join(folder, "report.csv"), "utf8")).toBe("an older one");

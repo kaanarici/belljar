@@ -21,7 +21,7 @@ export interface Totp {
   now(): string;
 }
 
-/** Nothing if the text is not the address of an authenticator. */
+/** Returns undefined if the text is not an otpauth:// address. */
 export function totpOf(text: string): Totp | undefined {
   if (!text.startsWith("otpauth://")) return undefined;
   const { host, searchParams } = new URL(text);

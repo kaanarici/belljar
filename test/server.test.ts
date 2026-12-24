@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// A server as its callers see it: over HTTP and CDP only, from a process of its own.
+// A server as its clients see it: only over HTTP and CDP, and running in a separate process.
 import { afterAll, afterEach, expect, test } from "bun:test";
 import { mkdirSync, readdirSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -9,7 +9,7 @@ import { CLI, newBase } from "./help.ts";
 const KEY = "a-key-for-these-tests";
 const VALUE = "correct-horse-7";
 const base = newBase();
-// By a link, as a home folder can be one: the walls go by real paths.
+// Through a symbolic link, as a home folder can be one: the sandbox works with real paths.
 mkdirSync(join(base, "real"));
 symlinkSync(join(base, "real"), join(base, "home"));
 const env = { ...process.env, BELLJAR_HOME: join(base, "home"), BELLJAR_KEY: KEY };
@@ -21,7 +21,7 @@ const site = Bun.serve({
   async fetch(request) {
     const { pathname } = new URL(request.url);
     if (request.method === "POST") got.push(await request.text());
-    // Another one each time, under one name.
+    // A new report each time, always with the same file name.
     if (pathname === "/report")
       return new Response(`report ${++reports}`, {
         headers: { "content-disposition": 'attachment; filename="report.csv"' },
@@ -34,7 +34,7 @@ const site = Bun.serve({
 const start = `http://127.0.0.1:${site.port}/`;
 const port = 20_000 + Math.floor(Math.random() * 20_000);
 const at = `http://127.0.0.1:${port}`;
-/** The name others know it by, which its links have. */
+/** The public address of the server, which its links use. */
 const named = `http://localhost:${port}`;
 const authorization = `Bearer ${KEY}`;
 
@@ -82,7 +82,7 @@ async function run(link: string, command: string, body?: string) {
 const end = (link: string) => fetch(link, { method: "DELETE" });
 
 let server = await serve(port, "--private", "--address", `${named}/`);
-/** One test that fails must not take the rooms of the next. */
+/** Closes all rooms, so that a test that failed does not leave the next one without free rooms. */
 afterEach(async () => {
   const headers = { authorization };
   const { rooms } = (await (await fetch(`${at}/rooms`, { headers })).json()) as { rooms: { id: string }[] };
@@ -93,7 +93,7 @@ afterAll(() => {
   site.stop(true);
 });
 
-test("a program elsewhere drives the room's browser with Playwright, and its secret stays out of reach", async () => {
+test("a remote program controls the room's browser with Playwright, and never sees the secret", async () => {
   const room = await opened({ secrets: [{ name: "PASSWORD", site: start, value: VALUE }] });
   const { link, browser: address } = room;
   expect([link.startsWith(`${named}/r/`), address.startsWith(named.replace("http", "ws"))]).toEqual([
@@ -102,7 +102,7 @@ test("a program elsewhere drives the room's browser with Playwright, and its sec
   ]);
   const { out: placeholder, err } = await run(link, "printf %s $PASSWORD");
   expect(placeholder + err).toMatch(/^PASSWORD_\w+$/);
-  // Whoever types from elsewhere has it from the answer.
+  // The response has the placeholder too, for remote programs.
   expect(room.secrets).toEqual({ PASSWORD: placeholder });
   const browser = await chromium.connectOverCDP(address);
   const page = browser.contexts()[0]!.pages()[0]!;
@@ -113,14 +113,14 @@ test("a program elsewhere drives the room's browser with Playwright, and its sec
   );
   expect(got.at(-1)).toBe(`password=${VALUE}`);
   await browser.close();
-  // The page is as it was left, for whoever comes next.
+  // The next program finds the page as this one left it.
   const again = await run(link, `bun -e 'import { page } from "belljar"; console.log(await page.title())'`);
   expect(again.out).toBe("Site /\n");
   expect(again.exit).toBe(0);
   await end(link);
 }, 30_000);
 
-test("a script elsewhere uploads its files and gets what the browser downloaded", async () => {
+test("a remote script can upload its own files and fetch what the browser downloaded", async () => {
   const { link, browser } = await opened();
   const far = await chromium.connectOverCDP(browser);
   const page = far.contexts()[0]?.pages()[0];
@@ -132,7 +132,7 @@ test("a script elsewhere uploads its files and gets what the browser downloaded"
   expect(await page.locator("input").evaluate((input: HTMLInputElement) => input.files?.[0]?.text())).toBe(
     "from here",
   );
-  // As soon as the script hears that it is there, by the name it hears: each time the one it asked for.
+  // The file is there as soon as the script is told so, under the name it is told, and is the one just requested.
   const report = async () => {
     const [download] = await Promise.all([page.waitForEvent("download"), page.click("a")]);
     expect(await download.failure()).toBeNull();
@@ -142,7 +142,7 @@ test("a script elsewhere uploads its files and gets what the browser downloaded"
   expect(await report()).toEqual(["report.csv", "report 1"]);
   expect(await report()).toEqual(["report (1).csv", "report 2"]);
   expect(await report()).toEqual(["report (2).csv", "report 3"]);
-  // Two at once have two names from the start.
+  // Two simultaneous downloads have different names from the start.
   const both: string[] = [];
   page.on("download", (download) => both.push(download.suggestedFilename()));
   await page.evaluate((url) => {
@@ -155,7 +155,7 @@ test("a script elsewhere uploads its files and gets what the browser downloaded"
   await end(link);
 }, 30_000);
 
-test("files go in and out, and only those a program in the room could reach", async () => {
+test("files can be written and read over HTTP, but only those that a program in the room could access", async () => {
   const { link } = await opened();
   const bytes = Uint8Array.from({ length: 300_000 }, (_, i) => i % 251);
   expect((await fetch(`${link}/files/in/a%20b.bin`, { method: "PUT", body: bytes })).status).toBe(204);
@@ -163,17 +163,17 @@ test("files go in and out, and only those a program in the room could reach", as
   expect(await (await fetch(`${link}/files/`)).text()).toContain("in/\n");
   expect(await (await fetch(`${link}/files/requests.jsonl`)).text()).toContain(start);
   expect((await fetch(`${link}/files/none`)).status).toBe(404);
-  // Whoever sends the command as the body would otherwise hear that all went well.
+  // A client that sends the command as the body would otherwise believe that it ran.
   const nothing = await fetch(`${link}/run`, { method: "POST", body: "echo hi" });
   expect([nothing.status, await nothing.text()]).toEqual([400, expect.stringContaining("/run?command=")]);
-  // Of the way to its folder a room sees the names at most.
+  // At most, a program sees the names of the folders above its own.
   expect((await fetch(`${link}/files/..%2F..%2Frooms`)).status).toBe(404);
   const above = await fetch(
     `${link}/files/${encodeURIComponent(`../../../../../../../../../..${base}/home`)}`,
   );
   expect((await above.text()).trim()).not.toContain("rooms");
   expect((await fetch(`${link}/files/requests.jsonl`, { method: "PUT", body: "gone" })).status).toBe(409);
-  // A pipe never ends by itself: whoever reads it would wait for good.
+  // Reading a named pipe would never end.
   await run(link, "mkfifo pipe");
   expect((await fetch(`${link}/files/pipe`)).status).toBe(404);
   expect((await run(link, "wc -c", "12345")).out.trim()).toBe("5");
@@ -182,13 +182,13 @@ test("files go in and out, and only those a program in the room could reach", as
   await end(link);
 }, 30_000);
 
-test("a link opens its own room only, and only the key opens new ones", async () => {
+test("a link gives access to its own room only, and only the key can open new rooms", async () => {
   const [one, two] = await Promise.all([opened(), opened()]);
   expect((await open()).status).toBe(503);
   await fetch(`${one.link}/files/mine.txt`, { method: "PUT", body: "one" });
   expect((await fetch(`${two.link}/files/mine.txt`)).status).toBe(404);
   const id = one.link.split("/").at(-1);
-  // The neighbour is not there for programs in the other room, neither its files nor its browser.
+  // Programs in the other room can see neither the files nor the processes of this one.
   const { out } = await run(
     two.link,
     `ls -R ${base}/home 2>&1 | grep -c mine.txt; ps ax 2>/dev/null | grep -c ${id}x`,
@@ -205,7 +205,7 @@ test("a link opens its own room only, and only the key opens new ones", async ()
   expect((await fetch(one.link)).status).toBe(410);
 }, 30_000);
 
-test("a server's own computer and network are no site of its rooms unless it says so", async () => {
+test("rooms cannot reach the server's own computer or network unless it was started with --private", async () => {
   const careful = await serve(port + 1);
   const said: string[] = [];
   for (const place of [start, "http://localhost:22/", "http://169.254.169.254/latest", "http://10.0.0.1/"]) {
@@ -225,7 +225,7 @@ test("a server's own computer and network are no site of its rooms unless it say
   ]);
 }, 30_000);
 
-test("what is wrong with a request for a room is said in a sentence", async () => {
+test("an invalid request for a room gets an error that says what is wrong", async () => {
   const said = async (body: object) => ((await (await open(body)).json()) as { error: string }).error;
   expect(await said({ start: "news.ycombinator.com" })).toBe(
     '"start" has to be an address that begins with https:// or http://',
@@ -243,11 +243,11 @@ test("what is wrong with a request for a room is said in a sentence", async () =
   expect(await said({ mayBePrivate: true })).toStartWith('A room has no "mayBePrivate"');
 });
 
-test("what a room left can be read after it, not changed, until somebody is done with it", async () => {
+test("the files of a closed room can be read but not changed, until they are deleted", async () => {
   const { link } = await opened();
   await fetch(`${link}/files/result.csv`, { method: "PUT", body: "1,2" });
   expect((await fetch(`${link}/files`, { method: "DELETE" })).status).toBe(409);
-  // A service that always closes does no harm, however often it does.
+  // Closing a room several times does no harm.
   for (let i = 0; i < 3; i++) expect((await end(link)).status).toBe(204);
   expect(await (await fetch(`${link}/files/result.csv`)).text()).toBe("1,2");
   expect(await (await fetch(`${link}/files/`)).text()).toContain("requests.jsonl\n");
@@ -266,11 +266,11 @@ test("what a room left can be read after it, not changed, until somebody is done
   expect(await (await fetch(`${link}/files/result.csv`)).text()).toBe("1,2");
   expect((await fetch(`${link}/files`, { method: "DELETE" })).status).toBe(204);
   expect((await fetch(`${link}/files/result.csv`)).status).toBe(404);
-  // Whoever has no link learns nothing, not even that there was a room.
+  // Without a valid link, the response does not even reveal that a room existed.
   expect((await fetch(`${at}/r/none`)).status).toBe(404);
 });
 
-test("whoever opened rooms finds them again by their notes, and learns why one is over", async () => {
+test("open rooms can be found by their notes, and a closed one says why it ended", async () => {
   const headers = { authorization };
   const [mine, late] = await Promise.all([opened({ note: "job 17" }), opened({ minutes: 0.03 })]);
   const { rooms, most } = (await (await fetch(`${at}/rooms`, { headers })).json()) as {
@@ -290,13 +290,13 @@ test("whoever opened rooms finds them again by their notes, and learns why one i
   expect((await fetch(at)).status).toBe(200);
 }, 30_000);
 
-test("a room nobody uses ends, and one that is used does not", async () => {
-  // One command that takes longer than the room may be idle.
+test("an unused room ends, and one that is in use does not", async () => {
+  // A command that takes longer than the idle limit.
   const { link: busy } = await opened({ idle: 0.02 });
   expect((await run(busy, "sleep 3; echo through")).out).toBe("through\n");
   await end(busy);
   const [used, left] = await Promise.all([opened({ idle: 0.02 }), opened({ idle: 0.02 })]);
-  // Commands so short that nobody sees them run count as well.
+  // Commands that are too short to be seen running count as use too.
   for (let i = 0; i < 4; i++) {
     await run(used.link, "true");
     await Bun.sleep(700);
@@ -312,7 +312,7 @@ test("a room nobody uses ends, and one that is used does not", async () => {
   expect((await fetch(used.link)).status).toBe(410);
 }, 30_000);
 
-test("saved logins are listed and forgotten with the key only, and not while a room would save them again", async () => {
+test("saved logins can be listed and deleted only with the key, and not deleted while a room will save them again", async () => {
   const headers = { authorization };
   const { link } = await opened({ login: "ada@shop" });
   const early = await fetch(`${at}/logins`, { headers });
@@ -336,10 +336,10 @@ test("saved logins are listed and forgotten with the key only, and not while a r
   expect(await (await fetch(`${at}/logins`, { headers })).json()).toEqual({ logins: [] });
 }, 30_000);
 
-test("rooms outlast the server", async () => {
+test("rooms survive a restart of the server, which deletes the files of old rooms", async () => {
   const { link } = await opened();
   await fetch(`${link}/files/kept.txt`, { method: "PUT", body: "still here" });
-  // Of rooms long gone, one ended eight days ago and one six.
+  // Two rooms from the past: one ended eight days ago, the other six.
   for (const days of [8, 6]) {
     const record = join(base, "real", "folders", `ended-${days}`, "requests.jsonl");
     mkdirSync(dirname(record));
@@ -358,7 +358,7 @@ test("rooms outlast the server", async () => {
   await end(link);
 }, 30_000);
 
-test("what a command prints arrives byte by byte, a picture too", async () => {
+test("the output of a command arrives unchanged, even if it is binary", async () => {
   const { link } = await opened();
   const picture = Uint8Array.from({ length: 200_000 }, (_, i) => (i * 7) % 256);
   const text = "é😀x".repeat(30_000);
@@ -378,7 +378,7 @@ test("what a command prints arrives byte by byte, a picture too", async () => {
   await end(link);
 }, 30_000);
 
-test("the command line works in a room of a server as in one here", async () => {
+test("the command line works with a room on a server as it does with a local one", async () => {
   const { link } = await opened();
   const child = Bun.spawn(["bun", CLI, "run", "cat > in.txt; wc -c < in.txt; exit 4"], {
     env: { ...env, BELLJAR_ROOM: link },

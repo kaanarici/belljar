@@ -1,6 +1,6 @@
 # Belljar
 
-A room is one Chrome and one folder with a sandbox around both. The room keeps the boundary: which sites, whose secrets, how long. How to work in it is up to whoever is inside.
+A room is one Chrome and one folder with a sandbox around both. The room sets the limits: which sites, which secrets, how long. How to work within them is up to the agent.
 
 - Use Bun, never npm.
 - `bun run check` runs everything: types, lint, docs and the tests, which start your local Google Chrome.
@@ -8,35 +8,35 @@ A room is one Chrome and one folder with a sandbox around both. The room keeps t
 
 ## Rules every change keeps
 
-1. **A new thing beats a plain script, and has a sentence in the README or docs.** What a script in the room can do for itself in a few lines does not belong here. No new verbs, layers or advice around the model.
-2. **Nothing gets out another way.** A new way for bytes to leave (a CDP command, a Chrome feature, a file) passes the request gate or the egress proxy, and gets a test in `test/ways-out.test.ts` that asks the far side what arrived.
-3. **A real secret value never comes in.** Not in a variable, an argument, a file or an event.
+1. **A new feature does more than a plain script could, and is described in the README or docs.** What a script in the room can do in a few lines does not belong here. No new commands, layers or advice for the model.
+2. **Nothing leaves the room unchecked.** A new way for bytes to leave (a CDP command, a Chrome feature, a file) has to pass the request gate or the egress proxy, and gets a test in `test/ways-out.test.ts` that checks at the receiving server what arrived.
+3. **The real value of a secret never enters the room.** Not in a variable, an argument, a file or an event.
 4. **Nothing is left behind.** No Chrome, process or profile outlives its room.
-5. **Say what happened.** A refusal names the site and the reason, and an error says what to do next. Code decides by data, never by such a sentence.
-6. **A rule has one home, without input or output.** It is in `src/policy/` and is tested without a browser.
+5. **Say what happened.** A refusal names the site and the reason, and an error says what to do next. Code never depends on the wording of such a message.
+6. **Each rule is in one place, and does no input or output.** That place is `src/policy/`, and the rule is tested without a browser.
 
-## A request on its way
+## How a request leaves the room
 
-1. A page asks. Chrome holds the request, and `browser/request-gate.ts` hears of it.
-2. `policy/allowlist.ts` says whether its site may be reached, and `policy/secrets.ts` which placeholders become real values.
-3. `storage/request-log.ts` writes it down. Only then does Chrome go on.
-4. Chrome connects to nothing but `network/egress-proxy.ts`, which asks the allowlist again, by host. That holds what the gate does not see too, such as WebSockets.
-5. The status comes back as an event and goes into the log. The answer itself goes to the page untouched.
+1. A page makes a request. Chrome pauses it and notifies `browser/request-gate.ts`.
+2. `policy/allowlist.ts` decides whether the site is allowed, and `policy/secrets.ts` which placeholders are replaced with real values.
+3. `storage/request-log.ts` logs the request. Only then does Chrome send it.
+4. Chrome can connect only to `network/egress-proxy.ts`, which checks the host against the allowlist again. This also covers what the gate does not see, such as WebSockets.
+5. Chrome reports the status of the response as an event. It is logged for writes and for reads that failed. The response itself reaches the page unchanged.
 
 ## Where things are
 
-`test/structure.test.ts` holds the last column.
+`test/structure.test.ts` enforces the last column.
 
-| Place in `src/`                 | What it has                                                                                                                  | What it may import  |
+| Place in `src/`                 | Contents                                                                                                                     | What it may import  |
 | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ------------------- |
 | `policy/`                       | rules: sites, addresses, secrets, one-time codes, cookies, commands that programs may send                                   | only each other     |
 | `storage/`                      | the request log, locks between processes, where Belljar keeps things                                                         | `policy/`           |
-| `network/`                      | the proxy that Chrome goes through, and where a site is                                                                      | `policy/`           |
+| `network/`                      | the egress proxy, and the lookup of a site's addresses                                                                       | `policy/`           |
 | `sandbox/`                      | a macOS profile and Linux namespaces, the programs that run in them, and copies of files out of a room                       | types of `network/` |
 | `browser/`                      | Chrome, the room's connection to it, the request gate, the proxy for programs, downloads, recording, live view, saved logins | all of the above    |
-| `room.ts`                       | puts a room together and takes it apart                                                                                      | all of the above    |
-| `supervision/`                  | a room as a process of its own, and what is done when one is killed                                                          | `room.ts`           |
-| `options.ts`                    | what somebody decides who opens a room, for every way in                                                                     | `policy/`           |
-| `cli.ts`, `server.ts`, `mcp.ts` | the three ways in; `instructions.ts` is what an agent is told                                                                | everything          |
+| `room.ts`                       | assembles a room and shuts it down                                                                                           | all of the above    |
+| `supervision/`                  | the separate process of a room, and the cleanup after one is killed                                                          | `room.ts`           |
+| `options.ts`                    | the options for opening a room, shared by all entry points                                                                   | `policy/`           |
+| `cli.ts`, `server.ts`, `mcp.ts` | the three entry points; `instructions.ts` is the text that an agent gets                                                     | everything          |
 
-Besides, `page/` is what `import { page } from "belljar"` is in a room, and `docs/` says where the sandbox ends exactly and how to move here from other browser services.
+`page/` is the package behind `import { page } from "belljar"` in a room. `docs/` has the exact limits of the sandbox, and says how to move here from other browser services.

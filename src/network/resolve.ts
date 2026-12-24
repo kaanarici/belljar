@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-// Where to connect for a site of a room. A name must not lead into the network that the room runs in.
+// Resolves a site to the addresses to connect to. A name must not lead into the network that the room runs in.
 import dns from "node:dns/promises";
 import { type Allowlist, hostName, NOT_ALLOWED } from "../policy/allowlist.ts";
 import { ipBytes, isLoopbackHost, isLoopbackIp, isPrivateOrReservedIp } from "../policy/ip.ts";
 
 export interface Reach {
   readonly allowlist: Allowlist;
-  /** Whether a site may be this computer or in its network, if it is listed as such an address itself. */
+  /** Whether a site may be this computer or in its network, provided that the address itself is listed. */
   readonly mayBePrivate: boolean;
 }
 
-/** The addresses to try, in this order; an error says why there are none. */
+/** Returns the addresses to try, in this order. Throws an error with the reason if there are none. */
 export async function resolve(rawHost: string, port: number, reach: Reach): Promise<readonly string[]> {
   const { allowlist, mayBePrivate } = reach;
   const host = hostName(rawHost);

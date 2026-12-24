@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// A person in a browser of their own watches the room's, takes it over and hands it back.
+// A person watches the room's browser from their own, takes it over and hands it back.
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -57,7 +57,7 @@ async function visit(): Promise<{
   const page = await theirs.newPage({ viewport: { width: 900, height: 700 } });
   await page.goto(new TextDecoder().decode(value).trim());
   await page.waitForFunction(() => (document.querySelector("#view") as HTMLImageElement).naturalWidth > 0);
-  // Where a point of the room's page (1280 wide) is on theirs.
+  // Converts a point on the room's page, which is 1280 wide, to its position in the person's window.
   const at = async (x: number, y: number): Promise<[number, number]> => {
     const box = (await page.locator("#view").boundingBox())!;
     const scale = box.width / 1280;
@@ -67,7 +67,7 @@ async function visit(): Promise<{
   return { page, at, said, ended: child.exited };
 }
 
-test("they watch without touching, take over while programs wait, and hand back", async () => {
+test("a person watches without affecting the page, takes over while programs wait, and hands the browser back", async () => {
   const { page, at, said, ended } = await visit();
   expect(await page.locator("#address").inputValue()).toBe(start);
   await page.mouse.click(...(await at(250, 230)));
@@ -83,7 +83,7 @@ test("they watch without touching, take over while programs wait, and hand back"
   await page.mouse.click(...(await at(250, 130)));
   await page.keyboard.type("Zoë 9");
   await page.keyboard.press("Backspace");
-  // As an input method hands over a word.
+  // The way an input method inserts a word.
   const cdp = await page.context().newCDPSession(page);
   await cdp.send("Input.insertText", { text: "日本" });
   await page.mouse.click(...(await at(250, 230)));
@@ -99,7 +99,7 @@ test("they watch without touching, take over while programs wait, and hand back"
   await page.close();
 }, 40_000);
 
-test("they see the page that opened last, and programs go on when their connection is lost", async () => {
+test("the live view shows the page that opened last, and programs continue when a person's connection is lost", async () => {
   const { page } = await visit();
   await run(`const next = await context.newPage(); await next.goto("${start.replace("one", "two")}");`);
   await page.waitForFunction(() =>
@@ -108,13 +108,13 @@ test("they see the page that opened last, and programs go on when their connecti
   await page.getByRole("button", { name: "Take over" }).click();
   await page.waitForTimeout(200);
   await page.close();
-  // For a program too that is the page.
+  // Scripts get that page as `page` too.
   expect(await values()).toBe("|Press|0");
   await run("await context.pages().find((one) => one !== page)!.reload();");
   expect(await run("console.log(new URL(page.url()).pathname)")).toBe("/one");
 }, 40_000);
 
-test("a page's question is theirs to answer while they have the browser, and the room's while they only look on", async () => {
+test("a person who has taken over answers a page's dialogs, and the room answers them while they only watch", async () => {
   await run(`await page.goto("${start}"); await page.evaluate(() => {
   b.onclick = () => { b.textContent = prompt("Who?", "nobody"); };
   setTimeout(() => { a.value = String(confirm("Sure?")); }, 1500); });`);
@@ -136,7 +136,7 @@ test("a page's question is theirs to answer while they have the browser, and the
   await ended;
 }, 40_000);
 
-test("the live view ends with its room and says why, so that nobody waits for good", async () => {
+test("the live view ends with its room and says why, so that nobody waits forever", async () => {
   const child = spawn("show");
   await child.stdout.getReader().read();
   await spawn("close").exited;

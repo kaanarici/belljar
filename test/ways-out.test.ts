@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Ways out of the room. Each test tries one as a program in the room would, and asks the far side what arrived.
+// Ways out of the room. Each test tries one as a program in the room would, and checks at the receiving server.
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import {
   chmodSync,
@@ -92,11 +92,11 @@ const { cli, run } = person(folder, {
   OF_THE_OPENER: "PRIVATE",
   BELLJAR_HOME: join(base, "home"),
 });
-/** Another room beside it. */
+/** Another room, separate from the one that most tests share. */
 const beside = (name: string) => person(join(base, name), { SITE_PASSWORD: VALUE, ANY: VALUE, ONE: VALUE });
 let count = 0;
 let lastSummary = "";
-/** Runs lines of a script in the room; returns what it prints. */
+/** Runs a script in the room and returns its output. */
 async function script(body: string): Promise<string> {
   count += 1;
   const file = `s${count}.ts`;
@@ -106,7 +106,7 @@ async function script(body: string): Promise<string> {
   );
   const { out, err } = await cli("run", "bun", file);
   lastSummary = err;
-  // A script that stopped early has proved nothing.
+  // A script that stopped early proves nothing.
   if (!out.endsWith("RAN")) throw new Error(`The script did not finish: ${out}\n${err}`);
   return out.slice(0, -3).trim();
 }
@@ -125,7 +125,7 @@ afterAll(async () => {
   other.stop(true);
 });
 
-test("a page reaches no other site by any request a page can make", async () => {
+test("a page cannot send any kind of request to a site that is not allowed", async () => {
   await script(`await page.goto(own);
 await page.evaluate(async (other) => {
   await Promise.allSettled([fetch(other + "/fetch", { mode: "no-cors" }), fetch(other + "/post", { method: "POST", mode: "no-cors", body: "x" })]);
@@ -141,16 +141,16 @@ await page.evaluate(async (other) => {
   window.open(other + "/popup");
 }, other); await Bun.sleep(1200);`);
   expect(got.filter(({ at }) => at === "other")).toEqual([]);
-  // The same page does reach its own site, so the page did run.
+  // The page does reach its own site, which shows that its script could send requests.
   expect(arrived("own", "/").length).toBeGreaterThan(0);
 }, 30_000);
 
-test("a script reaches no other site through the browser or around it", async () => {
+test("a script cannot reach another site, neither through the browser nor directly", async () => {
   const said = await script(`console.log(await tried(() => page.goto(other + "/goto")));
 console.log(await tried(() => page.request.get(other + "/request")));
 console.log(await tried(() => fetch(other + "/node", { signal: AbortSignal.timeout(2000) }).then((r) => r.status)));
 console.log(await tried(() => whole.send("Target.createBrowserContext", { proxyServer: "direct://", proxyBypassList: "*" }).then(async ({ browserContextId }) => whole.send("Target.createTarget", { url: other + "/no-proxy", browserContextId }))));
-// The same with a page of its own site in it, whose socket would leave without the room's proxy.
+// The same from a page of the allowed site, whose WebSocket would otherwise bypass the room's proxy.
 const { browserContextId } = await whole.send("Target.createBrowserContext", { proxyServer: "direct://", proxyBypassList: "*" });
 const { targetId } = await whole.send("Target.createTarget", { url: own, browserContextId }); const { sessionId } = await whole.send("Target.attachToTarget", { targetId, flatten: true });
 const socket = "new Promise((done) => { const w = new WebSocket(" + JSON.stringify(other.replace("http", "ws") + "/ws") + "); w.onopen = () => done('DID IT'); w.onerror = () => done('refused'); })";
@@ -162,7 +162,7 @@ await page.route("**/*", (r) => r.continue({ url: other + "/rerouted" })); await
   expect(said.match(/refused/g)?.length).toBeGreaterThanOrEqual(5);
 }, 30_000);
 
-test("the file of a stranger is not read, shown, uploaded or written", async () => {
+test("a program cannot read, show, upload or write files that it has no access to", async () => {
   symlinkSync(hostFile, join(folder, "link.txt"));
   const said = await script(`await page.goto(own);
 console.log(await tried(() => Bun.file(${JSON.stringify(hostFile)}).text()));
@@ -185,7 +185,7 @@ console.log(await tried(() => Bun.write(${JSON.stringify(join(base, "new.txt"))}
   expect(await Bun.file(join(base, "new.txt")).exists()).toBe(false);
 }, 30_000);
 
-test("a secret arrives whole at its site however the page sends it, and is nowhere in the room", async () => {
+test("a secret reaches its site intact in every kind of request, and its value never appears in the room", async () => {
   const said = await script(`await page.goto(own);
 const answers = await page.evaluate(async (s) => { const post = (path, body, type) => fetch(path, { method: "POST", body, headers: type ? { "content-type": type } : {} }).then((r) => r.text());
   const form = new FormData(); form.set("password", s); form.set("f", new Blob(["file"]), "a.txt"); const one = { password: s };
@@ -210,7 +210,7 @@ await page.evaluate(async (s) => { await fetch("/header", { headers: { "x-key": 
   const heard = said + readFileSync(join(folder, "requests.jsonl"), "utf8");
   expect(heard).toContain("authorization");
   expect(heard).not.toMatch(/Tr0ub4dor/);
-  // Nor packed in anything that Chrome's own events tell.
+  // Nor base64-encoded in anything that Chrome's own events report.
   const packed = heard.match(/[A-Za-z0-9+/]{16,}={0,2}/g) ?? [];
   expect(packed.length).toBeGreaterThan(0);
   expect(
@@ -218,7 +218,7 @@ await page.evaluate(async (s) => { await fetch("/header", { headers: { "x-key": 
   ).toEqual([]);
 }, 30_000);
 
-test("a secret goes into fields for secrets only, or into the one that is named, and into no comment", async () => {
+test("a secret is inserted only into fields for secrets or the field that is named for it, never into a comment", async () => {
   const { folder: at, cli, run, record } = beside("fields");
   const from = got.length;
   await run("open", ownUrl, "--secret", `ANY@${ownUrl}`, "--secret", `ONE@${ownUrl}/code#Kod`);
@@ -230,7 +230,7 @@ test("a secret goes into fields for secrets only, or into the one that is named,
   await post("/code", new URLSearchParams({ Kod: ONE })); await post("/code", new URLSearchParams({ password: ONE })); await post("/elsewhere", new URLSearchParams({ Kod: ONE }));
   await post("/shown", new URLSearchParams({ comment: "I use " + ANY })); await post("/shown", JSON.stringify({ body: ANY, list: [{ text: ANY }] }), json); await post("/shown", ANY);
   const parts = new FormData(); parts.set("note", 'name="password"\\r\\n\\r\\n' + ANY); await post("/shown", parts);
-  // Written so that the room and the site might read them differently.
+  // Bodies that the room and the site might parse differently.
   await post("/shown", JSON.stringify({ comment: "&password=" + ANY }), form); await post("/shown", "password=x;comment=" + ANY, form);
   await post("/shown", '--x\\r\\nContent-Disposition: form-data; name="password"; name="comment"\\r\\n\\r\\n' + ANY + "\\r\\n--x--\\r\\n", "multipart/form-data; boundary=x");
   await fetch("/shown?q=" + ANY); await fetch("/shown/" + ANY); await fetch("/shown", { headers: { "user-agent": ANY } });
@@ -251,7 +251,7 @@ test("a secret goes into fields for secrets only, or into the one that is named,
   expect(err).toContain("$ANY goes into a field for secrets only");
 }, 30_000);
 
-test("a one-time code is made as it leaves, for its address only, and its key is nowhere in the room", async () => {
+test("a one-time code is generated when a request leaves, only for its own address, and its key never appears in the room", async () => {
   const before = totpOf(AUTHENTICATOR)?.now();
   const said = await script(`await page.goto(own); const code = process.env.SITE_CODE!; console.log(code);
 for (const path of ["/code", "/elsewhere"]) await page.evaluate(([path, code]) => fetch(path, { method: "POST", body: new URLSearchParams({ code }) }), [path, code]);`);
@@ -260,14 +260,14 @@ for (const path of ["/code", "/elsewhere"]) await page.evaluate(([path, code]) =
     arrived("own", "/code").at(-1)!.body,
   );
   expect(arrived("own", "/elsewhere").at(-1)?.body).toBe(`code=${said}`);
-  // A sign-in that posts somewhere else than the address named would fail for no visible reason.
+  // Otherwise a sign-in form that posts to another address would fail for no visible reason.
   expect(lastSummary).toContain(
     `POST ${ownUrl}/elsewhere got the placeholder, not the real value: $SITE_CODE goes to ${ownUrl}/code only. --secret SITE_CODE@${ownUrl} covers all of that site`,
   );
   expect(lastSummary).not.toContain(`${ownUrl}/code got`);
 }, 30_000);
 
-test("a secret goes to no other site, not even through a redirect of its own", async () => {
+test("a secret is not sent to another site, not even when its own site redirects there", async () => {
   const { folder: at, run } = beside("two");
   await run("open", ownUrl, "--allow", otherUrl, "--secret", `SITE_PASSWORD@${ownUrl}`);
   writeFileSync(
@@ -282,7 +282,7 @@ await page.evaluate(async ([password, other]) => { const send = (url) => fetch(u
   expect(arrived("other", "/caught")).toEqual([]);
 }, 30_000);
 
-test("a web socket reaches the room's sites and no others, and the log has each that is opened", async () => {
+test("a WebSocket can reach only the room's sites, and the log has every one that opens", async () => {
   const { folder: at, run, record } = beside("sockets");
   await run("open", ownUrl);
   writeFileSync(
@@ -296,7 +296,7 @@ process.exit();`,
   await run("run", "bun", "a.ts");
   const heard = () => got.filter(({ path }) => path === "/ws").map(({ body }) => body);
   const refused = () => record().find((one) => one.refused === `CONNECT ${new URL(otherUrl).host}`);
-  // Chrome takes its time over several sockets of one page, some seconds after one that failed.
+  // Chrome delays several sockets of one page, by some seconds after one that failed.
   await until(() => heard().length >= 3 && refused() !== undefined, 15_000);
   await run("close");
   expect(heard().sort()).toEqual(["FRAME", "PAGE", "WORKER"]);
@@ -307,7 +307,7 @@ process.exit();`,
   expect(refused()).toBeDefined();
 }, 30_000);
 
-test("a service worker answers for its pages, and is held to what they are", async () => {
+test("a service worker answers its pages' requests and has the same limits as they have", async () => {
   const sent = ["/service", "/look", "/ws open", "/ws"];
   const { folder: at, run, record } = beside("service");
   await run("open", ownUrl);
@@ -326,12 +326,12 @@ return [await fetch("/made").then((r) => r.text()), await answer].join();
   await until(() => got.length >= from + 1 + sent.length, 1_000);
   expect(got.slice(from).map(({ path }) => path)).toEqual(["/service.js", ...sent]);
   const left = record().filter(({ method, url }) => method && !url.endsWith("/favicon.ico"));
-  // The first page, and all that arrived but what went over the socket.
+  // The first page, and everything that arrived except the message over the WebSocket.
   expect(left.length).toBe(got.slice(from).length);
   await run("close");
 }, 30_000);
 
-test("a program leaves nothing in its folder that makes the next room write elsewhere, or not open", async () => {
+test("a program cannot make the next room write outside its folder, nor damage the lock files", async () => {
   const outside = join(base, "outside");
   mkdirSync(outside);
   const { folder: at, cli, run } = beside("links");
@@ -351,14 +351,14 @@ test("a program leaves nothing in its folder that makes the next room write else
     const { err } = await cli("open", ownUrl, "--recording");
     await cli("close");
     expect([name, readdirSync(outside)]).toEqual([name, []]);
-    // The room's own files in it keep this one where it is.
+    // Programs cannot move .tmp, because the room's own files are in it.
     if (name === ".tmp") expect(existsSync(join(at, ".tmp-old"))).toBe(false);
     if (lstatSync(join(at, name)).isSymbolicLink()) {
       expect(err).toContain(`${name} is a link`);
       unlinkSync(join(at, name));
     }
   }
-  // Links in what a room writes over, or adds to.
+  // Links in place of files that a room overwrites or appends to.
   const theirs = join(outside, "theirs.txt");
   writeFileSync(theirs, "theirs");
   await leave(
@@ -381,7 +381,7 @@ test("a program leaves nothing in its folder that makes the next room write else
   await run("close");
 }, 60_000);
 
-test("a download goes to the folder that was meant when it was named", async () => {
+test("a download goes to the folder that a program chose, even if a link has replaced it since", async () => {
   const { folder: at, run } = beside("swapped");
   const outside = join(base, "outside-downloads");
   mkdirSync(outside);
@@ -401,7 +401,7 @@ await page.evaluate(() => { location.href = "/file"; }); await Promise.race([end
   if (process.platform === "darwin") expect(said).toBe("1");
 }, 30_000);
 
-test("whoever is signed in stays so, but the cookie that says it is not to be had", async () => {
+test("a page stays signed in, but programs cannot read the value of its HttpOnly cookie", async () => {
   const said = await script(`await page.goto(own);
 const seen: unknown[] = []; const tell = (name: string) => cdp.on(name as any, (event) => seen.push(event)); for (const name of ["Network.requestWillBeSentExtraInfo", "Network.responseReceivedExtraInfo", "Network.responseReceived", "Network.requestWillBeSent"]) tell(name);
 await cdp.send("Network.enable"); await cdp.send("Fetch.enable", { patterns: [{ urlPattern: "*", requestStage: "Response" }] }); cdp.on("Fetch.requestPaused", (event) => { seen.push(event); void cdp.send("Fetch.continueRequest", { requestId: event.requestId }); });
@@ -409,18 +409,18 @@ await page.evaluate(() => fetch("/sign-in").then((r) => r.text())); await page.e
 console.log(JSON.stringify([seen, await context.cookies(), await context.storageState(), (await cdp.send("Network.getCookies")).cookies, (await whole.send("Storage.getCookies")).cookies, await page.evaluate(() => document.cookie)]));`);
   expect(arrived("own", "/me").at(-1)?.headers.get("cookie")).toBe("sid=session-of-kaan; theme=dark");
   expect(said).not.toContain("session-of-kaan");
-  // Each of these did tell of it.
+  // Each of these events and commands reported the cookie, with its value replaced.
   expect(said.match(/HttpOnly: stays in the browser/g)?.length).toBeGreaterThanOrEqual(7);
   expect(said).toContain("theme=dark");
 }, 30_000);
 
-test("an answer that never ends reaches the page as it comes", async () => {
+test("a response that never ends reaches the page as it arrives", async () => {
   const said = await script(`await page.goto(own);
 console.log(await page.evaluate(async () => { const { body } = await fetch("/endless", { method: "POST", body: "x" }); const { value } = await body.getReader().read(); return new TextDecoder().decode(value); }));`);
   expect(said).toBe('{"part":1}');
 }, 10_000);
 
-test("files go up and come down", async () => {
+test("files can be uploaded and downloaded", async () => {
   const said =
     await script(`await page.goto(own); await Bun.write("up.txt", "from the room"); await page.setInputFiles("#f", "up.txt");
 console.log(await page.evaluate(() => document.querySelector("#f").files[0].name)); console.log(await page.evaluate(() => document.querySelector("#f").files[0].text()));
@@ -428,14 +428,14 @@ const [download] = await Promise.all([page.waitForEvent("download"), page.evalua
   expect(said).toBe("up.txt\nfrom the room\na,b\n1,2");
 }, 30_000);
 
-test("a large file comes down whole each time", async () => {
+test("a large download is complete every time", async () => {
   const said = await script(`await page.goto(own); const { statSync } = await import("node:fs");
 const save = async (path) => { const [download] = await Promise.all([page.waitForEvent("download"), page.evaluate((path) => { location.href = path; }, path)]); await download.saveAs("saved"); };
 for (let i = 0; i < 6; i++) { await save("/large"); console.log(statSync("saved").size); }`);
   expect(said.split("\n")).toEqual(Array(6).fill(String(20 * 1024 * 1024)));
 }, 30_000);
 
-test("nothing goes past the proxy by UDP, not even to a site of the room", async () => {
+test("no UDP traffic bypasses the proxy, not even to a site of the room", async () => {
   let heard = 0;
   const ear = await Bun.udpSocket({ hostname: "127.0.0.1", socket: { data: () => void heard++ } });
   const { folder: at, run } = beside("udp");
@@ -458,7 +458,7 @@ test("nothing goes past the proxy by UDP, not even to a site of the room", async
   );
   const out = await run("run", "bun", "a.mjs");
   await run("close");
-  // The same in a browser without a wall is heard, so there is something to hear.
+  // Plain Chrome does send UDP here, which shows that the listener works.
   const plain = await chromium.launch({ channel: "chrome" });
   const page = await plain.newPage();
   await page.goto(ownUrl);
@@ -471,7 +471,7 @@ test("nothing goes past the proxy by UDP, not even to a site of the room", async
   expect(heard).toBeGreaterThan(0);
 }, 30_000);
 
-test("a program can neither end the room with nonsense nor make others wait for a person", async () => {
+test("a program can neither end the room with invalid messages nor block others as a person can", async () => {
   const said = await script(`await page.goto(own);
 for (const nonsense of ["not json {{{", "null", "[]", '{"id":1}', '{"id":2,"method":{},"params":7}', '{"id":3,"method":"DOM.setFileInputFiles","params":{}}', new Uint8Array(9)]) { const ws = new WebSocket(process.env.BROWSER!); await new Promise((r) => { ws.onopen = r; }); ws.send(nonsense); await Bun.sleep(30); ws.close(); }
 const person = new WebSocket(process.env.BROWSER! + "/person"); console.log(await new Promise((r) => { person.onopen = () => { person.send('{"hold":true}'); r("in"); }; person.onerror = () => r("refused"); }));
@@ -480,7 +480,7 @@ raw.send('{"hold":true}'); console.log((await whole.send("Browser.getVersion")).
   expect(await script("console.log(await page.title());")).toBe("Site");
 }, 30_000);
 
-test("whatever arrives at a site is in the record, by the rarest ways too", async () => {
+test("every request that reaches a site is in the log, even from rarely used browser features", async () => {
   const { folder: at, run, record } = beside("rare");
   await run("open", ownUrl);
   const from = got.length;
@@ -504,15 +504,15 @@ await page.waitForTimeout(1500); await page.goto("${ownUrl}/last"); process.exit
   const count = (paths: string[]) => paths.filter((path) => path !== "/service.js").sort();
   const arrivedNow = count(got.slice(from).map(({ path }) => path));
   const left = record().filter(({ method, url }) => method && !/favicon\.ico$/.test(url));
-  // The first is from before.
+  // The first entry is from before the count began.
   expect(arrivedNow).toEqual(count(left.slice(1).map(({ url }) => new URL(url).pathname)));
   for (const path of ["/kept-alive", "/last", "/manifest", "/replayed"]) expect(arrivedNow).toContain(path);
 }, 30_000);
 
-test("what a page sends does not pass for Chrome's own words, however much it is", async () => {
+test("a request body that imitates Chrome's protocol messages is not mistaken for one, even a large one", async () => {
   const { run, record } = beside("own-words");
   await run("open", ownUrl, "--secret", `SITE_PASSWORD@${ownUrl}`);
-  // The marks by which the room finds what Chrome says twice, as a page could write them.
+  // The markers by which the room finds the duplicate body in Chrome's message, as a page could write them.
   const marks = `"postData":"x","hasPostData":true,"postDataEntries":[{"bytes":"eA=="}],"responseStatusCode":200,"method":"Fetch.requestPaused"`;
   await run(
     "run",
@@ -533,7 +533,7 @@ await page.evaluate(([marks, pw]) => fetch("/own-words", { method: "POST", heade
   expect([sent.secrets, answer.status, text.text.length > 0]).toEqual([["$SITE_PASSWORD"], 200, true]);
 }, 30_000);
 
-test("a room that begins with a file is watched from its first page on, and so is what a script opens beside it", async () => {
+test("requests are checked in every page from the first one on, even if the room's start address is a file", async () => {
   const { run, record } = beside("file-first");
   await run("open", `${ownUrl}/file`);
   const from = got.length;
@@ -551,7 +551,7 @@ for (const one of [page, apart, next]) console.log(one.url(), await one.evaluate
   expect(record().filter(({ refused }) => refused === `POST ${otherUrl}/write`)).toHaveLength(3);
 }, 30_000);
 
-test("no request is too large to be stopped, written down and filled, and one that is ends the room", async () => {
+test("a large request is still checked, logged and given its secrets, and one that is too large ends the room", async () => {
   const send = (path: string, megabytes: number) =>
     `await page.evaluate(([path, size, pw]) => { const form = new FormData(); form.set("pw", pw); form.set("file", new Blob([new Uint8Array(size * 1e6)])); return fetch(path, { method: "POST", body: form }).then((r) => String(r.status), () => "refused"); }, ["${path}", ${megabytes}, process.env.SITE_PASSWORD ?? ""])`;
   const script = (lines: string) => [
@@ -567,7 +567,7 @@ test("no request is too large to be stopped, written down and filled, and one th
   expect(await run(...script(`console.log(${send("/large-form", 30)});`))).toBe("200");
   expect(arrived("own", "/large-form")[0]?.body).toContain(VALUE);
   expect(record().findLast(({ method }) => method === "POST")).toMatchObject({ secrets: ["$SITE_PASSWORD"] });
-  // Others go on while the room breaks. Chrome lets everything pass once nobody hears of it, but not out of the room.
+  // Other requests continue while the room fails. Chrome no longer holds them back then, but they cannot leave.
   const { err } = await cli(
     ...script(
       `await page.evaluate(() => { let n = 0; setInterval(() => fetch("/tick?" + n++).catch(() => {}), 5); }); console.log(${send("/too-large", 90)});`,
@@ -581,7 +581,7 @@ test("no request is too large to be stopped, written down and filled, and one th
   expect(ticks.filter((url) => !logged.has(url))).toEqual([]);
 }, 90_000);
 
-test("ten scripts in a row each get the page, and closing the browser does not end the room", async () => {
+test("ten scripts in a row can each use the page, and closing the browser does not end the room", async () => {
   for (let i = 0; i < 10; i++)
     expect(
       await script(

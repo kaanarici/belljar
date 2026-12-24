@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// The room's browser for scripts in it: `import { page } from "belljar"`. Playwright, as it was left by the last one.
+// The room's browser for scripts in the room: `import { page } from "belljar"`. It is as the last script left it.
 import http from "node:http";
 import { chromium } from "playwright-core";
 
-/** Connects, and lets a script end when it has nothing more to do, like one without a browser. For that it needs the
- * socket below Playwright, which has no name for it: it is that of the one request for this address. */
+/** Connects, and lets a script exit when it has nothing more to do, as it would without a browser. That takes the
+ * socket below Playwright, which Playwright does not expose. It belongs to the only HTTP request for this address. */
 async function connect(address) {
   const { request } = http;
   const { pathname } = new URL(address);
@@ -16,7 +16,7 @@ async function connect(address) {
   const browser = await chromium.connectOverCDP(address).finally(() => (http.request = request));
   const { _connection: connection } = browser;
   if (!socket?.unref || !connection?.sendMessageToServer) return browser;
-  // Only while Playwright is at something does its line keep the script going.
+  // The connection keeps the script running only while Playwright is waiting for a response.
   const send = connection.sendMessageToServer.bind(connection);
   let busy = 0;
   connection.sendMessageToServer = async (...args) => {
@@ -33,7 +33,7 @@ async function connect(address) {
   return browser;
 }
 
-/** When a page last went somewhere. One that does not answer, perhaps for an open dialog, comes last. */
+/** When a page last navigated. A page that does not respond, perhaps because of an open dialog, comes last. */
 const since = (one) =>
   Promise.race([
     one.evaluate(() => performance.timeOrigin).catch(() => 0),
@@ -44,10 +44,10 @@ export const browser = await connect(process.env.BROWSER);
 export const context = browser.contexts()[0];
 const pages = context.pages();
 const times = pages.length > 1 ? await Promise.all(pages.map(since)) : [0];
-/** With several open, the one that went somewhere last. The others are in context.pages(), in no order. */
+/** If several pages are open, the one that navigated last. The others are in context.pages(), in no set order. */
 export const page = pages[times.indexOf(Math.max(...times))] ?? (await context.newPage());
 
-// Playwright times how long a page is quiet, for those who wait for it. A script that does not ends without it.
+// Playwright uses timers to detect when the network is idle. They must not keep a script running that has finished.
 const real = (frame) => browser._connection?.toImpl?.(frame);
 for (const one of context.pages())
   for (const frame of one.frames()) real(frame)?._networkIdleTimer?.unref?.();

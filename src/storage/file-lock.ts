@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
-// Locks between processes. The system keeps them, not what is written in a file: one goes with the process that has it,
-// however that ends, and is never taken for one of a process that has the same number later. SQLite brings them.
+// Locks between processes, built on SQLite's file locks. The operating system releases a lock when its process ends,
+// even if it is killed. So a lock is never stale, and never mistaken for that of a later process with the same ID.
 import { Database } from "bun:sqlite";
 import { existsSync, statSync } from "node:fs";
 
 const TAKE = "BEGIN EXCLUSIVE";
 
-/** They end when nothing refers to them any more. */
+/** Keeps a reference to each lock. Without one, garbage collection would close the database and release the lock. */
 const held = new Set<Database>();
 
-/** A lock is an empty file. One with something in it, or with SQLite's files beside it, is a database of yours. */
+/** Belljar's lock files are always empty. One with content, or with SQLite's files next to it, is the user's. */
 function checkOurs(file: string): void {
   const isYours =
     (statSync(file, { throwIfNoEntry: false })?.size ?? 0) > 0 ||
@@ -21,9 +21,9 @@ function attempt(file: string, how: string, waitMs: number): Database | undefine
   checkOurs(file);
   const lock = new Database(file, { create: how === TAKE });
   try {
-    // First, as the next line has to wait too.
+    // Set the timeout first, because the next statement may have to wait too.
     lock.run(`PRAGMA busy_timeout = ${waitMs}`);
-    // Nothing is ever written, so nothing has to be put right after a holder that was killed.
+    // Nothing is ever written, so there is no journal to recover from after a holder was killed.
     lock.run("PRAGMA journal_mode = MEMORY");
     lock.run(how);
     return lock;
@@ -35,7 +35,7 @@ function attempt(file: string, how: string, waitMs: number): Database | undefine
   }
 }
 
-/** Takes it, if nobody has it, and returns what gives it back. The file stays, empty. */
+/** Takes the lock if it is free, and returns the function that releases it. The empty file stays. */
 export function takeLock(file: string, waitMs = 0): (() => void) | undefined {
   const lock = attempt(file, TAKE, waitMs);
   if (!lock) return undefined;
@@ -46,14 +46,14 @@ export function takeLock(file: string, waitMs = 0): (() => void) | undefined {
   };
 }
 
-/** Whether a process has it. Those who ask do not get into each other's way. */
+/** Whether a process holds the lock. Several processes can ask at once without blocking each other. */
 export function isLocked(file: string): boolean {
   try {
     const lock = attempt(file, "BEGIN; SELECT 1 FROM sqlite_master", 0);
     lock?.close();
     return !lock;
   } catch (error) {
-    // Not even there, or gone just now, as the place of a room is that ends.
+    // The file never existed, or was deleted just now, as happens when a room ends.
     if (!existsSync(file)) return false;
     throw error;
   }

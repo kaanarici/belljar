@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// Which commands programs may send to the browser: all of a page, and nothing that reaches past it.
+// Which commands programs may send to the browser: everything within a page, and nothing beyond it.
 import { expect, test } from "bun:test";
 import { whyRefused } from "../src/policy/devtools-commands.ts";
 
 const why = (method: string, params = {}, more = {}) =>
   whyRefused({ method, params, isForBrowser: false, hasExtension: false, ...more });
 
-test("what a page can do is allowed, and what nobody has listed is not", () => {
+test("commands for a page are allowed, and commands that are not listed are refused", () => {
   for (const method of [
     "Page.captureScreenshot",
     "Runtime.evaluate",
@@ -25,7 +25,7 @@ test("what a page can do is allowed, and what nobody has listed is not", () => {
     expect([method, why(method)]).toEqual([method, `${method} reaches out of the room`]);
 });
 
-test("what loads past the request gate, trusts any certificate or takes the gate itself is refused", () => {
+test("commands that bypass the request gate, accept any certificate or take over the gate are refused", () => {
   for (const method of [
     "Network.loadNetworkResource",
     "Security.setIgnoreCertificateErrors",
@@ -37,7 +37,7 @@ test("what loads past the request gate, trusts any certificate or takes the gate
   expect(why("Fetch.enable", {}, { isForBrowser: true })).toContain("reaches out of the room");
 });
 
-test("a page goes to the web only, and a file only by a page's own input", () => {
+test("a page can open only web addresses, and gets files only through its own file input", () => {
   for (const method of ["Page.navigate", "Target.createTarget"]) {
     expect(why(method, { url: "https://shop.example" })).toBeUndefined();
     for (const url of [
@@ -51,11 +51,11 @@ test("a page goes to the web only, and a file only by a page's own input", () =>
   expect(why("Input.dispatchDragEvent", { data: { files: ["/etc/passwd"] } })).toContain(
     "cannot carry files",
   );
-  // Without this, commands for the target would come wrapped in others and nobody would look at them.
+  // Otherwise commands for the target would arrive wrapped in other commands, and would not be checked.
   expect(why("Target.attachToTarget", { targetId: "x" })).toContain("flatten");
 });
 
-test("an extension is found in a room that has one", () => {
+test("an extension can be found only in a room that has one", () => {
   const inside = { hasExtension: true };
   expect(why("Extensions.getExtensions", {}, inside)).toBeUndefined();
   expect(why("Extensions.getExtensions")).toBeDefined();

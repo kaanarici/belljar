@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// However a room ends, its browser and its programs end with it, and nothing of it stays but the folder.
+// However a room ends, its browser and its programs end with it, and only its folder remains.
 
 import { Database } from "bun:sqlite";
 import { afterAll, expect, test } from "bun:test";
@@ -22,11 +22,11 @@ const start = `http://127.0.0.1:${site.port}/`;
 afterAll(() => site.stop(true));
 const place = (name: string, env = {}) => person(join(base, name), env);
 
-/** Until the program of a test is really on its way: one that never began proves nothing about its end. */
+/** Waits until a test's program is really running: one that never started proves nothing about how it ends. */
 const begun = async (folder: string) =>
   expect(await until(() => existsSync(join(folder, "begun")), 10_000)).toBe(true);
 
-test("when its time is up", async () => {
+test("a room ends when its time is over", async () => {
   const { cli, run, rooms, state, record } = place("time");
   await run("open", start, "--minutes", "0.05");
   const { pid, chromePid } = state();
@@ -37,7 +37,7 @@ test("when its time is up", async () => {
   );
 }, 20_000);
 
-test("when its process is told to stop, or is killed outright", async () => {
+test("a room ends when its process receives a signal to stop, and when it is killed", async () => {
   const { cli, run, rooms, state } = place("killed");
   await run("open", start);
   const first = state();
@@ -47,14 +47,14 @@ test("when its process is told to stop, or is killed outright", async () => {
   const second = state();
   process.kill(second.pid, "SIGKILL");
   await until(() => !isAlive(second.pid));
-  // It could not tidy up then. Its guard does, whether anybody looks or not.
+  // A killed process cannot clean up. Its guard does, whether or not another command looks for the room.
   expect((await cli("run", "true")).err).toContain("`belljar open <url>` opens one.");
   expect(await until(() => !isAlive(second.chromePid) && !rooms().length)).toBe(true);
   await run("open", start);
   await run("close");
 }, 30_000);
 
-test("when it never opened, and then the next one opens", async () => {
+test("a room that fails to open leaves nothing behind, and the next one opens", async () => {
   const none = await place("never", { BELLJAR_CHROME_PATH: "/usr/bin/false" }).cli("open", start);
   expect(none.code).toBe(2);
   expect(none.err).toStartWith("The room did not open: ");
@@ -66,7 +66,7 @@ test("when it never opened, and then the next one opens", async () => {
   expect(rooms()).toEqual([]);
 }, 30_000);
 
-test("its programs do not outlive it, nor what they started", async () => {
+test("a room's programs end with it, and so do their child processes", async () => {
   const { folder, start: begin, run } = place("programs");
   // With a login the room takes a moment to close, in which its programs have ended already.
   await run("open", start, "--login", "programs");
@@ -79,7 +79,7 @@ test("its programs do not outlive it, nor what they started", async () => {
   expect(["late", "late-child"].filter((name) => existsSync(join(folder, name)))).toEqual([]);
 }, 30_000);
 
-test("a program ends with a signal that is meant for it, and the room does not", async () => {
+test("a signal to a program ends the program but not the room", async () => {
   const { folder, start: begin, run } = place("signal");
   await run("open", start);
   const child = begin("run", "touch begun; sleep 2; touch late");
@@ -92,7 +92,7 @@ test("a program ends with a signal that is meant for it, and the room does not",
   await run("close");
 }, 30_000);
 
-test("what a command leaves running ends with the command", async () => {
+test("background processes that a command leaves running end with the command", async () => {
   const { folder, run } = place("background");
   await run("open", start);
   await run("run", "(sleep 1; touch late) > /dev/null 2>&1 & echo done");
@@ -101,7 +101,7 @@ test("what a command leaves running ends with the command", async () => {
   await run("close");
 }, 30_000);
 
-test("a folder has one room, whatever home it goes by", async () => {
+test("a folder can have only one room, even with another BELLJAR_HOME", async () => {
   const [one, two] = [place("shared"), place("shared", { BELLJAR_HOME: join(base, "another-home") })];
   await one.run("open", start);
   expect((await two.cli("open", start)).err).toContain(
@@ -113,7 +113,7 @@ test("a folder has one room, whatever home it goes by", async () => {
   await two.run("close");
 }, 30_000);
 
-test("of many that open a room in one folder at once, from different homes, one gets it, each time", async () => {
+test("when several processes with different homes open a room in one folder at once, exactly one succeeds", async () => {
   const all = Array.from({ length: 6 }, (_, i) =>
     place("race", { BELLJAR_HOME: join(base, `race-home-${i}`) }),
   );
@@ -129,7 +129,7 @@ test("of many that open a room in one folder at once, from different homes, one 
   expect(opens).toEqual(["opened", "closed", "opened", "closed", "opened", "closed"]);
 }, 60_000);
 
-test("a database of yours under the name of a lock stays as it is, with what is beside it", async () => {
+test("a database of the user's with the name of a lock file is not changed, nor are the files next to it", async () => {
   const { folder, cli } = place("own-database");
   const file = join(folder, ".tmp", "room.lock");
   await Bun.write(join(folder, ".tmp", "x"), "");
@@ -143,7 +143,7 @@ test("a database of yours under the name of a lock stays as it is, with what is 
   yours.close();
 }, 30_000);
 
-test("a room killed outright takes its browser and its programs along, though nobody looks", async () => {
+test("when a room is killed, its browser and programs end even if no other command runs", async () => {
   const { folder, start: begin, run, rooms, state, record } = place("outright");
   await run("open", start);
   const { pid, chromePid } = state();
@@ -157,7 +157,7 @@ test("a room killed outright takes its browser and its programs along, though no
   expect(record().at(-1)).toMatchObject({ room: "closed", why: "it was killed" });
 }, 30_000);
 
-test("a killed room is cleared away also while others open the folder, and theirs is not", async () => {
+test("a killed room is cleaned up even while others open the folder, and their room is not affected", async () => {
   for (const [round, home] of ["another", "the same"].entries()) {
     const one = place(`overlap-${round}`);
     const next =
@@ -169,7 +169,7 @@ test("a killed room is cleared away also while others open the folder, and their
     const child = one.start("run", "touch begun; sleep 4; touch late");
     await begun(one.folder);
     process.kill(pid, "SIGKILL");
-    // Again and again, as somebody does whose room went away, and on a page that keeps the opening busy.
+    // Retry, as someone would whose room has disappeared, and with a slow page, so that opening takes a while.
     let opened = await next.cli("open", `${start}slow`);
     for (let i = 0; i < 20 && opened.code; i++) opened = await next.cli("open", `${start}slow`);
     expect([opened.code, opened.err]).toEqual([0, ""]);
@@ -188,13 +188,13 @@ test("a killed room is cleared away also while others open the folder, and their
   }
 }, 60_000);
 
-test("a room is cleared away though whoever began that was killed right after", async () => {
+test("a killed room is cleaned up even if the process that began the cleanup is killed too", async () => {
   const { folder, start: begin, run, rooms, state } = place("half-cleared");
   await run("open", start);
   const { pid, chromePid, home } = state();
   const child = begin("run", "touch begun; sleep 3; touch late");
   await begun(folder);
-  // As they leave it who get no further: its Chrome has ended, and its home is renamed as in supervision/rooms.ts.
+  // The state that such a process leaves: Chrome has ended, and the home is renamed as in supervision/rooms.ts.
   process.kill(pid, "SIGSTOP");
   process.kill(-chromePid, "SIGKILL");
   await Bun.sleep(300);
@@ -206,7 +206,7 @@ test("a room is cleared away though whoever began that was killed right after", 
   expect(existsSync(join(folder, "late"))).toBe(false);
 }, 30_000);
 
-test("a file of yours under the name of a lock stays, and nothing opens over it", async () => {
+test("a file of the user's with the name of a lock file is not changed, and no room opens", async () => {
   for (const name of ["room.lock", "opening.lock"]) {
     const { folder, cli } = place(`own-${name}`);
     await Bun.write(join(folder, ".tmp", name), "my own words, longer than any number");
@@ -215,7 +215,7 @@ test("a file of yours under the name of a lock stays, and nothing opens over it"
   }
 }, 30_000);
 
-test("a room whose opener is killed before it could hand it over ends by itself", async () => {
+test("a room ends if the process that opens it is killed before the room is ready", async () => {
   const { start: begin, rooms, run, record } = place("orphan");
   const opener = begin("open", `${start}slow`);
   await until(() => rooms().length > 0);
@@ -227,7 +227,7 @@ test("a room whose opener is killed before it could hand it over ends by itself"
   await run("close");
 }, 40_000);
 
-test("two that open a room in one folder at once get one room", async () => {
+test("two processes that open a room in one folder at once get only one room", async () => {
   const { cli, run, record } = place("both");
   const both = await Promise.all([cli("open", `${start}slow`), cli("open", `${start}other`)]);
   expect(both.map(({ code }) => code).sort()).toEqual([0, 2]);
@@ -238,7 +238,7 @@ test("two that open a room in one folder at once get one room", async () => {
   await run("close");
 }, 30_000);
 
-test("the process of a room has no secret in its environment, and an hour if nobody says otherwise", async () => {
+test("the process of a room has no secret in its environment, and a room lasts an hour by default", async () => {
   const value = "correct-horse-7";
   const { run, state } = person(join(base, "environment"), { PASSWORD: value });
   await run("open", start, "--secret", `PASSWORD@${start}`);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Some things Chrome sends by itself, and only where a site has a certificate that it trusts. No page asks for them,
-// so nothing but the site can tell whether they left.
+// Chrome sends some requests on its own, and only for a site with a certificate that it trusts. No page asks for them,
+// so only the site can tell whether they were sent.
 import { afterAll, expect, test } from "bun:test";
 import { chmodSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -24,7 +24,7 @@ chmodSync(chrome, 0o755);
 let arrived: string[] = [];
 const site = Bun.serve({
   port: 0,
-  // As many a server on somebody's own computer: at one of the two addresses of the name.
+  // Like many local servers, this one listens on only one of the two addresses of localhost.
   hostname: "::1",
   tls: { key: Bun.file(key), cert: Bun.file(cert) },
   fetch(request) {
@@ -61,15 +61,15 @@ const DOES = `await page.goto("${start}"); await page.evaluate(async () => {
 }); await page.goto("${start}last"); await page.waitForTimeout(1500);`;
 const writes = (all: readonly string[]) => all.filter((one) => !/^(?:GET|HEAD) /.test(one));
 
-// The room's sandbox on Linux has no Chrome that a script of this test could start.
+// On Linux, the script that starts Chrome in this test would not be available in the room's sandbox.
 test.skipIf(process.platform === "linux")(
-  "what Chrome sends by itself is in the log, or does not leave",
+  "a request that Chrome sends on its own is in the log, or is not sent",
   async () => {
     const plain = await chromium.launch({ executablePath: chrome });
     const page = await plain.newPage();
     await new Function("page", `return (async () => {${DOES}})()`)(page);
     await plain.close();
-    // Otherwise the rest says nothing.
+    // If plain Chrome did not send these, the rest would prove nothing.
     for (const one of ["POST /net", "POST /report", "POST /report-uri", "GET /who.json", "HEAD /pay"])
       expect(arrived).toContain(one);
 

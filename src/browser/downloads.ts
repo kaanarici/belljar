@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// What the browser downloads, in downloads/ under the name its site gives it, or the next free one: "report (1).csv".
-// The name is chosen when a download begins, and programs hear that name, so that nobody reads an older file for this
-// one. Chrome writes the file under a name of its own; the room moves it when it is whole, and only then says so.
+// Downloads are stored in downloads/ under the name that the site gives them, or the next free one: "report (1).csv".
+// The name is chosen when a download begins, and programs are told that name, so that nobody reads an older file by
+// mistake. Chrome writes the file under a generated name. The room renames it once it is complete, and only then
+// reports it.
 import { copyFileSync, existsSync, renameSync, unlinkSync } from "node:fs";
 import { basename, dirname, extname, join } from "node:path";
 import type { DevTools } from "./devtools.ts";
@@ -22,22 +23,22 @@ interface TrackedDownload {
 }
 interface DownloadsOptions {
   readonly devtools: DevTools;
-  /** Where only the room writes. */
+  /** The folder for downloads, which only the room may write. */
   readonly folder: string;
-  /** Copies a file as a program in the room would read it. */
+  /** Copies a file with the permissions of a program in the room. */
   readonly stage: (path: string) => Promise<string>;
-  /** `path` is from the folder of the room. With the reason, if it is not there after all. */
+  /** `path` is relative to the folder of the room. `lost` is the reason if the file could not be stored there. */
   readonly onFiled: (path: string, url: string, lost?: string) => void;
 }
 
-/** A site's name for a file as one that is safe in a folder and in an address. */
+/** Makes a site's name for a file safe to use in a folder and in a URL. */
 const safeName = (name: string) =>
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: no name of a file has them
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: file names must not contain them
   name.replace(/[/\\#?%\x00-\x1f]/g, "_").replace(/^\.+/, "_") || "download";
 
 export class Downloads {
   readonly #all = new Map<string, TrackedDownload>();
-  /** Names of those that are not there yet, in small letters: for some disks that is one name. */
+  /** The names of downloads in progress, in lowercase, because some file systems ignore case. */
   readonly #reserved = new Set<string>();
 
   constructor(private readonly options: DownloadsOptions) {
@@ -57,7 +58,7 @@ export class Downloads {
     return known;
   }
 
-  /** What a download is called in the folder, whoever hears of it first: the room or a program. */
+  /** Returns the name of a download in the folder. The first caller, the room or a program, causes it to be chosen. */
   nameOf({ guid, url, suggestedFilename = "" }: DownloadStart): string {
     const download = this.#of(guid);
     download.url ||= url ?? "";
@@ -76,14 +77,14 @@ export class Downloads {
     }
   }
 
-  /** `path` is where Chrome wrote it; undefined if it was cancelled. */
+  /** `path` is where Chrome wrote the file; undefined if the download was cancelled. */
   async #onEnd(guid: string, path?: string): Promise<void> {
     const download = this.#of(guid);
     const name = this.nameOf({ guid });
     try {
       if (path) await this.#file(name, download.url, path);
     } catch (error) {
-      // Whoever had it written elsewhere may have moved it on already.
+      // A program that had the file written elsewhere may have moved it already.
       const isOurs = path !== undefined && dirname(path) === this.options.folder;
       if (isOurs) this.options.onFiled(this.#pathOf(name), download.url, (error as Error).message);
     }
@@ -96,14 +97,14 @@ export class Downloads {
     try {
       renameSync(source, join(folder, name));
     } catch {
-      // From another disk.
+      // The file cannot be renamed across file systems, so copy it.
       copyFileSync(source, join(folder, name));
       unlinkSync(source);
     }
     onFiled(this.#pathOf(name), url);
   }
 
-  /** Until it has its name, or for a moment, should the room not hear of it. */
+  /** Waits until the file has its final name, but only for a moment, in case the room is not told of the download. */
   whenFiled(guid: string): Promise<unknown> {
     return Promise.race([this.#of(guid).filed.promise, Bun.sleep(WAIT_MS)]);
   }

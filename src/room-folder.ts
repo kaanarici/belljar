@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// What a room puts into its folder, and what it leaves alone there: everything of yours.
+// What a room writes into its folder, and how it avoids overwriting the user's own files there.
 import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, unlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { canRecordIn } from "./browser/recorder.ts";
@@ -7,7 +7,7 @@ import { PLAYWRIGHT } from "./sandbox/index.ts";
 import { isLocked, takeLock } from "./storage/file-lock.ts";
 import { isLog, REQUEST_LOG } from "./storage/request-log.ts";
 
-/** Where a recording is in the folder of a room of this computer. */
+/** The folder of a recording, within that of a room on this computer. */
 export const RECORDING = "recording";
 export const DOWNLOADS = "downloads";
 const OURS = resolve(import.meta.dir, "../page");
@@ -18,7 +18,7 @@ const isOurs = (place: string) => {
   return !existsSync(place) || (existsSync(about) && readFileSync(about, "utf8").includes(MARK));
 };
 
-/** Before anything is written: what is there under the room's names has to be a room's, and in this folder. */
+/** Before anything is written: a file with one of the room's names has to be from a room, and must not be a link. */
 export function checkNames(folder: string, recording?: string): void {
   for (const name of [".tmp", "node_modules", "node_modules/belljar", DOWNLOADS, REQUEST_LOG, RECORDING])
     if (lstatSync(join(folder, name), { throwIfNoEntry: false })?.isSymbolicLink())
@@ -30,42 +30,42 @@ export function checkNames(folder: string, recording?: string): void {
   if (first) throw new Error(`${first} is yours. A room writes there: open it in another folder`);
 }
 
-/** Files of the room's own in a folder, that programs in it leave alone. */
+/** The path of one of the room's own files, which programs must not touch. */
 function ownFile(folder: string, name: string): string {
   mkdirSync(join(folder, ".tmp"), { recursive: true, mode: 0o700 });
   return join(folder, ".tmp", name);
 }
 export const lockFile = (folder: string) => ownFile(folder, "room.lock");
 const openingFile = (folder: string) => ownFile(folder, "opening.lock");
-/** What only the room writes, as far as it is there. */
+/** Those of the paths that only the room may write that exist. */
 export const ownPlaces = (folder: string) =>
   [
     ...[REQUEST_LOG, DOWNLOADS, RECORDING].map((name) => join(folder, name)),
     ...[lockFile(folder), openingFile(folder)],
   ].filter((place) => existsSync(place));
 
-/** Takes the folder for the room of this process, whatever BELLJAR_HOME it goes by. */
+/** Locks the folder for the room of this process, also against rooms with another BELLJAR_HOME. */
 export function lockFolder(folder: string): void {
-  // The guard of the room before may just be saying in the log that it was killed.
+  // The guard of the previous room may still be logging that the room was killed.
   if (!takeLock(lockFile(folder), 1_000))
     throw new Error("This folder has a room already, under another BELLJAR_HOME");
 }
-/** While a room is being opened in a folder no other is. Returns what ends that. */
+/** Makes sure that only one room at a time opens in a folder. Returns the function that releases the lock. */
 export function lockOpening(folder: string): () => void {
-  // Somebody may be looking just now whether it is taken.
+  // Another process may be testing the lock at this moment.
   const release = takeLock(openingFile(folder), 100);
   if (!release) throw new Error("A room is being opened in this folder already");
   return release;
 }
 export const isBeingOpened = (folder: string) => isLocked(openingFile(folder));
 
-/** What scripts can import, whichever runtime they are for: "belljar", and Playwright by both of its names. */
+/** The packages that scripts can import in any runtime: "belljar", and Playwright under both of its names. */
 export function putPackages(folder: string): void {
   const packages = join(folder, "node_modules");
   cpSync(OURS, join(packages, "belljar"), { recursive: true });
   for (const name of ["playwright-core", "playwright"]) {
     const place = join(packages, name);
-    // One of your own stays, link or not. That of an earlier room may lead nowhere by now.
+    // Keep a package of the user's, even if it is a link. Replace a broken link, which an earlier room may have left.
     if (existsSync(place)) continue;
     if (lstatSync(place, { throwIfNoEntry: false })) unlinkSync(place);
     symlinkSync(PLAYWRIGHT, place);

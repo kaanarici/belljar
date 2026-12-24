@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// A room: one browser and one folder, with a sandbox around both. This puts the parts together and takes them apart.
+// A room: one browser and one folder, with a sandbox around both. This file assembles the parts and shuts them down.
 import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { FirstPage } from "./browser/first-page.ts";
@@ -15,29 +15,29 @@ import { lastRun, makeProgramsFolder, stopPrograms } from "./sandbox/programs.ts
 import { runInside, stager } from "./sandbox/stage.ts";
 import { REQUEST_LOG, RequestLog } from "./storage/request-log.ts";
 
-/** What was asked for, and what whoever runs the room adds. */
+/** What the user asked for, and what the command line or the server adds. */
 export interface RoomOptions extends Omit<RoomRequest, "recording" | "extension"> {
-  /** Where the programs in the room work. */
+  /** The working folder of the programs in the room. */
   readonly folder: string;
-  /** Where the room keeps what they may not touch. */
+  /** The folder for data that those programs must not touch. */
   readonly home: string;
-  /** The folder for a recording, if there shall be one. */
+  /** The folder for a recording, if there is to be one. */
   readonly recordingFolder?: string;
-  /** The folder of an extension for the browser. No programs run in such a room: they could do all that it may. */
+  /** The folder of a browser extension. No programs run in such a room, as they could use all of its permissions. */
   readonly extensionFolder?: string;
-  /** Whether a site may be this computer or in its network. A name that leads there never is by itself. */
+  /** Whether a site may be this computer or in its network. A name that merely resolves to one is always refused. */
   readonly mayBePrivate: boolean;
-  /** The process it belongs to, if it shall not outlast it. */
+  /** The process that the room belongs to, if the room has to end with it. */
   readonly owner?: number;
 }
 
 const MAX_MINUTES = 30_000;
-/** Linux takes 107 characters for a socket file, and the longest name here is profile/control.sock. */
+/** Linux limits the path of a socket file to 107 characters, and the longest name here is /profile/control.sock. */
 const MAX_HOME = 107 - 21;
-/** Chrome asks its maker for this and that. It is refused like the rest, but says nothing about the work. */
+/** Chrome contacts Google on its own. That is refused too, but not logged, as it says nothing about the user's work. */
 const CHROMES_OWN = /(?:^|\.)(?:google|gstatic|googleapis)\.com(?::\d+)?$/;
 
-/** What would only show in the middle of the work is better known before it. */
+/** Finds problems before the room opens that would otherwise only show later. */
 async function check(options: RoomOptions, reach: Reach): Promise<void> {
   const { start, secrets = [], minutes = DEFAULT_MINUTES, home } = options;
   if (minutes > MAX_MINUTES) throw new Error(`minutes: ${MAX_MINUTES} at most`);
@@ -63,13 +63,13 @@ interface Parts {
 }
 
 export class Room {
-  /** The minutes count from now, when the room can be used. */
+  /** Counted from now, when the room can be used. */
   readonly until: number;
-  /** Sites that the first page asked for in vain, the one it asked most often first. */
+  /** Sites that the first page requested but the room does not allow, the most requested first. */
   readonly refused: readonly string[];
   readonly login?: { readonly isNew: boolean; readonly isMine: boolean };
   readonly chromePid: number;
-  /** For whoever opened the room, and for a person at the live view. */
+  /** The addresses of the browser for the client that opened the room, and for a person in the live view. */
   readonly ownerAddress: string;
   readonly personAddress: string;
   /** For the programs in the room. */
@@ -90,23 +90,23 @@ export class Room {
     this.personAddress = proxy.person;
     this.sandbox = {
       ...sandbox,
-      // What only the room writes is all there by now.
+      // All paths that only the room may write exist by now.
       readOnly: ownPlaces(options.folder),
       browser: { port: proxy.port, endpoint: proxy.endpoint },
       env: { ...sandbox.env, BROWSER: proxy.address },
     };
   }
 
-  /** When a program last ran in it or was connected to its browser. */
+  /** When a program last ran in the room or was connected to its browser. */
   lastUse(): number {
     return Math.max(this.parts.browser.proxy.lastUse(), lastRun(this.parts.options.home));
   }
-  /** Why, if it ends by itself. */
+  /** Resolves with the reason if the browser ends without having been closed. */
   get ended(): Promise<string> {
     return this.parts.browser.ended;
   }
 
-  /** In good order: the login is saved and the last pictures are taken. */
+  /** Closes the room properly: saves the login and takes the last pictures. */
   async close(why: string): Promise<void> {
     const { options, log, browser, sandbox } = this.parts;
     // Before its programs end, as whoever ran them asks the log why.
@@ -116,12 +116,12 @@ export class Room {
     await runInside(sandbox, ["/bin/sh", "-c", "/bin/rm -rf .tmp/* .tmp/.[!.]*"]);
     this.drop(why);
   }
-  /** At once, and nothing is saved. */
+  /** Ends the room at once and saves nothing. */
   drop(why: string): void {
     if (this.#isOver) return;
     this.#isOver = true;
     const { options, log, logFile, egress, browser } = this.parts;
-    // Before its programs end: whoever ran them asks the log why.
+    // Log this before the programs end, because whoever ran them then reads the reason from the log.
     log.closed(why);
     stopPrograms(options.home);
     browser.kill(logFile);
@@ -145,7 +145,7 @@ export async function openRoom(options: RoomOptions): Promise<Room> {
     mkdirSync(path, { recursive: true, mode: 0o700 });
   putPackages(folder);
   const sandbox: SandboxOptions = { folder, readOnly: ownPlaces(folder), env: secrets.placeholders };
-  /** Linux has no ports between room and computer, only files. */
+  /** On Linux the sandboxes have separate networks, so socket files take the place of ports. */
   const socketFile = (name: string) =>
     process.platform === "linux" ? join(home, `${name}.sock`) : undefined;
 

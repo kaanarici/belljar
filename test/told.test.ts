@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// What a room says after a command, and writes down, of passwords, downloads and people: what whoever works in it could
-// not find out by themselves.
+// What a room reports after a command, and logs, about secrets, downloads and people: things that whoever works in the
+// room could not find out otherwise.
 import { afterAll, expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -39,7 +39,7 @@ const script = (body: string) => [
   `import { page } from "belljar";\n${body}\nprocess.exit();`,
 ];
 
-test("a sign-in form with a file beside it gets its secrets, and the log says which", async () => {
+test("a sign-in form that includes a file gets its secrets, and the log says which", async () => {
   const { run, record } = person(join(base, "form"), env);
   await run("open", start, "--secret", `PW@${start}`, "--secret", `CODE@${start}/in`);
   await run(
@@ -53,7 +53,7 @@ test("a sign-in form with a file beside it gets its secrets, and the log says wh
   await run("close");
 }, 40_000);
 
-test("a download is in downloads/ under its own name, however it was made, and the room says where", async () => {
+test("a download is in downloads/ under its own name, however it was started, and the room reports where", async () => {
   const { folder, cli, run, record } = person(join(base, "files"));
   await run("open", start);
   const clicked = await cli(
@@ -74,14 +74,14 @@ const apart = await (await page.context().browser().newContext()).newPage(); awa
     download: "downloads/report.csv",
     url: `${start}/report`,
   });
-  // No program of the room's has to be there for it, and none can change it.
+  // No program has to wait for the download, and none can change it.
   await run(...script(`await page.click("#report");`));
   expect((await cli("run", "echo x > downloads/report.csv")).code).not.toBe(0);
   await run("close");
   expect(existsSync(join(folder, "downloads", "report.csv"))).toBe(true);
 }, 40_000);
 
-test("a program that had to wait for a person hears of them", async () => {
+test("a program that had to wait for a person is told so", async () => {
   const { cli, run, state } = person(join(base, "person"));
   await run("open", start);
   const them = new WebSocket(state().personAddress);
@@ -101,7 +101,7 @@ test("a program that had to wait for a person hears of them", async () => {
   await run("close");
 }, 30_000);
 
-test("a room says before the work what would only show in the middle of it", async () => {
+test("a room reports problems when it is opened that would otherwise only show later", async () => {
   const { cli, run } = person(join(base, "before"), env);
   const { code, err } = await cli("open", start, "--secret", "PW@https://bank.example");
   expect([code, err]).toEqual([
@@ -111,7 +111,7 @@ test("a room says before the work what would only show in the middle of it", asy
   expect((await cli("open", "localhost:4517")).err).toBe(
     "Not an address: localhost:4517. It begins with https:// or http://",
   );
-  // They may have given the password itself.
+  // The user may have typed the password itself.
   expect((await cli("open", start, "--secret", `${VALUE}@localhost:4517`)).err).not.toContain(VALUE);
   expect(await run("open", start, "--login", "shop")).toContain('There is no saved login "shop" yet');
   await run("close");
