@@ -30,9 +30,10 @@ belljar show
 belljar close
 belljar mcp <url> [the same options] [--folder <path>]
   The same room for an assistant without a shell, over the Model Context Protocol on stdin and stdout.
-belljar serve [--port 8790] [--host 127.0.0.1] [--rooms <n>] [--keep 7] [--private]
+belljar serve [--port 8790] [--host 127.0.0.1] [--address <url>] [--rooms <n>] [--keep 7] [--private]
   Rooms for others over HTTP. The variable BELLJAR_KEY is the key that opens them. A room's files stay for --keep days
-  after it. With --private they may name this computer and addresses of its network as sites.
+  after it. --address is where others reach this server, for its links. With --private rooms may name this computer
+  and addresses of its network as sites.
   With BELLJAR_ROOM=<link>, run, show and close are about that room.`;
 
 const fail = (why: string): never => {
@@ -170,6 +171,7 @@ async function serve(args: string[]): Promise<void> {
     options: {
       port: { type: "string" },
       host: { type: "string", default: "127.0.0.1" },
+      address: { type: "string" },
       rooms: { type: "string" },
       keep: { type: "string" },
       private: { type: "boolean", default: false },
@@ -182,7 +184,18 @@ async function serve(args: string[]): Promise<void> {
   const rooms = number(values.rooms) ?? fits;
   const { host, private: mayBePrivate } = values;
   const keep = number(values.keep) ?? 7;
-  const server = serveRooms({ key, host, port: number(values.port) ?? 8790, rooms, mayBePrivate, keep });
+  const address = values.address?.replace(/\/$/, "");
+  if (address !== undefined && !/^https?:\/\//.test(address))
+    fail(`Not an address: ${address}. It begins with https://`);
+  const server = serveRooms({
+    key,
+    host,
+    port: number(values.port) ?? 8790,
+    address,
+    rooms,
+    mayBePrivate,
+    keep,
+  });
   console.log(`Rooms at ${server.url}, ${rooms} at once at most.`);
 }
 

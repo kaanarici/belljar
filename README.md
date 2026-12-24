@@ -102,6 +102,8 @@ The call that opens a room also takes `allow` (a list of sites), `secrets` (a li
 
 Rooms are processes of their own: the server can stop, be updated and start again while they go on. Put a proxy with TLS in front of it before you open it to a network.
 
+**Several servers** need nothing between them. Start each with `--address https://rooms-1.example`, its own name, and let any load balancer spread `POST /rooms` over them: the link leads to the server that has the room. One that is full answers 503.
+
 All rooms of a server run as one user. The walls between them are Chrome's sandbox and Linux namespaces, not virtual machines: give customers who must not trust each other a server each.
 
 ## License

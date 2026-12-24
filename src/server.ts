@@ -16,6 +16,8 @@ export interface ServerOptions {
   readonly key: string;
   readonly host: string;
   readonly port: number;
+  /** Where others reach this server, for its links. Without it they name the address they were asked at. */
+  readonly address?: string;
   /** How many rooms may be open at once. */
   readonly rooms: number;
   readonly mayBePrivate: boolean;
@@ -31,6 +33,10 @@ const folderOf = (id: string) => join(HOME, "folders", id);
 const forget = (id: string) => rmSync(folderOf(id), { recursive: true, force: true });
 const DAY_MS = 24 * 3_600_000;
 const say = (status: number, error: string) => Response.json({ error }, { status });
+
+/** A proxy in front of this one may have taken the TLS off. */
+const askedAt = ({ headers }: Request) =>
+  `${headers.get("x-forwarded-proto") ?? "http"}://${headers.get("host")}`;
 
 /** Starts a program in the room with what is sent as its input. It ends with the request at the latest. */
 function start(shell: ShellOptions, command: readonly string[], request: Request, more?: AbortSignal) {
@@ -105,7 +111,7 @@ async function files(shell: ShellOptions, path: string, request: Request): Promi
   );
 }
 
-export function serveRooms({ key, host, port, rooms, mayBePrivate, keep }: ServerOptions) {
+export function serveRooms({ key, host, port, address, rooms, mayBePrivate, keep }: ServerOptions) {
   const isKey = (request: Request) => {
     const given = request.headers.get("authorization")?.replace(/^Bearer /i, "") ?? "";
     return timingSafeEqual(Buffer.from(digest(given)), Buffer.from(digest(key)));
@@ -148,9 +154,7 @@ export function serveRooms({ key, host, port, rooms, mayBePrivate, keep }: Serve
       const folder = folderOf(id);
       mkdirSync(folder, { recursive: true, mode: 0o700 });
       const { until, page } = await startRoom({ ...asked, folder, home: homeOf(id), mayBePrivate });
-      // A proxy in front of this one may have taken the TLS off.
-      const scheme = request.headers.get("x-forwarded-proto") ?? "http";
-      const link = `${scheme}://${request.headers.get("host")}/r/${token}`;
+      const link = `${address ?? askedAt(request)}/r/${token}`;
       return Response.json(
         {
           link,

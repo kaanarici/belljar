@@ -37,6 +37,8 @@ const site = Bun.serve({
 const start = `http://127.0.0.1:${site.port}/`;
 const port = 20_000 + Math.floor(Math.random() * 20_000);
 const at = `http://127.0.0.1:${port}`;
+/** The name others know it by, which its links have. */
+const named = `http://localhost:${port}`;
 const authorization = `Bearer ${KEY}`;
 
 async function serve(port: number, ...more: string[]) {
@@ -81,7 +83,7 @@ async function run(link: string, command: string, body?: string) {
 }
 const end = (link: string) => fetch(link, { method: "DELETE" });
 
-let server = await serve(port, "--private");
+let server = await serve(port, "--private", "--address", `${named}/`);
 afterAll(async () => {
   const headers = { authorization };
   const rooms = (await (await fetch(`${at}/rooms`, { headers })).json()) as { id: string }[];
@@ -94,6 +96,10 @@ test("a program elsewhere drives the room's browser with Playwright, and its sec
   const { link, browser: address } = await opened({
     secrets: [{ name: "PASSWORD", site: start, value: VALUE }],
   });
+  expect([link.startsWith(`${named}/r/`), address.startsWith(named.replace("http", "ws"))]).toEqual([
+    true,
+    true,
+  ]);
   const { out: standIn, err } = await run(link, "printf %s $PASSWORD");
   expect(standIn + err).toMatch(/^PASSWORD_\w+$/);
   const browser = await chromium.connectOverCDP(address);
@@ -215,7 +221,7 @@ test("rooms outlast the server", async () => {
   }
   server.kill("SIGKILL");
   await server.exited;
-  server = await serve(port, "--private");
+  server = await serve(port, "--private", "--address", `${named}/`);
   expect(await (await fetch(`${link}/files/kept.txt`)).text()).toBe("still here");
   expect(readdirSync(join(base, "real", "folders")).filter((name) => name.startsWith("ended"))).toEqual([
     "ended-6",
