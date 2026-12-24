@@ -93,7 +93,7 @@ curl -T job.ts "$LINK/files/job.ts"                       # write a file
 curl -X POST "$LINK/run?command=bun%20job.ts"             # run a command: lines of JSON with out, err, exit
 curl "$LINK/files/result.csv"                             # read a file
 open "$LINK/show"                                         # a person watches, or takes over
-curl -X DELETE "$LINK"                                    # end it
+curl -X DELETE "$LINK"                                    # end it; its files can still be read for a week
 ```
 
 `BELLJAR_ROOM=$LINK belljar run bun job.ts` does the same from a shell. In the room, Bun and Node have Playwright ready; Python has it if the server does (`pip install playwright`).

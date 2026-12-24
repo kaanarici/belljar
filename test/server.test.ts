@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // A server as its callers see it: over HTTP and CDP only, from a process of its own.
 import { afterAll, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, symlinkSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { chromium } from "playwright-core";
 
 const KEY = "a-key-for-these-tests";
@@ -142,7 +150,7 @@ test("a link opens its own room only, and only the key opens new ones", async ()
   expect(refused.map(({ status }) => status)).toEqual([401, 401, 401]);
   expect((await fetch(`${at}/r/none`)).status).toBe(404);
   await Promise.all([end(one.link), end(two.link)]);
-  expect((await fetch(one.link)).status).toBe(404);
+  expect((await fetch(one.link)).status).toBe(410);
 }, 30_000);
 
 test("a server's own computer and network are no site of its rooms unless it says so", async () => {
@@ -181,13 +189,37 @@ test("what is wrong with a request for a room is said in a sentence", async () =
   expect(await said({ mayBePrivate: true })).toStartWith('A room has no "mayBePrivate"');
 });
 
+test("what a room left can be read after it, not changed, until somebody is done with it", async () => {
+  const { link } = await opened();
+  await fetch(`${link}/files/result.csv`, { method: "PUT", body: "1,2" });
+  await end(link);
+  expect(await (await fetch(`${link}/files/result.csv`)).text()).toBe("1,2");
+  expect(await (await fetch(`${link}/files/`)).text()).toContain("record.jsonl\n");
+  expect((await fetch(`${link}/files/result.csv`, { method: "PUT", body: "gone" })).status).toBe(410);
+  expect((await fetch(`${link}/run?command=true`, { method: "POST" })).status).toBe(410);
+  expect((await end(link)).status).toBe(204);
+  expect((await fetch(`${link}/files/result.csv`)).status).toBe(404);
+  // Whoever has no link learns nothing, not even that there was a room.
+  expect((await fetch(`${at}/r/none`)).status).toBe(404);
+});
+
 test("rooms outlast the server", async () => {
   const { link } = await opened();
   await fetch(`${link}/files/kept.txt`, { method: "PUT", body: "still here" });
+  // Of rooms long gone, one ended eight days ago and one six.
+  for (const days of [8, 6]) {
+    const record = join(base, "real", "folders", `ended-${days}`, "record.jsonl");
+    mkdirSync(dirname(record));
+    writeFileSync(record, "");
+    utimesSync(record, new Date(), new Date(Date.now() - days * 24 * 3_600_000));
+  }
   server.kill("SIGKILL");
   await server.exited;
   server = await serve(port, "--private");
   expect(await (await fetch(`${link}/files/kept.txt`)).text()).toBe("still here");
+  expect(readdirSync(join(base, "real", "folders")).filter((name) => name.startsWith("ended"))).toEqual([
+    "ended-6",
+  ]);
   const { out } = await run(link, `bun -e 'import { page } from "belljar"; console.log(await page.title())'`);
   expect(out).toBe("Site /\n");
   await end(link);

@@ -2,14 +2,14 @@
 // Rooms for others, over HTTP. Whoever has the key opens rooms; each room is one link, and whoever has the link has that
 // room and nothing else. The server itself remembers nothing: rooms are processes of their own and outlast it.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdirSync, readdirSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { aboutRoom } from "./about.ts";
 import { type Asked, readAsked } from "./asked.ts";
 import { HOME } from "./home.ts";
 import { sinceThen } from "./record.ts";
 import { endRoom, findRoom, homeOf, type RoomState, startRoom } from "./rooms.ts";
-import { inRoom } from "./shell.ts";
+import { inRoom, type ShellOptions } from "./shell.ts";
 import { type Pipe, pipes, showPage } from "./show.ts";
 
 export interface ServerOptions {
@@ -19,26 +19,29 @@ export interface ServerOptions {
   /** How many rooms may be open at once. */
   readonly rooms: number;
   readonly mayBePrivate: boolean;
+  /** For how many days the files of a room stay after it. */
+  readonly keep: number;
 }
 
 const digest = (text: string) => createHash("sha256").update(text).digest("base64url");
 /** A room's name on this computer. The link cannot be told from it. */
 const idOf = (token: string) => digest(token).slice(0, 16);
+const folderOf = (id: string) => join(HOME, "folders", id);
+/** Removes what a closed room left. */
+const forget = (id: string) => rmSync(folderOf(id), { recursive: true, force: true });
+const DAY_MS = 24 * 3_600_000;
 const say = (status: number, error: string) => Response.json({ error }, { status });
 
-/** Starts a program in the room with what is sent as its input. It ends with the request, or with the room. */
-function start(state: RoomState, command: readonly string[], request: Request, withBrowser: boolean) {
-  const { command: whole, env } = inRoom(
-    withBrowser ? state.shell : { ...state.shell, browser: undefined },
-    command,
-  );
+/** Starts a program in the room with what is sent as its input. It ends with the request at the latest. */
+function start(shell: ShellOptions, command: readonly string[], request: Request, more?: AbortSignal) {
+  const { command: whole, env } = inRoom(shell, command);
   return Bun.spawn(whole, {
-    cwd: state.shell.folder,
+    cwd: shell.folder,
     env,
     stdin: request.body ? new Response(request.body) : "ignore",
     stdout: "pipe",
     stderr: "pipe",
-    signal: AbortSignal.any([request.signal, AbortSignal.timeout(Math.max(1, state.until - Date.now()))]),
+    signal: more ? AbortSignal.any([request.signal, more]) : request.signal,
   });
 }
 
@@ -46,7 +49,8 @@ function start(state: RoomState, command: readonly string[], request: Request, w
 function run(state: RoomState, command: string, request: Request): Response {
   const recordFile = join(state.shell.folder, "record.jsonl");
   const size = statSync(recordFile).size;
-  const child = start(state, ["/bin/sh", "-c", command], request, true);
+  const end = AbortSignal.timeout(Math.max(1, state.until - Date.now()));
+  const child = start(state.shell, ["/bin/sh", "-c", command], request, end);
   const lines = new ReadableStream<string>({
     async start(to) {
       const pass = async (name: "out" | "err", from: ReadableStream<Uint8Array>) => {
@@ -67,23 +71,21 @@ function run(state: RoomState, command: string, request: Request): Response {
 }
 
 /** Files are read and written as a program in the room would: what it cannot reach, this cannot either. */
-async function files(state: RoomState, path: string, request: Request): Promise<Response> {
+async function files(shell: ShellOptions, path: string, request: Request): Promise<Response> {
   if (request.method === "PUT") {
     const child = start(
-      state,
+      shell,
       ["/bin/sh", "-c", 'mkdir -p "$(dirname "$1")" && cat > "$1"', "sh", path],
       request,
-      false,
     );
     return (await child.exited)
       ? say(409, (await new Response(child.stderr).text()).trim())
       : new Response(null, { status: 204 });
   }
   const child = start(
-    state,
+    shell,
     ["/bin/sh", "-c", 'if [ -d "$1" ]; then ls -1p "$1"; else cat "$1"; fi', "sh", path],
     request,
-    false,
   );
   const reader = child.stdout.getReader();
   const first = await reader.read();
@@ -103,7 +105,7 @@ async function files(state: RoomState, path: string, request: Request): Promise<
   );
 }
 
-export function serveRooms({ key, host, port, rooms, mayBePrivate }: ServerOptions) {
+export function serveRooms({ key, host, port, rooms, mayBePrivate, keep }: ServerOptions) {
   const isKey = (request: Request) => {
     const given = request.headers.get("authorization")?.replace(/^Bearer /i, "") ?? "";
     return timingSafeEqual(Buffer.from(digest(given)), Buffer.from(digest(key)));
@@ -116,6 +118,18 @@ export function serveRooms({ key, host, port, rooms, mayBePrivate }: ServerOptio
       return state ? [{ id, until: new Date(state.until).toISOString() }] : [];
     });
   };
+  /** Files of rooms that ended long ago. A folder's time is that of its record, which its room wrote last. */
+  const tidy = () => {
+    const place = join(HOME, "folders");
+    mkdirSync(place, { recursive: true, mode: 0o700 });
+    for (const id of readdirSync(place)) {
+      const record = statSync(join(place, id, "record.jsonl"), { throwIfNoEntry: false });
+      const { mtimeMs } = record ?? statSync(join(place, id));
+      if (Date.now() - mtimeMs > keep * DAY_MS && !findRoom(homeOf(id))) forget(id);
+    }
+  };
+  tidy();
+  setInterval(tidy, 3_600_000).unref();
   /** Rooms on their way: they are not in the list yet. */
   const opening = new Set<string>();
   const open = async (request: Request): Promise<Response> => {
@@ -131,7 +145,7 @@ export function serveRooms({ key, host, port, rooms, mayBePrivate }: ServerOptio
     const id = idOf(token);
     opening.add(id);
     try {
-      const folder = join(HOME, "folders", id);
+      const folder = folderOf(id);
       mkdirSync(folder, { recursive: true, mode: 0o700 });
       const { until, page } = await startRoom({ ...asked, folder, home: homeOf(id), mayBePrivate });
       // A proxy in front of this one may have taken the TLS off.
@@ -172,8 +186,20 @@ export function serveRooms({ key, host, port, rooms, mayBePrivate }: ServerOptio
         await endRoom(state);
         return new Response(null, { status: 204 });
       }
-      const state = area === "r" ? findRoom(homeOf(idOf(name))) : undefined;
-      if (!state) return say(404, area === "r" ? "This room is closed, or never was" : "Not found");
+      if (area !== "r") return say(404, "Not found");
+      const id = idOf(name);
+      const state = findRoom(homeOf(id));
+      const path = `./${rest.map(decodeURIComponent).join("/")}`;
+      if (!state) {
+        const folder = folderOf(id);
+        if (!existsSync(folder)) return say(404, "There is no such room");
+        // What it left can be read, and be done with.
+        if (what === "files" && method === "GET")
+          return files({ folder, readOnly: [folder], env: {} }, path, request);
+        if (what || method !== "DELETE") return say(410, "This room is closed. Its files can still be read");
+        forget(id);
+        return new Response(null, { status: 204 });
+      }
       if (what === "show") return showPage();
       if (what === "browser" || what === "person") {
         const address = what === "person" ? `${state.browser}/person` : state.browser;
@@ -184,7 +210,7 @@ export function serveRooms({ key, host, port, rooms, mayBePrivate }: ServerOptio
       }
       if (what === "run" && method === "POST")
         return run(state, url.searchParams.get("command") ?? "", request);
-      if (what === "files") return files(state, `./${rest.map(decodeURIComponent).join("/")}`, request);
+      if (what === "files") return files({ ...state.shell, browser: undefined }, path, request);
       if (what || !/^(?:GET|DELETE)$/.test(method)) return say(404, "Not found");
       if (method === "GET") return Response.json({ until: new Date(state.until).toISOString() });
       await endRoom(state);

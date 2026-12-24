@@ -94,6 +94,6 @@ test("a server", async () => {
   expect(said).toContain('"exit":0');
   expect(said).toContain("News");
   expect(said).toContain("<title>Browser of a room</title>");
-  expect((await fetch(opened.link)).status).toBe(404);
+  expect((await fetch(opened.link)).status).toBe(410);
   server.kill();
 }, 30_000);
