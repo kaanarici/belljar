@@ -16,6 +16,7 @@ const PLACES = [
   "/usr/bin/chromium",
 ];
 const CONTROL = "control.sock";
+const ADDRESS_FILE = "DevToolsActivePort";
 const START_MS = 20_000;
 /** These send requests that are never offered for interception, some of them a minute later, or rewrite addresses. */
 const DISABLED_FEATURES = [
@@ -58,33 +59,20 @@ interface ChromeOptions {
 /** In its sandbox Chrome has all ports to itself. The paths are short because Linux limits those of socket files. */
 const IN_SANDBOX = { proxyPort: 3128, controlPort: 9222, proxy: "/run/proxy.sock", profile: "/profile" };
 
-export async function startChrome(options: ChromeOptions): Promise<Chrome> {
-  const { profile, proxy, reads, writes, hasExtension } = options;
-  const program = process.env.BELLJAR_CHROME_PATH ?? PLACES.find((place) => existsSync(place));
-  if (!program) throw new Error("No Chrome found. Set BELLJAR_CHROME_PATH.");
-  mkdirSync(join(profile, "Default"), { recursive: true, mode: 0o700 });
-  writeFileSync(join(profile, "Default", "Preferences"), JSON.stringify(PREFERENCES));
-  const { PATH, HOME, USER, LANG, TZ } = process.env;
+/** Chrome cannot start for a moment while it replaces itself with an update, so try again after these pauses. */
+const RETRY_PAUSES_MS = [1_000, 3_000];
+
+/** "159" for Chrome 159. */
+function majorVersionOf(program: string): string {
   const [, major] = /(\d+)\./.exec(execFileSync(program, ["--version"], { encoding: "utf8" })) ?? [];
   if (!major) throw new Error(`${program} is not a Chrome`);
-  const system = process.platform === "darwin" ? "Macintosh; Intel Mac OS X 10_15_7" : "X11; Linux x86_64";
-  const controlFile = join(profile, CONTROL);
+  return major;
+}
+
+function argumentsOf({ profile, proxy, hasExtension }: ChromeOptions, major: string): string[] {
   const isSandboxed = typeof proxy === "string";
-  const sandbox = isSandboxed
-    ? linuxSandbox({
-        reads: [dirname(realpathSync(program)), [proxy, IN_SANDBOX.proxy], ...reads],
-        writes: [[profile, IN_SANDBOX.profile], ...writes],
-        forwards: [
-          [IN_SANDBOX.proxyPort, IN_SANDBOX.proxy],
-          [`${IN_SANDBOX.profile}/${CONTROL}`, IN_SANDBOX.controlPort],
-        ],
-        pipes: [3, 4],
-        at: IN_SANDBOX.profile,
-      })
-    : [];
-  const [first = "", ...rest] = [
-    ...sandbox,
-    program,
+  const system = process.platform === "darwin" ? "Macintosh; Intel Mac OS X 10_15_7" : "X11; Linux x86_64";
+  return [
     "--headless=new",
     "--remote-debugging-pipe",
     `--remote-debugging-port=${isSandboxed ? IN_SANDBOX.controlPort : 0}`,
@@ -110,7 +98,33 @@ export async function startChrome(options: ChromeOptions): Promise<Chrome> {
     `--user-agent=Mozilla/5.0 (${system}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`,
     "about:blank",
   ];
+}
+
+/** Returns what to put before Chrome's command to run it in a sandbox; nothing on macOS, which has none for it. */
+function sandboxFor(program: string, { profile, proxy, reads, writes }: ChromeOptions): string[] {
+  if (typeof proxy !== "string") return [];
+  return linuxSandbox({
+    reads: [dirname(realpathSync(program)), [proxy, IN_SANDBOX.proxy], ...reads],
+    writes: [[profile, IN_SANDBOX.profile], ...writes],
+    forwards: [
+      [IN_SANDBOX.proxyPort, IN_SANDBOX.proxy],
+      [`${IN_SANDBOX.profile}/${CONTROL}`, IN_SANDBOX.controlPort],
+    ],
+    pipes: [3, 4],
+    at: IN_SANDBOX.profile,
+  });
+}
+
+/** Starts Chrome once. If it exits or hangs before it can be used, returns the end of its log. */
+async function launch(program: string, options: ChromeOptions): Promise<Chrome | string> {
+  const { profile, proxy } = options;
+  const isSandboxed = typeof proxy === "string";
+  const args = argumentsOf(options, majorVersionOf(program));
+  const [first = "", ...rest] = [...sandboxFor(program, options), program, ...args];
+  const { PATH, HOME, USER, LANG, TZ } = process.env;
   const log = join(profile, "chrome.log");
+  // The file of an earlier attempt has an address that no longer exists.
+  rmSync(join(profile, ADDRESS_FILE), { force: true });
   const child = spawn(first, rest, {
     stdio: ["ignore", "ignore", openSync(log, "w"), "pipe", "pipe"],
     detached: true,
@@ -119,8 +133,8 @@ export async function startChrome(options: ChromeOptions): Promise<Chrome> {
       : { PATH, HOME, USER, LANG, TZ, TMPDIR: profile },
   });
   const { pid } = child;
-  const ended = new Promise((resolve) => child.once("exit", resolve).once("error", resolve));
-  if (!pid) throw new Error(`Chrome did not start: ${program}`);
+  const ended = new Promise((done) => child.once("exit", done).once("error", done));
+  if (!pid) return `${program} cannot be run`;
   // Lets another process end Chrome if this one cannot.
   writeFileSync(`${profile}.pid`, String(pid));
   const kill = () => {
@@ -130,22 +144,40 @@ export async function startChrome(options: ChromeOptions): Promise<Chrome> {
   process.once("exit", kill);
   const pipe = { to: child.stdio[3] as Writable, from: child.stdio[4] as Readable };
   for (const until = Date.now() + START_MS; Date.now() < until; await Bun.sleep(10)) {
-    const address = isSandboxed ? await askBoxed(controlFile) : readAddress(profile);
+    const address = isSandboxed ? await askSandboxed(join(profile, CONTROL)) : readAddress(profile);
     if (address) return { pipe, address, pid, ended, kill };
-    if (child.exitCode !== null) break;
+    if (child.exitCode !== null || child.signalCode !== null) break;
   }
-  const said = readFileSync(log, "utf8").trim().split("\n").slice(-5).join("\n");
-  kill();
-  throw new Error(isSandboxRefused(said) ? SANDBOX_REFUSED : `Chrome did not start.\n${said}`);
+  process.off("exit", kill);
+  stop(pid);
+  return readFileSync(log, "utf8").trim().split("\n").slice(-5).join("\n") || "It said nothing.";
+}
+
+export async function startChrome(options: ChromeOptions): Promise<Chrome> {
+  const { profile } = options;
+  const program = process.env.BELLJAR_CHROME_PATH ?? PLACES.find((place) => existsSync(place));
+  if (!program) throw new Error("No Chrome found. Set BELLJAR_CHROME_PATH.");
+  mkdirSync(join(profile, "Default"), { recursive: true, mode: 0o700 });
+  writeFileSync(join(profile, "Default", "Preferences"), JSON.stringify(PREFERENCES));
+  let why = "";
+  for (const pause of [0, ...RETRY_PAUSES_MS]) {
+    await Bun.sleep(pause);
+    const result = await launch(program, options).catch((error: Error) => error.message);
+    if (typeof result !== "string") return result;
+    why = result;
+    if (isSandboxRefused(why)) break;
+  }
+  removeProfile(profile);
+  throw new Error(isSandboxRefused(why) ? SANDBOX_REFUSED : `Chrome did not start.\n${why}`);
 }
 
 /** Chrome writes the port that it chose into a file. */
 function readAddress(profile: string): string | undefined {
-  const file = join(profile, "DevToolsActivePort");
+  const file = join(profile, ADDRESS_FILE);
   const [port, path] = existsSync(file) ? readFileSync(file, "utf8").split("\n") : [];
   return port && path ? `ws://127.0.0.1:${port}${path}` : undefined;
 }
-async function askBoxed(controlFile: string): Promise<string | undefined> {
+async function askSandboxed(controlFile: string): Promise<string | undefined> {
   if (!existsSync(controlFile)) return undefined;
   const answer = await fetch("http://127.0.0.1/json/version", { unix: controlFile }).catch(() => undefined);
   if (!answer?.ok) return undefined;

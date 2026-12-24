@@ -3,11 +3,15 @@
 
 import { Database } from "bun:sqlite";
 import { afterAll, expect, test } from "bun:test";
-import { existsSync, readFileSync, renameSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { isAlive, newBase, person, until } from "./help.ts";
 
 const base = newBase();
+const CHROME =
+  process.platform === "darwin"
+    ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    : "/usr/bin/google-chrome-stable";
 const site = Bun.serve({
   port: 0,
   hostname: "127.0.0.1",
@@ -65,6 +69,35 @@ test("a room that fails to open leaves nothing behind, and the next one opens", 
   await run("close");
   expect(rooms()).toEqual([]);
 }, 30_000);
+
+// On Linux the sandbox has only the real Chrome in it, and not a script in its place.
+test.skipIf(process.platform === "linux")(
+  "a room opens although Chrome cannot start at first, as while it updates itself, and keeps its login",
+  async () => {
+    const { folder, run } = place("updating");
+    await run("open", start, "--login", "updating");
+    await run(
+      "run",
+      "bun",
+      "-e",
+      `import { page } from "belljar"; await page.evaluate(() => { localStorage.who = "ada"; }); process.exit();`,
+    );
+    await run("close");
+    // Fails the first two times that it is run, whatever for.
+    const chrome = join(base, "updating-chrome");
+    writeFileSync(
+      chrome,
+      `#!/bin/sh\nn=$(cat "$0.runs" 2>/dev/null || echo 0); echo $((n + 1)) > "$0.runs"\n[ "$n" -lt 2 ] && exit 9\nexec "${CHROME}" "$@"\n`,
+      { mode: 0o755 },
+    );
+    const later = person(folder, { BELLJAR_CHROME_PATH: chrome });
+    await later.run("open", start, "--login", "updating");
+    const who = `import { page } from "belljar"; console.log(await page.evaluate(() => localStorage.who)); process.exit();`;
+    expect(await later.run("run", "bun", "-e", who)).toBe("ada");
+    await later.run("close");
+  },
+  40_000,
+);
 
 test("a room's programs end with it, and so do their child processes", async () => {
   const { folder, start: begin, run } = place("programs");
