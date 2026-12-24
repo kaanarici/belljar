@@ -28,6 +28,8 @@ export interface RoomOptions extends Omit<RoomRequest, "recording" | "extension"
   readonly extensionFolder?: string;
   /** Whether a site may be this computer or in its network. A name that merely resolves to one is always refused. */
   readonly allowsPrivate: boolean;
+  /** Whether other rooms depend on the same disk: this one ends when it takes more than what is left. */
+  readonly sharesDisk?: boolean;
   /** The process that the room belongs to, if the room has to end with it. */
   readonly owner?: number;
 }

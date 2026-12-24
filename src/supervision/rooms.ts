@@ -7,7 +7,6 @@ import {
   readdirSync,
   readFileSync,
   renameSync,
-  statfsSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -19,6 +18,7 @@ import { isAlive, stopPrograms } from "../sandbox/programs.ts";
 import { isLocked, takeLock } from "../storage/file-lock.ts";
 import { HOME } from "../storage/home.ts";
 import { lastRoomIn, noteKilledRoom, REQUEST_LOG } from "../storage/request-log.ts";
+import { checkDisk } from "./disk.ts";
 
 /** What other processes have to know about an open room. */
 export type RoomState = Pick<
@@ -122,15 +122,6 @@ export function listRooms(): [id: string, state: RoomState][] {
     if (isOver && !isLocked(lockOf(home))) removeRoom(home);
     return [];
   });
-}
-
-/** What a new Chrome and the first pages write. */
-const NEEDED_BYTES = 200e6;
-function checkDisk(): void {
-  const { bavail, bsize } = statfsSync(HOME);
-  const free = bavail * bsize;
-  if (free < NEEDED_BYTES)
-    throw new Error(`The disk is full: ${Math.floor(free / 1e6)} MB are left where ${HOME} is`);
 }
 
 /** Opens a room in a new process and returns once it can be used. */

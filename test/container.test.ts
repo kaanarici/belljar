@@ -114,3 +114,23 @@ test.skipIf(!image)(
   },
   60_000,
 );
+
+test.skipIf(!image)(
+  "a room that fills the disk ends before it is full, and the others go on",
+  async () => {
+    const { at, open } = await container("belljar-filled", 28_793, ["--tmpfs", "/data:size=1g,mode=1777"]);
+    const run = async (link: string, command: string) =>
+      (await fetch(`${link}/run?command=${encodeURIComponent(command)}`, { method: "POST" })).text();
+    const [quiet = "", greedy = ""] = [(await open()).link, (await open({ note: "greedy" })).link];
+    await run(greedy, "for i in $(seq 100); do head -c 30M /dev/zero > $i.bin; sleep 0.1; done").catch(
+      () => "",
+    );
+    const { rooms } = await (await fetch(`${at}/rooms/closed`, { headers })).json();
+    expect(rooms).toHaveLength(1);
+    expect(rooms[0].note).toBe("greedy");
+    expect(rooms[0].why).toMatch(/^it took \d+ MB of the disk when \d+ MB were left$/);
+    expect(await run(quiet, "echo fine")).toContain("fine");
+    expect((await open()).error).toBeUndefined();
+  },
+  60_000,
+);
