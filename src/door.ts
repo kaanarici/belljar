@@ -10,6 +10,7 @@ interface Paused {
   readonly requestId: string;
   readonly networkId?: string;
   readonly redirectedRequestId?: string;
+  readonly resourceType: string;
   readonly request: {
     readonly url: string;
     readonly method: string;
@@ -28,6 +29,11 @@ const READS = /^(?:GET|HEAD|OPTIONS)$/;
 /** They may never end, so they cannot be looked through first. */
 const STREAM = /^(?:text\/event-stream|application\/(?:x-ndjson|jsonl|x-jsonlines|stream\+json|grpc))/i;
 const TEXT = /^(?:text\/|application\/(?:[\w.+-]*(?:json|xml|javascript)))/i;
+/** What a page of its own shows. Anything else it goes to becomes a file. */
+const SHOWN =
+  /^(?:text\/(?:html|plain|xml|css|javascript)|application\/(?:json|xml|xhtml\+xml|javascript))\b/i;
+/** More than this is not held in memory to be looked through. */
+const MAX_LOOK = 64 * 1024 * 1024;
 const bytes = (text: string) => Buffer.from(text, "latin1").toString("base64");
 
 export class Door {
@@ -107,6 +113,7 @@ export class Door {
     responseStatusCode,
     responseErrorReason,
     responseHeaders = [],
+    resourceType,
   }: Paused): Promise<void> {
     const n = this.#open.get(requestId);
     this.#open.delete(requestId);
@@ -117,14 +124,26 @@ export class Door {
     const header = (wanted: string) =>
       responseHeaders.find(({ name }) => name.toLowerCase() === wanted)?.value ?? "";
     const type = header("content-type");
-    const hasBody = !STREAM.test(type) && !/^(?:204|205|3..)$/.test(String(responseStatusCode));
+    const isEmpty = /^(?:204|205|3..)$/.test(String(responseStatusCode));
     const isNeeded = this.secrets.isNeeded(new URL(request.url).origin);
-    const reply =
-      hasBody && (isNeeded || TEXT.test(type))
-        ? await this.line.send<{ body: string; base64Encoded: boolean }>("Fetch.getResponseBody", {
-            requestId,
-          })
-        : undefined;
+    // A link that saves its target asks without this header, which every visit to a page has.
+    const isVisit = "Upgrade-Insecure-Requests" in request.headers && SHOWN.test(type);
+    const isFile =
+      resourceType === "Document" && (!isVisit || /^\s*attachment/i.test(header("content-disposition")));
+    // A file may be of any size, and one of unknown size is not held in memory either.
+    const isLarge = Number(header("content-length") || (isFile ? Number.POSITIVE_INFINITY : 0)) > MAX_LOOK;
+    if (isLarge && isNeeded && !isFile) {
+      const why = "too large to be looked through for secrets: save it as a file";
+      this.record.held(request.method, this.secrets.hide(request.url), why);
+      return void (await this.line.send("Fetch.failRequest", {
+        requestId,
+        errorReason: "BlockedByResponse",
+      }));
+    }
+    const isRead = !isEmpty && !isLarge && !STREAM.test(type) && (isNeeded || TEXT.test(type));
+    const reply = isRead
+      ? await this.line.send<{ body: string; base64Encoded: boolean }>("Fetch.getResponseBody", { requestId })
+      : undefined;
     // One character per byte, so that nothing changes but the secret.
     const body = reply && Buffer.from(reply.body, reply.base64Encoded ? "base64" : "utf8").toString("latin1");
     const seen = body && this.secrets.hide(body);

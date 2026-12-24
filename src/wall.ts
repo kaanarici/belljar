@@ -108,8 +108,9 @@ export async function buildWall({ socketFile, sites, proxy, spent, onRefused }: 
       const first = `${method} ${url.pathname}${url.search} HTTP/1.1`;
       site.write([first, ...kept, "Connection: close", "", ""].join("\r\n"), "latin1");
     }
+    // When the site is done, what it sent may still be on its way to Chrome: only a failure ends that at once.
     client.pipe(site).pipe(client);
-    site.on("close", () => client.destroy());
+    site.on("error", () => client.destroy());
     client.on("close", () => site.destroy());
   };
   const server = net.createServer((client) => {

@@ -8,6 +8,7 @@ import { codesOf } from "../src/codes.ts";
 
 const AUTHENTICATOR = "otpauth://totp/Shop:me?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
 const VALUE = 'Tr0ub4dor&3 "é"';
+const MEGABYTE = new Uint8Array(1024 * 1024).fill(65);
 const base = realpathSync(mkdtempSync(join(tmpdir(), "belljar-")));
 const folder = join(base, "room");
 const hostFile = join(base, "host-file.txt");
@@ -38,6 +39,13 @@ const serve = (at: "own" | "other") =>
         return new Response(body, {
           headers: { ...headers, "content-type": searchParams.get("type") ?? "text/plain" },
         });
+      if (pathname === "/large") {
+        let left = 20;
+        const chunks = new ReadableStream({ pull: (to) => (left-- ? to.enqueue(MEGABYTE) : to.close()) });
+        return new Response(chunks, { headers: { "content-disposition": "attachment" } });
+      }
+      if (pathname === "/export")
+        return new Response(`password: ${VALUE}`, { headers: { "content-disposition": "attachment" } });
       if (pathname === "/endless")
         return new Response(
           new ReadableStream({ start: (to) => to.enqueue(new TextEncoder().encode('{"part":1}\n')) }),
@@ -293,6 +301,15 @@ test("files go up and come down", async () => {
 console.log(await page.evaluate(() => document.querySelector("#f").files[0].name)); console.log(await page.evaluate(() => document.querySelector("#f").files[0].text()));
 const [download] = await Promise.all([page.waitForEvent("download"), page.evaluate(() => { location.href = "/file"; })]); await download.saveAs("down.csv"); console.log(await Bun.file("down.csv").text());`);
   expect(said).toBe("up.txt\nfrom the room\na,b\n1,2");
+}, 30_000);
+
+test("a large file comes down whole each time, and a secret in a file is not in it", async () => {
+  const said = await script(`await page.goto(own); const { statSync } = await import("node:fs");
+const save = async (path) => { const [download] = await Promise.all([page.waitForEvent("download"), page.evaluate((path) => { location.href = path; }, path)]); await download.saveAs("saved"); };
+for (let i = 0; i < 6; i++) { await save("/large"); console.log(statSync("saved").size); }
+await page.evaluate((s) => fetch("/in", { method: "POST", body: s }), secret); await save("/large"); console.log(statSync("saved").size);
+await save("/export"); console.log((await Bun.file("saved").text()) === "password: " + secret);`);
+  expect(said.split("\n")).toEqual([...Array(7).fill(String(20 * 1024 * 1024)), "true"]);
 }, 30_000);
 
 test("ten scripts in a row each get the page, and closing the browser does not end the room", async () => {

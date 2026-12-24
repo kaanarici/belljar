@@ -49,6 +49,8 @@ belljar open https://shop.example --secret SHOP_PASSWORD@https://shop.example --
 
 A page that checks or hashes the password itself, before it sends it, gets the stand-in and fails. There a person signs in once with `belljar show`, and `--login` keeps it.
 
+A file that a site sends as a download is looked through too, unless it is larger than 64 MB or the site does not say how large it is.
+
 What a person types while they have the browser is typed into the page like anything else: a program that was already listening there could read it.
 
 ## In an assistant without a shell
