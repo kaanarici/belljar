@@ -39,7 +39,14 @@ test("it is written as its form or its JSON writes things, and the rest of the r
   const basic = (text: string) => `Basic ${Buffer.from(text).toString("base64")}`;
   const signIn = { url: new URL(SITE), body: Buffer.alloc(0), isWhole: true };
   const { changes } = await secrets.inject({ ...signIn, headers: { Authorization: basic(`ada:${PW}`) } });
-  expect(changes.headers).toEqual([{ name: "Authorization", value: basic(`ada:${VALUE}`) }]);
+  const sent = basic(`ada:${VALUE}`);
+  expect(changes.headers).toEqual([{ name: "Authorization", value: sent }]);
+  // The value is packed in there: Chrome tells of it as it was sent, and a redirect would take it along.
+  expect(secrets.redact(`authorization: ${sent}`)).toBe(`authorization: ${basic(`ada:${PW}`)}`);
+  expect([secrets.leakIn("https://other.example", sent), secrets.leakIn(SITE, sent)]).toEqual([
+    "PW",
+    undefined,
+  ]);
 });
 
 test("in a comment, beside a comment or in no field at all the placeholder stays, and the reason names the field", async () => {
@@ -64,8 +71,10 @@ test("in a comment, beside a comment or in no field at all the placeholder stays
   expect(changes.body).toBeDefined();
 });
 
-test("one that is too short to be told from other text is not taken", () => {
+test("one that is too short to be told from other text is not taken, nor two of one name", () => {
   expect(() => new Secrets([{ name: "PIN", value: "12345", site: SITE }])).toThrow("PIN is shorter than 6");
+  const twice = ["one-password", "another-one"].map((value) => ({ name: "PW", value, site: SITE }));
+  expect(() => new Secrets(twice)).toThrow("There are two secrets with the name PW");
 });
 
 test("nothing leads up again out of the address that a secret is for", async () => {

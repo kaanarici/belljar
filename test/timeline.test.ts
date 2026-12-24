@@ -13,6 +13,7 @@ const LOG = `
 {"at":"2026-12-24T10:00:04.000Z","n":3,"method":"SOCKET","url":"wss://shop.example/live"}
 {"at":"2026-12-24T10:00:05.000Z","refused":"GET https://ads.example/x","why":"not a site of this room"}
 {"at":"2026-12-24T10:00:06.000Z","person":"took over"}
+{"at":"2026-12-24T10:00:06.900Z","room":"closing","why":"its minutes are over"}
 {"at":"2026-12-24T10:00:07.000Z","room":"closed","why":"its minutes are over"}
 {"at":"2026-12-24T10:00:0`;
 

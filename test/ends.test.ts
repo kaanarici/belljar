@@ -68,7 +68,8 @@ test("when it never opened, and then the next one opens", async () => {
 
 test("its programs do not outlive it, nor what they started", async () => {
   const { folder, start: begin, run } = place("programs");
-  await run("open", start);
+  // With a login the room takes a moment to close, in which its programs have ended already.
+  await run("open", start, "--login", "programs");
   const child = begin("run", "(sleep 3; touch late-child) & touch begun; sleep 3; touch late");
   await begun(folder);
   await run("close");
@@ -123,7 +124,7 @@ test("of many that open a room in one folder at once, from different homes, one 
   }
   const opens = all[0]
     ?.record()
-    .filter(({ room }) => room)
+    .filter(({ room }) => room && room !== "closing")
     .map(({ room }) => room);
   expect(opens).toEqual(["opened", "closed", "opened", "closed", "opened", "closed"]);
 }, 60_000);
@@ -180,7 +181,7 @@ test("a killed room is cleared away also while others open the folder, and their
     await next.run("close");
     const said = one
       .record()
-      .filter(({ room }) => room)
+      .filter(({ room }) => room && room !== "closing")
       .map(({ room, why }) => why ?? room);
     expect(said).toEqual(["opened", "it was killed", "opened", "it was told to"]);
     expect(one.rooms()).toEqual([]);
