@@ -87,7 +87,7 @@ export class RoomRecord {
   left(method: string, url: string, body?: string, { filled, standIns }: SecretsOf = {}): number {
     this.sent += 1;
     this.#last += 1;
-    if (!READS.test(method))
+    if (!READS.test(method) || filled)
       this.#typed = this.#typed.filter(([, origin]) => URL.parse(url)?.origin !== origin);
     this.#write({ n: this.#last, method, url, body: short(body), filled, standIns });
     return this.#last;
@@ -150,15 +150,14 @@ export function sinceThen(recordFile: string, size: number, until: number): stri
   const standIns = left.flatMap(({ method, url, standIns = [] }) =>
     standIns.map((why) => `[room] ${method} ${url} got a stand-in, not the real value: ${why}`),
   );
-  // Typed, and then its site was sent something, but not that.
+  // Given to a page, whose site was then sent something, but not that.
   const lost = entries.flatMap(({ typed, url: site }, i) => {
     const later = entries
       .slice(i)
-      .filter((entry) => writes.includes(entry) && URL.parse(entry.url ?? "")?.origin === site);
-    const hasIt = later.some((entry) =>
-      [...(entry.filled ?? []), ...(entry.standIns ?? [])].some((one) => one.split(" ")[0] === typed),
-    );
-    return typed && later.length && !hasIt ? [typed] : [];
+      .filter(({ method, url = "" }) => method && URL.parse(url)?.origin === site);
+    const hasIt = ({ filled = [], standIns: kept = [] }: Entry) =>
+      [...filled, ...kept].some((one) => one.split(" ")[0] === typed);
+    return typed && later.some((entry) => writes.includes(entry)) && !later.some(hasIt) ? [typed] : [];
   });
   const downloads = entries.flatMap(({ download }) => download ?? []);
   const held = entries.filter(({ refused }) => refused);
@@ -179,7 +178,7 @@ export function sinceThen(recordFile: string, size: number, until: number): stri
     ...several(standIns, 3),
     ...several(lost, 3).map(
       (name) =>
-        `[room] ${name} was typed, but nothing that was sent has it. A page that hashes it first gets the stand-in: there a person signs in once with \`belljar show\`, and --login keeps it.`,
+        `[room] ${name} was given to the page, but nothing sent since has it. A page that hashes it first gets the stand-in: there a person signs in once with \`belljar show\`, and --login keeps it.`,
     ),
     ...(refused.length ? [`[room] refused: ${several(refused, 5).join("; ")}`] : []),
     ...(held.some(({ why }) => why === NOT_A_SITE)

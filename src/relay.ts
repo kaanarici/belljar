@@ -43,7 +43,7 @@ interface RelayOptions {
   /** Copies a file as a program in the room would, to where such programs cannot change it. */
   readonly stage: (path: string) => Promise<string>;
   /** What a program sends the browser, before it goes there. */
-  readonly onCommand: (message: string) => void;
+  readonly onCommand: (method: string, params: Params, message: string) => void;
   /** A program has downloads go somewhere: the room is to hear of them too. */
   readonly onDownloadsTo: (params: Params) => Promise<unknown>;
   /** Until a download has its name. */
@@ -219,7 +219,7 @@ export function openRelay(options: RelayOptions, onLeft: () => void): Relay {
               while (!isPerson && people.size) await handedBack.promise;
               const vetted = await vet(String(method), params, client.whole.has(sessionId), options);
               if (!vetted) return answer({ result: {} });
-              if (!isPerson) options.onCommand(String(message));
+              if (!isPerson) options.onCommand(String(method), params, String(message));
               if (method === "Target.attachToBrowserTarget") client.opening.add(Number(id));
               const text = JSON.stringify({ id, method, params: vetted, sessionId });
               if (client.chrome.readyState === WebSocket.CONNECTING) client.early.push(text);

@@ -43,7 +43,7 @@ const script = (body: string) => [
 test("a password that its page hashed is told from one that was sent, and the record says what was put in", async () => {
   const { cli, run, record } = person(join(base, "hash"), env);
   await run("open", start, "--secret", `PW@${start}`, "--secret", `CODE@${start}/in`);
-  const lost = "$PW was typed, but nothing that was sent has it";
+  const lost = "$PW was given to the page, but nothing sent since has it";
   const hashed = await cli(
     ...script(
       `await page.fill("#pw", process.env.PW); await page.click("#hash"); await page.waitForFunction(() => document.title === "sent");`,
@@ -51,6 +51,19 @@ test("a password that its page hashed is told from one that was sent, and the re
   );
   expect(hashed.err).toContain(lost);
   expect(hashed.err).toContain("`belljar show`");
+  // Key by key, and a value that goes in an address.
+  const slowly = await cli(
+    ...script(
+      `await page.goto("${start}"); await page.locator("#pw").pressSequentially(process.env.PW); await page.click("#hash"); await page.waitForFunction(() => document.title === "sent");`,
+    ),
+  );
+  expect(slowly.err).toContain(lost);
+  const searched = await cli(
+    ...script(
+      `await page.evaluate((pw) => fetch("/search?q=" + pw), process.env.PW); await page.evaluate(() => fetch("/ping", { method: "POST" }));`,
+    ),
+  );
+  expect(searched.err).not.toContain(lost);
   const sent = await cli(
     ...script(
       `await page.goto("${start}"); await page.fill("#pw", process.env.PW); await page.fill("#code", process.env.CODE); await page.click("form button"); await page.waitForURL("**/in");`,
@@ -69,7 +82,7 @@ test("a password that its page hashed is told from one that was sent, and the re
   expect(got.at(-1)).toContain(VALUE);
   expect(got.at(-1)).toContain("a file");
   // Each time anew: whoever tries again is to hear it again.
-  expect(record().flatMap(({ typed }) => typed ?? [])).toEqual(["$PW", "$PW", "$CODE", "$PW"]);
+  expect(record().flatMap(({ typed }) => typed ?? [])).toEqual(["$PW", "$PW", "$PW", "$PW", "$CODE", "$PW"]);
   await run("close");
 }, 40_000);
 

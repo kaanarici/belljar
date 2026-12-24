@@ -156,13 +156,20 @@ export async function openRoom(options: RoomOptions) {
     line.send("Browser.setDownloadBehavior", { ...params, eventsEnabled: true }).catch(() => {});
   const saveDownloads = () => onDownloadsTo({ behavior: "allowAndName", downloadPath: downloadFolder });
   await saveDownloads();
+  /** What programs typed last. */
+  let keys = "";
   const relay = openRelay(
     {
       ...{ chrome: chrome.address, folder, downloads: downloadFolder, secrets, stage, onDownloadsTo },
       socketFile: socketFile("browser"),
       filed: (guid) => Promise.resolve(downloads?.filed(guid)),
-      onCommand: (message) => {
-        for (const [name, origin] of secrets.namesIn(message)) record.typed(name, origin);
+      onCommand: (method, { type, text }, message) => {
+        // Key by key it is in no single message.
+        if (method === "Input.dispatchKeyEvent" && type === "keyDown")
+          keys = `${keys}${text ?? ""}`.slice(-200);
+        const names = secrets.namesIn(`${message}\n${keys}`);
+        if (names.length) keys = "";
+        for (const [name, origin] of names) record.typed(name, origin);
       },
       onPerson: (what) => {
         record.person(what);
