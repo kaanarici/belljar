@@ -7,7 +7,7 @@ import net from "node:net";
 export type Forward = readonly [from: number | string, to: number | string];
 
 if (import.meta.main) {
-  const [forwards = "[]", pipes = "[]", ...command] = process.argv.slice(2);
+  const [forwards = "[]", pipes = "[]", cwd, ...command] = process.argv.slice(2);
   for (const [from, to] of JSON.parse(forwards) as Forward[]) {
     const server = net.createServer((near) => {
       const far = typeof to === "number" ? net.connect(to, "127.0.0.1") : net.connect(to);
@@ -19,6 +19,9 @@ if (import.meta.main) {
     await new Promise<void>((ready) => server.listen(place, ready));
   }
   // Pass on the additional file descriptors under the same numbers.
-  const child = Bun.spawn(command, { stdio: ["inherit", "inherit", "inherit", ...JSON.parse(pipes)] });
+  const child = Bun.spawn(command, {
+    cwd,
+    stdio: ["inherit", "inherit", "inherit", ...JSON.parse(pipes)],
+  });
   process.exit(await child.exited);
 }

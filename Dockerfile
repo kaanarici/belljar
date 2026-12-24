@@ -11,9 +11,10 @@ COPY --from=oven/bun:1.4.4-slim /usr/local/bin/bun /usr/local/bin/bun
 WORKDIR /opt/belljar
 COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile --production --backend=copyfile
+COPY bin ./bin
 COPY src ./src
 COPY page ./page
-RUN ln -s /opt/belljar/src/cli.ts /usr/local/bin/belljar && useradd --create-home belljar && install -d -o belljar /data
+RUN ln -s /opt/belljar/bin/belljar /usr/local/bin/belljar && useradd --create-home belljar && install -d -o belljar /data
 USER belljar
 ENV BELLJAR_HOME=/data
 VOLUME /data

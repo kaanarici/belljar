@@ -58,7 +58,7 @@ const port = 20_000 + Math.floor(Math.random() * 20_000);
 const at = `http://127.0.0.1:${port}`;
 
 const serve = async () => {
-  const child = Bun.spawn(["bun", CLI, "serve", "--port", String(port), "--private"], { env });
+  const child = Bun.spawn([CLI, "serve", "--port", String(port), "--private"], { env });
   for (let i = 0; i < 200; i++) {
     if (await fetch(at).catch(() => undefined)) return child;
     await Bun.sleep(20);

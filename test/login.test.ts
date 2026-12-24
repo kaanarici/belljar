@@ -3,7 +3,7 @@
 import { afterAll, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { newBase } from "./help.ts";
+import { CLI, newBase } from "./help.ts";
 
 const base = newBase();
 const PAGE = `<!doctype html><title>Account</title><script>
@@ -31,7 +31,7 @@ function folder(name: string) {
   const at = join(base, name);
   mkdirSync(at);
   return async (...args: string[]) => {
-    const child = Bun.spawn(["bun", join(import.meta.dir, "../src/cli.ts"), ...args], {
+    const child = Bun.spawn([CLI, ...args], {
       cwd: at,
       env: { ...process.env, BELLJAR_HOME: join(base, "home") },
       stdout: "pipe",

@@ -30,7 +30,7 @@ const start = `http://127.0.0.1:${site.port}/`;
 afterAll(() => site.stop(true));
 
 async function said(cwd: string, ...args: string[]): Promise<string> {
-  const child = Bun.spawn(["bun", CLI, ...args], { cwd, env, stdout: "pipe", stderr: "pipe" });
+  const child = Bun.spawn([CLI, ...args], { cwd, env, stdout: "pipe", stderr: "pipe" });
   const err = (await new Response(child.stderr).text()).trim();
   return `${await child.exited} ${err}`;
 }
@@ -41,13 +41,16 @@ test("a room does not open in a folder that contains the home folder or Belljar'
   const link = `${base}-link`;
   symlinkSync(base, link);
   const linked = { ...env, HOME: link, BELLJAR_HOME: join(tmpdir(), "belljar-elsewhere") };
-  const child = Bun.spawn(["bun", CLI, "open", start], { cwd: base, env: linked, stderr: "pipe" });
+  const child = Bun.spawn([CLI, "open", start], { cwd: base, env: linked, stderr: "pipe" });
   expect(await new Response(child.stderr).text()).toContain("would give its programs your whole home folder");
   unlinkSync(link);
   for (const folder of ["/", homedir(), join(homedir(), ".."), base])
     expect(await said(folder, "open", start)).toMatch(
       /^2 A room in .* would give its programs your whole home folder/,
     );
+  expect(await said(join(import.meta.dir, ".."), "open", start)).toMatch(
+    /^2 A room in .* would let its programs change Belljar itself/,
+  );
 }, 30_000);
 
 test("a room reports what it can read, its limits and why it ended, and leaves no caches behind", async () => {
@@ -57,7 +60,7 @@ test("a room reports what it can read, its limits and why it ended, and leaves n
   writeFileSync(join(outside, "theirs"), "theirs");
   writeFileSync(join(at, ".env"), "KEY=made-up");
   const all = async (...args: string[]) => {
-    const child = Bun.spawn(["bun", CLI, ...args], { cwd: at, env, stdout: "pipe", stderr: "pipe" });
+    const child = Bun.spawn([CLI, ...args], { cwd: at, env, stdout: "pipe", stderr: "pipe" });
     const [out, err] = await Promise.all([
       new Response(child.stdout).text(),
       new Response(child.stderr).text(),
@@ -160,7 +163,7 @@ test("the active Python works in a room with its packages, and makes no other fi
 
 test("an assistant without a shell can use a room, sees pictures, and leaves nothing behind", async () => {
   const at = join(base, "mcp");
-  const child = Bun.spawn(["bun", CLI, "mcp", `${start}parts`, "--folder", at], {
+  const child = Bun.spawn([CLI, "mcp", `${start}parts`, "--folder", at], {
     cwd: "/",
     env,
     stdin: "pipe",
@@ -243,7 +246,7 @@ test("an assistant can neither use nor close a room that is not its own, and has
   const at = join(base, "not-its-own");
   mkdirSync(at);
   const ask = async (more: string[], ...commands: (string | number)[]) => {
-    const child = Bun.spawn(["bun", CLI, "mcp", start, "--folder", at, ...more], {
+    const child = Bun.spawn([CLI, "mcp", start, "--folder", at, ...more], {
       env,
       stdin: "pipe",
       stdout: "pipe",
@@ -265,7 +268,7 @@ test("an assistant can neither use nor close a room that is not its own, and has
   expect(await said(at, "run", "true")).toStartWith("0 ");
   await said(at, "close");
   // An invalid line gets an error response, and the next line is still read.
-  const typo = Bun.spawn(["bun", CLI, "mcp", start, "--folder", at], { env, stdin: "pipe", stdout: "pipe" });
+  const typo = Bun.spawn([CLI, "mcp", start, "--folder", at], { env, stdin: "pipe", stdout: "pipe" });
   typo.stdin.write('{\nnull\n{"id":7}\n{"id":8,"method":"no/such"}\n{"id":9,"method":"ping"}\n');
   typo.stdin.end();
   const answers = (await new Response(typo.stdout).text())
@@ -280,7 +283,7 @@ test("an assistant can neither use nor close a room that is not its own, and has
     [9, undefined],
   ]);
   // A command that is cancelled while the room is still opening does not run.
-  const hasty = Bun.spawn(["bun", CLI, "mcp", start, "--folder", at], { env, stdin: "pipe", stdout: "pipe" });
+  const hasty = Bun.spawn([CLI, "mcp", start, "--folder", at], { env, stdin: "pipe", stdout: "pipe" });
   const send = (message: object) => hasty.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
   send({ id: 1, method: "tools/call", params: { name: "run", arguments: { command: "touch hasty" } } });
   send({ method: "notifications/cancelled", params: { requestId: 1 } });

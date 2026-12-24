@@ -39,4 +39,6 @@ A room is one Chrome and one folder with a sandbox around both. The room sets th
 | `options.ts`                    | the options for opening a room, shared by all entry points                                                                   | `policy/`           |
 | `cli.ts`, `server.ts`, `mcp.ts` | the three entry points; `instructions.ts` is the text that an agent gets, `room-records.ts` what a server knows of its rooms | everything          |
 
+`bin/belljar` starts all of it in `/`, because Bun runs what the settings in its folder name, and a room's folder is not to be trusted. Start no process outside the sandbox in a room's folder.
+
 `page/` is the package behind `import { page } from "belljar"` in a room. `docs/` has the exact limits of the sandbox, and says how to move here from other browser services.

@@ -2,6 +2,12 @@
 
 The [README](../README.md) says what a room protects. This page has the exact limits: what is let through, what is blocked although you may want it, and what the log does not show.
 
+## Files
+
+- **What a room leaves in its folder** is the work of an agent. Belljar runs none of it outside the sandbox, but you may: a script, a Git hook, or the settings of an editor or a build tool. Read them first, as you would a stranger's.
+- **Commands in the folder**, such as an active virtual environment or `node_modules/.bin` on your `PATH`, are read-only in the room with everything next to them. Otherwise a program could replace one that your shell runs next. This does not cover what you activate only after the command in the room has begun.
+- **Belljar does not read `.env`** or other settings from the folder. Export the variables that `--secret` names.
+
 ## Sites
 
 - **A site is an origin or a host**, not the company behind it. Belljar does not see what a listed site forwards elsewhere.

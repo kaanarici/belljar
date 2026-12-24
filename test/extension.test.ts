@@ -59,7 +59,7 @@ self.lead = (from, to) => chrome.declarativeNetRequest.updateSessionRules({ addR
 type Send = (method: string, params?: object, sessionId?: string) => Promise<any>;
 const line = new Function(`return ${LINE}`)() as (address: string) => Promise<Send>;
 
-const server = Bun.spawn(["bun", CLI, "serve", "--port", String(port), "--private"], { env });
+const server = Bun.spawn([CLI, "serve", "--port", String(port), "--private"], { env });
 afterAll(() => {
   server.kill();
   site.stop(true);
