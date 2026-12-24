@@ -2,7 +2,7 @@
 // A server as its callers see it: over HTTP and CDP only, from a process of its own.
 import { afterAll, afterEach, expect, test } from "bun:test";
 import { mkdirSync, readdirSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 import { chromium } from "playwright-core";
 import { CLI, newBase } from "./help.ts";
 
@@ -129,8 +129,12 @@ test("a script elsewhere uploads its files and gets what the browser downloaded"
   );
   const [download] = await Promise.all([page.waitForEvent("download"), page.click("a")]);
   expect(download.suggestedFilename()).toBe("report.csv");
-  const answer = await fetch(`${link}/files/downloads/${basename(await download.path())}`);
-  expect(await answer.text()).toBe("a,b\n1,2\n");
+  // As soon as the script hears that it is there, by the name its site gives it.
+  await download.path();
+  expect(await (await fetch(`${link}/files/downloads/report.csv`)).text()).toBe("a,b\n1,2\n");
+  const [again] = await Promise.all([page.waitForEvent("download"), page.click("a")]);
+  await again.path();
+  expect(await (await fetch(`${link}/files/downloads/`)).text()).toBe("report (1).csv\nreport.csv\n");
   await far.close();
   await end(link);
 }, 30_000);
@@ -198,8 +202,8 @@ test("a server's own computer and network are no site of its rooms unless it say
   }
   careful.kill();
   expect(said).toEqual([
-    "400 The room did not open: 127.0.0.1 is this computer",
-    "400 The room did not open: localhost is this computer",
+    "400 The room did not open: 127.0.0.1 is this computer. A server started with --private lets rooms reach it",
+    "400 The room did not open: localhost is this computer. A server started with --private lets rooms reach it",
     "400 The room did not open: 169.254.169.254 is inside this network",
     "400 The room did not open: 10.0.0.1 is inside this network",
   ]);

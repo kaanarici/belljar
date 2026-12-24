@@ -88,11 +88,16 @@ function readRoom(args: string[]): RoomOptions {
     },
   });
   const [start = "", ...more] = positionals;
-  if (!URL.canParse(start)) fail(start ? `Not an address: ${start}. It begins with https://` : USAGE);
+  if (!/^https?:\/\//i.test(start) || !URL.canParse(start))
+    fail(start ? `Not an address: ${start}. It begins with https:// or http://` : USAGE);
   if (more.length) fail(`One address opens a room. For ${more.join(", ")}, use --allow`);
   const secrets = values.secret.map((entry) => {
     const [, name = "", site = ""] =
-      /^(\w+)@(https?:\/\/.+)$/.exec(entry) ?? fail(`--secret takes NAME@https://site, not ${entry}`);
+      /^(\w+)@(https?:\/\/.+)$/.exec(entry) ??
+      // Not what they gave: it may be the password itself.
+      fail(
+        "--secret takes the name of a variable and an address with https:// or http://: PASSWORD@https://site",
+      );
     return {
       name,
       site: new URL(site).href,

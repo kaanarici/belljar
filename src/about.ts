@@ -4,12 +4,12 @@ import type { RoomOptions } from "./room.ts";
 import type { RoomState } from "./rooms.ts";
 
 export function aboutRoom(
-  options: Pick<RoomOptions, "start" | "allow" | "readOnly" | "secrets" | "requests">,
+  options: Pick<RoomOptions, "start" | "allow" | "readOnly" | "secrets" | "requests" | "login">,
   how: string,
   /** Nothing before there is a room. */
-  room?: Pick<RoomState, "page" | "opening">,
+  room?: Pick<RoomState, "page" | "opening" | "isNewLogin">,
 ): string {
-  const { start, allow, readOnly, requests, secrets = [] } = options;
+  const { start, allow, readOnly, requests, login, secrets = [] } = options;
   // Null if its first page takes long.
   const page = room && (room.page ?? null);
   const at = page
@@ -32,6 +32,10 @@ page.request goes nowhere, a fetch inside the page does. Files outside the folde
       "This room only reads: a POST, PUT, PATCH or DELETE does not leave it, nor does a WebSocket open.",
     requests &&
       `The browser may send ${requests} requests in all.${room ? ` Opening the first page took ${room.opening} of them.` : ""}`,
+    login &&
+      (room?.isNewLogin
+        ? `There is no saved login "${login}" yet: what you sign in to is saved under that name when the room ends.`
+        : `It starts from the saved login "${login}"${room ? "" : ", if there is one"}, so you may be signed in already.`),
     names &&
       `Secrets: ${names}. The variable holds a stand-in: use it like the real value, which is put in on its way out.`,
     `record.jsonl has every request the browser sent and what the site said to each write, also from before you came.`,

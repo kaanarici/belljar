@@ -94,6 +94,10 @@ export class Login {
     this.#folder = join(LOGINS, name);
   }
 
+  /** Whether nobody had saved it when this room began. */
+  get isNew(): boolean {
+    return this.#savedAt === 0;
+  }
   #read(): Cookie[] {
     const file = join(this.#folder, COOKIES);
     return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : [];

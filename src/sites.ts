@@ -64,7 +64,8 @@ export class Sites {
     const host = nameOf(rawHost);
     if (!this.allows(host, port)) throw new Error(`${host}:${port} is not a site of this room`);
     if (isLoopbackHost(host)) {
-      if (!this.mayBePrivate) throw new Error(`${host} is this computer`);
+      if (!this.mayBePrivate)
+        throw new Error(`${host} is this computer. A server started with --private lets rooms reach it`);
       return ipBytes(host) ? host : "127.0.0.1";
     }
     const found = await dns.lookup(host, { all: true, verbatim: true }).catch(({ code }) => {

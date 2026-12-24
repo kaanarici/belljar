@@ -22,11 +22,21 @@ interface Entry {
   readonly method?: string;
   readonly url?: string;
   readonly standIns?: readonly string[];
+  readonly filled?: readonly string[];
+  readonly typed?: string;
+  readonly person?: string;
+  readonly download?: string;
   readonly answer?: number | string;
   readonly refused?: string;
   readonly why?: string;
   readonly room?: "opened" | "closed";
   readonly login?: string;
+}
+
+/** Of the secrets in a request, those that were put in, and why others went as stand-ins. */
+export interface SecretsOf {
+  readonly filled?: readonly string[];
+  readonly standIns?: readonly string[];
 }
 
 /** The entries in a piece of a record. A line that was cut off when the power went is none. */
@@ -52,6 +62,8 @@ export class RoomRecord {
   sent = 0;
   /** What was refused last. */
   lastHeld?: { readonly url: string; readonly why: string };
+  /** Stand-ins that a program gave to the browser since their site was last sent something, and that site. */
+  #typed: readonly (readonly [name: string, origin: string])[] = [];
   #last = 0;
   #isClosed = false;
 
@@ -72,13 +84,22 @@ export class RoomRecord {
     appendFileSync(this.path, `${JSON.stringify({ at: new Date().toISOString(), ...line })}\n`);
   }
 
-  /** `standIns` says which secrets went as stand-ins, because the address is not theirs. */
-  left(method: string, url: string, body?: string, standIns: readonly string[] = []): number {
+  left(method: string, url: string, body?: string, { filled, standIns }: SecretsOf = {}): number {
     this.sent += 1;
     this.#last += 1;
-    const more = standIns.length ? { standIns } : {};
-    this.#write({ n: this.#last, method, url, body: short(body), ...more });
+    if (!READS.test(method) || filled)
+      this.#typed = this.#typed.filter(([, origin]) => URL.parse(url)?.origin !== origin);
+    this.#write({ n: this.#last, method, url, body: short(body), filled, standIns });
     return this.#last;
+  }
+  /** A program gave the stand-in of a secret to the browser. It may do so several times on its way into one form. */
+  typed(name: string, origin: string): void {
+    if (this.#typed.some(([one]) => one === name)) return;
+    this.#typed = [...this.#typed, [name, origin]];
+    this.#write({ typed: name, url: origin });
+  }
+  downloaded(download: string, url: string): void {
+    this.#write({ download, url });
   }
   /** `to` is where it points to. */
   answered(n: number, status: number | string, to?: string): void {
@@ -129,6 +150,16 @@ export function sinceThen(recordFile: string, size: number, until: number): stri
   const standIns = left.flatMap(({ method, url, standIns = [] }) =>
     standIns.map((why) => `[room] ${method} ${url} got a stand-in, not the real value: ${why}`),
   );
+  // Given to a page, whose site was then sent something, but not that.
+  const lost = entries.flatMap(({ typed, url: site }, i) => {
+    const later = entries
+      .slice(i)
+      .filter(({ method, url = "" }) => method && URL.parse(url)?.origin === site);
+    const hasIt = ({ filled = [], standIns: kept = [] }: Entry) =>
+      [...filled, ...kept].some((one) => one.split(" ")[0] === typed);
+    return typed && later.some((entry) => writes.includes(entry)) && !later.some(hasIt) ? [typed] : [];
+  });
+  const downloads = entries.flatMap(({ download }) => download ?? []);
   const held = entries.filter(({ refused }) => refused);
   const refused = held.map(({ refused, why }) => `${hostOf(refused)} (${why})`);
   const closed = entries.find(({ room }) => room === "closed");
@@ -140,7 +171,15 @@ export function sinceThen(recordFile: string, size: number, until: number): stri
     closed
       ? `[room] The room is closed: ${closed.why}.`
       : `[room] The room stays open for ${minutes} more minutes.`,
+    ...(downloads.length ? [`[room] Downloaded: ${several(downloads, 5).join(", ")}`] : []),
+    ...(entries.some(({ person }) => person)
+      ? ["[room] A person had the browser meanwhile. Programs waited, and may have given up on something."]
+      : []),
     ...several(standIns, 3),
+    ...several(lost, 3).map(
+      (name) =>
+        `[room] ${name} was given to the page, but nothing sent since has it. A page that hashes it first gets the stand-in: there a person signs in once with \`belljar show\`, and --login keeps it.`,
+    ),
     ...(refused.length ? [`[room] refused: ${several(refused, 5).join("; ")}`] : []),
     ...(held.some(({ why }) => why === NOT_A_SITE)
       ? ['[room] Sites are added when a room is opened: with --allow, or "allow" over HTTP.']

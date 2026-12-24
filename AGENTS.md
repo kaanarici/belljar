@@ -21,6 +21,8 @@ A room is one Chrome and one folder with a wall around both. The room keeps the 
 | `src/room.ts`                                           | puts a room together                                                                |
 | `src/folder.ts`, `src/first-page.ts`, `src/programs.ts` | what it puts into its folder, where its browser begins, the programs that run in it |
 | `src/door.ts`                                           | every HTTP request of the browser: refused or written down, and its secrets put in  |
+| `src/line.ts`                                           | the room's own line to Chrome; if it breaks, the room ends                          |
+| `src/downloads.ts`                                      | what the browser downloads, under its own name                                      |
 | `src/wall.ts`                                           | the only way from Chrome to a network, by site                                      |
 | `src/relay.ts`                                          | the browser as programs in the room get it                                          |
 | `src/shell.ts`, `src/box.ts`, `src/inside.ts`           | the shell: a sandbox profile on macOS, a box of namespaces on Linux                 |

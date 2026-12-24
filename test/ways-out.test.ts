@@ -233,7 +233,7 @@ for (const path of ["/code", "/elsewhere"]) await page.evaluate(([path, code]) =
   expect(arrived("own", "/elsewhere").at(-1)?.body).toBe(`code=${said}`);
   // A sign-in that posts somewhere else than the address named would fail for no visible reason.
   expect(lastSummary).toContain(
-    `POST ${ownUrl}/elsewhere got a stand-in, not the real value: $SITE_CODE goes to ${ownUrl}/code only`,
+    `POST ${ownUrl}/elsewhere got a stand-in, not the real value: $SITE_CODE goes to ${ownUrl}/code only. --secret SITE_CODE@${ownUrl} covers all of that site`,
   );
   expect(lastSummary).not.toContain(`${ownUrl}/code got`);
 }, 30_000);
@@ -516,6 +516,79 @@ test("a room that only reads sends nothing that changes something, by any reques
   ).toEqual(["/look"]);
   expect(err).toContain(`refused: ${ownUrl} (this room only reads)`);
 }, 30_000);
+
+test("whatever arrives at a site is in the record, by the rarest ways too", async () => {
+  const { folder: at, run, record } = beside("rare");
+  await run("open", ownUrl);
+  const from = got.length;
+  writeFileSync(
+    join(at, "a.mjs"),
+    `import { page } from "belljar"; const cdp = await page.context().newCDPSession(page); await cdp.send("Network.enable");
+const sent = new Promise((done) => cdp.on("Network.requestWillBeSent", ({ requestId, request }) => request.url.endsWith("/replayed") && done(requestId)));
+await page.evaluate(async () => {
+  await navigator.serviceWorker.register("/service.js"); const { backgroundFetch } = await navigator.serviceWorker.ready;
+  await backgroundFetch?.fetch("one", [new Request("/background", { method: "POST", body: "x" })], { title: "x" });
+  const request = new XMLHttpRequest(); request.open("POST", "/replayed"); request.send("x");
+  document.head.append(Object.assign(document.createElement("script"), { type: "speculationrules", textContent: JSON.stringify({ prefetch: [{ urls: ["/prefetched"], eagerness: "immediate" }], prerender: [{ urls: ["/prerendered"], eagerness: "immediate" }] }) }));
+  document.head.append(Object.assign(document.createElement("link"), { rel: "manifest", href: "/manifest" }));
+  fetch("/kept-alive", { method: "POST", body: "x", keepalive: true }); globalThis.fetchLater?.("/later", { method: "POST", body: "x", activateAfter: 200 });
+});
+await cdp.send("Network.replayXHR", { requestId: await sent }); await cdp.send("Page.getAppManifest").catch(() => {});
+await page.waitForTimeout(1500); await page.goto("${ownUrl}/last"); process.exit();`,
+  );
+  await run("run", "bun", "a.mjs");
+  await run("close");
+  const count = (paths: string[]) => paths.filter((path) => path !== "/service.js").sort();
+  const arrivedNow = count(got.slice(from).map(({ path }) => path));
+  const left = record().filter(({ method, url }) => method && !/favicon\.ico$/.test(url));
+  // The first is from before.
+  expect(arrivedNow).toEqual(count(left.slice(1).map(({ url }) => new URL(url).pathname)));
+  for (const path of ["/kept-alive", "/last", "/manifest", "/replayed"]) expect(arrivedNow).toContain(path);
+}, 30_000);
+
+test("a room that begins with a file is watched from its first page on, and so is what a script opens beside it", async () => {
+  const { run, record } = beside("file-first");
+  await run("open", `${ownUrl}/file`, "--read-only");
+  const from = got.length;
+  const send = `(url) => fetch(url, { method: "POST", mode: "no-cors", body: "x" }).then(() => "went out", () => "refused")`;
+  const said = await run(
+    "run",
+    "bun",
+    "-e",
+    `import { page } from "belljar"; const apart = await (await page.context().browser().newContext()).newPage(); const next = await page.context().newPage();
+for (const one of [page, apart, next]) console.log(one.url(), await one.evaluate(${send}, "${ownUrl}/write")); process.exit();`,
+  );
+  await run("close");
+  expect(said.split("\n")).toEqual(Array(3).fill("about:blank refused"));
+  expect(got.slice(from)).toEqual([]);
+  expect(record().filter(({ refused }) => refused === `POST ${ownUrl}/write`)).toHaveLength(3);
+}, 30_000);
+
+test("no request is too large to be stopped, written down and filled, and one that is ends the room", async () => {
+  const send = (path: string, megabytes: number) =>
+    `await page.evaluate(([path, size, pw]) => { const form = new FormData(); form.set("pw", pw); form.set("file", new Blob([new Uint8Array(size * 1e6)])); return fetch(path, { method: "POST", body: form }).then((r) => String(r.status), () => "refused"); }, ["${path}", ${megabytes}, process.env.SITE_PASSWORD ?? ""])`;
+  const reads = beside("large-reads");
+  await reads.run("open", ownUrl, "--read-only");
+  const script = (lines: string) => [
+    "run",
+    "bun",
+    "-e",
+    `import { page } from "belljar"; ${lines} process.exit();`,
+  ];
+  const tries = `console.log(${send("/large-read", 30)}, ${send("/after-it", 0)});`;
+  expect(await reads.run(...script(tries))).toBe("refused refused");
+  await reads.run("close");
+  expect(got.filter(({ path }) => path === "/large-read" || path === "/after-it")).toEqual([]);
+
+  const { cli, run, record } = beside("large");
+  await run("open", ownUrl, "--secret", `SITE_PASSWORD@${ownUrl}`);
+  expect(await run(...script(`console.log(${send("/large-form", 30)});`))).toBe("200");
+  expect(arrived("own", "/large-form")[0]?.body).toContain(VALUE);
+  expect(record().findLast(({ method }) => method === "POST")).toMatchObject({ filled: ["$SITE_PASSWORD"] });
+  const { err } = await cli(...script(`console.log(${send("/too-large", 90)});`));
+  expect(err).toContain("The room is closed: a page was to send more at once than a room can look through.");
+  expect(arrived("own", "/too-large")).toEqual([]);
+}, 90_000);
 
 test("a socket made by a trick in a room that only reads says nothing", async () => {
   const { folder: at, cli, run } = beside("trick");

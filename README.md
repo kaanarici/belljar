@@ -32,7 +32,7 @@ EOF
 belljar run bun top.ts
 ```
 
-The browser stays as the script left it, so the next command goes on from there. `belljar close` ends the room; the folder is yours and stays.
+The browser stays as the script left it, so the next command goes on from there. What it downloads is in `downloads/`, under the name its site gives it. `belljar close` ends the room; the folder is yours and stays.
 
 ## Signing in
 
@@ -83,7 +83,7 @@ curl -X POST localhost:8790/rooms -H "Authorization: Bearer $BELLJAR_KEY" \
 # {"link": "http://localhost:8790/r/3v…", "browser": "ws://localhost:8790/r/3v…/browser", "about": "You have a browser…", …}
 ```
 
-- **`browser`** goes into `connectOverCDP` of Playwright (`connect_over_cdp` in Python), or `connect` of Puppeteer, from anywhere. There is no SDK to install. Playwright uploads files from your side (Puppeteer only names one, which has to be in the room); a download stays in the room, as `$LINK/files/downloads/` and the last part of `await download.path()` (`saveAs` looks for it on your side).
+- **`browser`** goes into `connectOverCDP` of Playwright (`connect_over_cdp` in Python), or `connect` of Puppeteer, from anywhere. There is no SDK to install. Playwright uploads files from your side (Puppeteer only names one, which has to be in the room); a download is `$LINK/files/downloads/` and the name its site gives it, as soon as your script hears that it is there (`saveAs` looks for it on your side).
 - **`about`** is what an agent has to know about its room, for your prompt. **`secrets`** is what to type for each.
 - **`page`** is where the browser is, with the status the site answered. A site that cannot be had opens no room, and the error says why. For one that takes more than ten seconds, or is a file, it is `null`.
 - **`link`** is all of the room. Whoever has it has that room and nothing else:
@@ -132,6 +132,8 @@ The three options let it make the boxes its rooms run in. An Ubuntu host also ha
 - **A page that checks or hashes the password itself**, before it sends it, gets the stand-in and fails. There a person signs in once with `belljar show`, and `--login` keeps it.
 - **It solves no CAPTCHAs** and does not pretend to be a person: `navigator.webdriver` is `true`. A site that turns away automated browsers turns this one away.
 - **A download** larger than 64 MB, or of a size the site does not say, is not looked through for secrets that the site might send back. A page of a site that has a secret cannot fetch that much itself, unless it is a film or a picture.
+- **Chrome looks by itself** now and then whether the script of a service worker is new. That only reads, and is not in the record.
+- **An upload** of more than some 200 MB cannot be looked through before it leaves, and closes the room.
 - **An answer that comes as a stream** (`text/event-stream` and lines of JSON) goes on as it comes, and is not looked through either. Nor is what comes over a WebSocket. Any other answer of a site that has a secret reaches the page in one piece, once it is complete, and one that is itself a piece (status 206) does not, unless it is a film or a picture.
 - **Another site** that shows a secret is not looked through: only the one the secret is for.
 - **What a person types** while they have the browser goes into the page like anything else: a program that was already listening there could read it.

@@ -3,7 +3,9 @@
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import type { Readable, Writable } from "node:stream";
 import { BOX_REFUSED, box, isBoxRefused } from "./box.ts";
+import type { Pipe } from "./line.ts";
 import { isAlive, stop } from "./programs.ts";
 
 const PLACES = [
@@ -14,10 +16,11 @@ const PLACES = [
 ];
 const CONTROL = "control.sock";
 const START_MS = 20_000;
-/** They send requests that no interceptor is told of, or change addresses on the way. */
+/** They send requests that no interceptor is told of, some of them a minute later, or change addresses on the way. */
 const OFF = [
   ...["Translate", "OptimizationHints", "MediaRouter", "DialMediaRouteProvider", "HttpsUpgrades"],
-  ...["HttpsFirstBalancedMode", "WebPaymentsJustInTimePaymentApp"],
+  ...["HttpsFirstBalancedMode", "WebPaymentsJustInTimePaymentApp", "BackgroundFetch"],
+  ...["Reporting", "DocumentReporting", "NetworkErrorLogging"],
 ];
 const PREFERENCES = {
   webrtc: { ip_handling_policy: "disable_non_proxied_udp" },
@@ -26,7 +29,9 @@ const PREFERENCES = {
 };
 
 export interface Chrome {
-  /** Its own line, for the room only. */
+  /** The room's own line. When the room is gone Chrome ends with it. */
+  readonly pipe: Pipe;
+  /** Where the lines of programs begin, for the room only. */
   readonly address: string;
   readonly pid: number;
   readonly ended: Promise<unknown>;
@@ -64,6 +69,7 @@ export async function startChrome({ profile, wall, reads, writes }: ChromeOption
           [BOXED.wallPort, BOXED.wall],
           [`${BOXED.profile}/${CONTROL}`, BOXED.controlPort],
         ],
+        pipes: [3, 4],
         at: BOXED.profile,
       })
     : [];
@@ -71,6 +77,7 @@ export async function startChrome({ profile, wall, reads, writes }: ChromeOption
     ...walls,
     program,
     "--headless=new",
+    "--remote-debugging-pipe",
     `--remote-debugging-port=${isBoxed ? BOXED.controlPort : 0}`,
     `--user-data-dir=${isBoxed ? BOXED.profile : profile}`,
     `--proxy-server=http://127.0.0.1:${isBoxed ? BOXED.wallPort : wall}`,
@@ -92,7 +99,7 @@ export async function startChrome({ profile, wall, reads, writes }: ChromeOption
   ];
   const log = join(profile, "chrome.log");
   const child = spawn(first, rest, {
-    stdio: ["ignore", "ignore", openSync(log, "w")],
+    stdio: ["ignore", "ignore", openSync(log, "w"), "pipe", "pipe"],
     detached: true,
     env: isBoxed ? { PATH, HOME: BOXED.profile, LANG, TZ } : { PATH, HOME, USER, LANG, TZ, TMPDIR: profile },
   });
@@ -106,9 +113,10 @@ export async function startChrome({ profile, wall, reads, writes }: ChromeOption
     removeProfile(profile);
   };
   process.once("exit", kill);
+  const pipe = { to: child.stdio[3] as Writable, from: child.stdio[4] as Readable };
   for (const until = Date.now() + START_MS; Date.now() < until; await Bun.sleep(10)) {
     const address = isBoxed ? await askBoxed(controlFile) : readAddress(profile);
-    if (address) return { address, pid, ended, kill };
+    if (address) return { pipe, address, pid, ended, kill };
     if (child.exitCode !== null) break;
   }
   const said = readFileSync(log, "utf8").trim().split("\n").slice(-5).join("\n");
@@ -130,12 +138,11 @@ async function askBoxed(controlFile: string): Promise<string | undefined> {
   return `ws+unix://${controlFile}:${new URL(webSocketDebuggerUrl).pathname}`;
 }
 
-/** Ends the Chrome of a room at `home` whose process is gone, if it still `isTheirs`. The room may have been moved to
- * `place` since. Returns once nothing of it runs. */
-export function stopChromeOf(home: string, place = home, isTheirs = () => true): void {
+/** Ends the Chrome of a room at `home` whose process is gone, if it still `isTheirs`. Returns once nothing of it runs. */
+export function stopChromeOf(home: string, isTheirs: () => boolean): void {
   let pid = 0;
   try {
-    pid = Number(readFileSync(join(place, "profile.pid"), "utf8"));
+    pid = Number(readFileSync(join(home, "profile.pid"), "utf8"));
   } catch {
     // It had none yet, or somebody else is clearing it away.
     return;

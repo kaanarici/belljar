@@ -109,13 +109,13 @@ test("what is wrong with a command is said in a sentence", async () => {
   const at = join(base, "wrong");
   mkdirSync(at);
   expect(await said(at, "open", "news.ycombinator.com")).toBe(
-    "2 Not an address: news.ycombinator.com. It begins with https://",
+    "2 Not an address: news.ycombinator.com. It begins with https:// or http://",
   );
   expect(await said(at, "open", start, "--secret", "NOPE@https://x.example")).toBe(
     "2 The variable NOPE is not set",
   );
   expect(await said(at, "open", start, "--secret", "NOPE")).toBe(
-    "2 --secret takes NAME@https://site, not NOPE",
+    "2 --secret takes the name of a variable and an address with https:// or http://: PASSWORD@https://site",
   );
   expect(await said(at, "open", start, "--minutes", "soon")).toBe("2 Not a number above 0: soon");
   expect(await said(at, "open", start, "--requests", "1.5")).toBe("2 Not a whole number: 1.5");

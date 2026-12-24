@@ -42,7 +42,16 @@ interface RelayOptions {
   readonly onPerson: (what: "took over" | "handed back") => void;
   /** Copies a file as a program in the room would, to where such programs cannot change it. */
   readonly stage: (path: string) => Promise<string>;
+  /** What a program sends the browser, before it goes there. */
+  readonly onCommand: (method: string, params: Params, message: string) => void;
+  /** A program has downloads go somewhere: the room is to hear of them too. */
+  readonly onDownloadsTo: (params: Params) => Promise<unknown>;
+  /** Until a download has its name. */
+  readonly filed: (guid: string) => Promise<unknown>;
 }
+
+/** The guid of a download that has come to its end. */
+const ENDED = /^\{"method":"Browser\.downloadProgress",.*?"guid":"([^"]+)".*"state":"(?:completed|canceled)"/;
 
 function isInside(folder: string, path: unknown): boolean {
   try {
@@ -73,14 +82,17 @@ async function vet(
   switch (method) {
     case "Browser.close":
       return undefined;
-    case "Browser.setDownloadBehavior":
+    case "Browser.setDownloadBehavior": {
       if (!/^allow/.test(String(params.behavior))) return params;
       // Under names of Chrome's own making, so that none is chosen by a site.
-      return {
+      const allowed = {
         ...params,
         behavior: "allowAndName",
         downloadPath: pinned(options.folder, params.downloadPath) ?? options.downloads,
       };
+      await options.onDownloadsTo(allowed);
+      return allowed;
+    }
     case "Target.createBrowserContext":
       // It ends with the program that opened it: the next one is to find the room's own page.
       return { disposeOnDetach: true };
@@ -112,6 +124,8 @@ interface Client {
   readonly opening: Set<number>;
   /** Commands go in the order they came, though some take a moment to look at. */
   turn: Promise<void>;
+  /** So does what Chrome says, while something of it has to wait. */
+  back?: Promise<void>;
 }
 
 interface Relay {
@@ -176,7 +190,15 @@ export function openRelay(options: RelayOptions, onLeft: () => void): Relay {
             const { id, result } = JSON.parse(text);
             if (client.opening.delete(id) && result) client.whole.add(result.sessionId);
           }
-          socket.send(keepCookies(options.secrets.hideInJson(text)));
+          const pass = () => void socket.send(keepCookies(options.secrets.hideInJson(text)));
+          const [, download] = ENDED.exec(text) ?? [];
+          if (!download && !client.back) return pass();
+          const before = Promise.all([client.back, download && options.filed(download)]);
+          const back = before.then(() => {
+            pass();
+            if (client.back === back) client.back = undefined;
+          });
+          client.back = back;
         };
         chrome.onclose = () => socket.close(1001, "the room is closed");
       },
@@ -197,6 +219,7 @@ export function openRelay(options: RelayOptions, onLeft: () => void): Relay {
               while (!isPerson && people.size) await handedBack.promise;
               const vetted = await vet(String(method), params, client.whole.has(sessionId), options);
               if (!vetted) return answer({ result: {} });
+              if (!isPerson) options.onCommand(String(method), params, String(message));
               if (method === "Target.attachToBrowserTarget") client.opening.add(Number(id));
               const text = JSON.stringify({ id, method, params: vetted, sessionId });
               if (client.chrome.readyState === WebSocket.CONNECTING) client.early.push(text);
