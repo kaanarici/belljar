@@ -3,7 +3,7 @@
 // The name is chosen when a download begins, and programs hear that name, so that nobody reads an older file for this
 // one. Chrome writes the file under a name of its own; the room moves it when it is whole, and only then says so.
 import { copyFileSync, existsSync, renameSync, unlinkSync } from "node:fs";
-import { dirname, extname, join } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
 import type { DevTools } from "./devtools.ts";
 
 const WAIT_MS = 3_000;
@@ -26,8 +26,8 @@ interface DownloadsOptions {
   readonly folder: string;
   /** Copies a file as a program in the room would read it. */
   readonly stage: (path: string) => Promise<string>;
-  /** With the reason, if it is not there after all. */
-  readonly onFiled: (name: string, url: string, lost?: string) => void;
+  /** `path` is from the folder of the room. With the reason, if it is not there after all. */
+  readonly onFiled: (path: string, url: string, lost?: string) => void;
 }
 
 /** A site's name for a file as one that is safe in a folder and in an address. */
@@ -47,6 +47,9 @@ export class Downloads {
       if (method === "Browser.downloadProgress" && state !== "inProgress")
         void this.#onEnd(guid, state === "completed" ? (filePath ?? join(options.folder, guid)) : undefined);
     });
+  }
+  #pathOf(name: string): string {
+    return join(basename(this.options.folder), name);
   }
   #of(guid: string): Known {
     const known = this.#all.get(guid) ?? { url: "", filed: Promise.withResolvers<void>() };
@@ -82,7 +85,7 @@ export class Downloads {
     } catch (error) {
       // Whoever had it written elsewhere may have moved it on already.
       const isOurs = path !== undefined && dirname(path) === this.options.folder;
-      if (isOurs) this.options.onFiled(name, download.url, (error as Error).message);
+      if (isOurs) this.options.onFiled(this.#pathOf(name), download.url, (error as Error).message);
     }
     this.#reserved.delete(name.toLowerCase());
     download.filed.resolve();
@@ -97,7 +100,7 @@ export class Downloads {
       copyFileSync(source, join(folder, name));
       unlinkSync(source);
     }
-    onFiled(name, url);
+    onFiled(this.#pathOf(name), url);
   }
 
   /** Until it has its name, or for a moment, should the room not hear of it. */

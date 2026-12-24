@@ -4,7 +4,7 @@
 import { join } from "node:path";
 import { startProgram, stop } from "./sandbox/programs.ts";
 import { REQUEST_LOG, summaryFrom } from "./storage/request-log.ts";
-import { endRoom, findRoom, type RoomState } from "./supervision/room-process.ts";
+import { endRoom, findRoom, type RoomState } from "./supervision/rooms.ts";
 
 const VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_SECONDS = 120;

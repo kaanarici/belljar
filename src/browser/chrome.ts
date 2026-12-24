@@ -36,9 +36,9 @@ const PREFERENCES = {
 };
 
 export interface Chrome {
-  /** The room's own line. When the room is gone Chrome ends with it. */
+  /** The room's own connection. When the room is gone Chrome ends with it. */
   readonly pipe: Pipe;
-  /** Where the lines of programs begin, for the room only. */
+  /** Where the connections of programs begin, for the room only. */
   readonly address: string;
   readonly pid: number;
   readonly ended: Promise<unknown>;

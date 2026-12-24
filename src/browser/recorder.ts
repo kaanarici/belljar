@@ -21,11 +21,16 @@ const PLAYER = resolve(import.meta.dir, "recording.html");
 const TITLE = "<title>Recording of a room</title>";
 
 interface Page {
+  readonly sessionId: string;
   url: string;
-  /** When its last picture came. */
+  /** When its last picture was kept. */
   at: number;
-  /** Has Chrome send the next picture, which it does not before. */
-  next?: () => void;
+  /** Until the next one may be kept. */
+  pause?: NodeJS.Timeout;
+  /** The last picture that came meanwhile: it may be the last for long. */
+  held?: string;
+  /** Pictures that Chrome waits to hear of, before it sends more. */
+  readonly unconfirmed: unknown[];
 }
 
 /** Whether a folder can have a recording: it is empty, or has one, and no links that lead out of it. */
@@ -63,12 +68,18 @@ export class Recorder {
         const { url, parentId } = params.frame as { url: string; parentId?: string };
         // One that only loads again is no other page.
         if (parentId || url === page.url) return;
+        // As it was when it was left, and the next one without a pause.
+        clearTimeout(page.pause);
+        this.#endPause(page);
+        clearTimeout(page.pause);
+        page.pause = undefined;
         page.url = url;
-        // Of a page that is left again soon, too.
-        page.next?.();
       } else if (method === "Page.navigatedWithinDocument") page.url = String(params.url);
-      else if (method === "Page.loadEventFired") this.#afterLoad(page, sessionId);
-      else if (method === "Page.screencastFrame") this.#onFrame(page, sessionId, params);
+      else if (method === "Page.loadEventFired") this.#afterLoad(page);
+      else if (method === "Page.screencastFrame") {
+        page.unconfirmed.push(params.sessionId);
+        this.#onPicture(page, String(params.data));
+      }
     });
   }
 
@@ -78,34 +89,39 @@ export class Recorder {
       {},
       sessionId,
     );
-    this.#pages.set(sessionId, { url: tree.frameTree.frame.url, at: 0 });
+    this.#pages.set(sessionId, { sessionId, url: tree.frameTree.frame.url, at: 0, unconfirmed: [] });
     await this.devtools.send("Page.startScreencast", { ...PICTURE, ...MAX_SIZE }, sessionId);
   }
 
-  #onFrame(page: Page, sessionId: string, { data, sessionId: frame }: Record<string, unknown>): void {
-    this.#keep(page, String(data));
-    page.next = () => {
-      page.next = undefined;
-      this.devtools.send("Page.screencastFrameAck", { sessionId: frame }, sessionId).catch(() => {});
-    };
-    const { next } = page;
-    setTimeout(() => {
-      if (page.next === next) next();
-    }, PAUSE_MS);
+  #onPicture(page: Page, data: string): void {
+    if (page.pause) {
+      page.held = data;
+      return;
+    }
+    this.#keep(page, data);
+    page.pause = setTimeout(() => this.#endPause(page), PAUSE_MS);
+  }
+  #endPause(page: Page): void {
+    const { held, sessionId } = page;
+    page.pause = undefined;
+    page.held = undefined;
+    if (held) this.#onPicture(page, held);
+    for (const picture of page.unconfirmed.splice(0))
+      this.devtools.send("Page.screencastFrameAck", { sessionId: picture }, sessionId).catch(() => {});
   }
   /** Chrome does not always send a picture of a page that is through. */
-  #afterLoad(page: Page, sessionId: string): void {
+  #afterLoad(page: Page): void {
     const loaded = Date.now();
     setTimeout(() => {
-      if (page.at < loaded) void this.#take(page, sessionId);
+      if (page.at < loaded) void this.#take(page);
     }, PAUSE_MS);
   }
-  async #take(page: Page, sessionId: string): Promise<void> {
-    const { url } = page;
+  async #take(page: Page): Promise<void> {
+    const { url, sessionId } = page;
     const taken = await this.devtools
       .send<{ data: string }>("Page.captureScreenshot", PICTURE, sessionId)
       .catch(() => undefined);
-    if (taken && url === page.url) this.#keep(page, taken.data);
+    if (taken && url === page.url) this.#onPicture(page, taken.data);
   }
 
   #keep(page: Page, data: string): void {
@@ -120,12 +136,12 @@ export class Recorder {
 
   /** Every page once more, as it is at the end. */
   async takeLast(): Promise<void> {
-    const all = [...this.#pages].map(([sessionId, page]) => this.#take(page, sessionId));
+    const all = [...this.#pages.values()].map((page) => this.#take(page));
     await Promise.race([Promise.all(all), Bun.sleep(PAUSE_MS * 2)]);
-    this.isPaused = true;
   }
   /** A page that is opened from a folder may read no file but scripts, so the log becomes one. */
   end(logFile: string): void {
+    for (const page of this.#pages.values()) if (page.held) this.#keep(page, page.held);
     this.isPaused = true;
     writeFileSync(join(this.folder, "requests.js"), `var requests = ${JSON.stringify(readLog(logFile))};\n`);
   }

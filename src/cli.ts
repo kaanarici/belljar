@@ -16,7 +16,7 @@ import { isAlive, startProgram, stop } from "./sandbox/programs.ts";
 import { serveRooms } from "./server.ts";
 import { HOME } from "./storage/home.ts";
 import { lastRoomIn, REQUEST_LOG, summaryFrom } from "./storage/request-log.ts";
-import { endRoom, findRoom, homeOf, startRoom } from "./supervision/room-process.ts";
+import { endRoom, findRoom, homeOf, startRoom } from "./supervision/rooms.ts";
 
 const HELP = `belljar open <url> [options]
   A browser at <url> and this folder, in a sandbox. It reaches the site of the url and those of --allow.

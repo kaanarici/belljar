@@ -11,14 +11,7 @@ import { parseRequest, type RoomRequest } from "./options.ts";
 import { makeProgramsFolder, startProgram, stop } from "./sandbox/programs.ts";
 import { HOME } from "./storage/home.ts";
 import { lastRoomIn, REQUEST_LOG, summaryFrom } from "./storage/request-log.ts";
-import {
-  endRoom,
-  findRoom,
-  homeOf,
-  listRooms,
-  type RoomState,
-  startRoom,
-} from "./supervision/room-process.ts";
+import { endRoom, findRoom, homeOf, listRooms, type RoomState, startRoom } from "./supervision/rooms.ts";
 
 interface ServerOptions {
   /** Each opens rooms: with two, one can be replaced while the other still works. */

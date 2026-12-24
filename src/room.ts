@@ -2,17 +2,9 @@
 // A room: one browser and one folder, with a sandbox around both. This puts the parts together and takes them apart.
 import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { startChrome } from "./browser/chrome.ts";
-import { DevTools } from "./browser/devtools.ts";
-import { startDevToolsProxy } from "./browser/devtools-proxy.ts";
-import { Dialogs } from "./browser/dialogs.ts";
-import { Downloads } from "./browser/downloads.ts";
-import { goToFirst } from "./browser/first-page.ts";
-import { Recorder } from "./browser/recorder.ts";
-import { RequestGate } from "./browser/request-gate.ts";
-import { SavedLogin } from "./browser/saved-login.ts";
-import { Targets } from "./browser/targets.ts";
-import { startEgressProxy } from "./network/egress-proxy.ts";
+import type { FirstPage } from "./browser/first-page.ts";
+import { profileIn, RoomBrowser } from "./browser/room-browser.ts";
+import { type EgressProxy, startEgressProxy } from "./network/egress-proxy.ts";
 import { type Reach, resolve } from "./network/resolve.ts";
 import type { RoomRequest } from "./options.ts";
 import { Allowlist, portOf } from "./policy/allowlist.ts";
@@ -38,7 +30,6 @@ export interface RoomOptions extends Omit<RoomRequest, "recording" | "extension"
   /** The process it belongs to, if it shall not outlast it. */
   readonly owner?: number;
 }
-export type Room = Awaited<ReturnType<typeof openRoom>>;
 
 const DEFAULT_MINUTES = 60;
 const MAX_MINUTES = 30_000;
@@ -62,27 +53,84 @@ async function check(options: RoomOptions, reach: Reach): Promise<void> {
       );
 }
 
-/** A new page, and no other: Chrome's own first one was there before the room could watch it. */
-async function openOnlyPage(devtools: DevTools): Promise<string> {
-  const pages = async () => {
-    const { targetInfos } = await devtools.send<{ targetInfos: { type: string; targetId: string }[] }>(
-      "Target.getTargets",
-    );
-    return targetInfos.flatMap(({ type, targetId }) => (type === "page" ? [targetId] : []));
-  };
-  const old = await pages();
-  const { targetId } = await devtools.send<{ targetId: string }>("Target.createTarget", {
-    url: "about:blank",
-  });
-  for (const one of old) await devtools.send("Target.closeTarget", { targetId: one });
-  // It is gone a moment after Chrome says so, and no program is to find it.
-  for (let i = 0; i < 200 && (await pages()).some((one) => old.includes(one)); i++) await Bun.sleep(5);
-  return targetId;
+interface Parts {
+  readonly options: RoomOptions;
+  readonly log: RequestLog;
+  readonly logFile: string;
+  readonly egress: EgressProxy;
+  readonly browser: RoomBrowser;
+  /** For programs that need no browser. */
+  readonly sandbox: SandboxOptions;
 }
 
-export async function openRoom(options: RoomOptions) {
+export class Room {
+  /** The minutes count from now, when the room can be used. */
+  readonly until: number;
+  /** Sites that the first page asked for in vain, the one it asked most often first. */
+  readonly refused: readonly string[];
+  readonly login?: { readonly isNew: boolean; readonly isMine: boolean };
+  readonly chromePid: number;
+  /** For whoever opened the room, and for a person at the live view. */
+  readonly ownerAddress: string;
+  readonly personAddress: string;
+  /** For the programs in the room. */
+  readonly sandbox: SandboxOptions;
+  #isOver = false;
+
+  constructor(
+    private readonly parts: Parts,
+    readonly page?: FirstPage,
+  ) {
+    const { options, log, browser, sandbox } = parts;
+    const { login, proxy } = browser;
+    this.until = Date.now() + (options.minutes ?? DEFAULT_MINUTES) * 60_000;
+    this.refused = [...log.refusedSites].sort(([, a], [, b]) => b - a).map(([origin]) => origin);
+    this.login = login && { isNew: login.isNew, isMine: login.isMine };
+    this.chromePid = browser.pid;
+    this.ownerAddress = proxy.owner;
+    this.personAddress = proxy.person;
+    this.sandbox = {
+      ...sandbox,
+      // What only the room writes is all there by now.
+      readOnly: ownPlaces(options.folder),
+      browser: { port: proxy.port, endpoint: proxy.endpoint },
+      env: { ...sandbox.env, BROWSER: proxy.address },
+    };
+  }
+
+  /** When a program last ran in it or was connected to its browser. */
+  lastUse(): number {
+    return Math.max(this.parts.browser.proxy.lastUse(), lastRun(this.parts.options.home));
+  }
+  /** Why, if it ends by itself. */
+  get ended(): Promise<string> {
+    return this.parts.browser.ended;
+  }
+
+  /** In good order: the login is saved and the last pictures are taken. */
+  async close(why: string): Promise<void> {
+    const { options, log, browser, sandbox } = this.parts;
+    stopPrograms(options.home);
+    log.closed(why, await browser.close());
+    await runInside(sandbox, ["/bin/sh", "-c", "/bin/rm -rf .tmp/* .tmp/.[!.]*"]);
+    this.drop(why);
+  }
+  /** At once, and nothing is saved. */
+  drop(why: string): void {
+    if (this.#isOver) return;
+    this.#isOver = true;
+    const { options, log, logFile, egress, browser } = this.parts;
+    // Before its programs end: whoever ran them asks the log why.
+    log.closed(why);
+    stopPrograms(options.home);
+    browser.kill(logFile);
+    egress.close();
+    rmSync(options.home, { recursive: true, force: true });
+  }
+}
+
+export async function openRoom(options: RoomOptions): Promise<Room> {
   const { folder, home, start, recordingFolder, extensionFolder, mayBePrivate } = options;
-  const { minutes = DEFAULT_MINUTES, requests = Number.POSITIVE_INFINITY } = options;
   const allowlist = new Allowlist([new URL(start).origin, ...(options.allow ?? [])]);
   await check(options, { allowlist, mayBePrivate });
 
@@ -90,13 +138,12 @@ export async function openRoom(options: RoomOptions) {
   const logFile = join(folder, REQUEST_LOG);
   const log = new RequestLog(logFile, start);
   const secrets = new Secrets(options.secrets ?? []);
-  const downloadFolder = join(folder, DOWNLOADS);
-  const stagedFolder = join(home, "staged");
+  const [downloadFolder, stagedFolder] = [join(folder, DOWNLOADS), join(home, "staged")];
   makeProgramsFolder(home);
   for (const path of [stagedFolder, downloadFolder, join(folder, ".tmp")])
     mkdirSync(path, { recursive: true, mode: 0o700 });
+  putPackages(folder);
   const sandbox: SandboxOptions = { folder, readOnly: ownPlaces(folder), env: secrets.placeholders };
-  const stage = stager(sandbox, stagedFolder);
   /** Linux has no ports between room and computer, only files. */
   const socketFile = (name: string) =>
     process.platform === "linux" ? join(home, `${name}.sock`) : undefined;
@@ -104,116 +151,20 @@ export async function openRoom(options: RoomOptions) {
   const egress = await startEgressProxy({
     ...{ allowlist, mayBePrivate, upstream: options.proxy, socketFile: socketFile("proxy") },
     onRefused: (host, why) => void (CHROMES_OWN.test(host) || log.refused("CONNECT", host, why)),
-    ownBrowser: extensionFolder ? () => browser : undefined,
+    ownBrowser: extensionFolder ? () => browser.proxy : undefined,
   });
-  const profile = join(home, "profile");
-  const login = options.login === undefined ? undefined : new SavedLogin(options.login);
-  login?.restoreStorage(profile);
-  const chrome = await startChrome({
-    ...{ profile, proxy: egress.endpoint, writes: [folder], hasExtension: extensionFolder !== undefined },
-    reads: [stagedFolder, ...(extensionFolder ? [extensionFolder] : [])],
+  const browser = await RoomBrowser.start({
+    ...{ allowlist, secrets, log, maxRequests: options.requests ?? Number.POSITIVE_INFINITY },
+    ...{ folder, downloadFolder, stagedFolder, stage: stager(sandbox, stagedFolder) },
+    ...{ profile: profileIn(home), egress: egress.endpoint, socketFile: socketFile("browser") },
+    ...{ login: options.login, recordingFolder, extensionFolder },
   });
-
-  // Each part listens to Chrome from here on. Nothing happens in it before the gate is open and all targets are watched.
-  const devtools = new DevTools(chrome.pipe);
-  // Chrome lets every request pass once the room does not hear of it.
-  void devtools.ended.then(() => egress.close());
-  const gate = new RequestGate({ devtools, allowlist, secrets, log, maxRequests: requests });
-  const recorder = recordingFolder ? new Recorder(recordingFolder, devtools) : undefined;
-  const downloads = new Downloads({
-    ...{ devtools, folder: downloadFolder, stage },
-    onFiled: (name, url, lost) => log.downloaded(`${DOWNLOADS}/${name}`, secrets.redact(url), lost),
-  });
-  const targets = new Targets({
-    ...{ devtools, secrets, log },
-    ownAddress: () => browser.address,
-    onPage: (sessionId) => void recorder?.addPage(sessionId).catch(() => {}),
-  });
-  const setDownloadBehavior = (params: object) =>
-    devtools.send("Browser.setDownloadBehavior", { ...params, eventsEnabled: true }).catch(() => {});
-  const keepDownloads = () => setDownloadBehavior({ behavior: "allowAndName", downloadPath: downloadFolder });
-  const browser = startDevToolsProxy({
-    ...{ chrome: chrome.address, folder, downloadFolder, downloads, secrets, stage },
-    hasExtension: extensionFolder !== undefined,
-    socketFile: socketFile("browser"),
-    onDownloadBehavior: setDownloadBehavior,
-    onPerson(what) {
-      log.person(what);
-      if (recorder) recorder.isPaused = what === "took over";
-    },
-    onLeft() {
-      void keepDownloads();
-      dialogs.answerIfAlone();
-    },
-  });
-  const dialogs = new Dialogs(devtools, browser.isInUse);
-  await gate.open();
-  await targets.attachToAll();
-  await keepDownloads();
-  await login?.restoreCookies(devtools);
-  if (extensionFolder) await devtools.send("Extensions.loadUnpacked", { path: extensionFolder });
-  putPackages(folder);
-  const page = await goToFirst(devtools, targets.pages.get(await openOnlyPage(devtools)), start, log).catch(
-    (error) => {
-      log.closed(error.message);
-      throw error;
-    },
-  );
-
-  /** With the browser, for the programs in the room. What only the room writes is all there by now. */
-  const programSandbox: SandboxOptions = {
-    ...sandbox,
-    readOnly: ownPlaces(folder),
-    browser: { port: browser.port, endpoint: browser.endpoint },
-    env: { ...sandbox.env, BROWSER: browser.address },
-  };
-  let isOver = false;
-  /** At once, and nothing is saved. */
-  const drop = (why: string) => {
-    if (isOver) return;
-    isOver = true;
-    // Before its programs end: whoever ran them asks the log why.
-    log.closed(why);
-    browser.close();
-    stopPrograms(home);
-    chrome.kill();
-    egress.close();
-    recorder?.end(logFile);
-    rmSync(home, { recursive: true, force: true });
-  };
-  return {
-    /** They count from now, when the room can be used. */
-    until: Date.now() + minutes * 60_000,
-    page,
-    chromePid: chrome.pid,
-    /** For whoever opened the room, and for a person at the live view. */
-    ownerAddress: browser.owner,
-    personAddress: browser.person,
-    /** Sites that the first page asked for in vain, the one it asked most often first. */
-    refused: [...log.refusedSites].sort(([, a], [, b]) => b - a).map(([origin]) => origin),
-    login: login && { isNew: login.isNew, isMine: login.isMine },
-    sandbox: programSandbox,
-    lastUse: () => Math.max(browser.lastUse(), lastRun(home)),
-    /** Why, if it ends by itself. */
-    ended: Promise.race([
-      chrome.ended.then(() => "its browser ended"),
-      devtools.ended.then(async (why) => {
-        if (why) return why;
-        // It is the browser that ended, most of the time.
-        await Bun.sleep(200);
-        return "it could not hear its browser any more";
-      }),
-    ]),
-    drop,
-    /** In good order: the login is saved and the last pictures are taken. */
-    async close(why: string): Promise<void> {
-      // From here on nobody but this room has the browser.
-      browser.close();
-      stopPrograms(home);
-      await recorder?.takeLast();
-      log.closed(why, await login?.save(devtools, profile, chrome.ended));
-      await runInside(sandbox, ["/bin/sh", "-c", "/bin/rm -rf .tmp/* .tmp/.[!.]*"]);
-      drop(why);
-    },
-  };
+  void browser.unwatched.then(() => egress.close());
+  try {
+    const page = await browser.open(start);
+    return new Room({ options, log, logFile, egress, browser, sandbox }, page);
+  } catch (error) {
+    log.closed((error as Error).message);
+    throw error;
+  }
 }

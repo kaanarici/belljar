@@ -2,7 +2,7 @@
 // What whoever works in a room has to know, and nothing on how to work.
 import type { RoomRequest } from "./options.ts";
 import { REQUEST_LOG } from "./storage/request-log.ts";
-import type { RoomState } from "./supervision/room-process.ts";
+import type { RoomState } from "./supervision/rooms.ts";
 
 /** `runner` is how a command is run in the room. Without a room yet, it says what one will be. */
 export function instructions(

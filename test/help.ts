@@ -3,7 +3,7 @@
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { RoomState } from "../src/supervision/room-process.ts";
+import type { RoomState } from "../src/supervision/rooms.ts";
 
 export const CLI = join(import.meta.dir, "../src/cli.ts");
 
