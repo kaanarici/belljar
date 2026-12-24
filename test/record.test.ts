@@ -38,6 +38,14 @@ const site = Bun.serve({
         status: 303,
         headers: { location: "/form", "content-type": "text/plain" },
       });
+    if (pathname === "/receipt")
+      return new Response("order=9&paid=yes", {
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+      });
+    if (pathname === "/choices")
+      return new Response("this or that", { status: 300, headers: { "content-type": "text/plain" } });
+    if (pathname === "/label")
+      return new Response(new Uint8Array(9), { headers: { "content-type": "application/pdf" } });
     if (pathname === "/faces")
       return new Response("🙂".repeat(2_500), { headers: { "content-type": "text/plain; charset=utf-8" } });
     if (pathname === "/long")
@@ -67,6 +75,7 @@ return new TextDecoder().decode(value) + (performance.now() - t < 1500); }));`),
   expect(seen).toBe("order 7 is takentrue");
   const { n } = record().find(({ url }) => url === `${start}slow`);
   expect(record().find((one) => one.n === n && one.answer)?.answer).toBe(200);
+  expect(record().find((one) => one.n === n && one.text)?.text).toBe("(not kept: it was cut off)");
   await run("close");
 }, 30_000);
 
@@ -93,13 +102,19 @@ test("what the site said to a write is in the record too, by script and by form"
     "bun",
     "-e",
     page(
-      `await page.evaluate(async () => { for (const path of ["/long", "/faces", "/moved"]) await fetch(path, { method: "POST" }).then((r) => r.text()); });`,
+      `await page.evaluate(async () => { for (const path of ["/long", "/faces", "/receipt", "/choices", "/label", "/moved"]) await fetch(path, { method: "POST" }).then((r) => r.text()); });`,
     ),
   );
   await until(() => Boolean(textOf("long")), 2_000);
   expect(textOf("long")).toBe(`${"w".repeat(2_000)}… (3000000 characters)`);
   await until(() => Boolean(textOf("faces")), 2_000);
   expect(textOf("faces")).toBe(`${"🙂".repeat(2_000)}… (2500 characters)`);
+  await until(() => Boolean(textOf("choices")), 2_000);
+  expect(["receipt", "choices", "label"].map(textOf)).toEqual([
+    "order=9&paid=yes",
+    "this or that",
+    "(not kept: application/pdf)",
+  ]);
   await Bun.sleep(300);
   expect(textOf("moved")).toBe("/form");
   await run("close");

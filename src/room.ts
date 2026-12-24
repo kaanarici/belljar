@@ -101,6 +101,7 @@ export async function openRoom(options: RoomOptions) {
     if (method === "Fetch.requestPaused") door?.onPaused(params);
     else if (method === "Network.loadingFinished")
       door?.onThrough(String(params.requestId), sessionId).catch(() => {});
+    else if (method === "Network.loadingFailed") door?.onCut(String(params.requestId));
     else if (method.startsWith("Page.")) film?.onEvent(method, params, sessionId);
     else sockets?.onEvent(method, params, sessionId);
   });
@@ -175,6 +176,7 @@ export async function openRoom(options: RoomOptions) {
     stopPrograms(home);
     chrome.kill();
     wall.close();
+    door?.end();
     record.closed(why);
     film?.end(record.path);
     rmSync(home, { recursive: true, force: true });
@@ -197,11 +199,12 @@ export async function openRoom(options: RoomOptions) {
       relay.close();
       stopPrograms(home);
       await film?.takeLast();
-      const saved = login?.save(line, profile, chrome.ended).then(
+      const kept = await login?.save(line, profile, chrome.ended).then(
         (how) => `saved as ${options.login}${how}`,
         (error) => `The login was not saved: ${error.message}`,
       );
-      record.closed(why, await saved);
+      door?.end();
+      record.closed(why, kept);
       drop(why);
     },
   };

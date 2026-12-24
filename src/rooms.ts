@@ -11,7 +11,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { endChromeOf } from "./chrome.ts";
 import type { FirstPage } from "./first-page.ts";
 import { isBeingOpened, lockFile, lockOpening, RECORD } from "./folder.ts";
@@ -92,9 +92,17 @@ function finish(gone: string, home: string): void {
   endChromeOf(gone, home);
 }
 
+/** Where rooms that had this place were moved to and still are. */
+const placesLeft = (home: string) =>
+  readdirSync(dirname(home))
+    .filter((name) => name.startsWith(`${basename(home)}${GONE}`))
+    .map((name) => join(dirname(home), name));
+
 /** What the guard of a room does once its process is gone. */
 function clearAfter(home: string, folder: string, id: string): void {
   if (readId(home) === id) clear(home, id);
+  // Or somebody else moved it away first, who may have been killed before the rest.
+  for (const place of placesLeft(home)) if (readId(place) === id) finish(place, home);
   // Unless a new room has the folder already, and has said so itself.
   const release = takeLock(lockFile(folder));
   if (release) noteKilled(join(folder, RECORD));

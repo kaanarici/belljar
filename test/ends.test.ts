@@ -3,7 +3,7 @@
 
 import { Database } from "bun:sqlite";
 import { afterAll, expect, test } from "bun:test";
-import { existsSync } from "node:fs";
+import { existsSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { isAlive, newBase, person, until } from "./help.ts";
 
@@ -180,6 +180,22 @@ test("a killed room is cleared away also while others open the folder, and their
     expect(one.rooms()).toEqual([]);
   }
 }, 60_000);
+
+test("a room is cleared away though whoever began that was killed right after", async () => {
+  const { folder, start: begin, run, rooms, state } = place("half-cleared");
+  await run("open", start);
+  const { pid, chromePid, home } = state();
+  const child = begin("run", "sleep 3; touch late");
+  await Bun.sleep(400);
+  // As they leave it who get no further than the first step.
+  process.kill(pid, "SIGSTOP");
+  renameSync(home, `${home}.gone-1`);
+  process.kill(pid, "SIGKILL");
+  expect(await until(() => !isAlive(chromePid) && !rooms().length)).toBe(true);
+  expect(await child.exited).not.toBe(0);
+  await Bun.sleep(3_000);
+  expect(existsSync(join(folder, "late"))).toBe(false);
+}, 30_000);
 
 test("a file of yours under the name of a lock stays, and nothing opens over it", async () => {
   for (const name of ["room.lock", "opening.lock"]) {

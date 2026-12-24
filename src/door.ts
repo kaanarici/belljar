@@ -31,7 +31,7 @@ interface Body {
 const HARMLESS = /^(?:about|data|blob):/;
 /** They may never end, so they cannot be looked through first. */
 const STREAM = /^(?:text\/event-stream|application\/(?:x-ndjson|jsonl|x-jsonlines|stream\+json|grpc))/i;
-const TEXT = /^(?:text\/|application\/(?:[\w.+-]*(?:json|xml|javascript)))/i;
+const TEXT = /^(?:text\/|application\/(?:[\w.+-]*(?:json|xml|javascript|x-www-form-urlencoded)))/i;
 /** What a page of its own shows. Anything else it goes to becomes a file. */
 const SHOWN =
   /^(?:text\/(?:html|plain|xml|css|javascript)|application\/(?:json|xml|xhtml\+xml|javascript))\b/i;
@@ -135,10 +135,13 @@ export class Door {
     const type = header("content-type");
     // Before its text, which may be long in coming, or never come.
     if (n) this.record.answered(n, status, this.secrets.hide(header("location")));
-    const isEmpty = /^(?:204|205|3..)$/.test(String(status));
+    // Where an answer leads to has the same name as this one, but not its text.
+    const isMoved = /^30[12378]$/.test(String(status)) && header("location") !== "";
+    const isEmpty = isMoved || /^(?:204|205|304)$/.test(String(status));
+    const isText = TEXT.test(type) && !STREAM.test(type);
+    if (n && !isEmpty && !isText) this.record.said(n, `(not kept: ${type || "of no known type"})`);
     if (isEmpty || STREAM.test(type) || !this.secrets.isNeeded(new URL(request.url).origin)) {
-      // Where it leads to has the same name, but not the text of this one.
-      if (n && networkId && !isEmpty && TEXT.test(type)) this.#texts.set(networkId, n);
+      if (n && networkId && !isEmpty && isText) this.#texts.set(networkId, n);
       return void (await this.#pass(requestId, status, responseHeaders));
     }
     // A link that saves its target asks without this header, which every visit to a page has.
@@ -154,7 +157,7 @@ export class Door {
     }
     const body = fromBody(await this.line.send<Body>("Fetch.getResponseBody", { requestId }));
     const seen = this.secrets.hide(body);
-    if (n && TEXT.test(type)) this.record.said(n, toText(seen));
+    if (n && isText) this.record.said(n, toText(seen));
     await this.#pass(requestId, status, responseHeaders, seen === body ? undefined : seen, body);
   }
 
@@ -184,6 +187,16 @@ export class Door {
     });
   }
 
+  /** An answer was cut off on its way. */
+  onCut(networkId: string): void {
+    const n = this.#texts.get(networkId);
+    this.#texts.delete(networkId);
+    if (n) this.record.said(n, "(not kept: it was cut off)");
+  }
+  /** Of answers that are still on their way when the room ends. */
+  end(): void {
+    for (const networkId of this.#texts.keys()) this.onCut(networkId);
+  }
   /** An answer is through: Chrome still has its text, if it is not too long. */
   async onThrough(networkId: string, sessionId?: string): Promise<void> {
     const n = this.#texts.get(networkId);
