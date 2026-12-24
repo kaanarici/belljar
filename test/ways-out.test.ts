@@ -517,6 +517,35 @@ test("a room that only reads sends nothing that changes something, by any reques
   expect(err).toContain(`refused: ${ownUrl} (this room only reads)`);
 }, 30_000);
 
+test("whatever arrives at a site is in the record, by the rarest ways too", async () => {
+  const { folder: at, run, record } = beside("rare");
+  await run("open", ownUrl);
+  const from = got.length;
+  writeFileSync(
+    join(at, "a.mjs"),
+    `import { page } from "belljar"; const cdp = await page.context().newCDPSession(page); await cdp.send("Network.enable");
+const sent = new Promise((done) => cdp.on("Network.requestWillBeSent", ({ requestId, request }) => request.url.endsWith("/replayed") && done(requestId)));
+await page.evaluate(async () => {
+  await navigator.serviceWorker.register("/service.js"); const { backgroundFetch } = await navigator.serviceWorker.ready;
+  await backgroundFetch?.fetch("one", [new Request("/background", { method: "POST", body: "x" })], { title: "x" });
+  const request = new XMLHttpRequest(); request.open("POST", "/replayed"); request.send("x");
+  document.head.append(Object.assign(document.createElement("script"), { type: "speculationrules", textContent: JSON.stringify({ prefetch: [{ urls: ["/prefetched"], eagerness: "immediate" }], prerender: [{ urls: ["/prerendered"], eagerness: "immediate" }] }) }));
+  document.head.append(Object.assign(document.createElement("link"), { rel: "manifest", href: "/manifest" }));
+  fetch("/kept-alive", { method: "POST", body: "x", keepalive: true }); globalThis.fetchLater?.("/later", { method: "POST", body: "x", activateAfter: 200 });
+});
+await cdp.send("Network.replayXHR", { requestId: await sent }); await cdp.send("Page.getAppManifest").catch(() => {});
+await page.waitForTimeout(1500); await page.goto("${ownUrl}/last"); process.exit();`,
+  );
+  await run("run", "bun", "a.mjs");
+  await run("close");
+  const count = (paths: string[]) => paths.filter((path) => path !== "/service.js").sort();
+  const arrivedNow = count(got.slice(from).map(({ path }) => path));
+  const left = record().filter(({ method, url }) => method && !/favicon\.ico$/.test(url));
+  // The first is from before.
+  expect(arrivedNow).toEqual(count(left.slice(1).map(({ url }) => new URL(url).pathname)));
+  for (const path of ["/kept-alive", "/last", "/manifest", "/replayed"]) expect(arrivedNow).toContain(path);
+}, 30_000);
+
 test("a room that begins with a file is watched from its first page on, and so is what a script opens beside it", async () => {
   const { run, record } = beside("file-first");
   await run("open", `${ownUrl}/file`, "--read-only");

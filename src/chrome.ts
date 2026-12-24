@@ -16,10 +16,11 @@ const PLACES = [
 ];
 const CONTROL = "control.sock";
 const START_MS = 20_000;
-/** They send requests that no interceptor is told of, or change addresses on the way. */
+/** They send requests that no interceptor is told of, some of them a minute later, or change addresses on the way. */
 const OFF = [
   ...["Translate", "OptimizationHints", "MediaRouter", "DialMediaRouteProvider", "HttpsUpgrades"],
-  ...["HttpsFirstBalancedMode", "WebPaymentsJustInTimePaymentApp"],
+  ...["HttpsFirstBalancedMode", "WebPaymentsJustInTimePaymentApp", "BackgroundFetch"],
+  ...["Reporting", "DocumentReporting", "NetworkErrorLogging"],
 ];
 const PREFERENCES = {
   webrtc: { ip_handling_policy: "disable_non_proxied_udp" },
