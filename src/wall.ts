@@ -2,7 +2,7 @@
 // The wall: the only way from Chrome to a network. It knows hosts, not contents, and sees what the door cannot,
 // such as WebSockets. One connection per plain-HTTP request keeps it from having to understand HTTP.
 import net from "node:net";
-import { offersHttp2, readHello } from "./hello.ts";
+import { isTls, offersHttp2, readHello } from "./hello.ts";
 import { isLoopbackIp, isPrivateOrReservedIp } from "./ip.ts";
 import { READ_ONLY } from "./record.ts";
 import { placeOf, type Sites } from "./sites.ts";
@@ -29,6 +29,8 @@ interface WallOptions {
   /** Whether no WebSocket gets through: what is said over one cannot be told from a write. */
   readonly isReadOnly: boolean;
   readonly onRefused: (what: string, why: string) => void;
+  /** A WebSocket gets through. It shows by its first bytes, whatever page or worker it is of. */
+  readonly onSocket: (url: URL) => void;
 }
 
 const FORBIDDEN = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -97,6 +99,7 @@ export async function buildWall({
   isAsked,
   isReadOnly,
   onRefused,
+  onSocket,
 }: WallOptions): Promise<Wall> {
   const dial = dialer(proxy);
   const open = new Set<net.Socket>();
@@ -113,25 +116,28 @@ export async function buildWall({
     if (!url) return client.end("HTTP/1.1 400 Bad Request\r\n\r\n");
     const port = Number(url.port) || (isTunnel ? 443 : 80);
     let site: net.Socket;
+    let refuse = () => void client.end(FORBIDDEN);
     try {
       const why = spent();
       if (why) throw new Error(why);
       const address = await sites.addressOf(url.hostname, port);
-      if (!(await isAsked(placeOf(url)))) return client.end(FORBIDDEN);
+      let hello: Buffer | undefined;
+      if (isTunnel) {
+        client.write("HTTP/1.1 200 OK\r\n\r\n");
+        refuse = () => void client.destroy();
+        hello = await readHello(client);
+      }
+      if (hello && !offersHttp2(hello)) {
+        if (isReadOnly) throw new Error(`${READ_ONLY}, and this is a WebSocket`);
+        onSocket(new URL(`${isTls(hello) ? "wss" : "ws"}://${target}`));
+      } else if (!(await isAsked(placeOf(url)))) return refuse();
       site = keep(await dial(url.hostname, address, port));
     } catch (error) {
-      onRefused(url.host, (error as Error).message);
-      return client.end(FORBIDDEN);
+      if (!client.destroyed) onRefused(url.host, (error as Error).message);
+      return refuse();
     }
     if (client.destroyed) return site.destroy();
-    if (isTunnel) {
-      client.write("HTTP/1.1 200 OK\r\n\r\n");
-      if (isReadOnly && !offersHttp2(await readHello(client))) {
-        onRefused(url.host, `${READ_ONLY}, and this is a WebSocket`);
-        client.destroy();
-        return site.destroy();
-      }
-    } else {
+    if (!isTunnel) {
       const kept = headers.filter((header) => !/^(?:proxy-)?connection:/i.test(header));
       const first = `${method} ${url.pathname}${url.search} HTTP/1.1`;
       site.write([first, ...kept, "Connection: close", "", ""].join("\r\n"), "latin1");

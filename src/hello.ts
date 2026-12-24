@@ -24,9 +24,10 @@ export function readHello(socket: net.Socket): Promise<Buffer> {
   return promise;
 }
 
+export const isTls = (hello: Buffer) => hello[0] === HANDSHAKE;
 /** Whether it is a TLS greeting that offers HTTP/2. */
 export function offersHttp2(hello: Buffer): boolean {
-  if (hello[0] !== HANDSHAKE) return false;
+  if (!isTls(hello)) return false;
   try {
     // Record, handshake, version, random; then three lists, each behind its length.
     let at = 5 + 4 + 2 + 32;

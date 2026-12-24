@@ -262,23 +262,25 @@ for (const type of ["text/plain", "application/octet-stream", "image/png", "vide
   expect(arrived("own", "/echo").at(-1)?.body).toBe(`GOT ${VALUE}`);
 }, 30_000);
 
-test("what goes over a web socket is in the record, from a page, a frame and a worker, and ends with the budget", async () => {
+test("what goes over a web socket is in the record, from a page, frames and a worker, and ends with the budget", async () => {
   const { folder: at, cli, run } = beside("three");
-  await run("open", ownUrl, "--requests", "12");
+  await run("open", ownUrl, "--requests", "14");
   writeFileSync(
     join(at, "a.ts"),
     `import { page } from "belljar"; await page.goto(${JSON.stringify(ownUrl)});
 const code = (from) => "{const w=new WebSocket(" + ${JSON.stringify(JSON.stringify(`${ownUrl.replace("http", "ws")}/ws`))} + ");w.onopen=()=>w.send('" + from + "')}";
-await page.evaluate(([a, b, c]) => { eval(a); new Worker(URL.createObjectURL(new Blob([b]))); const f = document.createElement("iframe"); f.srcdoc = "<script>" + c + "</scr" + "ipt>"; document.body.append(f); }, [code("PAGE"), code("WORKER"), code("FRAME")]);
-await Bun.sleep(700); console.log(await page.evaluate(() => { let n = 0; const w = new WebSocket(location.origin.replace("http", "ws") + "/ws"); return new Promise((r) => { w.onopen = () => { const t = setInterval(() => { try { w.send("many " + n++); } catch {} }, 5); }; w.onclose = () => r("closed"); setTimeout(() => r("still open"), 3000); }); }))`,
+await page.evaluate(([a, b, c, d]) => { eval(a); new Worker(URL.createObjectURL(new Blob([b]))); const f = document.createElement("iframe"); f.srcdoc = "<script>" + c + "</scr" + "ipt>"; document.body.append(f); const g = document.createElement("iframe"); g.sandbox.add("allow-scripts"); g.srcdoc = "<script>" + d + "</scr" + "ipt>"; document.body.append(g); }, [code("PAGE"), code("WORKER"), code("FRAME"), code("APART")]);
+await Bun.sleep(1500); console.log(await page.evaluate(() => { let n = 0; const w = new WebSocket(location.origin.replace("http", "ws") + "/ws"); return new Promise((r) => { w.onopen = () => { const t = setInterval(() => { try { w.send("many " + n++); } catch {} }, 5); }; w.onclose = () => r("closed"); setTimeout(() => r("still open"), 3000); }); }))`,
   );
   const { out } = await cli("run", "bun", "a.ts");
   const record = readFileSync(join(at, "record.jsonl"), "utf8");
   await run("close");
-  for (const from of ["PAGE", "WORKER", "FRAME"]) {
+  // Of a frame that Chrome shows before it tells of it the wall alone has seen where the socket goes.
+  for (const from of ["PAGE", "WORKER", "FRAME", "APART"]) {
     expect(arrived("own", "/ws").map(({ body }) => body)).toContain(from);
-    expect(record).toContain(`/ws","body":"${from}"`);
+    expect(record).toContain(`"body":"${from}"`);
   }
+  expect(record.match(/"body":"\(opened\)"/g)?.length).toBe(arrived("own", "/ws open").length);
   expect(out).toBe("closed");
   expect(arrived("own", "/ws").filter(({ body }) => body.startsWith("many")).length).toBeLessThan(12);
 }, 30_000);
