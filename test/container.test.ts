@@ -125,10 +125,12 @@ test.skipIf(!image)(
     await run(greedy, "for i in $(seq 100); do head -c 30M /dev/zero > $i.bin; sleep 0.1; done").catch(
       () => "",
     );
+    // Its programs end first, and then the room saves its state.
+    while ((await fetch(greedy)).ok) await Bun.sleep(100);
     const { rooms } = await (await fetch(`${at}/rooms/closed`, { headers })).json();
-    expect(rooms).toHaveLength(1);
-    expect(rooms[0].note).toBe("greedy");
-    expect(rooms[0].why).toMatch(/^it took \d+ MB of the disk when \d+ MB were left$/);
+    expect(rooms).toMatchObject([
+      { note: "greedy", why: expect.stringMatching(/^it took \d+ MB of the disk when \d+ MB were left$/) },
+    ]);
     expect(await run(quiet, "echo fine")).toContain("fine");
     expect((await open()).error).toBeUndefined();
   },
