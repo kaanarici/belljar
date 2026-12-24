@@ -7,7 +7,7 @@ The agent gets a shell in the room and works as it likes, in Playwright, plain C
 - **Sites.** The browser reaches the sites you list and nothing else. The agent's own programs reach only the browser.
 - **Secrets.** A password never enters the room. The agent sees a stand-in; the real value is put in as the request leaves, for its own site only, and taken out of whatever that site sends back.
 - **Files.** Programs see the room's folder and the computer's tools, not your files.
-- **A record.** Every request is written down before it leaves, with the site's answer to each write: its status, and the beginning of its text as far as Chrome still has it, which it may not after very long answers. The record says where it is missing. What goes over a WebSocket is written down as it leaves. After a crash, the next run knows what was already sent.
+- **A record.** Every request is written down before it leaves, even one that Chrome then answers from its cache, with the site's answer to each write: its status, and the beginning of its text as far as Chrome still has it, which it may not after very long answers. The record says where it is missing. What goes over a WebSocket is written down as it leaves. After a crash, the next run knows what was already sent.
 - **A budget.** Minutes, and requests if you like. When it is used up, nothing more leaves. With `--read-only`, nothing leaves that is meant to change something.
 
 > This branch is Belljar rebuilt around that idea. It has not been released, and anything in it can change.

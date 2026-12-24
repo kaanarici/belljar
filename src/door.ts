@@ -44,6 +44,16 @@ const toBytes = (text: string) => Buffer.from(text, "latin1").toString("base64")
 const fromBody = ({ body, base64Encoded }: Body) =>
   Buffer.from(body, base64Encoded ? "base64" : "utf8").toString("latin1");
 const toText = (latin1: string) => Buffer.from(latin1, "latin1").toString();
+/** In the encoding that its type names, or a page itself at its beginning. */
+function read(latin1: string, type: string): string {
+  const head = /html/i.test(type) ? latin1.slice(0, 1024) : "";
+  const [, encoding = "utf-8"] = /charset\s*=\s*["']?([\w-]+)/i.exec(`${type}\n${head}`) ?? [];
+  try {
+    return new TextDecoder(encoding).decode(Buffer.from(latin1, "latin1"));
+  } catch {
+    return toText(latin1);
+  }
+}
 
 export class Door {
   /** Requests whose answer stops here too, and their numbers in the record; 0 for one whose answer is not kept. */
@@ -167,7 +177,8 @@ export class Door {
     if (isLarge) return void (await this.#pass(requestId, status, responseHeaders));
     const body = fromBody(await this.line.send<Body>("Fetch.getResponseBody", { requestId }));
     const seen = this.secrets.hide(body);
-    this.#said(nameOf(paused), toText(seen));
+    // Once it is read a secret may be in it that its bytes did not show.
+    this.#said(nameOf(paused), this.secrets.hide(read(seen, type)));
     await this.#pass(requestId, status, responseHeaders, seen === body ? undefined : seen, body);
   }
 
