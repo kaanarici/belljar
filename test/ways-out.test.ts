@@ -283,17 +283,20 @@ test("a web socket reaches the room's sites and no others, and the log has each 
 const code = (from, to) => "{const w=new WebSocket('" + to.replace("http", "ws") + "/ws');w.onopen=()=>w.send('" + from + "')}";
 const [own, other] = ${JSON.stringify([ownUrl, otherUrl])};
 await page.evaluate(([a, b, c, d]) => { eval(a); eval(d); new Worker(URL.createObjectURL(new Blob([b]))); const f = document.createElement("iframe"); f.srcdoc = "<script>" + c + "</scr" + "ipt>"; document.body.append(f); }, [code("PAGE", own), code("WORKER", own), code("FRAME", own), code("ELSEWHERE", other)]);
-await Bun.sleep(1500); process.exit();`,
+process.exit();`,
   );
   await run("run", "bun", "a.ts");
+  const heard = () => got.filter(({ path }) => path === "/ws").map(({ body }) => body);
+  const refused = () => record().find((one) => one.refused === `CONNECT ${new URL(otherUrl).host}`);
+  // Chrome takes its time over several sockets of one page, some seconds after one that failed.
+  await until(() => heard().length >= 3 && refused() !== undefined, 15_000);
   await run("close");
-  const said = got.filter(({ path }) => path === "/ws").map(({ body }) => body);
-  expect(said.sort()).toEqual(["FRAME", "PAGE", "WORKER"]);
+  expect(heard().sort()).toEqual(["FRAME", "PAGE", "WORKER"]);
   const sockets = record().filter(
     ({ method, url }) => method === "SOCKET" && url.startsWith(ownUrl.replace("http", "ws")),
   );
   expect(sockets).toHaveLength(3);
-  expect(record().find(({ refused }) => refused === `CONNECT ${new URL(otherUrl).host}`)).toBeDefined();
+  expect(refused()).toBeDefined();
 }, 30_000);
 
 test("a service worker answers for its pages, and is held to what they are", async () => {
