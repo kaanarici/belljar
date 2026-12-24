@@ -80,6 +80,32 @@ test.skipIf(!image)(
 );
 
 test.skipIf(!image)(
+  "a room goes on when the server crashes, and its programs end when it is closed",
+  async () => {
+    const name = "belljar-crashed";
+    const { at, open } = await container(name, 28_792);
+    const { link = "" } = await open();
+    const run = async (command: string) =>
+      (await fetch(`${link}/run?command=${encodeURIComponent(command)}`, { method: "POST" })).text();
+    expect(await run("echo kept > note.txt")).toContain('"exit":0');
+    await docker("exec", name, "pkill", "-KILL", "-f", "cli.ts .* serve");
+    for (let i = 0; i < 100 && !(await docker("logs", name)).includes('"event":"crashed"'); i++)
+      await Bun.sleep(100);
+    await hasStarted(name, at);
+    expect(await run("cat note.txt")).toContain("kept");
+    const title = `bun -e 'import { page } from "belljar"; console.log(await page.title())'`;
+    expect(await run(title)).toContain("Shop");
+
+    const running = run("touch begun; sleep 300").catch(() => "cut off");
+    while (!(await fetch(`${link}/files/begun`)).ok) await Bun.sleep(50);
+    expect((await fetch(link, { method: "DELETE" })).status).toBe(204);
+    await running;
+    expect(await docker("exec", name, "ps", "-ef")).not.toContain("sleep 300");
+  },
+  120_000,
+);
+
+test.skipIf(!image)(
   "a full disk is named as the reason why no room opens",
   async () => {
     const { open } = await container("belljar-full", 28_791, ["--tmpfs", "/data:size=100m,mode=1777"]);

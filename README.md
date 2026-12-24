@@ -120,7 +120,7 @@ curl -X DELETE "$LINK/files"                              # and do away with the
 
 With the key, `GET /rooms` lists the open rooms with their links and notes, `DELETE /rooms/<id>` ends one, and `GET /logins` and `DELETE /logins/<name>` are about saved logins. A full server answers 503.
 
-**When something went wrong,** `GET /rooms/closed` lists the rooms of the last week with their notes, why each one closed, and the links to their files and recordings. The server prints a line of JSON when a room opens, closes or cannot open, and when a key is wrong, for whatever collects your logs. `GET /` answers for as long as the server runs.
+**When something went wrong,** `GET /rooms/closed` lists the rooms of the last week with their notes, why each one closed, and the links to their files and recordings. The server prints a line of JSON when a room opens, closes or cannot open, when a key is wrong, and in a container when it has crashed, for whatever collects your logs. `GET /` answers for as long as the server runs.
 
 **How many rooms fit** depends on their pages. With small ones, thirty rooms at once worked on a Linux server with four processors and 16 GB: they opened in about ten seconds and took some 200 MB each. Unless `--rooms` sets another limit, it is one room for every 700 MB of memory. All rooms share the disk, and a full one stops new rooms from opening.
 
@@ -136,7 +136,7 @@ docker run -d --init --restart unless-stopped -p 127.0.0.1:8790:8790 -v belljar:
   --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined belljar
 ```
 
-Options for the server, such as `--private`, go at the end. Its rooms have Bun and Python 3; build your own image on this one to add more. Rooms end with their container: `docker stop` closes them properly and saves their logins, a crash does not. For a new Chrome, build again with `--pull --no-cache`.
+Options for the server, such as `--private`, go at the end. Its rooms have Bun and Python 3; build your own image on this one to add more. Rooms end with their container, and `docker stop` closes them properly and saves their logins. If only the server crashes, it starts again and the rooms go on. For a new Chrome, build again with `--pull --no-cache`.
 
 The three security options let the container create the sandboxes for its rooms. An Ubuntu host has to allow that once as well: the error of the first room that does not open says how. For a container, leave out its first line, `sudo install`.
 
