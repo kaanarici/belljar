@@ -51,7 +51,7 @@ export const pipes = (onDone?: () => void) => ({
 });
 
 /** For a room of this computer: the page at an address nobody can guess, until the person is done with it. */
-export function showHere(browser: string): { url: string; done: Promise<void> } {
+export function showHere(person: string): { url: string; done: Promise<void> } {
   const base = `/${randomBytes(16).toString("base64url")}`;
   const { promise: done, resolve } = Promise.withResolvers<void>();
   const server = Bun.serve<Pipe>({
@@ -60,7 +60,7 @@ export function showHere(browser: string): { url: string; done: Promise<void> } 
     fetch(request, server) {
       const { pathname } = new URL(request.url);
       if (pathname === `${base}/show`) return showPage();
-      const data: Pipe = { address: `${browser}/person`, early: [] };
+      const data: Pipe = { address: person, early: [] };
       if (pathname === `${base}/person` && server.upgrade(request, { data })) return undefined;
       return new Response("Not found", { status: 404 });
     },

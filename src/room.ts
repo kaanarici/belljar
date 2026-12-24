@@ -174,7 +174,7 @@ export async function openRoom(options: RoomOptions) {
   return {
     ended: chrome.ended,
     chromePid: chrome.pid,
-    browser: relay.outside,
+    ...relay.outside,
     page,
     until,
     shell: {

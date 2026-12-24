@@ -14,6 +14,8 @@ export interface RoomState {
   readonly until: number;
   /** The address of its browser, for this computer. */
   readonly browser: string;
+  /** The same for a person, who can make programs wait. */
+  readonly person: string;
   /** Where the browser was when the room opened, unless the page took too long. */
   readonly page?: { readonly url: string; readonly title: string };
   readonly shell: ShellOptions;
@@ -91,11 +93,15 @@ async function live(): Promise<void> {
   setTimeout(end, room.until - Date.now());
   const { owner } = options;
   if (owner) setInterval(() => isAlive(owner) || end(), 500);
-  const { chromePid, until, browser, page, shell } = room;
+  const { chromePid, until, browser, person, page, shell } = room;
   const file = stateFile(options.home);
-  writeFileSync(`${file}.new`, JSON.stringify({ pid: process.pid, chromePid, until, browser, page, shell }), {
-    mode: 0o600,
-  });
+  writeFileSync(
+    `${file}.new`,
+    JSON.stringify({ pid: process.pid, chromePid, until, browser, person, page, shell }),
+    {
+      mode: 0o600,
+    },
+  );
   renameSync(`${file}.new`, file);
 }
 if (import.meta.main)

@@ -202,8 +202,7 @@ export function serveRooms({ key, host, port, rooms, mayBePrivate, keep }: Serve
       }
       if (what === "show") return showPage();
       if (what === "browser" || what === "person") {
-        const address = what === "person" ? `${state.browser}/person` : state.browser;
-        const data: Pipe = { address, early: [] };
+        const data: Pipe = { address: state[what], early: [] };
         return server.upgrade(request, { data })
           ? undefined
           : say(426, "Connect to this with Playwright or Puppeteer, over CDP");
@@ -217,5 +216,7 @@ export function serveRooms({ key, host, port, rooms, mayBePrivate, keep }: Serve
       return new Response(null, { status: 204 });
     },
     websocket: pipes(),
+    // An address with a wrong % in it, for one.
+    error: (error) => say(400, error.message),
   });
 }

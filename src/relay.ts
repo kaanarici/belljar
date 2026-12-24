@@ -115,14 +115,16 @@ interface Client {
 export interface Relay {
   /** As programs in the room know it. */
   readonly address: string;
-  /** As the server of this computer does. */
-  readonly outside: string;
+  /** As this computer does, for programs elsewhere and for a person. */
+  readonly outside: { readonly browser: string; readonly person: string };
   readonly place: NonNullable<ShellOptions["browser"]>;
   close(): void;
 }
 
 export function openRelay(options: RelayOptions, onLeft: () => void): Relay {
-  const path = `/${randomBytes(24).toString("base64url")}`;
+  const secretPath = () => `/${randomBytes(24).toString("base64url")}`;
+  /** Programs know the first. The second is the person's, who can make them wait. */
+  const [path, personPath] = [secretPath(), secretPath()];
   /** The people who have the browser. Programs wait for them. */
   const people = new Set<object>();
   let handedBack = Promise.withResolvers<void>();
@@ -139,7 +141,7 @@ export function openRelay(options: RelayOptions, onLeft: () => void): Relay {
     ...(options.socketFile ? { unix: options.socketFile } : { hostname: "127.0.0.1", port: 0 }),
     fetch(request, server) {
       const { pathname } = new URL(request.url);
-      const isPerson = pathname === `${path}/person`;
+      const isPerson = pathname === personPath;
       if (!isPerson && pathname !== path) return new Response("Not found", { status: 404 });
       return server.upgrade(request, { data: { isPerson } })
         ? undefined
@@ -178,14 +180,19 @@ export function openRelay(options: RelayOptions, onLeft: () => void): Relay {
         if (!client) return;
         client.turn = client.turn.then(
           async () => {
-            const { id, method, params = {}, sessionId, hold: isHeld } = JSON.parse(String(message));
-            if (isPerson && isHeld !== undefined) return hold(client, isHeld);
-            while (!isPerson && people.size) await handedBack.promise;
+            let id: unknown;
+            let sessionId: string | undefined;
             const answer = (reply: object) => void socket.send(JSON.stringify({ id, sessionId, ...reply }));
+            // Whatever a program sends, sense or not, the room goes on.
             try {
+              const asked = JSON.parse(String(message));
+              ({ id, sessionId } = asked);
+              const { method, params = {}, hold: isHeld } = asked;
+              if (isPerson && isHeld !== undefined) return hold(client, Boolean(isHeld));
+              while (!isPerson && people.size) await handedBack.promise;
               const vetted = await vet(String(method), params, client.whole.has(sessionId), options);
               if (!vetted) return answer({ result: {} });
-              if (method === "Target.attachToBrowserTarget") client.opening.add(id);
+              if (method === "Target.attachToBrowserTarget") client.opening.add(Number(id));
               const text = JSON.stringify({ id, method, params: vetted, sessionId });
               if (client.chrome.readyState === WebSocket.CONNECTING) client.early.push(text);
               else client.chrome.send(text);
@@ -207,10 +214,11 @@ export function openRelay(options: RelayOptions, onLeft: () => void): Relay {
   // Behind a socket file any port will do: the room's shell has them all to itself.
   const port = server.port ?? 9222;
   const { socketFile } = options;
-  const address = `ws://127.0.0.1:${port}${path}`;
+  const inside = `ws://127.0.0.1:${port}`;
+  const outside = socketFile ? `ws+unix://${socketFile}:` : inside;
   return {
-    address,
-    outside: socketFile ? `ws+unix://${socketFile}:${path}` : address,
+    address: `${inside}${path}`,
+    outside: { browser: `${outside}${path}`, person: `${outside}${personPath}` },
     place: { port, socketFile },
     close: () => void server.stop(true),
   };

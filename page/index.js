@@ -41,3 +41,15 @@ const pages = context.pages();
 const times = pages.length > 1 ? await Promise.all(pages.map(since)) : [0];
 /** With several open, the one that went somewhere last. The others are in context.pages(), in no order. */
 export const page = pages[times.indexOf(Math.max(...times))] ?? (await context.newPage());
+
+// Playwright times how long a page is quiet, for those who wait for it. A script that does not ends without it.
+const real = (frame) => browser._connection?.toImpl?.(frame);
+for (const one of context.pages())
+  for (const frame of one.frames()) real(frame)?._networkIdleTimer?.unref?.();
+const frames = Object.getPrototypeOf(real(page.mainFrame()) ?? {});
+const start = frames._startNetworkIdleTimer;
+if (start)
+  frames._startNetworkIdleTimer = function () {
+    start.call(this);
+    this._networkIdleTimer?.unref?.();
+  };

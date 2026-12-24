@@ -143,6 +143,9 @@ test("an assistant without a shell has the same room, sees pictures, and leaves 
   for (const runtime of ["bun", "node"].filter((name) => Bun.which(name))) {
     writeFileSync(join(at, "c.mjs"), late);
     expect((await run(`${runtime} c.mjs`, 5)).content[0].text).toStartWith("Site\n");
+    const waits = `import { page } from "belljar"; await page.goto(page.url()); const last = performance.now(); process.on("exit", () => console.log(performance.now() - last < 250));`;
+    writeFileSync(join(at, "e.mjs"), waits);
+    expect((await run(`${runtime} e.mjs`)).content[0].text).toStartWith("true\n");
     writeFileSync(join(at, "d.mjs"), wrong);
     expect((await run(`${runtime} d.mjs`, 5)).content[0].text).toContain("Exit code 1.");
   }

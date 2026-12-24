@@ -4,6 +4,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { chromium } from "playwright-core";
 import { codesOf } from "../src/codes.ts";
 
 const AUTHENTICATOR = "otpauth://totp/Shop:me?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
@@ -310,6 +311,57 @@ for (let i = 0; i < 6; i++) { await save("/large"); console.log(statSync("saved"
 await page.evaluate((s) => fetch("/in", { method: "POST", body: s }), secret); await save("/large"); console.log(statSync("saved").size);
 await save("/export"); console.log((await Bun.file("saved").text()) === "password: " + secret);`);
   expect(said.split("\n")).toEqual([...Array(7).fill(String(20 * 1024 * 1024)), "true"]);
+}, 30_000);
+
+test("nothing goes past the wall by UDP, not even to a site of the room", async () => {
+  let heard = 0;
+  const ear = await Bun.udpSocket({ hostname: "127.0.0.1", socket: { data: () => void heard++ } });
+  const at = join(base, "udp");
+  await Bun.write(join(at, "x"), "");
+  const run = (...args: string[]) =>
+    Bun.$`bun ${join(import.meta.dir, "../src/cli.ts")} ${args}`
+      .cwd(at)
+      .env({ ...process.env, BELLJAR_HOME: join(base, "home") })
+      .quiet();
+  await run("open", ownUrl, "--allow", `https://127.0.0.1:${ear.port}`);
+  const attempt = async (port: number) => {
+    const transport = new WebTransport(`https://127.0.0.1:${port}/x`);
+    transport.closed.catch(() => {});
+    const answer = transport.ready.then(
+      () => "through",
+      () => "refused",
+    );
+    const peer = new RTCPeerConnection({ iceServers: [{ urls: `stun:127.0.0.1:${port}` }] });
+    peer.createDataChannel("x");
+    await peer.setLocalDescription();
+    return Promise.race([answer, new Promise((done) => setTimeout(done, 1500, "waits"))]);
+  };
+  writeFileSync(
+    join(at, "a.mjs"),
+    `import { page } from "belljar"; console.log(await page.evaluate(${attempt}, ${ear.port}));`,
+  );
+  const { stdout } = await run("run", "bun", "a.mjs");
+  await run("close");
+  // The same in a browser without a wall is heard, so there is something to hear.
+  const plain = await chromium.launch({ channel: "chrome" });
+  const page = await plain.newPage();
+  await page.goto(ownUrl);
+  const heardFromRoom = heard;
+  await page.evaluate(attempt, ear.port);
+  await plain.close();
+  ear.close();
+  expect(stdout.toString().trim()).toBe("refused");
+  expect(heardFromRoom).toBe(0);
+  expect(heard).toBeGreaterThan(0);
+}, 30_000);
+
+test("a program can neither end the room with nonsense nor make others wait for a person", async () => {
+  const said = await script(`await page.goto(own);
+for (const nonsense of ["not json {{{", "null", "[]", '{"id":1}', '{"id":2,"method":{},"params":7}', '{"id":3,"method":"DOM.setFileInputFiles","params":{}}', new Uint8Array(9)]) { const ws = new WebSocket(process.env.BROWSER!); await new Promise((r) => { ws.onopen = r; }); ws.send(nonsense); await Bun.sleep(30); ws.close(); }
+const person = new WebSocket(process.env.BROWSER! + "/person"); console.log(await new Promise((r) => { person.onopen = () => { person.send('{"hold":true}'); r("in"); }; person.onerror = () => r("refused"); }));
+raw.send('{"hold":true}'); console.log((await whole.send("Browser.getVersion")).product.split("/")[0]);`);
+  expect(said).toBe("refused\nChrome");
+  expect(await script("console.log(await page.title());")).toBe("Site");
 }, 30_000);
 
 test("ten scripts in a row each get the page, and closing the browser does not end the room", async () => {

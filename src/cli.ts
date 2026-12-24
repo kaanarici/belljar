@@ -151,7 +151,7 @@ async function run(args: string[]): Promise<void> {
 
 async function show(): Promise<void> {
   if (link) return console.log(`${link}/show`);
-  const { url, done } = showHere(mine().browser);
+  const { url, done } = showHere(mine().person);
   console.log(url);
   await done;
   console.log("They have handed the browser back.");
