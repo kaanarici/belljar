@@ -38,14 +38,14 @@ const openingFile = (folder: string) => ownFile(folder, "opening.lock");
 
 /** Takes the folder for the room of this process, whatever BELLJAR_HOME it goes by. */
 export function lockFolder(folder: string): void {
-  if (!takeLock(lockFile(folder)))
+  // The guard of the room before may just be saying in the record that it was killed.
+  if (!takeLock(lockFile(folder), 1_000))
     throw new Error("This folder has a room already, under another BELLJAR_HOME");
 }
-const OPENING_WAIT_MS = 300;
 /** While a room is being opened in a folder no other is. Returns what ends that. */
 export function lockOpening(folder: string): () => void {
-  // What is left of a room that was killed may just be being cleared away.
-  const release = takeLock(openingFile(folder), OPENING_WAIT_MS);
+  // Somebody may be looking just now whether it is taken.
+  const release = takeLock(openingFile(folder), 100);
   if (!release) throw new Error("A room is being opened in this folder already");
   return release;
 }

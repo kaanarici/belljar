@@ -59,6 +59,7 @@ export class RoomRecord {
     readonly path: string,
     start: string,
   ) {
+    noteKilled(path);
     if (existsSync(path)) this.#goOn(readFileSync(path, "utf8"));
     this.#write({ room: "opened", start });
   }
@@ -102,6 +103,7 @@ export class RoomRecord {
 
 /** For a room that could not say so itself. */
 export function noteKilled(path: string): void {
+  if (!existsSync(path)) return;
   if (readEntries(readFileSync(path, "utf8")).findLast(({ room }) => room)?.room !== "opened") return;
   const line = { at: new Date().toISOString(), room: "closed", why: "it was killed" };
   appendFileSync(path, `\n${JSON.stringify(line)}\n`);

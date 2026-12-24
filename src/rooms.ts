@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // The rooms of this computer. Each lives in a process of its own, so it outlasts whoever opened it, and is found again
 // by the file it writes about itself.
+import { randomUUID } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -11,9 +12,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { killChromeOf } from "./chrome.ts";
+import { endChromeOf } from "./chrome.ts";
 import type { FirstPage } from "./first-page.ts";
-import { isBeingOpened, lockOpening, RECORD } from "./folder.ts";
+import { isBeingOpened, lockFile, lockOpening, RECORD } from "./folder.ts";
 import { HOME } from "./home.ts";
 import { isLocked, takeLock } from "./lock.ts";
 import { isAlive, stop, stopPrograms } from "./programs.ts";
@@ -46,11 +47,24 @@ const knownFile = (home: string) => join(home, "known");
 /** Opening takes less, even on a slow computer. */
 const OPENING_MS = 120_000;
 
+/** Where a room is moved to be cleared away, and by whom. */
+const GONE = ".gone-";
+/** Tells a room from the one before it, which had the same place. */
+const idFile = (home: string) => join(home, "id");
+function readId(home: string): string {
+  try {
+    return readFileSync(idFile(home), "utf8");
+  } catch {
+    return "";
+  }
+}
+
 export function findRoom(home: string): RoomState | undefined {
   if (!existsSync(stateFile(home))) return undefined;
+  const id = readId(home);
   if (!isLocked(lockOf(home))) {
     // It was killed: its programs, its Chrome and the cookies in it go too.
-    clear(home);
+    clear(home, id);
     return undefined;
   }
   try {
@@ -61,23 +75,30 @@ export function findRoom(home: string): RoomState | undefined {
   }
 }
 
-/** Does away with a room that no process has any more. */
-function clear(home: string): void {
-  stopPrograms(home);
-  killChromeOf(home);
+/** Does away with a room that no process has any more. Several may want to at once, also while a new one is opened in
+ * its place: it is whoever gets it out of the way first, and a new one is put back. */
+function clear(home: string, id = readId(home)): void {
+  const gone = `${home}${GONE}${process.pid}`;
+  try {
+    renameSync(home, gone);
+    if (readId(gone) !== id) return void renameSync(gone, home);
+  } catch {
+    return;
+  }
+  finish(gone, home);
+}
+function finish(gone: string, home: string): void {
+  stopPrograms(gone);
+  endChromeOf(gone, home);
 }
 
-/** What the guard of a room does once its process is gone. If a new one is being opened there, that clears first. */
-function clearAfter(home: string, folder: string): void {
-  const release = lockOpening(folder);
-  try {
-    if (existsSync(home) && !isLocked(lockOf(home))) {
-      noteKilled(join(folder, RECORD));
-      clear(home);
-    }
-  } finally {
-    release();
-  }
+/** What the guard of a room does once its process is gone. */
+function clearAfter(home: string, folder: string, id: string): void {
+  if (readId(home) === id) clear(home, id);
+  // Unless a new room has the folder already, and has said so itself.
+  const release = takeLock(lockFile(folder));
+  if (release) noteKilled(join(folder, RECORD));
+  release?.();
 }
 
 /** The rooms that are open, by the names of their places. */
@@ -86,6 +107,12 @@ export function listRooms(): [id: string, state: RoomState][] {
   mkdirSync(place, { recursive: true, mode: 0o700 });
   return readdirSync(place).flatMap((id) => {
     const home = homeOf(id);
+    const [before = "", isGone] = id.split(GONE);
+    if (isGone) {
+      // Whoever was clearing it away may have been killed too.
+      finish(home, homeOf(before));
+      return [];
+    }
     const state = findRoom(home);
     if (state) return [[id, state]];
     // One that was killed before it was open.
@@ -152,7 +179,9 @@ async function live(): Promise<void> {
   if (!takeLock(lockOf(home), 1_000)) throw new Error("This room is open already");
   // If this process is killed outright, somebody has to end the browser and the programs. The guard hears of it by its
   // input ending, and is a shell, as that is small.
-  const clearing = [process.execPath, import.meta.path, "clear", home, folder];
+  const id = randomUUID();
+  writeFileSync(idFile(home), id);
+  const clearing = [process.execPath, import.meta.path, "clear", home, folder, id];
   const guard = Bun.spawn(["/bin/sh", "-c", 'cat > /dev/null; exec "$@"', "sh", ...clearing], {
     ...{ stdin: "pipe", stdout: "ignore", stderr: "ignore", detached: true },
   });
@@ -193,7 +222,8 @@ async function live(): Promise<void> {
   writeFileSync(`${stateFile(home)}.new`, JSON.stringify(state), { mode: 0o600 });
   renameSync(`${stateFile(home)}.new`, stateFile(home));
 }
-if (import.meta.main && process.argv[2] === "clear") clearAfter(process.argv[3] ?? "", process.argv[4] ?? "");
+const [, , what, ...about] = process.argv;
+if (import.meta.main && what === "clear") clearAfter(...(about as [string, string, string]));
 else if (import.meta.main)
   await live().catch((error) => {
     console.error(error.message);

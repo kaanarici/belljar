@@ -140,14 +140,23 @@ export class Film {
     }, PAUSE_MS);
   }
   #keep({ url, data }: Picture): void {
-    let name: string;
-    do {
-      this.#last += 1;
-      name = `${String(this.#last).padStart(6, "0")}.jpg`;
-    } while (existsSync(join(this.folder, name)));
-    writeFileSync(join(this.folder, name), Buffer.from(data, "base64"));
+    const name = this.#write(Buffer.from(data, "base64"));
     const line = JSON.stringify([name, Date.now(), url]);
     appendFileSync(join(this.folder, "pictures.js"), `pictures.push(${line});\n`);
+  }
+
+  /** Under the next number that nobody has. */
+  #write(picture: Buffer): string {
+    for (;;) {
+      this.#last += 1;
+      const name = `${String(this.#last).padStart(6, "0")}.jpg`;
+      try {
+        writeFileSync(join(this.folder, name), picture, { flag: "wx" });
+        return name;
+      } catch (error) {
+        if ((error as { code?: string }).code !== "EEXIST") throw error;
+      }
+    }
   }
 
   /** A page opened from a folder may read no file but scripts, so the record becomes one. */

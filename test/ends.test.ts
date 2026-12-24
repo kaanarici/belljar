@@ -43,8 +43,7 @@ test("when its process is told to stop, or is killed outright", async () => {
   await until(() => !isAlive(second.pid));
   // Nobody could tidy up then. Whoever looks next does.
   expect((await cli("run", "true")).err).toContain("No room is open");
-  expect(await until(() => !isAlive(second.chromePid))).toBe(true);
-  expect(rooms()).toEqual([]);
+  expect(await until(() => !isAlive(second.chromePid) && !rooms().length)).toBe(true);
   await run("open", start);
   await run("close");
 }, 30_000);
@@ -150,6 +149,37 @@ test("a room killed outright takes its browser and its programs along, though no
   expect(existsSync(join(folder, "late"))).toBe(false);
   expect(record().at(-1)).toMatchObject({ room: "closed", why: "it was killed" });
 }, 30_000);
+
+test("a killed room is cleared away also while others open the folder, and theirs is not", async () => {
+  for (const [round, home] of ["another", "the same"].entries()) {
+    const one = place(`overlap-${round}`);
+    const next =
+      home === "another"
+        ? place(`overlap-${round}`, { BELLJAR_HOME: join(base, `overlap-home-${round}`) })
+        : one;
+    await one.run("open", start);
+    const { pid, chromePid } = one.state();
+    const child = one.start("run", "sleep 4; touch late");
+    await Bun.sleep(400);
+    process.kill(pid, "SIGKILL");
+    // Again and again, as somebody does whose room went away, and on a page that keeps the opening busy.
+    let opened = await next.cli("open", `${start}slow`);
+    for (let i = 0; i < 20 && opened.code; i++) opened = await next.cli("open", `${start}slow`);
+    expect([opened.code, opened.err]).toEqual([0, ""]);
+    expect(await until(() => !isAlive(chromePid), 2_000)).toBe(true);
+    expect(await child.exited).not.toBe(0);
+    await Bun.sleep(3_000);
+    expect(existsSync(join(one.folder, "late"))).toBe(false);
+    expect(await next.run("run", "echo mine")).toBe("mine");
+    await next.run("close");
+    const said = one
+      .record()
+      .filter(({ room }) => room)
+      .map(({ room, why }) => why ?? room);
+    expect(said).toEqual(["opened", "it was killed", "opened", "it was told to"]);
+    expect(one.rooms()).toEqual([]);
+  }
+}, 60_000);
 
 test("a file of yours under the name of a lock stays, and nothing opens over it", async () => {
   for (const name of ["room.lock", "opening.lock"]) {

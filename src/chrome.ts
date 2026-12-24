@@ -122,13 +122,13 @@ async function askBoxed(controlFile: string): Promise<string | undefined> {
   return `ws+unix://${controlFile}:${new URL(webSocketDebuggerUrl).pathname}`;
 }
 
-/** Ends the Chrome of a room whose process is gone, and does away with the room's place. */
-export function killChromeOf(home: string): void {
-  const file = join(home, "profile.pid");
+/** Ends the Chrome of a room whose process is gone, and does away with the place the room was moved to from `home`. */
+export function endChromeOf(place: string, home: string): void {
+  const file = join(place, "profile.pid");
   const pid = existsSync(file) ? readFileSync(file, "utf8") : "0";
-  // The number may be somebody else's by now, but not with this place in its command.
+  // The number may be somebody else's by now, but not with the room's place in its command.
   const { stdout } = Bun.spawnSync(["ps", "-ww", "-o", "command=", "-p", pid]);
-  killChrome(stdout.toString().includes(home) ? Number(pid) : 0, home);
+  killChrome(stdout.toString().includes(home) ? Number(pid) : 0, place);
 }
 
 /** Its helpers write for a moment after it is gone. */

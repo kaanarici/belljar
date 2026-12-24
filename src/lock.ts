@@ -4,6 +4,8 @@
 import { Database } from "bun:sqlite";
 import { existsSync, statSync } from "node:fs";
 
+const TAKE = "BEGIN EXCLUSIVE";
+
 /** They end when nothing refers to them any more. */
 const held = new Set<Database>();
 
@@ -17,7 +19,7 @@ function checkOurs(file: string): void {
 
 function attempt(file: string, how: string, waitMs: number): Database | undefined {
   checkOurs(file);
-  const lock = new Database(file, { create: true });
+  const lock = new Database(file, { create: how === TAKE });
   try {
     // First, as the next line has to wait too.
     lock.run(`PRAGMA busy_timeout = ${waitMs}`);
@@ -35,7 +37,7 @@ function attempt(file: string, how: string, waitMs: number): Database | undefine
 
 /** Takes it, if nobody has it, and returns what gives it back. The file stays, empty. */
 export function takeLock(file: string, waitMs = 0): (() => void) | undefined {
-  const lock = attempt(file, "BEGIN EXCLUSIVE", waitMs);
+  const lock = attempt(file, TAKE, waitMs);
   if (!lock) return undefined;
   held.add(lock);
   return () => {
@@ -46,7 +48,13 @@ export function takeLock(file: string, waitMs = 0): (() => void) | undefined {
 
 /** Whether a process has it. Those who ask do not get into each other's way. */
 export function isLocked(file: string): boolean {
-  const lock = attempt(file, "BEGIN; SELECT 1 FROM sqlite_master", 0);
-  lock?.close();
-  return !lock;
+  try {
+    const lock = attempt(file, "BEGIN; SELECT 1 FROM sqlite_master", 0);
+    lock?.close();
+    return !lock;
+  } catch (error) {
+    // Not even there, or gone just now, as the place of a room is that ends.
+    if (!existsSync(file)) return false;
+    throw error;
+  }
 }
