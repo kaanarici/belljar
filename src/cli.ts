@@ -21,8 +21,9 @@ const USAGE = `belljar open <url> [--allow <site>]... [--secret NAME@<site>]... 
     [--film] [--minutes 60] [--idle <minutes>] [--requests <n>]
   A browser at <url> and this folder, with a wall around both. It reaches the url's site and those of --allow, for
   example https://cdn.example or "*.example.com"; "*" is every public site.
-  --secret     the value is taken from the variable NAME and goes to addresses that begin with <site> only. An
-               otpauth:// address there gives one-time codes
+  --secret     the value is taken from the variable NAME and goes to addresses that begin with <site> only, into
+               fields for passwords, keys and tokens. NAME@<site>#<field> names the field, if it is called
+               something else. An otpauth:// address in the variable gives one-time codes
   --login      starts from the saved login of that name, if there is one, and saves it when the room ends
   --read-only  nothing that is meant to change something leaves: no POST, PUT, PATCH or DELETE, no WebSocket
   --film       keeps pictures of the browser, which film/index.html plays

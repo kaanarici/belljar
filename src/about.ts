@@ -37,7 +37,8 @@ page.request goes nowhere, a fetch inside the page does. Files outside the folde
         ? `There is no saved login "${login}" yet: what you sign in to is saved under that name when the room ends.`
         : `It starts from the saved login "${login}"${room ? "" : ", if there is one"}, so you may be signed in already.`),
     names &&
-      `Secrets: ${names}. The variable holds a stand-in: use it like the real value, which is put in on its way out.`,
+      `Secrets: ${names}. The variable holds a stand-in: use it like the real value, which is put
+in on its way out, in fields for secrets only.`,
     `record.jsonl has every request the browser sent and what the site said to each write, also from before you came.`,
     "How you work is up to you.",
   ];
