@@ -3,8 +3,8 @@
 
 import { Database } from "bun:sqlite";
 import { afterAll, expect, test } from "bun:test";
-import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, readlinkSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { isAlive, newBase, person, until } from "./help.ts";
 
 const base = newBase();
@@ -26,6 +26,9 @@ const start = `http://127.0.0.1:${site.port}/`;
 afterAll(() => site.stop(true));
 const place = (name: string, env = {}) => person(join(base, name), env);
 
+/** The folder that Chrome creates among the temporary files, outside its profile. */
+const socketFolder = (home: string) => dirname(readlinkSync(join(home, "profile/SingletonSocket")));
+
 /** Waits until a test's program is really running: one that never started proves nothing about how it ends. */
 const begun = async (folder: string) =>
   expect(await until(() => existsSync(join(folder, "begun")), 10_000)).toBe(true);
@@ -45,15 +48,18 @@ test("a room ends when its process receives a signal to stop, and when it is kil
   const { cli, run, rooms, state } = place("killed");
   await run("open", start);
   const first = state();
+  const sockets = [socketFolder(first.home)];
   process.kill(first.pid, "SIGTERM");
   expect(await until(() => !isAlive(first.pid) && !isAlive(first.chromePid) && !rooms().length)).toBe(true);
   await run("open", start);
   const second = state();
+  sockets.push(socketFolder(second.home));
   process.kill(second.pid, "SIGKILL");
   await until(() => !isAlive(second.pid));
   // A killed process cannot clean up. Its guard does, whether or not another command looks for the room.
   expect((await cli("run", "true")).err).toContain("`belljar open <url>` opens one.");
   expect(await until(() => !isAlive(second.chromePid) && !rooms().length)).toBe(true);
+  expect(sockets.filter((folder) => existsSync(folder))).toEqual([]);
   await run("open", start);
   await run("close");
 }, 30_000);

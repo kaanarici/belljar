@@ -2,8 +2,9 @@
 // A room: one browser and one folder, with a sandbox around both. This file assembles the parts and shuts them down.
 import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { profileIn } from "./browser/chrome.ts";
 import type { FirstPage } from "./browser/first-page.ts";
-import { profileIn, RoomBrowser } from "./browser/room-browser.ts";
+import { RoomBrowser } from "./browser/room-browser.ts";
 import { type EgressProxy, startEgressProxy } from "./network/egress-proxy.ts";
 import { type Reach, resolve } from "./network/resolve.ts";
 import { DEFAULT_MINUTES, type RoomRequest } from "./options.ts";

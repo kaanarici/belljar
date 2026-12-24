@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { removeProfile, stopChromeOf } from "../browser/chrome.ts";
+import { profileIn, removeProfile, stopChromeOf } from "../browser/chrome.ts";
 import type { Room, RoomOptions } from "../room.ts";
 import { checkNames, lockFile, lockOpening } from "../room-folder.ts";
 import { isAlive, stopPrograms } from "../sandbox/programs.ts";
@@ -82,6 +82,7 @@ function removeRoom(home: string, id = readId(home)): void {
 }
 function removeRenamed(home: string): void {
   stopPrograms(home);
+  removeProfile(profileIn(home));
   removeProfile(home);
 }
 
