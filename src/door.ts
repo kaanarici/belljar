@@ -44,12 +44,13 @@ const toBytes = (text: string) => Buffer.from(text, "latin1").toString("base64")
 const fromBody = ({ body, base64Encoded }: Body) =>
   Buffer.from(body, base64Encoded ? "base64" : "utf8").toString("latin1");
 const toText = (latin1: string) => Buffer.from(latin1, "latin1").toString();
-/** In the encoding that its type names, or a page itself at its beginning. */
+const MARKS: Record<string, string> = { "\xff\xfe": "utf-16le", "\xfe\xff": "utf-16be" };
+/** In the encoding that its first bytes, its type or a page's first lines name. */
 function read(latin1: string, type: string): string {
   const head = /html/i.test(type) ? latin1.slice(0, 1024) : "";
-  const [, encoding = "utf-8"] = /charset\s*=\s*["']?([\w-]+)/i.exec(`${type}\n${head}`) ?? [];
+  const [, named = "utf-8"] = /charset\s*=\s*["']?([\w-]+)/i.exec(`${type}\n${head}`) ?? [];
   try {
-    return new TextDecoder(encoding).decode(Buffer.from(latin1, "latin1"));
+    return new TextDecoder(MARKS[latin1.slice(0, 2)] ?? named).decode(Buffer.from(latin1, "latin1"));
   } catch {
     return toText(latin1);
   }

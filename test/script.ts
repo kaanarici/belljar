@@ -289,6 +289,7 @@ export async function tryScripts(page: Page, start: string, folder: string): Pro
     },
     async sentAgain() {
       await page.click("form button");
+      await page.waitForSelector("#got");
       await page.reload();
       return page.textContent("#got");
     },

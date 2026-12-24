@@ -42,6 +42,10 @@ const site = Bun.serve({
       return new Response(Buffer.from('<meta charset="windows-1252">caf\xe9 10\x80', "latin1"), {
         headers: { "content-type": `text/html${pathname === "/old" ? "; charset=windows-1252" : ""}` },
       });
+    if (pathname === "/marked")
+      return new Response(Buffer.from("\ufeffcafé 10€", "utf16le"), {
+        headers: { "content-type": "text/plain" },
+      });
     if (pathname === "/turkish")
       return new Response(Buffer.from("parola: \xfeifre-471100", "latin1"), {
         headers: { "content-type": "text/plain; charset=windows-1254" },
@@ -105,6 +109,7 @@ test("every answer to a write has its text, or why not, once: looked through for
     ["created", "order 9"],
     ["old", '<meta charset="windows-1252">café 10€'],
     ["older", '<meta charset="windows-1252">café 10€'],
+    ["marked", "café 10€"],
     ["choices", "this or that"],
     ["nothing", ""],
     ["label", "(not kept: application/pdf)"],
@@ -120,7 +125,7 @@ test("every answer to a write has its text, or why not, once: looked through for
       "bun",
       "-e",
       page(`const post = (page, path, ms) => page.evaluate(([path, body, ms]) => fetch(path, { method: "POST", body, signal: AbortSignal.timeout(ms) }).then((r) => r.text()).catch(() => {}), [path, process.env.PIN ?? "", ms]);
-for (const path of ["order", "receipt", "created", "old", "older", "choices", "nothing", "label"]) await post(page, path, 9_000);
+for (const path of ["order", "receipt", "created", "old", "older", "marked", "choices", "nothing", "label"]) await post(page, path, 9_000);
 await post(page, "slow", 300);
 const other = await page.context().newPage(); await other.goto("${start}"); void post(other, "slow?closed", 9_000).catch(() => {}); await other.waitForTimeout(300); await other.close();
 void post(page, "slow?end", 9_000).catch(() => {});

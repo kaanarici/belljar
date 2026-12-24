@@ -7,17 +7,17 @@ The agent gets a shell in the room and works as it likes, in Playwright, plain C
 - **Sites.** The browser reaches the sites you list and nothing else. The agent's own programs reach only the browser.
 - **Secrets.** A password never enters the room. The agent sees a stand-in; the real value is put in as the request leaves, for its own site only, and taken out of whatever that site sends back.
 - **Files.** Programs see the room's folder and the computer's tools, not your files.
-- **A record.** Every request is written down before it leaves, even one that Chrome then answers from its cache, with the site's answer to each write: its status, and the beginning of its text as far as Chrome still has it, which it may not after very long answers. The record says where it is missing. What goes over a WebSocket is written down as it leaves. After a crash, the next run knows what was already sent.
+- **A record.** Every request is written down before it leaves, even one that Chrome then answers from its cache, with the site's answer to each write: its status, and the beginning of its text as far as Chrome still has it, which it may not after very long answers. The record says where it is missing. A text in an old encoding that it does not name can have wrong letters there. What goes over a WebSocket is written down as it leaves. After a crash, the next run knows what was already sent.
 - **A budget.** Minutes, and requests if you like. When it is used up, nothing more leaves. With `--read-only`, nothing leaves that is meant to change something.
 
-> This branch is Belljar rebuilt around that idea. It has not been released, and anything in it can change.
+> Belljar has not been released yet, and anything in it can change.
 
 ## Start
 
 You need [Bun](https://bun.sh) 1.4.4 or later and [Google Chrome](https://www.google.com/chrome/), on macOS or Linux. On Linux also bubblewrap (`apt install bubblewrap`).
 
 ```bash
-bun add -g github:kaanarici/belljar#room
+bun add -g github:kaanarici/belljar
 mkdir ~/try && cd ~/try
 belljar open https://news.ycombinator.com
 ```
@@ -118,7 +118,7 @@ Rooms are processes of their own: the server can stop, be updated and start agai
 **In a container:**
 
 ```bash
-docker build -t belljar https://github.com/kaanarici/belljar.git#room
+docker build -t belljar https://github.com/kaanarici/belljar.git
 docker run -d --init -p 127.0.0.1:8790:8790 -v belljar:/data -e BELLJAR_KEY \
   --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined belljar
 ```

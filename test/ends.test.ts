@@ -22,6 +22,10 @@ const start = `http://127.0.0.1:${site.port}/`;
 afterAll(() => site.stop(true));
 const place = (name: string, env = {}) => person(join(base, name), env);
 
+/** Until the program of a test is really on its way: one that never began proves nothing about its end. */
+const begun = async (folder: string) =>
+  expect(await until(() => existsSync(join(folder, "begun")), 10_000)).toBe(true);
+
 test("when its time is up", async () => {
   const { cli, run, rooms, state, record } = place("time");
   await run("open", start, "--minutes", "0.05");
@@ -63,23 +67,23 @@ test("when it never opened, and then the next one opens", async () => {
 test("its programs do not outlive it, nor what they started", async () => {
   const { folder, start: begin, run } = place("programs");
   await run("open", start);
-  const child = begin("run", "(sleep 1.5; touch late-child) & sleep 1.5; touch late");
-  await Bun.sleep(400);
+  const child = begin("run", "(sleep 3; touch late-child) & touch begun; sleep 3; touch late");
+  await begun(folder);
   await run("close");
   expect(await child.exited).not.toBe(0);
   expect(await new Response(child.stderr).text()).toContain("[room] The room is closed: it was told to.");
-  await Bun.sleep(1_600);
+  await Bun.sleep(3_000);
   expect(["late", "late-child"].filter((name) => existsSync(join(folder, name)))).toEqual([]);
 }, 30_000);
 
 test("a program ends with a signal that is meant for it, and the room does not", async () => {
   const { folder, start: begin, run } = place("signal");
   await run("open", start);
-  const child = begin("run", "sleep 1; touch late");
-  await Bun.sleep(300);
+  const child = begin("run", "touch begun; sleep 2; touch late");
+  await begun(folder);
   child.kill("SIGINT");
   await child.exited;
-  await Bun.sleep(1_000);
+  await Bun.sleep(2_000);
   expect(existsSync(join(folder, "late"))).toBe(false);
   expect(await run("run", "echo still here")).toBe("still here");
   await run("close");
@@ -140,8 +144,8 @@ test("a room killed outright takes its browser and its programs along, though no
   const { folder, start: begin, run, rooms, state, record } = place("outright");
   await run("open", start);
   const { pid, chromePid } = state();
-  const child = begin("run", "sleep 3; touch late");
-  await Bun.sleep(400);
+  const child = begin("run", "touch begun; sleep 3; touch late");
+  await begun(folder);
   process.kill(pid, "SIGKILL");
   expect(await until(() => !isAlive(chromePid) && !rooms().length)).toBe(true);
   expect(await child.exited).not.toBe(0);
@@ -159,8 +163,8 @@ test("a killed room is cleared away also while others open the folder, and their
         : one;
     await one.run("open", start);
     const { pid, chromePid } = one.state();
-    const child = one.start("run", "sleep 4; touch late");
-    await Bun.sleep(400);
+    const child = one.start("run", "touch begun; sleep 4; touch late");
+    await begun(one.folder);
     process.kill(pid, "SIGKILL");
     // Again and again, as somebody does whose room went away, and on a page that keeps the opening busy.
     let opened = await next.cli("open", `${start}slow`);
@@ -185,8 +189,8 @@ test("a room is cleared away though whoever began that was killed right after", 
   const { folder, start: begin, run, rooms, state } = place("half-cleared");
   await run("open", start);
   const { pid, chromePid, home } = state();
-  const child = begin("run", "sleep 3; touch late");
-  await Bun.sleep(400);
+  const child = begin("run", "touch begun; sleep 3; touch late");
+  await begun(folder);
   // As they leave it who get no further than the first step.
   process.kill(pid, "SIGSTOP");
   renameSync(home, `${home}.gone-1`);
