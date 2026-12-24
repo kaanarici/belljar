@@ -23,11 +23,15 @@ interface Frame {
   readonly url: string;
   readonly parentId?: string;
 }
+interface Picture {
+  readonly url: string;
+  readonly data: string;
+}
 /** A page as it is filmed. */
 interface Scene {
   url: string;
   /** The last picture that came during the pause: it may be the last for long. */
-  next?: { readonly url: string; readonly data: string };
+  next?: Picture;
   isPausing: boolean;
   /** When the last picture came. */
   at: number;
@@ -80,7 +84,13 @@ export class Film {
     else if (method === "Page.loadEventFired") {
       const now = Date.now();
       // Chrome does not always send one of a page that is through.
-      setTimeout(() => scene.at < now && this.#take(sessionId, scene).catch(() => {}), PAUSE_MS);
+      setTimeout(() => {
+        if (scene.at >= now) return;
+        this.#take(sessionId, scene).then(
+          (picture) => this.#onPicture(scene, picture),
+          () => {},
+        );
+      }, PAUSE_MS);
     } else if (method === "Page.screencastFrame") {
       this.#onPicture(scene, { url: scene.url, data: String(params.data) });
       // Chrome waits for this before it sends more. A page that closes meanwhile has no more.
@@ -94,22 +104,22 @@ export class Film {
     }
   }
 
-  async #take(sessionId: string, scene: Scene): Promise<void> {
-    const { url } = scene;
+  async #take(sessionId: string, { url }: Scene): Promise<Picture> {
     const how = { format: PICTURES.format, quality: PICTURES.quality };
     const { data } = await this.line.send<{ data: string }>("Page.captureScreenshot", how, sessionId);
-    this.#onPicture(scene, { url, data });
+    return { url, data };
   }
   /** Of every page as it is at the end. */
   async takeLast(): Promise<void> {
-    const all = [...this.#scenes].map(([sessionId, scene]) => {
-      scene.isPausing = false;
-      return this.#take(sessionId, scene);
-    });
+    if (this.isPaused) return;
+    this.isPaused = true;
+    const all = [...this.#scenes].map(async ([sessionId, scene]) =>
+      this.#keep(await this.#take(sessionId, scene)),
+    );
     await Promise.race([Promise.allSettled(all), Bun.sleep(PAUSE_MS * 2)]);
   }
 
-  #onPicture(scene: Scene, picture: NonNullable<Scene["next"]>): void {
+  #onPicture(scene: Scene, picture: Picture): void {
     if (this.isPaused) return;
     scene.at = Date.now();
     if (scene.isPausing) {
@@ -125,7 +135,7 @@ export class Film {
       if (next) this.#onPicture(scene, next);
     }, PAUSE_MS);
   }
-  #keep({ url, data }: NonNullable<Scene["next"]>): void {
+  #keep({ url, data }: Picture): void {
     this.#last += 1;
     const name = `${String(this.#last).padStart(6, "0")}.jpg`;
     writeFileSync(join(this.folder, name), Buffer.from(data, "base64"));
