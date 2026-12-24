@@ -32,7 +32,7 @@ interface Injection {
   readonly withheld: readonly string[];
 }
 
-type Known = Secret & {
+type KnownSecret = Secret & {
   readonly prefix: string;
   readonly origin: string;
   readonly field: string;
@@ -49,6 +49,7 @@ const pick = (alphabet: string, length: number) =>
 const inJson: Encode = (text) => JSON.stringify(text).slice(1, -1);
 const inForm: Encode = (text) => new URLSearchParams([["", text]]).toString().slice(1);
 const asIs: Encode = (text) => text;
+const count = (text: string, part: string) => text.split(part).length - 1;
 /** UTF-8 read as one character a byte, which is how Chrome tells of headers. */
 const inHeader: Encode = (text) => Buffer.from(text).toString("latin1");
 const ENCODINGS = [asIs, inJson, inForm, encodeURIComponent, inHeader];
@@ -109,9 +110,15 @@ function readHeader(value: string): { text: string; write: Encode } {
 }
 
 export class Secrets {
-  readonly #all: readonly Known[];
+  readonly #all: readonly KnownSecret[];
+  /** Headers with a real value as they were sent, and as the program wrote them. Some are packed so that the value itself
+   * is not in them, and Chrome reports them as they were sent. */
+  readonly #sentHeaders = new Map<string, { written: string; secrets: readonly KnownSecret[] }>();
 
   constructor(secrets: readonly Secret[]) {
+    const names = secrets.map(({ name }) => name);
+    const twice = names.find((name, i) => names.indexOf(name) !== i);
+    if (twice) throw new Error(`There are two secrets with the name ${twice}`);
     this.#all = secrets.map((secret) => {
       const { name, value } = secret;
       const place = new URL(secret.site);
@@ -139,10 +146,10 @@ export class Secrets {
     const injected = new Set<string>();
     const withheld = new Set<string>();
     /** The text with the real value, if every field that has the placeholder may have it. */
-    const replace = (text: string, secret: Known, fields: readonly string[], encode: Encode) => {
+    const replace = (text: string, secret: KnownSecret, fields: readonly string[], encode: Encode) => {
       // More of them than fields: one is where nobody can say what the site takes it for.
-      const count = text.split(secret.placeholder).length - 1;
-      const why = whyWithheld(secret, url, count > fields.length ? [] : fields);
+      const isElsewhere = count(text, secret.placeholder) > fields.length;
+      const why = whyWithheld(secret, url, isElsewhere ? [] : fields);
       if (why) withheld.add(why);
       else injected.add(`$${secret.name}`);
       return why
@@ -159,7 +166,10 @@ export class Secrets {
       const { text, write } = readHeader(value);
       const secrets = present(text);
       const filled = secrets.reduce((all, secret) => replace(all, secret, [name], asIs), text);
-      return { name, value: secrets.length ? write(filled) : value };
+      if (filled === text) return { name, value };
+      const sent = write(filled);
+      this.#sentHeaders.set(sent, { written: value, secrets });
+      return { name, value: sent };
     });
 
     const text = body.toString("latin1");
@@ -188,9 +198,11 @@ export class Secrets {
 
   /** The secret whose real value is on its way to another site: a redirect takes along what was put in. */
   leakIn(origin: string, text: string): string | undefined {
-    return this.#all.find(
-      (secret) => secret.origin !== origin && ENCODINGS.some((encode) => text.includes(encode(secret.value))),
-    )?.name;
+    const known = this.#all.filter(({ value }) => ENCODINGS.some((encode) => text.includes(encode(value))));
+    const packed = [...this.#sentHeaders].flatMap(([sent, { secrets }]) =>
+      text.includes(sent) ? secrets : [],
+    );
+    return [...known, ...packed].find((secret) => secret.origin !== origin)?.name;
   }
 
   /** A message of Chrome's without them. JSON may spell a letter in several ways, so it is read first. */
@@ -201,16 +213,17 @@ export class Secrets {
   }
   /** A text without the real values. */
   redact(text: string): string {
-    return this.#all.reduce(
-      (all, { value, placeholder, totp }) =>
-        totp ? all : ENCODINGS.reduce((rest, encode) => rest.replaceAll(encode(value), placeholder), all),
-      text,
-    );
+    let redacted = text;
+    for (const [sent, { written }] of this.#sentHeaders) redacted = redacted.replaceAll(sent, written);
+    // A one-time code is worth nothing in a minute, and too short to be told from other numbers.
+    for (const { value, placeholder, totp } of this.#all)
+      if (!totp) for (const encode of ENCODINGS) redacted = redacted.replaceAll(encode(value), placeholder);
+    return redacted;
   }
 }
 
 /** Why a secret does not go into these fields of a request; undefined if it does. */
-function whyWithheld(secret: Known, url: URL, fields: readonly string[]): string | undefined {
+function whyWithheld(secret: KnownSecret, url: URL, fields: readonly string[]): string | undefined {
   const { name, prefix, origin, field, totp } = secret;
   const [path = ""] = url.href.slice(prefix.length).split(/[?#]/);
   // Some servers read %2e%2e as a way up, which would lead out of the address again.

@@ -192,7 +192,7 @@ const answers = await page.evaluate(async (s) => { const post = (path, body, typ
   return [await post("/json", JSON.stringify({ user: one }), "application/json"), await post("/form", new URLSearchParams({ "user[password]": s })), await post("/multi", form), await fetch("/address?key=" + s).then((r) => r.url), await fetch("/basic", { headers: { authorization: "Basic " + btoa("me:" + s) } }).then((r) => r.text())]; }, secret);
 console.log(JSON.stringify(answers));
 const seen: string[] = []; for (const event of ["requestWillBeSent", "requestWillBeSentExtraInfo", "responseReceivedExtraInfo"]) cdp.on(("Network." + event) as any, (e) => seen.push(JSON.stringify(e))); await cdp.send("Network.enable");
-await page.evaluate((s) => fetch("/header", { headers: { "x-key": s } }), secret); await Bun.sleep(200); console.log(seen.join("\\n"));`);
+await page.evaluate(async (s) => { await fetch("/header", { headers: { "x-key": s } }); await fetch("/basic", { headers: { authorization: "Basic " + btoa("me:" + s) } }); await fetch("/address?key=" + s); await fetch("/later", { method: "POST", body: new URLSearchParams({ password: s }) }); }, secret); await Bun.sleep(200); console.log(seen.join("\\n"));`);
   const [json, form, multi, basic] = ["/json", "/form", "/multi", "/basic"].map((path) =>
     arrived("own", path).at(-1),
   );
@@ -207,7 +207,15 @@ await page.evaluate((s) => fetch("/header", { headers: { "x-key": s } }), secret
     VALUE,
   );
   expect(new URL(arrived("own", "/address").at(-1)!.url).searchParams.get("key")).toBe(VALUE);
-  expect(said + readFileSync(join(folder, "requests.jsonl"), "utf8")).not.toMatch(/Tr0ub4dor/);
+  const heard = said + readFileSync(join(folder, "requests.jsonl"), "utf8");
+  expect(heard).toContain("authorization");
+  expect(heard).not.toMatch(/Tr0ub4dor/);
+  // Nor packed in anything that Chrome's own events tell.
+  const packed = heard.match(/[A-Za-z0-9+/]{16,}={0,2}/g) ?? [];
+  expect(packed.length).toBeGreaterThan(0);
+  expect(
+    packed.map((one) => Buffer.from(one, "base64").toString()).filter((one) => /Tr0ub/.test(one)),
+  ).toEqual([]);
 }, 30_000);
 
 test("a secret goes into fields for secrets only, or into the one that is named, and into no comment", async () => {
