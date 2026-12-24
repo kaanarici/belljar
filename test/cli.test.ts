@@ -262,6 +262,21 @@ test("an assistant neither takes nor closes a room that is not its own, and has 
   expect(await ask([], "echo mine")).toEqual(["This folder has a room already. `belljar close` ends it"]);
   expect(await said(at, "run", "true")).toStartWith("0 ");
   await said(at, "close");
+  // What is no call gets an answer that says so, and the next line is read all the same.
+  const typo = Bun.spawn(["bun", CLI, "mcp", start, "--folder", at], { env, stdin: "pipe", stdout: "pipe" });
+  typo.stdin.write('{\nnull\n{"id":7}\n{"id":8,"method":"no/such"}\n{"id":9,"method":"ping"}\n');
+  typo.stdin.end();
+  const answers = (await new Response(typo.stdout).text())
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  expect(answers.map(({ id, error }) => [id, error?.code])).toEqual([
+    [null, -32700],
+    [null, -32600],
+    [7, -32600],
+    [8, -32601],
+    [9, undefined],
+  ]);
   // Cancelled while the room was still opening: it is not run.
   const hasty = Bun.spawn(["bun", CLI, "mcp", start, "--folder", at], { env, stdin: "pipe", stdout: "pipe" });
   const send = (message: object) => hasty.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);

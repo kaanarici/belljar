@@ -47,7 +47,7 @@ test("when its process is told to stop, or is killed outright", async () => {
   const second = state();
   process.kill(second.pid, "SIGKILL");
   await until(() => !isAlive(second.pid));
-  // Nobody could tidy up then. Whoever looks next does.
+  // It could not tidy up then. Its guard does, whether anybody looks or not.
   expect((await cli("run", "true")).err).toContain("`belljar open <url>` opens one.");
   expect(await until(() => !isAlive(second.chromePid) && !rooms().length)).toBe(true);
   await run("open", start);

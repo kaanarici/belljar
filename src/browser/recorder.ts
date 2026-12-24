@@ -11,8 +11,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
-import { readLog } from "../storage/request-log.ts";
 import type { DevTools } from "./devtools.ts";
+import { TIMELINE_FILE, timelineScript } from "./timeline.ts";
 
 const PAUSE_MS = 500;
 const PICTURE = { format: "jpeg", quality: 55 };
@@ -139,10 +139,9 @@ export class Recorder {
     const all = [...this.#pages.values()].map((page) => this.#take(page));
     await Promise.race([Promise.all(all), Bun.sleep(PAUSE_MS * 2)]);
   }
-  /** A page that is opened from a folder may read no file but scripts, so the log becomes one. */
   end(logFile: string): void {
     for (const page of this.#pages.values()) if (page.held) this.#keep(page, page.held);
     this.isPaused = true;
-    writeFileSync(join(this.folder, "requests.js"), `var requests = ${JSON.stringify(readLog(logFile))};\n`);
+    writeFileSync(join(this.folder, TIMELINE_FILE), timelineScript(logFile));
   }
 }

@@ -29,19 +29,20 @@ export type RoomState = Pick<
   readonly home: string;
   readonly note?: string;
   readonly hasExtension: boolean;
+  readonly hasRecording: boolean;
 };
 
 export const homeOf = (id: string) => join(HOME, "rooms", id);
 export const stateFile = (home: string) => join(home, "room.json");
 /** The room has it as long as it lives. */
 export const lockOf = (home: string) => join(home, "room.lock");
-/** Written once whoever opened the room knows of it. */
-export const knownFile = (home: string) => join(home, "known");
+/** Written once whoever opened the room has got it. */
+export const acknowledgedFile = (home: string) => join(home, "acknowledged");
 /** Opening takes less, even on a slow computer. */
 const OPENING_MS = 120_000;
 
-/** Where a room is moved to be cleared away, and by whom. */
-const GONE = ".gone-";
+/** After the name of a room that is being removed, before the number of the process that does it. */
+const REMOVED = ".removed-";
 /** Tells a room from the one before it, which had the same place. */
 export const idFile = (home: string) => join(home, "id");
 function readId(home: string): string {
@@ -52,14 +53,9 @@ function readId(home: string): string {
   }
 }
 
+/** An open room; undefined if there is none here, or one that was killed. */
 export function findRoom(home: string): RoomState | undefined {
-  if (!existsSync(stateFile(home))) return undefined;
-  const id = readId(home);
-  if (!isLocked(lockOf(home))) {
-    // It was killed: its programs, its Chrome and the cookies in it go too.
-    clear(home, id);
-    return undefined;
-  }
+  if (!existsSync(stateFile(home)) || !isLocked(lockOf(home))) return undefined;
   try {
     return JSON.parse(readFileSync(stateFile(home), "utf8"));
   } catch {
@@ -68,36 +64,36 @@ export function findRoom(home: string): RoomState | undefined {
   }
 }
 
-/** Does away with a room that no process has any more. Several may want to at once, also while a new one is opened in
- * its place: it is whoever gets it out of the way first, and a new one is put back. */
-function clear(home: string, id = readId(home)): void {
-  const gone = `${home}${GONE}${process.pid}`;
+/** Removes a room that no process has any more, with its programs, its Chrome and the cookies in it. Several may want to
+ * at once, also while a new one is opened in its place: it is whoever renames it first, and a new one is put back. */
+function removeRoom(home: string, id = readId(home)): void {
+  const renamed = `${home}${REMOVED}${process.pid}`;
   // First its Chrome, which would make its folder anew where it was. A new room has another id before it has a Chrome.
   stopChromeOf(home, () => readId(home) === id);
   try {
-    renameSync(home, gone);
-    if (readId(gone) !== id) return void renameSync(gone, home);
+    renameSync(home, renamed);
+    if (readId(renamed) !== id) return void renameSync(renamed, home);
   } catch {
     return;
   }
-  finish(gone);
+  removeRenamed(renamed);
 }
-function finish(gone: string): void {
-  stopPrograms(gone);
-  removeProfile(gone);
+function removeRenamed(home: string): void {
+  stopPrograms(home);
+  removeProfile(home);
 }
 
-/** Where rooms that had this place were moved to and still are. */
-const placesLeft = (home: string) =>
+/** Rooms that had this place, were renamed, and are still there. */
+const renamedFrom = (home: string) =>
   readdirSync(dirname(home))
-    .filter((name) => name.startsWith(`${basename(home)}${GONE}`))
+    .filter((name) => name.startsWith(`${basename(home)}${REMOVED}`))
     .map((name) => join(dirname(home), name));
 
 /** What the guard of a room does once its process is gone. */
-export function clearAfter(home: string, folder: string, id: string): void {
-  if (readId(home) === id) clear(home, id);
+export function cleanUpAfter(home: string, folder: string, id: string): void {
+  if (readId(home) === id) removeRoom(home, id);
   // Or somebody else moved it away first, who may have been killed before the rest.
-  for (const place of placesLeft(home)) if (readId(place) === id) finish(place);
+  for (const place of renamedFrom(home)) if (readId(place) === id) removeRenamed(place);
   // Unless a new room has the folder already, and has said so itself.
   const release = takeLock(lockFile(folder));
   if (release) noteKilledRoom(join(folder, REQUEST_LOG));
@@ -110,16 +106,17 @@ export function listRooms(): [id: string, state: RoomState][] {
   mkdirSync(place, { recursive: true, mode: 0o700 });
   return readdirSync(place).flatMap((id) => {
     const home = homeOf(id);
-    if (id.includes(GONE)) {
+    if (id.includes(REMOVED)) {
       // Whoever was clearing it away may have been killed too.
-      finish(home);
+      removeRenamed(home);
       return [];
     }
     const state = findRoom(home);
     if (state) return [[id, state]];
-    // One that was killed before it was open.
+    // One that was killed, or that never got to be open. Its guard removes it, unless that was killed too.
     const { mtimeMs } = statSync(home, { throwIfNoEntry: false }) ?? { mtimeMs: Date.now() };
-    if (Date.now() - mtimeMs > OPENING_MS && !isLocked(lockOf(home))) clear(home);
+    const isOver = existsSync(stateFile(home)) || Date.now() - mtimeMs > OPENING_MS;
+    if (isOver && !isLocked(lockOf(home))) removeRoom(home);
     return [];
   });
 }
@@ -132,7 +129,7 @@ export async function startRoom(options: RoomOptions): Promise<RoomState> {
   try {
     if (findRoom(home)) throw new Error("This folder has a room already. `belljar close` ends it");
     // What a room that never opened left there.
-    clear(home);
+    removeRoom(home);
     mkdirSync(home, { recursive: true, mode: 0o700 });
     const log = Bun.file(join(home, "room.log"));
     const isSecret = (value = "") => secrets.some((secret) => secret.value === value);
@@ -151,7 +148,7 @@ export async function startRoom(options: RoomOptions): Promise<RoomState> {
     while (!existsSync(stateFile(home))) {
       if (hasEnded) {
         const said = (await log.text()).trim();
-        clear(home);
+        removeRoom(home);
         throw new Error(`The room did not open: ${said}`);
       }
       await Bun.sleep(5);
@@ -159,7 +156,7 @@ export async function startRoom(options: RoomOptions): Promise<RoomState> {
     child.unref();
     const state = findRoom(home);
     if (!state) throw new Error("The room closed as soon as it was open: its log says why");
-    writeFileSync(knownFile(home), "");
+    writeFileSync(acknowledgedFile(home), "");
     return state;
   } finally {
     release();

@@ -8,7 +8,7 @@ import { openRoom, type RoomOptions } from "../room.ts";
 import { isBeingOpened } from "../room-folder.ts";
 import { isAlive, stop } from "../sandbox/programs.ts";
 import { takeLock } from "../storage/file-lock.ts";
-import { idFile, knownFile, lockOf, type RoomState, stateFile } from "./rooms.ts";
+import { acknowledgedFile, idFile, lockOf, type RoomState, stateFile } from "./rooms.ts";
 
 /** If this process is killed outright, somebody has to end the browser and the programs. The guard hears of it by its
  * input ending, and is a shell until then, as that is small. */
@@ -47,8 +47,9 @@ async function main(): Promise<void> {
   setTimeout(end, room.until - Date.now(), "its minutes are over");
   setInterval(() => {
     // It may have been killed before it could pass on what it opened.
-    const isKnown = existsSync(knownFile(home)) || isBeingOpened(folder) || existsSync(knownFile(home));
-    if (!isKnown || (owner && !isAlive(owner))) end("whoever opened it is gone");
+    const isAcknowledged =
+      existsSync(acknowledgedFile(home)) || isBeingOpened(folder) || existsSync(acknowledgedFile(home));
+    if (!isAcknowledged || (owner && !isAlive(owner))) end("whoever opened it is gone");
   }, 500);
   if (options.idle) {
     const [most, opened] = [options.idle * 60_000, Date.now()];
@@ -61,6 +62,7 @@ async function main(): Promise<void> {
   const state: RoomState = {
     ...{ until, page, refused, login, sandbox, chromePid, ownerAddress, personAddress },
     ...{ pid: process.pid, home, note, hasExtension: options.extensionFolder !== undefined },
+    hasRecording: options.recordingFolder !== undefined,
   };
   writeFileSync(`${stateFile(home)}.new`, JSON.stringify(state), { mode: 0o600 });
   renameSync(`${stateFile(home)}.new`, stateFile(home));

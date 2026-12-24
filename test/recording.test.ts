@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // The recording of a room, watched in a browser of its own, from a folder and from a server.
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Browser, chromium } from "playwright-core";
 import { CLI, newBase } from "./help.ts";
@@ -88,7 +88,7 @@ test("a recording from a folder shows each page, and what was sent when", async 
   expect(readdirSync(join(folder, "recording")).length).toBeGreaterThan(before);
   await cli("open", `${start}/five`);
   await expect(cli("run", "echo mine > recording/index.html")).rejects.toThrow();
-  await cli("close");
+  expect(await cli("close")).toBe("Closed. requests.jsonl says what left the room.");
   expect((await watch(`file://${folder}/recording/index.html`)).last).toBe(`${start}/four`);
 }, 60_000);
 
@@ -139,7 +139,17 @@ test("a recording on a server is watched while it is made and after, and no prog
   const during = await watch(`${link}/recording`);
   expect([during.last, during.wrong, during.isShown]).toEqual([`${start}/three`, [], true]);
   await fetch(link, { method: "DELETE" });
-  expect((await watch(`${link}/recording`)).last).toBe(`${start}/three`);
+  // The power may go in the middle of a line, and what came before it is shown all the same.
+  const [log = ""] = [...new Bun.Glob("home/folders/*/requests.jsonl").scanSync(base)].filter((file) =>
+    readFileSync(join(base, file), "utf8").includes("/three"),
+  );
+  appendFileSync(join(base, log), '{"at":"');
+  const after = await watch(`${link}/recording`);
+  expect([after.last, after.wrong, after.listed.length]).toEqual([
+    `${start}/three`,
+    [],
+    during.listed.length + 1,
+  ]);
   await fetch(`${plain}/files/recording/index.html`, { method: "PUT", body: "<script>alert(1)</script>" });
   expect((await fetch(`${plain}/recording/`)).status).toBe(404);
   await fetch(plain, { method: "DELETE" });

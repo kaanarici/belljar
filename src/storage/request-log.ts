@@ -11,7 +11,7 @@ export const isWrite = (method = "") => !/^(?:GET|HEAD|OPTIONS|SOCKET|TRANSPORT)
 const MAX_TEXT = 2_000;
 const short = (text: string) => (text.length > MAX_TEXT ? `${text.slice(0, MAX_TEXT)}…` : text);
 
-interface Entry {
+export interface Entry {
   readonly at: string;
   readonly n?: number;
   readonly method?: string;

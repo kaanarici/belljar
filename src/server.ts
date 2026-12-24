@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } fr
 import { dirname, join } from "node:path";
 import { liveViewPage, type Pipe, websocketPipes } from "./browser/live-view.ts";
 import { forgetLogin, isLoginName, listLogins } from "./browser/saved-login.ts";
+import { TIMELINE_FILE, timelineScript } from "./browser/timeline.ts";
 import { instructions } from "./instructions.ts";
 import { parseRequest, type RoomRequest } from "./options.ts";
 import { makeProgramsFolder, startProgram, stop } from "./sandbox/programs.ts";
@@ -139,12 +140,16 @@ async function readFile(room: FileAccess, path: string, request: Request): Promi
 function recording(id: string, name: string, url: URL): Response {
   if (!existsSync(recordingOf(id))) return problem(404, "This room has no recording");
   if (!name && !url.pathname.endsWith("/")) return Response.redirect(`${url.pathname}/`, 302);
-  if (name === REQUEST_LOG) return new Response(Bun.file(join(folderOf(id), name)));
+  // As it is now: the room may still be open.
+  if (name === TIMELINE_FILE)
+    return new Response(timelineScript(join(folderOf(id), REQUEST_LOG)), {
+      headers: { "content-type": "text/javascript" },
+    });
   if (!/^(?:\d+\.jpg|\w+\.js)?$/.test(name)) return notFound();
   return new Response(Bun.file(join(recordingOf(id), name || "index.html")));
 }
 
-const inList = ({ note, until }: RoomState) => ({ note, until: new Date(until).toISOString() });
+const forCallers = ({ note, until }: RoomState) => ({ note, until: new Date(until).toISOString() });
 async function end(state: RoomState): Promise<Response> {
   const trouble = await endRoom(state);
   return trouble ? Response.json({ trouble }) : done();
@@ -176,12 +181,12 @@ class ClosedRooms {
     if (!existsSync(folder)) return problem(404, "There is no such room");
     return readFile({ sandbox: { folder, readOnly: [folder], env: {} }, home: this.#home }, path, request);
   }
-  answer(id: string, what: string | undefined, path: string, { method }: Request): Response {
+  answer(id: string, action: string | undefined, path: string, { method }: Request): Response {
     const folder = folderOf(id);
     if (!existsSync(folder)) return problem(404, "There is no such room");
     // Ending it again changes nothing. Only asking for its files does away with them, all of them.
-    if (method === "DELETE" && !what) return done();
-    if (method === "DELETE" && what === "files" && path === "./") {
+    if (method === "DELETE" && !action) return done();
+    if (method === "DELETE" && action === "files" && path === "./") {
       forgetRoom(id);
       return done();
     }
@@ -199,7 +204,7 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
     return keys.some((key) => timingSafeEqual(Buffer.from(given), Buffer.from(digest(key))));
   };
   /** A proxy in front of this server may have taken the TLS off. */
-  const askedAt = ({ headers }: Request) =>
+  const publicOrigin = ({ headers }: Request) =>
     `${headers.get("x-forwarded-proto") ?? "http"}://${headers.get("host")}`;
 
   const open = async (request: Request): Promise<Response> => {
@@ -227,7 +232,7 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
         ...{ folder, home: homeOf(id), mayBePrivate },
       });
       const { page, refused, sandbox } = room;
-      const link = `${address ?? askedAt(request)}/r/${token}`;
+      const link = `${address ?? publicOrigin(request)}/r/${token}`;
       const placeholders = (asked.secrets ?? []).map(({ name }) => [name, sandbox.env[name]]);
       return Response.json(
         {
@@ -242,7 +247,7 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
           ...(extension
             ? { inside: sandbox.env.BROWSER }
             : { instructions: instructions(asked, "The run command", room) }),
-          until: inList(room).until,
+          until: forCallers(room).until,
         },
         { status: 201 },
       );
@@ -260,7 +265,7 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
     const { method } = request;
     if (area === "rooms" && !name) {
       if (method === "POST") return open(request);
-      const all = listRooms().map(([id, state]) => ({ id, ...inList(state) }));
+      const all = listRooms().map(([id, state]) => ({ id, ...forCallers(state) }));
       return method === "GET" ? Response.json({ rooms: all, most: rooms }) : notFound();
     }
     if (area === "logins" && !name)
@@ -277,11 +282,11 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
   };
 
   /** What can be done with an open room, for whoever has its link. */
-  const use = (request: Request, state: RoomState, what: string | undefined, path: string, url: URL) => {
+  const use = (request: Request, state: RoomState, action: string | undefined, path: string, url: URL) => {
     const { method } = request;
-    switch (`${method} ${what ?? ""}`) {
+    switch (`${method} ${action ?? ""}`) {
       case "GET ":
-        return Response.json(inList(state));
+        return Response.json(forCallers(state));
       case "DELETE ":
         return end(state);
       case "GET show":
@@ -313,26 +318,26 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
     maxRequestBodySize: MAX_UPLOAD,
     async fetch(request, server) {
       const url = new URL(request.url);
-      const [area, name, what, ...rest] = url.pathname.split("/").slice(1).map(decodeURIComponent);
+      const [area, name, action, ...rest] = url.pathname.split("/").slice(1).map(decodeURIComponent);
       if (!area) return new Response("Belljar\n");
-      if (area === "rooms" || area === "logins") return what ? notFound() : manage(request, area, name);
+      if (area === "rooms" || area === "logins") return action ? notFound() : manage(request, area, name);
       if (area !== "r" || !name) return notFound();
       const id = idOf(name);
-      if (what === "recording") return recording(id, rest.join("/"), url);
+      if (action === "recording") return recording(id, rest.join("/"), url);
       const path = `./${rest.join("/")}`;
-      if (what === "files" && request.method === "GET") return closedRooms.read(id, path, request);
+      if (action === "files" && request.method === "GET") return closedRooms.read(id, path, request);
       const state = findRoom(homeOf(id));
-      if (!state) return closedRooms.answer(id, what, path, request);
-      if (rest.length && what !== "files") return notFound();
-      if (what === "browser" || what === "person") {
+      if (!state) return closedRooms.answer(id, action, path, request);
+      if (rest.length && action !== "files") return notFound();
+      if (action === "browser" || action === "person") {
         const data: Pipe = {
-          address: what === "browser" ? state.ownerAddress : state.personAddress,
+          address: action === "browser" ? state.ownerAddress : state.personAddress,
           early: [],
         };
         if (server.upgrade(request, { data })) return undefined;
         return problem(426, "Connect to this with Playwright or Puppeteer, over CDP");
       }
-      return use(request, state, what, path, url);
+      return use(request, state, action, path, url);
     },
     websocket: websocketPipes(),
     // An address with a wrong % in it, for one.
