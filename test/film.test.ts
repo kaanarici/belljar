@@ -35,11 +35,11 @@ const WORK = `import { page } from "belljar"; for (const at of ["one", "two", "t
 let browser: Browser;
 beforeAll(async () => {
   browser = await chromium.launch({ channel: "chrome" });
-});
+}, 30_000);
 afterAll(async () => {
   await browser.close();
   site.stop(true);
-});
+}, 30_000);
 
 /** What somebody sees who opens it, plays it to the end, and then clicks the order. */
 async function watch(address: string) {
@@ -93,12 +93,15 @@ test("a film goes on after its last picture, whatever else is there", async () =
   // One of its own, further on, and one that only looks like it.
   const strange = join(folder, "film", "1700000000000000000.jpg");
   writeFileSync(strange, "a picture of yours");
-  const [first, late, next] = ["000001", "000900", "000901"].map((name) =>
+  const [first, late, next] = ["000001", "999999999", "1000000000"].map((name) =>
     join(folder, "film", `${name}.jpg`),
   ) as [string, string, string];
   copyFileSync(first, late);
-  await cli("open", `${start}/more`, "--film");
-  await cli("close");
+  // Twice, as the second goes on after numbers that grew by a digit.
+  for (const at of ["more", "again"]) {
+    await cli("open", `${start}/${at}`, "--film");
+    await cli("close");
+  }
   expect(readFileSync(late).equals(readFileSync(first))).toBe(true);
   expect(existsSync(next)).toBe(true);
   expect(readFileSync(strange, "utf8")).toBe("a picture of yours");

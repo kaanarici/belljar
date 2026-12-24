@@ -38,6 +38,8 @@ const site = Bun.serve({
         status: 303,
         headers: { location: "/form", "content-type": "text/plain" },
       });
+    if (pathname === "/faces")
+      return new Response("🙂".repeat(2_500), { headers: { "content-type": "text/plain; charset=utf-8" } });
     if (pathname === "/long")
       return new Response("w".repeat(3_000_000), { headers: { "content-type": "text/plain" } });
     if (pathname === "/form")
@@ -91,11 +93,13 @@ test("what the site said to a write is in the record too, by script and by form"
     "bun",
     "-e",
     page(
-      `await page.evaluate(async () => { for (const path of ["/long", "/moved"]) await fetch(path, { method: "POST" }).then((r) => r.text()); });`,
+      `await page.evaluate(async () => { for (const path of ["/long", "/faces", "/moved"]) await fetch(path, { method: "POST" }).then((r) => r.text()); });`,
     ),
   );
   await until(() => Boolean(textOf("long")), 2_000);
   expect(textOf("long")).toBe(`${"w".repeat(2_000)}… (3000000 characters)`);
+  await until(() => Boolean(textOf("faces")), 2_000);
+  expect(textOf("faces")).toBe(`${"🙂".repeat(2_000)}… (2500 characters)`);
   await Bun.sleep(300);
   expect(textOf("moved")).toBe("/form");
   await run("close");

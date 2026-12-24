@@ -58,10 +58,10 @@ export class Film {
     mkdirSync(folder, { recursive: true });
     copyFileSync(PLAYER, join(folder, "index.html"));
     // A folder has one film, as it has one record.
-    // One of more digits than the film's own is not one of them.
+    // One of more digits than a film can have is not one of them.
     this.#last = Math.max(
       0,
-      ...readdirSync(folder).map((name) => Number(/^(\d{6,9})\.jpg$/.exec(name)?.[1] ?? 0)),
+      ...readdirSync(folder).map((name) => Number(/^(\d{6,15})\.jpg$/.exec(name)?.[1] ?? 0)),
     );
     const list = join(folder, "pictures.js");
     if (!existsSync(list)) writeFileSync(list, "const pictures = [];\n");
@@ -140,9 +140,12 @@ export class Film {
     }, PAUSE_MS);
   }
   #keep({ url, data }: Picture): void {
-    this.#last += 1;
-    const name = `${String(this.#last).padStart(6, "0")}.jpg`;
-    writeFileSync(join(this.folder, name), Buffer.from(data, "base64"), { flag: "wx" });
+    let name: string;
+    do {
+      this.#last += 1;
+      name = `${String(this.#last).padStart(6, "0")}.jpg`;
+    } while (existsSync(join(this.folder, name)));
+    writeFileSync(join(this.folder, name), Buffer.from(data, "base64"));
     const line = JSON.stringify([name, Date.now(), url]);
     appendFileSync(join(this.folder, "pictures.js"), `pictures.push(${line});\n`);
   }

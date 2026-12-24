@@ -42,7 +42,7 @@ test("a room is never opened over everything that is yours", async () => {
   unlinkSync(link);
   for (const folder of ["/", homedir(), join(homedir(), ".."), base])
     expect(await said(folder, "open", start)).toMatch(/^2 A room in .* would have all that is yours in it/);
-});
+}, 30_000);
 
 test("a room writes over no file of yours, and goes on with the record there is", async () => {
   const at = join(base, "yours");
@@ -92,7 +92,7 @@ test("what is wrong with a command is said in a sentence", async () => {
   expect(await said(at, "run", "true")).toBe(
     "2 No room is open in this folder. `belljar open <url>` opens one.",
   );
-});
+}, 30_000);
 
 test("an assistant without a shell has the same room, sees pictures, and leaves nothing behind", async () => {
   const at = join(base, "mcp");

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // However a room ends, its browser and its programs end with it, and nothing of it stays but the folder.
+
+import { Database } from "bun:sqlite";
 import { afterAll, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -120,6 +122,34 @@ test("of many that open a room in one folder at once, from different homes, one 
     .map(({ room }) => room);
   expect(opens).toEqual(["opened", "closed", "opened", "closed", "opened", "closed"]);
 }, 60_000);
+
+test("a database of yours under the name of a lock stays as it is, with what is beside it", async () => {
+  const { folder, cli } = place("own-database");
+  const file = join(folder, ".tmp", "room.lock");
+  await Bun.write(join(folder, ".tmp", "x"), "");
+  const yours = new Database(file, { create: true });
+  yours.run("PRAGMA journal_mode = WAL");
+  yours.run("CREATE TABLE songs (name TEXT)");
+  yours.run("INSERT INTO songs VALUES ('Low')");
+  expect((await cli("open", start)).err).toContain("room.lock is yours. A room writes there");
+  expect(yours.query("SELECT name FROM songs").all()).toEqual([{ name: "Low" }]);
+  expect(yours.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
+  yours.close();
+}, 30_000);
+
+test("a room killed outright takes its browser and its programs along, though nobody looks", async () => {
+  const { folder, start: begin, run, rooms, state, record } = place("outright");
+  await run("open", start);
+  const { pid, chromePid } = state();
+  const child = begin("run", "sleep 3; touch late");
+  await Bun.sleep(400);
+  process.kill(pid, "SIGKILL");
+  expect(await until(() => !isAlive(chromePid) && !rooms().length)).toBe(true);
+  expect(await child.exited).not.toBe(0);
+  await Bun.sleep(3_000);
+  expect(existsSync(join(folder, "late"))).toBe(false);
+  expect(record().at(-1)).toMatchObject({ room: "closed", why: "it was killed" });
+}, 30_000);
 
 test("a file of yours under the name of a lock stays, and nothing opens over it", async () => {
   for (const name of ["room.lock", "opening.lock"]) {

@@ -85,7 +85,9 @@ async function files(room: Pick<RoomState, "shell" | "home">, path: string, requ
       ? say(409, (await new Response(child.stderr).text()).trim())
       : new Response(null, { status: 204 });
   }
-  const read = 'if [ -d "$1" ]; then ls -1p "$1"; else cat "$1"; fi';
+  // Another kind of file, such as a pipe, may never end.
+  const read =
+    'if [ -d "$1" ]; then ls -1p "$1"; elif [ -e "$1" ] && [ ! -f "$1" ]; then echo "$1: not a file" >&2; exit 1; else cat "$1"; fi';
   const child = startProgram(room, ["/bin/sh", "-c", read, "sh", path], "ignore", "pipe");
   endWith(request, child);
   const reader = child.stdout.getReader();
@@ -258,7 +260,7 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
         return files({ ...state, shell: { ...state.shell, browser: undefined } }, path, request);
       if (what || !/^(?:GET|DELETE)$/.test(method)) return say(404, "Not found");
       if (method === "DELETE") return end(state);
-      return Response.json({ ...about(state), page: state.page });
+      return Response.json({ ...about(state), page: state.page ?? null });
     },
     websocket: pipes(),
     // An address with a wrong % in it, for one.

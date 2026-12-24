@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // What the tests share: a place of their own, and the command line in it as people use it.
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RoomState } from "../src/rooms.ts";
 
 export const CLI = join(import.meta.dir, "../src/cli.ts");
 
-/** A new folder that goes when this process ends. */
+export const bases: string[] = [];
+/** A new folder that goes when the tests have run. */
 export function newBase(): string {
   const base = realpathSync(mkdtempSync(join(tmpdir(), "belljar-")));
-  process.on("exit", () => rmSync(base, { recursive: true, force: true }));
+  bases.push(base);
   return base;
 }
 

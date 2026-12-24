@@ -41,10 +41,11 @@ export function lockFolder(folder: string): void {
   if (!takeLock(lockFile(folder)))
     throw new Error("This folder has a room already, under another BELLJAR_HOME");
 }
+const OPENING_WAIT_MS = 300;
 /** While a room is being opened in a folder no other is. Returns what ends that. */
 export function lockOpening(folder: string): () => void {
-  // Somebody may be looking just now whether it is taken.
-  const release = takeLock(openingFile(folder), 100);
+  // What is left of a room that was killed may just be being cleared away.
+  const release = takeLock(openingFile(folder), OPENING_WAIT_MS);
   if (!release) throw new Error("A room is being opened in this folder already");
   return release;
 }

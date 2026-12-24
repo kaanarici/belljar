@@ -126,6 +126,9 @@ test("files go in and out, and only those a program in the room could reach", as
   );
   expect((await above.text()).trim()).not.toContain("rooms");
   expect((await fetch(`${link}/files/record.jsonl`, { method: "PUT", body: "gone" })).status).toBe(409);
+  // A pipe never ends by itself: whoever reads it would wait for good.
+  await run(link, "mkfifo pipe");
+  expect((await fetch(`${link}/files/pipe`)).status).toBe(404);
   expect((await run(link, "wc -c", "12345")).out.trim()).toBe("5");
   const failed = await run(link, "echo no >&2; exit 3");
   expect([failed.err, failed.exit]).toEqual(["no\n", 3]);

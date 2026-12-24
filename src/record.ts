@@ -8,8 +8,13 @@ export const READ_ONLY = "this room only reads";
 export const READS = /^(?:GET|HEAD|OPTIONS)$/;
 /** So much of a text is kept. */
 const SHOWN = 2_000;
-const short = (text = "") =>
-  text.length > SHOWN ? `${text.slice(0, SHOWN)}… (${text.length} characters)` : text || undefined;
+/** By characters, of which an emoji is one and not two. */
+const short = (text = "") => {
+  const shown = [...text.slice(0, SHOWN * 2)].slice(0, SHOWN).join("");
+  if (shown.length === text.length) return text || undefined;
+  const all = text.length - (text.match(/[\ud800-\udbff]/g)?.length ?? 0);
+  return `${shown}… (${all} characters)`;
+};
 
 interface Entry {
   readonly at: string;
@@ -93,6 +98,13 @@ export class RoomRecord {
     if (!this.#isClosed) this.#write({ room: "closed", why, login });
     this.#isClosed = true;
   }
+}
+
+/** For a room that could not say so itself. */
+export function noteKilled(path: string): void {
+  if (readEntries(readFileSync(path, "utf8")).findLast(({ room }) => room)?.room !== "opened") return;
+  const line = { at: new Date().toISOString(), room: "closed", why: "it was killed" };
+  appendFileSync(path, `\n${JSON.stringify(line)}\n`);
 }
 
 /** The site of "GET https://site/path" or "CONNECT site". */

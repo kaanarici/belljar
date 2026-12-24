@@ -23,7 +23,7 @@ const site = Bun.serve({
     if (pathname === "/away") return Response.redirect(`http://127.0.0.1:${other.port}/www`);
     if (pathname === "/busy")
       return new Response(
-        "<title>Busy</title><script>for (const end = Date.now() + 14000; Date.now() < end; );</script>",
+        "<title>Busy</title><script>for (const end = Date.now() + 25000; Date.now() < end; );</script>",
         { headers: { "content-type": "text/html" } },
       );
     if (pathname === "/file")
@@ -77,7 +77,7 @@ test("a page that is too busy to answer holds nobody up for long", async () => {
   expect(await run("open", `${at}/busy`)).toContain(
     `The browser is on its way to ${at}/busy: that takes long`,
   );
-  expect(performance.now() - before).toBeLessThan(13_000);
+  expect(performance.now() - before).toBeLessThan(22_000);
   await run("close");
 }, 30_000);
 

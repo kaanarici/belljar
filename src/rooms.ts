@@ -16,8 +16,8 @@ import type { FirstPage } from "./first-page.ts";
 import { isBeingOpened, lockOpening, RECORD } from "./folder.ts";
 import { HOME } from "./home.ts";
 import { isLocked, takeLock } from "./lock.ts";
-import { isAlive, stopPrograms } from "./programs.ts";
-import { readEntries } from "./record.ts";
+import { isAlive, stop, stopPrograms } from "./programs.ts";
+import { noteKilled, readEntries } from "./record.ts";
 import { openRoom, type RoomOptions } from "./room.ts";
 import type { ShellOptions } from "./shell.ts";
 
@@ -65,6 +65,19 @@ export function findRoom(home: string): RoomState | undefined {
 function clear(home: string): void {
   stopPrograms(home);
   killChromeOf(home);
+}
+
+/** What the guard of a room does once its process is gone. If a new one is being opened there, that clears first. */
+function clearAfter(home: string, folder: string): void {
+  const release = lockOpening(folder);
+  try {
+    if (existsSync(home) && !isLocked(lockOf(home))) {
+      noteKilled(join(folder, RECORD));
+      clear(home);
+    }
+  } finally {
+    release();
+  }
 }
 
 /** The rooms that are open, by the names of their places. */
@@ -137,6 +150,13 @@ async function live(): Promise<void> {
   const { owner, home, note, folder } = options;
   // Somebody may be looking just now whether it is taken.
   if (!takeLock(lockOf(home), 1_000)) throw new Error("This room is open already");
+  // If this process is killed outright, somebody has to end the browser and the programs. The guard hears of it by its
+  // input ending, and is a shell, as that is small.
+  const clearing = [process.execPath, import.meta.path, "clear", home, folder];
+  const guard = Bun.spawn(["/bin/sh", "-c", 'cat > /dev/null; exec "$@"', "sh", ...clearing], {
+    ...{ stdin: "pipe", stdout: "ignore", stderr: "ignore", detached: true },
+  });
+  process.on("exit", () => stop(guard.pid));
   const room = await openRoom(options);
   // Also when this process fails: a browser without its room is not looked after by anyone.
   process.on("exit", () => room.drop("it failed"));
@@ -173,7 +193,8 @@ async function live(): Promise<void> {
   writeFileSync(`${stateFile(home)}.new`, JSON.stringify(state), { mode: 0o600 });
   renameSync(`${stateFile(home)}.new`, stateFile(home));
 }
-if (import.meta.main)
+if (import.meta.main && process.argv[2] === "clear") clearAfter(process.argv[3] ?? "", process.argv[4] ?? "");
+else if (import.meta.main)
   await live().catch((error) => {
     console.error(error.message);
     process.exit(1);
