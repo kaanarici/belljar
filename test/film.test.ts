@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // The film of a room, watched in a browser of its own, from a folder and from a server.
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Browser, chromium } from "playwright-core";
 import { CLI, newBase } from "./help.ts";
@@ -90,6 +90,9 @@ test("a film from a folder shows each page, and what was sent when", async () =>
 }, 60_000);
 
 test("a film goes on after its last picture, whatever else is there", async () => {
+  // One of its own, further on, and one that only looks like it.
+  const strange = join(folder, "film", "1700000000000000000.jpg");
+  writeFileSync(strange, "a picture of yours");
   const [first, late, next] = ["000001", "000900", "000901"].map((name) =>
     join(folder, "film", `${name}.jpg`),
   ) as [string, string, string];
@@ -98,6 +101,7 @@ test("a film goes on after its last picture, whatever else is there", async () =
   await cli("close");
   expect(readFileSync(late).equals(readFileSync(first))).toBe(true);
   expect(existsSync(next)).toBe(true);
+  expect(readFileSync(strange, "utf8")).toBe("a picture of yours");
 }, 30_000);
 
 test("the last picture is of the end, and no two are closer than half a second", async () => {
@@ -117,6 +121,7 @@ test("the last picture is of the end, and no two are closer than half a second",
   expect(mine.at(-1)?.[2]).toBe(`${start}/result`);
   const gaps = mine.slice(1, -1).map(([, at], i) => at - (mine[i]?.[1] ?? 0));
   expect(gaps.length).toBeGreaterThan(3);
+  // The picture of the end comes when it comes, and is the only one that may be sooner.
   expect(Math.min(...gaps)).toBeGreaterThan(450);
 }, 30_000);
 

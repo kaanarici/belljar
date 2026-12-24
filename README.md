@@ -7,7 +7,7 @@ The agent gets a shell in the room and works as it likes, in Playwright, plain C
 - **Sites.** The browser reaches the sites you list and nothing else. The agent's own programs reach only the browser.
 - **Secrets.** A password never enters the room. The agent sees a stand-in; the real value is put in as the request leaves, for its own site only, and taken out of whatever comes back.
 - **Files.** Programs see the room's folder and the computer's tools, not your files.
-- **A record.** Every request is written down before it leaves, with the site's answer to each write. After a crash, the next run knows what was already sent.
+- **A record.** Every request is written down before it leaves, with the site's answer to each write: its status, and the first 2,000 characters of its text. What goes over a WebSocket is written down as it leaves. After a crash, the next run knows what was already sent.
 - **A budget.** Minutes, and requests if you like. When it is used up, nothing more leaves. With `--read-only`, nothing leaves that is meant to change something.
 
 > This branch is Belljar rebuilt around that idea. It has not been released, and anything in it can change.
@@ -49,7 +49,7 @@ belljar open https://shop.example --secret SHOP_PASSWORD@https://shop.example --
 
 ## Seeing what happened
 
-`--film` keeps a picture whenever a page looks different, twice a second at most of each. `film/index.html` plays them beside the record: what was sent, when, and what the site said. Nothing in the room can change either. While a person has the browser, nothing is filmed.
+`--film` keeps a picture whenever a page looks different, twice a second at most of each, and one of the end. `film/index.html` plays them beside the record: what was sent, when, and what the site said. Nothing in the room can change either. While a person has the browser, nothing is filmed.
 
 ## In an assistant without a shell
 
@@ -85,7 +85,7 @@ curl -X POST localhost:8790/rooms -H "Authorization: Bearer $BELLJAR_KEY" \
 
 - **`browser`** goes into `connectOverCDP` of Playwright (`connect_over_cdp` in Python), or `connect` of Puppeteer, from anywhere. There is no SDK to install.
 - **`about`** is what an agent has to know about its room, for your prompt. **`secrets`** is what to type for each.
-- **`page`** is where the browser is, with the status the site answered. A site that cannot be had opens no room, and the error says why.
+- **`page`** is where the browser is, with the status the site answered. A site that cannot be had opens no room, and the error says why. For one that takes more than ten seconds, or is a file, it is `null`.
 - **`link`** is all of the room. Whoever has it has that room and nothing else:
 
 ```bash

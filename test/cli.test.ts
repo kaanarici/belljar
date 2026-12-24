@@ -88,6 +88,7 @@ test("what is wrong with a command is said in a sentence", async () => {
     "2 --secret takes NAME@https://site, not NOPE",
   );
   expect(await said(at, "open", start, "--minutes", "soon")).toBe("2 Not a number above 0: soon");
+  expect(await said(at, "open", start, "--requests", "1.5")).toBe("2 Not a whole number: 1.5");
   expect(await said(at, "run", "true")).toBe(
     "2 No room is open in this folder. `belljar open <url>` opens one.",
   );

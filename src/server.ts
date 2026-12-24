@@ -11,7 +11,7 @@ import { HOME } from "./home.ts";
 import { forgetLogin, isLoginName, listLogins } from "./login.ts";
 import { makePlace, startProgram, stop } from "./programs.ts";
 import { readEntries, sinceThen } from "./record.ts";
-import { endRoom, findRoom, homeOf, type RoomState, startRoom } from "./rooms.ts";
+import { endRoom, findRoom, homeOf, listRooms, type RoomState, startRoom } from "./rooms.ts";
 import { type Pipe, pipes, showPage } from "./show.ts";
 
 interface ServerOptions {
@@ -106,6 +106,8 @@ async function files(room: Pick<RoomState, "shell" | "home">, path: string, requ
   );
 }
 
+const about = ({ note, until }: RoomState) => ({ note, until: new Date(until).toISOString() });
+
 async function end(state: RoomState): Promise<Response> {
   const trouble = await endRoom(state);
   return trouble ? Response.json({ trouble }) : new Response(null, { status: 204 });
@@ -124,14 +126,6 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
   const isKey = (request: Request) => {
     const given = digest(request.headers.get("authorization")?.replace(/^Bearer /i, "") ?? "");
     return keys.some((key) => timingSafeEqual(Buffer.from(given), Buffer.from(digest(key))));
-  };
-  const all = () => {
-    const place = join(HOME, "rooms");
-    mkdirSync(place, { recursive: true, mode: 0o700 });
-    return readdirSync(place).flatMap((id) => {
-      const state = findRoom(homeOf(id));
-      return state ? [{ id, note: state.note, until: new Date(state.until).toISOString() }] : [];
-    });
   };
   /** Files of rooms that ended long ago. A folder's time is that of its record, which its room wrote last. */
   const tidy = () => {
@@ -172,7 +166,7 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
     } catch (error) {
       return say(400, (error as Error).message);
     }
-    if (new Set([...all().map(({ id }) => id), ...opening]).size >= rooms)
+    if (new Set([...listRooms().map(([id]) => id), ...opening]).size >= rooms)
       return Response.json(
         { error: `All ${rooms} rooms are taken` },
         { status: 503, headers: { "retry-after": "10" } },
@@ -224,7 +218,11 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
       if (area === "rooms" || area === "logins") {
         if (!isKey(request)) return say(401, "Send the server's key: Authorization: Bearer …");
         if (method === "GET" && !name)
-          return Response.json(area === "rooms" ? { rooms: all(), most: rooms } : { logins: listLogins() });
+          return Response.json(
+            area === "rooms"
+              ? { rooms: listRooms().map(([id, state]) => ({ id, ...about(state) })), most: rooms }
+              : { logins: listLogins() },
+          );
         if (area === "rooms" && method === "POST") return open(request);
         if (method !== "DELETE" || !name) return say(404, "Not found");
         if (area === "rooms") {
@@ -256,8 +254,7 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
         return files({ ...state, shell: { ...state.shell, browser: undefined } }, path, request);
       if (what || !/^(?:GET|DELETE)$/.test(method)) return say(404, "Not found");
       if (method === "DELETE") return end(state);
-      const { note, page, until } = state;
-      return Response.json({ note, page, until: new Date(until).toISOString() });
+      return Response.json({ ...about(state), page: state.page });
     },
     websocket: pipes(),
     // An address with a wrong % in it, for one.

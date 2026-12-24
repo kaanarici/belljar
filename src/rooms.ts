@@ -1,12 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 // The rooms of this computer. Each lives in a process of its own, so it outlasts whoever opened it, and is found again
 // by the file it writes about itself.
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { killChrome } from "./chrome.ts";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import { killChromeOf } from "./chrome.ts";
 import type { FirstPage } from "./first-page.ts";
-import { RECORD } from "./folder.ts";
+import { isBeingOpened, lockOpening, RECORD } from "./folder.ts";
 import { HOME } from "./home.ts";
+import { isLocked, takeLock } from "./lock.ts";
 import { isAlive, stopPrograms } from "./programs.ts";
 import { readEntries } from "./record.ts";
 import { openRoom, type RoomOptions } from "./room.ts";
@@ -30,43 +39,53 @@ export interface RoomState {
 
 export const homeOf = (id: string) => join(HOME, "rooms", id);
 const stateFile = (home: string) => join(home, "room.json");
+/** The room has it as long as it lives. */
+const lockOf = (home: string) => join(home, "room.lock");
+/** Written once whoever opened the room knows of it. */
+const knownFile = (home: string) => join(home, "known");
+/** Opening takes less, even on a slow computer. */
+const OPENING_MS = 120_000;
 
 export function findRoom(home: string): RoomState | undefined {
   if (!existsSync(stateFile(home))) return undefined;
-  const state: RoomState = JSON.parse(readFileSync(stateFile(home), "utf8"));
-  if (isAlive(state.pid)) return state;
-  // It was killed: its programs, its Chrome and the cookies in it go too.
-  stopPrograms(home);
-  killChrome(state.chromePid, home);
-  return undefined;
+  if (!isLocked(lockOf(home))) {
+    // It was killed: its programs, its Chrome and the cookies in it go too.
+    clear(home);
+    return undefined;
+  }
+  return JSON.parse(readFileSync(stateFile(home), "utf8"));
 }
 
-/** Runs it while nobody else opens a room in the same place. */
-async function claim<T>(home: string, open: () => Promise<T>): Promise<T> {
-  const file = `${home}.opening`;
-  mkdirSync(dirname(home), { recursive: true, mode: 0o700 });
-  const other = existsSync(file) ? Number(readFileSync(file, "utf8")) : 0;
-  if (other && !isAlive(other)) rmSync(file, { force: true });
-  try {
-    writeFileSync(file, String(process.pid), { flag: "wx" });
-  } catch {
-    throw new Error("A room is being opened in this folder already");
-  }
-  try {
-    return await open();
-  } finally {
-    rmSync(file, { force: true });
-  }
+/** Does away with a room that no process has any more. */
+function clear(home: string): void {
+  stopPrograms(home);
+  killChromeOf(home);
+}
+
+/** The rooms that are open, by the names of their places. */
+export function listRooms(): [id: string, state: RoomState][] {
+  const place = homeOf(".");
+  mkdirSync(place, { recursive: true, mode: 0o700 });
+  return readdirSync(place).flatMap((id) => {
+    const home = homeOf(id);
+    const state = findRoom(home);
+    if (state) return [[id, state]];
+    // One that was killed before it was open.
+    const { mtimeMs } = statSync(home, { throwIfNoEntry: false }) ?? { mtimeMs: Date.now() };
+    if (Date.now() - mtimeMs > OPENING_MS && !isLocked(lockOf(home))) clear(home);
+    return [];
+  });
 }
 
 /** Opens a room in a new process and returns once it can be used. */
-export const startRoom = (options: RoomOptions): Promise<RoomState> =>
-  claim(options.home, async () => {
-    const { home, secrets = [] } = options;
+export async function startRoom(options: RoomOptions): Promise<RoomState> {
+  const { home, folder, secrets = [] } = options;
+  const release = lockOpening(folder);
+  try {
     if (findRoom(home)) throw new Error("This folder has a room already. `belljar close` ends it");
     // What a room that never opened left there.
-    rmSync(home, { recursive: true, force: true });
-    mkdirSync(home, { mode: 0o700 });
+    clear(home);
+    mkdirSync(home, { recursive: true, mode: 0o700 });
     const log = Bun.file(join(home, "room.log"));
     const isSecret = (value = "") => secrets.some((secret) => secret.value === value);
     const child = Bun.spawn([process.execPath, import.meta.path], {
@@ -84,14 +103,18 @@ export const startRoom = (options: RoomOptions): Promise<RoomState> =>
     while (!existsSync(stateFile(home))) {
       if (hasEnded) {
         const said = (await log.text()).trim();
-        rmSync(home, { recursive: true, force: true });
+        clear(home);
         throw new Error(`The room did not open: ${said}`);
       }
       await Bun.sleep(5);
     }
     child.unref();
+    writeFileSync(knownFile(home), "");
     return JSON.parse(readFileSync(stateFile(home), "utf8"));
-  });
+  } finally {
+    release();
+  }
+}
 
 /** Returns once nothing of it runs any more, with what went wrong in saving its login, if so. */
 export async function endRoom({ pid, shell }: RoomState): Promise<string | undefined> {
@@ -104,6 +127,9 @@ export async function endRoom({ pid, shell }: RoomState): Promise<string | undef
 /** What the new process does. */
 async function live(): Promise<void> {
   const options: RoomOptions = await Bun.stdin.json();
+  const { owner, home, note, folder } = options;
+  // Somebody may be looking just now whether it is taken.
+  if (!takeLock(lockOf(home), 1_000)) throw new Error("This room is open already");
   const room = await openRoom(options);
   // Also when this process fails: a browser without its room is not looked after by anyone.
   process.on("exit", () => room.drop("it failed"));
@@ -121,8 +147,11 @@ async function live(): Promise<void> {
     process.exit(1);
   });
   setTimeout(end, room.until - Date.now(), "its minutes are over");
-  const { owner } = options;
-  if (owner) setInterval(() => isAlive(owner) || end("whoever opened it is gone"), 500);
+  setInterval(() => {
+    // It may have been killed before it could pass on what it opened.
+    const isKnown = existsSync(knownFile(home)) || isBeingOpened(folder) || existsSync(knownFile(home));
+    if (!isKnown || (owner && !isAlive(owner))) end("whoever opened it is gone");
+  }, 500);
   if (options.idle) {
     const [most, opened] = [options.idle * 60_000, Date.now()];
     setInterval(() => {
@@ -131,7 +160,6 @@ async function live(): Promise<void> {
     }, 250);
   }
   const { chromePid, until, browser, person, page, shell } = room;
-  const { home, note } = options;
   const state: RoomState = {
     ...{ pid: process.pid, chromePid, home, until, browser, person, page, note, shell },
   };

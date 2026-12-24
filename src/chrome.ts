@@ -4,6 +4,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdirSync, openSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { BOX_REFUSED, box, isBoxRefused } from "./box.ts";
+import { stop } from "./programs.ts";
 
 const PLACES = [
   "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -93,6 +94,8 @@ export async function startChrome({ profile, wall, reads, writes }: ChromeOption
   const { pid } = child;
   const ended = new Promise((resolve) => child.once("exit", resolve).once("error", resolve));
   if (!pid) throw new Error(`Chrome did not start: ${program}`);
+  // For whoever has to end it when this process cannot.
+  writeFileSync(`${profile}.pid`, String(pid));
   const kill = () => killChrome(pid, profile);
   process.once("exit", kill);
   for (const until = Date.now() + START_MS; Date.now() < until; await Bun.sleep(10)) {
@@ -119,11 +122,18 @@ async function askBoxed(controlFile: string): Promise<string | undefined> {
   return `ws+unix://${controlFile}:${new URL(webSocketDebuggerUrl).pathname}`;
 }
 
+/** Ends the Chrome of a room whose process is gone, and does away with the room's place. */
+export function killChromeOf(home: string): void {
+  const file = join(home, "profile.pid");
+  const pid = existsSync(file) ? readFileSync(file, "utf8") : "0";
+  // The number may be somebody else's by now, but not with this place in its command.
+  const { stdout } = Bun.spawnSync(["ps", "-ww", "-o", "command=", "-p", pid]);
+  killChrome(stdout.toString().includes(home) ? Number(pid) : 0, home);
+}
+
 /** Its helpers write for a moment after it is gone. */
-export function killChrome(pid: number, profile: string): void {
-  try {
-    process.kill(-pid, "SIGKILL");
-  } catch {}
+function killChrome(pid: number, profile: string): void {
+  if (pid) stop(pid);
   for (let i = 0; i < 50 && existsSync(profile); i++)
     try {
       rmSync(profile, { recursive: true, force: true });

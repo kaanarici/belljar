@@ -1,19 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // What a room puts into its folder, and what it leaves alone there: everything of yours.
-import {
-  cpSync,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readFileSync,
-  rmSync,
-  symlinkSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, unlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { canFilm } from "./film.ts";
-import { isAlive } from "./programs.ts";
+import { isLocked, takeLock } from "./lock.ts";
 import { isRecord } from "./record.ts";
 import { PLAYWRIGHT } from "./shell.ts";
 
@@ -38,16 +28,27 @@ export function checkNames(folder: string, film?: string): void {
   if (first) throw new Error(`${first} is yours. A room writes there: open it in another folder`);
 }
 
-/** Takes the folder for this process, whatever BELLJAR_HOME it goes by, and returns the file that says so. */
-export function claimFolder(folder: string): string {
-  const file = join(folder, ".tmp/room.pid");
+/** Files of the room's own in a folder, that programs in it leave alone. */
+function ownFile(folder: string, name: string): string {
   mkdirSync(join(folder, ".tmp"), { recursive: true, mode: 0o700 });
-  const other = existsSync(file) ? Number(readFileSync(file, "utf8")) : 0;
-  if (other && isAlive(other)) throw new Error("This folder has a room already, under another BELLJAR_HOME");
-  rmSync(file, { force: true });
-  writeFileSync(file, String(process.pid), { flag: "wx" });
-  return file;
+  return join(folder, ".tmp", name);
 }
+export const lockFile = (folder: string) => ownFile(folder, "room.lock");
+const openingFile = (folder: string) => ownFile(folder, "opening.lock");
+
+/** Takes the folder for the room of this process, whatever BELLJAR_HOME it goes by. */
+export function lockFolder(folder: string): void {
+  if (!takeLock(lockFile(folder)))
+    throw new Error("This folder has a room already, under another BELLJAR_HOME");
+}
+/** While a room is being opened in a folder no other is. Returns what ends that. */
+export function lockOpening(folder: string): () => void {
+  // Somebody may be looking just now whether it is taken.
+  const release = takeLock(openingFile(folder), 100);
+  if (!release) throw new Error("A room is being opened in this folder already");
+  return release;
+}
+export const isBeingOpened = (folder: string) => isLocked(openingFile(folder));
 
 /** What scripts can import, whichever runtime they are for: "belljar", and Playwright by both of its names. */
 export function putPackages(folder: string): void {

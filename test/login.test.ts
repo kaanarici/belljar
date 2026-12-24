@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Stay signed in: one room signs in, later ones find themselves signed in, as in a browser closed and opened again.
 import { afterAll, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { newBase } from "./help.ts";
 
@@ -109,6 +109,39 @@ test("of two rooms with one login at once, the one that did nothing does not und
   await three("close");
   await one("open", start, "--login", "eve");
   expect(await one("run", SEE)).toBe("remember=ada | ada | ada");
+  await one("close");
+}, 60_000);
+
+test("rooms that end at the same moment all save what they changed", async () => {
+  const names = ["a", "b", "c", "d", "e"];
+  const all = names.map((name) => folder(`same-${name}`));
+  await Promise.all(all.map((one) => one("open", start, "--login", "many")));
+  await Promise.all(
+    all.map((one, i) =>
+      one(
+        "run",
+        `bun -e 'import { page } from "belljar"; await page.evaluate(() => { document.cookie = "from-${names[i]}=1; max-age=9999"; });'`,
+      ),
+    ),
+  );
+  await Promise.all(all.map((one) => one("close")));
+  const last = folder("same-last");
+  await last("open", start, "--login", "many");
+  expect((await last("run", SEE)).split(" | ")[0]?.split("; ").sort()).toEqual(
+    names.map((name) => `from-${name}=1`),
+  );
+  await last("close");
+}, 60_000);
+
+test("a login whose saving was cut off between old and new is whole again", async () => {
+  const one = folder("cut");
+  await one("open", start, "--login", "zoe");
+  await one("run", SIGN_IN);
+  await one("close");
+  const place = join(base, "home", "logins", "zoe");
+  renameSync(place, `${place}.before~`);
+  await one("open", start, "--login", "zoe");
+  expect(await one("run", SEE)).toBe("session=ada; remember=ada | ada | ada");
   await one("close");
 }, 60_000);
 

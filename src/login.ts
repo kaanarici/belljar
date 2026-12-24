@@ -15,6 +15,7 @@ import {
 import { join } from "node:path";
 import { HOME } from "./home.ts";
 import type { Line, Params } from "./line.ts";
+import { takeLock } from "./lock.ts";
 
 /** Chrome's folders of page storage. Cookies come from Chrome itself: some are in no file. */
 const STORAGE = ["Local Storage", "IndexedDB", "WebStorage"];
@@ -22,9 +23,23 @@ const COOKIES = "cookies.json";
 const CLOSING_MS = 5_000;
 const LOGINS = join(HOME, "logins");
 export const isLoginName = (name: string) => /^\w[\w@-]*(?:\.[\w@-]+)*$/.test(name) && name.length <= 80;
-export const listLogins = () =>
-  existsSync(LOGINS) ? readdirSync(LOGINS).filter((name) => !/\.(?:next|before)-\d+$/.test(name)) : [];
-export const forgetLogin = (name: string) => rmSync(join(LOGINS, name), { recursive: true, force: true });
+/** The new one on its way, and the old one until that is there. No login has such a name. */
+const [NEXT, BEFORE] = [".next~", ".before~"];
+export const listLogins = () => (existsSync(LOGINS) ? readdirSync(LOGINS).filter(isLoginName) : []);
+export const forgetLogin = (name: string) =>
+  alone(() => rmSync(join(LOGINS, name), { recursive: true, force: true }));
+
+/** One room after the other: each reads what the last one saved. */
+function alone<T>(work: () => T): T {
+  mkdirSync(LOGINS, { recursive: true, mode: 0o700 });
+  const release = takeLock(join(LOGINS, ".lock"), 10_000);
+  if (!release) throw new Error("other rooms were saving theirs for too long");
+  try {
+    return work();
+  } finally {
+    release();
+  }
+}
 
 interface Cookie extends Params {
   readonly name: string;
@@ -69,6 +84,7 @@ function copyStorage(from: string, to: string): void {
 
 export class Login {
   readonly #folder: string;
+  #saved: Cookie[] = [];
   /** Its cookies as this room found them. */
   #before: Cookie[] = [];
   #savedAt = 0;
@@ -87,38 +103,48 @@ export class Login {
 
   /** Before Chrome starts. */
   putStorage(profile: string): void {
-    this.#savedAt = this.#when();
-    copyStorage(this.#folder, join(profile, "Default"));
+    alone(() => {
+      this.#recover();
+      this.#savedAt = this.#when();
+      this.#saved = this.#read();
+      copyStorage(this.#folder, join(profile, "Default"));
+    });
   }
   /** Before the first page. */
   async putCookies(line: Line): Promise<void> {
-    await line.send("Storage.setCookies", { cookies: this.#read().map(toSet) });
+    await line.send("Storage.setCookies", { cookies: this.#saved.map(toSet) });
     this.#before = (await line.send<{ cookies: Cookie[] }>("Storage.getCookies")).cookies;
   }
 
-  /** Closes Chrome, which then has written everything down. The old one goes only when the new one is in its place.
-   * Returns what has to be said besides. */
+  /** Closes Chrome, which then has written everything down. Returns what has to be said besides. */
   async save(line: Line, profile: string, ended: Promise<unknown>): Promise<string> {
     const { cookies } = await line.send<{ cookies: Cookie[] }>("Storage.getCookies");
     line.send("Browser.close").catch(() => {});
     await Promise.race([ended, Bun.sleep(CLOSING_MS)]);
-    const [next, before] = [`${this.#folder}.next-${process.pid}`, `${this.#folder}.before-${process.pid}`];
-    try {
-      mkdirSync(next, { recursive: true, mode: 0o700 });
-      const all = mergeCookies(this.#before, cookies, this.#read());
-      writeFileSync(join(next, COOKIES), JSON.stringify(all), { mode: 0o600 });
-      // Page storage cannot be merged: that of a room which saved meanwhile stays.
-      const isNewer = this.#when() !== this.#savedAt;
-      const besides = isNewer ? ", with the page storage of another room that saved it meanwhile" : "";
-      copyStorage(isNewer ? this.#folder : join(profile, "Default"), next);
-      if (existsSync(this.#folder)) renameSync(this.#folder, before);
-      renameSync(next, this.#folder);
-      return besides;
-    } catch (error) {
-      if (existsSync(before) && !existsSync(this.#folder)) renameSync(before, this.#folder);
-      throw error;
-    } finally {
-      for (const place of [next, before]) rmSync(place, { recursive: true, force: true });
-    }
+    return alone(() => this.#replace(cookies, profile));
+  }
+
+  /** The old one goes only when the new one is in its place. */
+  #replace(cookies: Cookie[], profile: string): string {
+    this.#recover();
+    const [next, before] = [`${this.#folder}${NEXT}`, `${this.#folder}${BEFORE}`];
+    rmSync(next, { recursive: true, force: true });
+    mkdirSync(next, { mode: 0o700 });
+    writeFileSync(join(next, COOKIES), JSON.stringify(mergeCookies(this.#before, cookies, this.#read())), {
+      mode: 0o600,
+    });
+    // Page storage cannot be merged: that of a room which saved meanwhile stays.
+    const isNewer = this.#when() !== this.#savedAt;
+    copyStorage(isNewer ? this.#folder : join(profile, "Default"), next);
+    if (existsSync(this.#folder)) renameSync(this.#folder, before);
+    renameSync(next, this.#folder);
+    rmSync(before, { recursive: true, force: true });
+    return isNewer ? ", with the page storage of another room that saved it meanwhile" : "";
+  }
+  /** Whoever was at this last may have been killed between the two. */
+  #recover(): void {
+    const before = `${this.#folder}${BEFORE}`;
+    if (existsSync(before) && !existsSync(this.#folder)) renameSync(before, this.#folder);
+    rmSync(before, { recursive: true, force: true });
   }
 }

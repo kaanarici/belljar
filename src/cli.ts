@@ -51,6 +51,11 @@ const number = (text: string | undefined) => {
   if (text !== undefined && !(Number(text) > 0)) fail(`Not a number above 0: ${text}`);
   return text === undefined ? undefined : Number(text);
 };
+const whole = (text: string | undefined) => {
+  const count = number(text);
+  if (count !== undefined && !Number.isInteger(count)) fail(`Not a whole number: ${text}`);
+  return count;
+};
 const link = process.env.BELLJAR_ROOM?.replace(/\/$/, "");
 const here = realpathSync(process.cwd());
 const homeFor = (folder: string) =>
@@ -101,7 +106,7 @@ function readRoom(args: string[]): RoomOptions {
     proxy: process.env.BELLJAR_PROXY,
     minutes: number(values.minutes),
     idle: number(values.idle),
-    requests: number(values.requests),
+    requests: whole(values.requests),
     mayBePrivate: true,
   };
 }
@@ -195,7 +200,7 @@ async function serve(args: string[]): Promise<void> {
     fail("Set BELLJAR_KEY to 16 characters or more, for example $(openssl rand -hex 24)");
   // Rooms on six well-known pages took 320 to 680 MB.
   const fits = Math.max(1, Math.min(Math.floor(totalmem() / 700e6), cpus().length * 8));
-  const rooms = number(values.rooms) ?? fits;
+  const rooms = whole(values.rooms) ?? fits;
   const { host, private: mayBePrivate } = values;
   const keep = number(values.keep) ?? 7;
   const address = values.address?.replace(/\/$/, "");

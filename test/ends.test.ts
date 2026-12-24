@@ -105,6 +105,43 @@ test("a folder has one room, whatever home it goes by", async () => {
   await two.run("close");
 }, 30_000);
 
+test("of many that open a room in one folder at once, from different homes, one gets it, each time", async () => {
+  const all = Array.from({ length: 6 }, (_, i) =>
+    place("race", { BELLJAR_HOME: join(base, `race-home-${i}`) }),
+  );
+  for (let round = 0; round < 3; round++) {
+    const opened = await Promise.all(all.map(({ cli }) => cli("open", start)));
+    expect(opened.filter(({ code }) => code === 0).length).toBe(1);
+    await all[opened.findIndex(({ code }) => code === 0)]?.run("close");
+  }
+  const opens = all[0]
+    ?.record()
+    .filter(({ room }) => room)
+    .map(({ room }) => room);
+  expect(opens).toEqual(["opened", "closed", "opened", "closed", "opened", "closed"]);
+}, 60_000);
+
+test("a file of yours under the name of a lock stays, and nothing opens over it", async () => {
+  for (const name of ["room.lock", "opening.lock"]) {
+    const { folder, cli } = place(`own-${name}`);
+    await Bun.write(join(folder, ".tmp", name), "my own words, longer than any number");
+    expect((await cli("open", start)).err).toContain(`${name} is yours. A room writes there`);
+    expect(await Bun.file(join(folder, ".tmp", name)).text()).toBe("my own words, longer than any number");
+  }
+}, 30_000);
+
+test("a room whose opener is killed before it could hand it over ends by itself", async () => {
+  const { start: begin, rooms, run, record } = place("orphan");
+  const opener = begin("open", `${start}slow`);
+  await until(() => rooms().length > 0);
+  await Bun.sleep(300);
+  opener.kill("SIGKILL");
+  expect(await until(() => !rooms().length, 15_000)).toBe(true);
+  expect(record().at(-1)).toMatchObject({ room: "closed", why: "whoever opened it is gone" });
+  await run("open", start);
+  await run("close");
+}, 40_000);
+
 test("two that open a room in one folder at once get one room", async () => {
   const { cli, run, record } = place("both");
   const both = await Promise.all([cli("open", `${start}slow`), cli("open", `${start}other`)]);

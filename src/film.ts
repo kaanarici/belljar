@@ -58,9 +58,10 @@ export class Film {
     mkdirSync(folder, { recursive: true });
     copyFileSync(PLAYER, join(folder, "index.html"));
     // A folder has one film, as it has one record.
+    // One of more digits than the film's own is not one of them.
     this.#last = Math.max(
       0,
-      ...readdirSync(folder).map((name) => Number(/^(\d+)\.jpg$/.exec(name)?.[1] ?? 0)),
+      ...readdirSync(folder).map((name) => Number(/^(\d{6,9})\.jpg$/.exec(name)?.[1] ?? 0)),
     );
     const list = join(folder, "pictures.js");
     if (!existsSync(list)) writeFileSync(list, "const pictures = [];\n");
@@ -112,7 +113,7 @@ export class Film {
     const { data } = await this.line.send<{ data: string }>("Page.captureScreenshot", how, sessionId);
     return { url, data };
   }
-  /** Of every page as it is at the end. */
+  /** Of every page as it is at the end, however soon after the last one. */
   async takeLast(): Promise<void> {
     if (this.isPaused) return;
     this.isPaused = true;
@@ -141,7 +142,7 @@ export class Film {
   #keep({ url, data }: Picture): void {
     this.#last += 1;
     const name = `${String(this.#last).padStart(6, "0")}.jpg`;
-    writeFileSync(join(this.folder, name), Buffer.from(data, "base64"));
+    writeFileSync(join(this.folder, name), Buffer.from(data, "base64"), { flag: "wx" });
     const line = JSON.stringify([name, Date.now(), url]);
     appendFileSync(join(this.folder, "pictures.js"), `pictures.push(${line});\n`);
   }
