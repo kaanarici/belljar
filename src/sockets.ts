@@ -34,6 +34,8 @@ interface SocketsOptions {
   readonly record: RoomRecord;
   readonly isReadOnly: boolean;
   readonly onSent: () => void;
+  /** They do not pass the door. */
+  readonly onAsked: (url: URL) => void;
   readonly onPage: (sessionId: string) => void;
 }
 
@@ -69,6 +71,7 @@ export class Sockets {
         );
       case "Network.webSocketCreated":
         this.#open.set(id, String(params.url));
+        this.options.onAsked(new URL(String(params.url)));
         // In a room that only reads it does not get past the wall, which says so.
         return void (this.options.isReadOnly || this.#sent("SOCKET", String(params.url), "(opened)"));
       case "Network.webSocketClosed":

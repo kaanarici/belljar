@@ -49,7 +49,9 @@ async function through(wall: { place: number | string }, first: string, then = "
 test("sites are reached through the proxy, by their names, and what they say first is not lost", async () => {
   const refused: string[] = [];
   const wall = await buildWall({
-    sites: new Sites(["https://news.ycombinator.com"], false),
+    sites: new Sites(["https://news.ycombinator.com", "https://www.google.com"], false),
+    // Chrome has wishes of its own, also for sites of the room.
+    isAsked: async (place) => place === "news.ycombinator.com:443",
     proxy: `http://ada:p%40ss@127.0.0.1:${port}`,
     spent: () => undefined,
     isReadOnly: false,
@@ -61,6 +63,7 @@ test("sites are reached through the proxy, by their names, and what they say fir
   expect(heads.at(-1)).toBe("CONNECT news.ycombinator.com:443 HTTP/1.1");
   const before = heads.length;
   expect(await through(wall, "CONNECT github.com:443 HTTP/1.1")).toStartWith("HTTP/1.1 403");
+  expect(await through(wall, "CONNECT www.google.com:443 HTTP/1.1")).toStartWith("HTTP/1.1 403");
   expect(heads.length).toBe(before);
   expect(refused).toEqual(["github.com: github.com:443 is not a site of this room"]);
   wall.close();

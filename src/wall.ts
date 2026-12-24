@@ -5,7 +5,7 @@ import net from "node:net";
 import { offersHttp2, readHello } from "./hello.ts";
 import { isLoopbackIp, isPrivateOrReservedIp } from "./ip.ts";
 import { READ_ONLY } from "./record.ts";
-import type { Sites } from "./sites.ts";
+import { placeOf, type Sites } from "./sites.ts";
 
 const MAX_HEAD = 64 * 1024;
 const CONNECT_MS = 8_000;
@@ -24,10 +24,14 @@ interface WallOptions {
   readonly proxy?: string;
   /** Why nothing may leave any more, if so. */
   readonly spent: () => string | undefined;
+  /** Whether something in the room asked for this place, which the door knows first. Chrome has wishes of its own. */
+  readonly isAsked: (place: string) => Promise<boolean>;
   /** Whether no WebSocket gets through: what is said over one cannot be told from a write. */
   readonly isReadOnly: boolean;
   readonly onRefused: (what: string, why: string) => void;
 }
+
+const FORBIDDEN = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 /** What comes before the first empty line. What came with it after is read next. */
 function readHead(socket: net.Socket): Promise<string> {
@@ -90,6 +94,7 @@ export async function buildWall({
   sites,
   proxy,
   spent,
+  isAsked,
   isReadOnly,
   onRefused,
 }: WallOptions): Promise<Wall> {
@@ -111,10 +116,12 @@ export async function buildWall({
     try {
       const why = spent();
       if (why) throw new Error(why);
-      site = keep(await dial(url.hostname, await sites.addressOf(url.hostname, port), port));
+      const address = await sites.addressOf(url.hostname, port);
+      if (!(await isAsked(placeOf(url)))) return client.end(FORBIDDEN);
+      site = keep(await dial(url.hostname, address, port));
     } catch (error) {
       onRefused(url.host, (error as Error).message);
-      return client.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+      return client.end(FORBIDDEN);
     }
     if (client.destroyed) return site.destroy();
     if (isTunnel) {

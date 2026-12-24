@@ -15,7 +15,7 @@ import { RoomRecord } from "./record.ts";
 import { openRelay } from "./relay.ts";
 import { type Secret, StandIns } from "./secrets.ts";
 import { inRoom, type ShellOptions } from "./shell.ts";
-import { Sites } from "./sites.ts";
+import { placeOf, Sites } from "./sites.ts";
 import { Sockets } from "./sockets.ts";
 import { buildWall } from "./wall.ts";
 
@@ -86,8 +86,16 @@ export async function openRoom(options: RoomOptions) {
   /** Linux has no ports between room and computer, only files. */
   const socketFile = (name: string) =>
     process.platform === "linux" ? join(home, `${name}.sock`) : undefined;
+  /** Where requests and sockets of the room are on their way to. */
+  const asked = new Set<string>();
+  const onAsked = (url: URL) => void asked.add(placeOf(url));
+  const isAsked = async (place: string) => {
+    // Of a socket the room hears at the same time as the wall.
+    for (let i = 0; i < 50 && !asked.has(place); i++) await Bun.sleep(20);
+    return asked.has(place);
+  };
   const wall = await buildWall({
-    ...{ sites, isReadOnly, spent: overspent, proxy: options.proxy, socketFile: socketFile("wall") },
+    ...{ sites, isAsked, isReadOnly, spent: overspent, proxy: options.proxy, socketFile: socketFile("wall") },
     onRefused: (what, why) => void (CHROMES_OWN.test(what) || record.held("CONNECT", what, why)),
   });
   const profile = join(home, "profile");
@@ -116,10 +124,10 @@ export async function openRoom(options: RoomOptions) {
   void line.ended.then(() => wall.close());
   // A page's own frame has the name of the page.
   const onLeaving = (frameId: string) => film?.onLeaving(sockets?.lines.get(frameId));
-  door = new Door(line, sites, secrets, record, spent, isReadOnly, onLeaving);
+  door = new Door(line, sites, secrets, record, spent, isReadOnly, onAsked, onLeaving);
   if (options.film) film = new Film(options.film, line);
   sockets = new Sockets({
-    ...{ line, secrets, record, isReadOnly },
+    ...{ line, secrets, record, isReadOnly, onAsked },
     onSent: () => void (overspent() && wall.cut()),
     onPage: (sessionId) => void film?.follow(sessionId).catch(() => {}),
   });

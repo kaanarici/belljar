@@ -70,6 +70,8 @@ export class Door {
     private readonly spent: () => string | undefined,
     /** Whether it may look only. */
     private readonly isReadOnly: boolean,
+    /** Before a request leaves. */
+    private readonly onAsked: (url: URL) => void,
     /** Before a frame goes to another page. */
     private readonly onLeaving: (frameId: string) => Promise<void> | undefined,
   ) {}
@@ -138,6 +140,7 @@ export class Door {
     );
     if (interceptResponse) this.#open.set(requestId, READS.test(method) ? 0 : n);
     if (paused.resourceType === "Document") await this.onLeaving(paused.frameId);
+    this.onAsked(url);
     await this.line.send("Fetch.continueRequest", { requestId, interceptResponse, ...change });
   }
 
