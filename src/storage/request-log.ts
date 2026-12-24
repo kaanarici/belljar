@@ -31,7 +31,8 @@ export interface Entry {
   /** Why a download is not in the folder although Chrome had it. */
   readonly lost?: string;
   readonly person?: string;
-  readonly room?: "opened" | "closed";
+  /** Closing takes a moment, for the login and the last pictures. What a program hears then is that it is over. */
+  readonly room?: "opened" | "closing" | "closed";
   /** What became of the saved login when the room closed. */
   readonly login?: LoginOutcome;
 }
@@ -127,6 +128,9 @@ export class RequestLog {
   person(what: "took over" | "handed back"): void {
     this.#write({ person: what });
   }
+  closing(why: string): void {
+    this.#write({ room: "closing", why });
+  }
   closed(why: string, login?: LoginOutcome): void {
     if (!this.#isClosed) this.#write({ room: "closed", why, login });
     this.#isClosed = true;
@@ -135,7 +139,8 @@ export class RequestLog {
 
 /** For a room that could not say so itself. */
 export function noteKilledRoom(path: string): void {
-  if (lastRoomIn(path)?.room !== "opened") return;
+  const last = lastRoomIn(path);
+  if (!last || last.room === "closed") return;
   const entry: Entry = { at: new Date().toISOString(), room: "closed", why: "it was killed" };
   appendFileSync(path, `${JSON.stringify(entry)}\n`);
 }
@@ -157,7 +162,7 @@ function summarize(entries: readonly Entry[], until: number): string {
   const shown = [...new Set(writes.map(inWords))];
   const list = shown.length ? `: ${shown.length > 5 ? "… " : ""}${shown.slice(-5).join(", ")}` : "";
   const failed = requests.filter(({ n, method }) => !isWrite(method) && statuses.has(n)).map(inWords);
-  const closed = entries.find(({ room }) => room === "closed");
+  const closed = entries.find(({ room }) => room === "closing" || room === "closed");
   const minutes = Math.max(0, Math.round((until - Date.now()) / 60_000));
   const downloads = unique(
     entries.flatMap(({ download, lost }) =>

@@ -24,6 +24,7 @@ export function timeline(entries: readonly Entry[]): Row[] {
     const { n, method, url, body, refused, why, person, room } = entry;
     const at = Date.parse(entry.at);
     if (person) return [{ at, kind: "note", what: "Person", about: person, status: "", details: "" }];
+    if (room === "closing") return [];
     if (room)
       return [
         { at, kind: "note", what: "Room", about: `${room} ${why ?? short(url)}`, status: "", details: "" },

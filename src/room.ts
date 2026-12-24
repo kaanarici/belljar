@@ -110,6 +110,8 @@ export class Room {
   /** In good order: the login is saved and the last pictures are taken. */
   async close(why: string): Promise<void> {
     const { options, log, browser, sandbox } = this.parts;
+    // Before its programs end, as whoever ran them asks the log why.
+    log.closing(why);
     stopPrograms(options.home);
     log.closed(why, await browser.close());
     await runInside(sandbox, ["/bin/sh", "-c", "/bin/rm -rf .tmp/* .tmp/.[!.]*"]);

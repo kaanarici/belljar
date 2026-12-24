@@ -68,7 +68,8 @@ test("when it never opened, and then the next one opens", async () => {
 
 test("its programs do not outlive it, nor what they started", async () => {
   const { folder, start: begin, run } = place("programs");
-  await run("open", start);
+  // With a login the room takes a moment to close, in which its programs have ended already.
+  await run("open", start, "--login", "programs");
   const child = begin("run", "(sleep 3; touch late-child) & touch begun; sleep 3; touch late");
   await begun(folder);
   await run("close");
