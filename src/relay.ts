@@ -12,7 +12,7 @@ import type { ShellOptions } from "./shell.ts";
 const PAGE = new Set(
   `Accessibility Animation Audits CSS CacheStorage Console DOM DOMDebugger DOMSnapshot DOMStorage Debugger Emulation
   EventBreakpoints Fetch HeapProfiler IO IndexedDB Input Inspector LayerTree Log Media Memory Network Overlay Page
-  Performance PerformanceTimeline Preload Profiler Runtime Security ServiceWorker Storage WebAudio WebAuthn`.split(
+  Performance PerformanceTimeline Preload Profiler Runtime Security ServiceWorker Storage WebAudio WebAuthn WebMCP`.split(
     /\s+/,
   ),
 );
@@ -29,9 +29,12 @@ const WHOLE = new Set(
 const NEVER =
   /^(?:Network\.loadNetworkResource|Security\.(?:setIgnoreCertificateErrors|handleCertificateError|setOverrideCertificateErrors)|Page\.setDownloadBehavior)$/;
 const PAGES = /^(?:https?|about|data|blob):/i;
+/** In a room with an extension, for whoever drives it. */
+const EXTENSIONS = /^(?:Extensions\.getExtensions|chrome-extension:.*)$/;
 const MAX_FRAME = 512 * 1024 * 1024;
 
 interface RelayOptions {
+  readonly hasExtension: boolean;
   readonly chrome: string;
   readonly folder: string;
   readonly downloads: string;
@@ -80,6 +83,8 @@ async function vet(
   options: RelayOptions,
 ): Promise<Params | undefined> {
   const [domain = ""] = method.split(".");
+  const isExtensions = (words: unknown) => options.hasExtension && EXTENSIONS.test(String(words));
+  if (isExtensions(method)) return params;
   if (NEVER.test(method) || !(WHOLE.has(method) || (PAGE.has(domain) && (domain !== "Fetch" || !isWhole))))
     throw new Error(`${method} reaches out of the room`);
   switch (method) {
@@ -106,7 +111,7 @@ async function vet(
       return params;
     case "Page.navigate":
     case "Target.createTarget":
-      if (params.url && !PAGES.test(String(params.url)))
+      if (params.url && !PAGES.test(String(params.url)) && !isExtensions(params.url))
         throw new Error(`${params.url} is not a page of the web`);
       return params;
     case "DOM.setFileInputFiles":

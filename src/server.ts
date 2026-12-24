@@ -2,8 +2,8 @@
 // Rooms for others, over HTTP. Whoever has a key opens rooms; each room is one link, and whoever has the link has that
 // room and nothing else. The server itself remembers nothing: rooms are processes of their own and outlast it.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { aboutRoom } from "./about.ts";
 import { type Asked, readAsked } from "./asked.ts";
 import { RECORD } from "./folder.ts";
@@ -38,6 +38,15 @@ const filmOf = (id: string) => join(HOME, "films", id);
 const forget = (id: string) => {
   for (const place of [folderOf(id), filmOf(id)]) rmSync(place, { recursive: true, force: true });
 };
+/** An extension that the owner of this server put there. */
+function extensionOf(name: string): string {
+  const place = join(HOME, "extensions", name);
+  if (!isLoginName(name) || !existsSync(join(place, "manifest.json")))
+    throw new Error(
+      `This server has no extension "${name}": its owner puts the folder into ${dirname(place)}`,
+    );
+  return realpathSync(place);
+}
 const DAY_MS = 24 * 3_600_000;
 const say = (status: number, error: string) => Response.json({ error }, { status });
 
@@ -185,6 +194,7 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
       const room = await startRoom({
         ...asked,
         film: asked.film ? filmOf(id) : undefined,
+        extension: asked.extension && extensionOf(asked.extension),
         folder,
         home: homeOf(id),
         mayBePrivate,
@@ -199,7 +209,10 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
           page: page ?? null,
           // What to type for each secret: the variables of the room.
           secrets: Object.fromEntries((asked.secrets ?? []).map(({ name }) => [name, shell.env[name]])),
-          about: aboutRoom(asked, "The run command", room),
+          // Either somebody works in the room, or an extension does.
+          ...(asked.extension
+            ? { inside: shell.env.BROWSER }
+            : { about: aboutRoom(asked, "The run command", room) }),
           until: new Date(until).toISOString(),
         },
         { status: 201 },
@@ -260,6 +273,8 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
           : say(426, "Connect to this with Playwright or Puppeteer, over CDP");
       }
       if (what === "run" && method === "POST") {
+        if (state.hasExtension)
+          return say(409, "No programs run in a room with an extension: they could do all that it may");
         const command = url.searchParams.get("command");
         return command
           ? run(state, command, request)

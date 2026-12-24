@@ -28,16 +28,22 @@ self.WebSocket = class WebSocket extends EventTarget {
   close() {}
 };`;
 
+/** In the place of an address: one that leads to the room's browser itself. */
+const OWN = "";
+
 interface SocketsOptions {
   readonly line: Line;
   readonly secrets: StandIns;
   readonly record: RoomRecord;
   readonly isReadOnly: boolean;
+  /** Whether it leads to the browser itself, from an extension that drives it. Then nothing leaves. */
+  readonly isOwn: (url: string) => boolean;
   readonly onSent: () => void;
   readonly onPage: (sessionId: string) => void;
 }
 
 interface Target {
+  readonly url: string;
   readonly type: string;
   readonly targetId: string;
 }
@@ -68,6 +74,7 @@ export class Sockets {
           !sessionId,
         );
       case "Network.webSocketCreated":
+        if (this.options.isOwn(String(params.url))) return void this.#open.set(id, OWN);
         this.#open.set(id, String(params.url));
         return void this.#sent("SOCKET", String(params.url), "(asked for)");
       case "Network.webSocketClosed":
@@ -75,12 +82,10 @@ export class Sockets {
       case "Network.webTransportCreated":
         return void this.#sent("TRANSPORT", String(params.url), "(what goes through it is not seen)");
       case "Network.webSocketFrameSent": {
+        const url = this.#open.get(id) ?? "(not known: its frame was faster than the room)";
+        if (url === OWN) return;
         const { payloadData = "" } = (params.response ?? {}) as { payloadData?: string };
-        this.#sent(
-          "SOCKET",
-          this.#open.get(id) ?? "(not known: its frame was faster than the room)",
-          payloadData,
-        );
+        this.#sent("SOCKET", url, payloadData);
       }
     }
   }
@@ -97,7 +102,7 @@ export class Sockets {
     onSent();
   }
 
-  async #attached(sessionId: string, { type, targetId }: Target, isByBrowser: boolean): Promise<void> {
+  async #attached(sessionId: string, { type, targetId, url }: Target, isByBrowser: boolean): Promise<void> {
     if (type === "page") this.lines.set(targetId, sessionId);
     const { line, isReadOnly, onPage } = this.options;
     const send = (method: string, params: Params) => line.send(method, params, sessionId);
@@ -110,7 +115,8 @@ export class Sockets {
       // Before the script below: without it Chrome takes that too, and does nothing.
       send("Page.enable", {}),
       this.watch(sessionId),
-      ...(isReadOnly
+      // An extension needs one to its own browser. Others of its lines end at the wall.
+      ...(isReadOnly && !url.startsWith("chrome-extension:")
         ? [
             send("Page.addScriptToEvaluateOnNewDocument", { source: NO_SOCKETS, runImmediately: true }),
             type.includes("worker") ? send("Runtime.evaluate", { expression: NO_SOCKETS }) : undefined,

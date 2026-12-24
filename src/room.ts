@@ -31,6 +31,8 @@ export interface RoomOptions {
   readonly secrets?: readonly Secret[];
   /** The name of a saved login to start from and to save at the end. */
   readonly login?: string;
+  /** The folder of an extension for its browser. No programs run in such a room: they could do all that it may. */
+  readonly extension?: string;
   /** Whether it may look only: no request that is meant to change something leaves. */
   readonly readOnly?: boolean;
   /** The folder for a film of the browser, if there shall be one. */
@@ -58,7 +60,8 @@ const CHROMES_OWN = /(?:^|\.)(?:google|gstatic|googleapis)\.com(?::\d+)?$/;
 
 export async function openRoom(options: RoomOptions) {
   const { folder, home, minutes = 60, requests = Number.POSITIVE_INFINITY } = options;
-  const { mayBePrivate = false, readOnly: isReadOnly = false } = options;
+  const { mayBePrivate = false, readOnly: isReadOnly = false, extension } = options;
+  const hasExtension = extension !== undefined;
   if (!(minutes > 0 && minutes <= MAX_MINUTES)) throw new Error(`minutes: from 1 to ${MAX_MINUTES}`);
   /** They count from when the room can be used. */
   let until = Number.POSITIVE_INFINITY;
@@ -99,6 +102,8 @@ export async function openRoom(options: RoomOptions) {
     ...{ sites, isAsked, isReadOnly, spent: overspent, proxy: options.proxy, socketFile: socketFile("wall") },
     onRefused: (what, why) => void (CHROMES_OWN.test(what) || record.held("CONNECT", what, why)),
     onSocket: (url) => sockets?.onOpened(url),
+    // An extension that drives the browser gets to it like everyone who does.
+    browser: hasExtension ? () => relay.place : undefined,
   });
   const profile = join(home, "profile");
   const login = options.login === undefined ? undefined : new Login(options.login);
@@ -106,8 +111,9 @@ export async function openRoom(options: RoomOptions) {
   const chrome = await startChrome({
     profile,
     wall: wall.place,
-    reads: [join(home, "staged")],
+    reads: [join(home, "staged"), ...(hasExtension ? [extension] : [])],
     writes: [folder],
+    hasExtension,
   });
   let door: Door | undefined;
   let sockets: Sockets | undefined;
@@ -133,6 +139,7 @@ export async function openRoom(options: RoomOptions) {
   if (options.film) film = new Film(options.film, line);
   sockets = new Sockets({
     ...{ line, secrets, record, isReadOnly },
+    isOwn: (url) => hasExtension && url === relay.address,
     onSent: () => void (overspent() && wall.cut()),
     onPage: (sessionId) => void film?.follow(sessionId).catch(() => {}),
   });
@@ -176,6 +183,7 @@ export async function openRoom(options: RoomOptions) {
   const relay = openRelay(
     {
       ...{ chrome: chrome.address, folder, downloads: downloadFolder, secrets, stage, onDownloadsTo },
+      hasExtension,
       socketFile: socketFile("browser"),
       nameOf: (guid, suggested) => downloads?.nameOf(guid, suggested) ?? suggested,
       filed: (guid) => Promise.resolve(downloads?.filed(guid)),
@@ -198,6 +206,7 @@ export async function openRoom(options: RoomOptions) {
     },
   );
   dialogs = new Dialogs(line, relay.isTaken);
+  if (hasExtension) await line.send("Extensions.loadUnpacked", { path: extension });
   putPackages(folder);
   // Chrome's own first page was there before the door, which is not told of what that page asks for.
   const pages = async () => {

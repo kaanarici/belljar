@@ -51,12 +51,14 @@ interface ChromeOptions {
   /** On Linux: the folders of its uploads and its downloads. */
   readonly reads: readonly string[];
   readonly writes: readonly string[];
+  readonly hasExtension: boolean;
 }
 
 /** In a box Chrome has every port to itself, and short paths: Linux takes no long ones for sockets. */
 const BOXED = { wallPort: 3128, controlPort: 9222, wall: "/run/wall.sock", profile: "/profile" };
 
-export async function startChrome({ profile, wall, reads, writes }: ChromeOptions): Promise<Chrome> {
+export async function startChrome(options: ChromeOptions): Promise<Chrome> {
+  const { profile, wall, reads, writes, hasExtension } = options;
   const program = process.env.BELLJAR_CHROME_PATH ?? PLACES.find((place) => existsSync(place));
   if (!program) throw new Error("No Chrome found. Set BELLJAR_CHROME_PATH.");
   mkdirSync(join(profile, "Default"), { recursive: true, mode: 0o700 });
@@ -100,6 +102,7 @@ export async function startChrome({ profile, wall, reads, writes }: ChromeOption
     ...["--disable-renderer-backgrounding", "--disable-background-timer-throttling"],
     // WebGL for computers without a graphics card.
     ...["--enable-unsafe-swiftshader", "--window-size=1280,800", "--enable-automation"],
+    ...(hasExtension ? ["--enable-unsafe-extension-debugging"] : []),
     `--disable-features=${OFF.join(",")}`,
     "--enable-features=SkipListAccountsWithoutGaiaCookies",
     // Without a window Chrome calls itself something else.

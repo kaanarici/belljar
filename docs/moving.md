@@ -35,7 +35,25 @@ End the room with `httpx.delete(room["link"])`, also when your script fails. One
 
 ## Stagehand
 
-Version 3 (tried: 3.7.5) and its Python version 0.5 (tried: 0.5.14) connect:
+Version 4 (tried: 4.5.0) works through an extension in the browser. The owner of the server puts it there once, from the package of the same version; Python's has it in `stagehand/_extension`:
+
+```bash
+mkdir -p ~/.belljar/extensions
+cp -R node_modules/@browserbasehq/stagehand/dist/extension ~/.belljar/extensions/stagehand
+```
+
+A room that is opened with `"extension": "stagehand"` has `inside` in its answer, the address of its browser for the extension:
+
+```ts
+const browser = await localBrowser.connect({ cdpUrl: room.browser, extensionCdpUrl: room.inside });
+const stagehand = await Stagehand.create({ browser, model: { generate } });
+```
+
+In Python these are `local_browser.connect(cdp_url=…, extension_cdp_url=…)`.
+
+`generate` is your own function that asks a model, from your program. With a `modelName` instead, Stagehand asks it from the browser: allow its site, such as `https://api.openai.com`, and give its key as a secret for that site. Then `apiKey` is the stand-in from `room.secrets`.
+
+Version 3 (tried: 3.7.5) and its Python version 0.5 (tried: 0.5.14) need no extension:
 
 ```ts
 const stagehand = new Stagehand({
@@ -43,8 +61,6 @@ const stagehand = new Stagehand({
   localBrowserLaunchOptions: { cdpUrl: room.browser },
 });
 ```
-
-**Version 4 does not connect yet.** It installs an extension in the browser, which a room does not allow.
 
 ## Browser Use
 

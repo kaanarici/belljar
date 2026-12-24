@@ -103,16 +103,17 @@ curl -X DELETE "$LINK/files"                              # and do away with the
 
 `BELLJAR_ROOM=$LINK belljar run bun job.ts` does the same from a shell. In the room, Bun and Node have Playwright ready; Python has it if the server was started with a Python that does: activate its environment first.
 
-| When it opens, a room also takes |                                                                  |
-| -------------------------------- | ---------------------------------------------------------------- |
-| `allow`                          | sites besides that of `start`; `["*"]` is every public site      |
-| `secrets`                        | a list of `{"name", "site", "value"}`                            |
-| `login`                          | the name of a saved login                                        |
-| `readOnly`                       | `true`: nothing that is meant to change something leaves         |
-| `film`                           | `true`                                                           |
-| `minutes`, `idle`, `requests`    | its budget: how long at most, how long unused, how many requests |
-| `note`                           | your words, to find it again by                                  |
-| `proxy`                          | `http://user:password@host:port`                                 |
+| When it opens, a room also takes |                                                                                                                                                                       |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `allow`                          | sites besides that of `start`; `["*"]` is every public site                                                                                                           |
+| `secrets`                        | a list of `{"name", "site", "value"}`                                                                                                                                 |
+| `login`                          | the name of a saved login                                                                                                                                             |
+| `readOnly`                       | `true`: nothing that is meant to change something leaves                                                                                                              |
+| `film`                           | `true`                                                                                                                                                                |
+| `minutes`, `idle`, `requests`    | its budget: how long at most, how long unused, how many requests                                                                                                      |
+| `note`                           | your words, to find it again by                                                                                                                                       |
+| `proxy`                          | `http://user:password@host:port`                                                                                                                                      |
+| `extension`                      | the name of a Chrome extension that the server's owner put into `~/.belljar/extensions/`, for [Stagehand 4](docs/moving.md#stagehand). No programs run in such a room |
 
 With the key, `GET /rooms` lists the open rooms with their notes, `DELETE /rooms/<id>` ends one, and `GET /logins` and `DELETE /logins/<name>` are about saved logins. A full server answers 503.
 
@@ -138,7 +139,6 @@ The three options let it make the boxes its rooms run in. An Ubuntu host also ha
 - **`--read-only`** goes by the method of a request, so a site that changes something on a GET still does.
 - **Rooms of one server** run as one user. The walls between them are Chrome's sandbox and Linux namespaces, not virtual machines: give customers who must not trust each other a server each.
 - **On macOS** Chrome has no box of its own. Run servers on Linux.
-- **Stagehand 4** does not connect yet; [version 3 does](docs/moving.md#stagehand).
 
 ## License
 

@@ -31,7 +31,8 @@ interface Body {
   readonly base64Encoded: boolean;
 }
 
-const HARMLESS = /^(?:about|data|blob):/;
+/** What never comes to a network. */
+const HARMLESS = /^(?:about|data|blob|chrome-extension):/;
 /** They may never end, so they cannot be looked through first. */
 const STREAM = /^(?:text\/event-stream|application\/(?:x-ndjson|jsonl|x-jsonlines|stream\+json|grpc))/i;
 const TEXT = /^(?:text\/|application\/(?:[\w.+-]*(?:json|xml|javascript|x-www-form-urlencoded)))/i;
