@@ -257,6 +257,8 @@ export async function openRoom(options: RoomOptions) {
     page,
     /** How many requests that took. */
     opening: record.sent,
+    /** The sites it asked for in vain, the one it asked most often first. */
+    refused: [...record.refused].sort(([, a], [, b]) => b - a).map(([origin]) => origin),
     isNewLogin: login?.isNew,
     until,
     shell: {

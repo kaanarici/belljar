@@ -24,7 +24,9 @@ mkdir ~/try && cd ~/try
 belljar open https://news.ycombinator.com
 ```
 
-That prints what an agent needs to know, in a few lines. Then it works:
+That prints what an agent needs to know, in a few lines. Many pages load their scripts and pictures from other sites: if the first page asked for some, `belljar open` names them, ready to be added with `--allow`. `--allow "*"` is every public site.
+
+Then the agent works:
 
 ```bash
 cat > top.ts <<'EOF'
@@ -88,7 +90,7 @@ curl -X POST localhost:8790/rooms -H "Authorization: Bearer $BELLJAR_KEY" \
 - **`browser`** goes into `connectOverCDP` of Playwright (`connect_over_cdp` in Python), or `connect` of Puppeteer, from anywhere. There is no SDK to install. Playwright uploads files from your side (Puppeteer only names one, which has to be in the room).
 - **Downloads** are at `$LINK/files/downloads/` and the name your script hears, `download.suggestedFilename()`. Wait until one is complete: `await download.failure()` says `null` then. `saveAs` looks for the file on your side, where it is not.
 - **`about`** is what an agent has to know about its room, for your prompt. **`secrets`** is what to type for each.
-- **`page`** is where the browser is, with the status the site answered. A site that cannot be had opens no room, and the error says why. For one that takes more than ten seconds, or is a file, it is `null`.
+- **`page`** is where the browser is, with the status the site answered. A site that cannot be had opens no room, and the error says why. For one that takes more than ten seconds, or is a file, it is `null`. **`refused`** has the sites it asked for that are none of the room's: if the page is empty or broken, `allow` those too.
 - **`link`** is all of the room. Whoever has it has that room and nothing else:
 
 ```bash

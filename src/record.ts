@@ -62,6 +62,8 @@ export function isRecord(path: string): boolean {
 export class RoomRecord {
   /** By this room. */
   sent = 0;
+  /** Sites that something asked for and that are none of this room's, and how often. */
+  readonly refused = new Map<string, number>();
   /** What was refused last. */
   lastHeld?: { readonly url: string; readonly why: string };
   /** Stand-ins that a program gave to the browser since their site was last sent something, and that site. */
@@ -117,6 +119,10 @@ export class RoomRecord {
   }
   held(method: string, url: string, why: string): void {
     this.lastHeld = { url, why };
+    if (why === NOT_A_SITE && /^https?:/.test(url)) {
+      const { origin } = new URL(url);
+      this.refused.set(origin, (this.refused.get(origin) ?? 0) + 1);
+    }
     this.#write({ refused: `${method} ${url}`.trim(), why });
   }
   /** `login` is what became of the saved login. */

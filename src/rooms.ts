@@ -36,6 +36,8 @@ export interface RoomState {
   readonly page?: FirstPage;
   /** How many requests opening it took. */
   readonly opening: number;
+  /** Sites that its first page asked for and that are none of the room's. */
+  readonly refused: readonly string[];
   /** Whether its login had not been saved before. */
   readonly isNewLogin?: boolean;
   readonly note?: string;
@@ -230,9 +232,10 @@ async function live(): Promise<void> {
         end(`nobody used it for ${options.idle} minutes`);
     }, 250);
   }
-  const { chromePid, until, browser, person, page, opening, isNewLogin, shell } = room;
+  const { chromePid, until, browser, person, page, opening, refused, isNewLogin, shell } = room;
   const state: RoomState = {
-    ...{ pid: process.pid, chromePid, home, until, browser, person, page, opening, isNewLogin, note, shell },
+    ...{ pid: process.pid, chromePid, home, until, browser, person, page, opening, refused, isNewLogin },
+    ...{ note, shell },
     hasExtension: options.extension !== undefined,
   };
   writeFileSync(`${stateFile(home)}.new`, JSON.stringify(state), { mode: 0o600 });
