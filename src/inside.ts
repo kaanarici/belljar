@@ -7,7 +7,7 @@ import net from "node:net";
 export type Carry = readonly [from: number | string, to: number | string];
 
 if (import.meta.main) {
-  const [carries = "[]", ...command] = process.argv.slice(2);
+  const [carries = "[]", pipes = "[]", ...command] = process.argv.slice(2);
   for (const [from, to] of JSON.parse(carries) as Carry[]) {
     const server = net.createServer((near) => {
       const far = typeof to === "number" ? net.connect(to, "127.0.0.1") : net.connect(to);
@@ -18,6 +18,7 @@ if (import.meta.main) {
     const place = typeof from === "number" ? { port: from, host: "127.0.0.1" } : { path: from };
     await new Promise<void>((ready) => server.listen(place, ready));
   }
-  const child = Bun.spawn(command, { stdio: ["inherit", "inherit", "inherit"] });
+  // What it was given besides by number, the command gets under the same numbers.
+  const child = Bun.spawn(command, { stdio: ["inherit", "inherit", "inherit", ...JSON.parse(pipes)] });
   process.exit(await child.exited);
 }

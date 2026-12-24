@@ -233,7 +233,7 @@ for (const path of ["/code", "/elsewhere"]) await page.evaluate(([path, code]) =
   expect(arrived("own", "/elsewhere").at(-1)?.body).toBe(`code=${said}`);
   // A sign-in that posts somewhere else than the address named would fail for no visible reason.
   expect(lastSummary).toContain(
-    `POST ${ownUrl}/elsewhere got a stand-in, not the real value: $SITE_CODE goes to ${ownUrl}/code only`,
+    `POST ${ownUrl}/elsewhere got a stand-in, not the real value: $SITE_CODE goes to ${ownUrl}/code only. --secret SITE_CODE@${ownUrl} covers all of that site`,
   );
   expect(lastSummary).not.toContain(`${ownUrl}/code got`);
 }, 30_000);
@@ -516,6 +516,32 @@ test("a room that only reads sends nothing that changes something, by any reques
   ).toEqual(["/look"]);
   expect(err).toContain(`refused: ${ownUrl} (this room only reads)`);
 }, 30_000);
+
+test("no request is too large to be stopped, written down and filled, and one that is ends the room", async () => {
+  const send = (path: string, megabytes: number) =>
+    `await page.evaluate(([path, size, pw]) => { const form = new FormData(); form.set("pw", pw); form.set("file", new Blob([new Uint8Array(size * 1e6)])); return fetch(path, { method: "POST", body: form }).then((r) => String(r.status), () => "refused"); }, ["${path}", ${megabytes}, process.env.SITE_PASSWORD ?? ""])`;
+  const reads = beside("large-reads");
+  await reads.run("open", ownUrl, "--read-only");
+  const script = (lines: string) => [
+    "run",
+    "bun",
+    "-e",
+    `import { page } from "belljar"; ${lines} process.exit();`,
+  ];
+  const tries = `console.log(${send("/large-read", 30)}, ${send("/after-it", 0)});`;
+  expect(await reads.run(...script(tries))).toBe("refused refused");
+  await reads.run("close");
+  expect(got.filter(({ path }) => path === "/large-read" || path === "/after-it")).toEqual([]);
+
+  const { cli, run, record } = beside("large");
+  await run("open", ownUrl, "--secret", `SITE_PASSWORD@${ownUrl}`);
+  expect(await run(...script(`console.log(${send("/large-form", 30)});`))).toBe("200");
+  expect(arrived("own", "/large-form")[0]?.body).toContain(VALUE);
+  expect(record().findLast(({ method }) => method === "POST")).toMatchObject({ filled: ["$SITE_PASSWORD"] });
+  const { err } = await cli(...script(`console.log(${send("/too-large", 90)});`));
+  expect(err).toContain("The room is closed: a page was to send more at once than a room can look through.");
+  expect(arrived("own", "/too-large")).toEqual([]);
+}, 90_000);
 
 test("a socket made by a trick in a room that only reads says nothing", async () => {
   const { folder: at, cli, run } = beside("trick");

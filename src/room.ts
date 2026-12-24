@@ -4,10 +4,11 @@ import { mkdirSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import { startChrome } from "./chrome.ts";
 import { Door } from "./door.ts";
+import { Downloads } from "./downloads.ts";
 import { Film } from "./film.ts";
 import { goToFirst } from "./first-page.ts";
 import { lockFolder, ownPlaces, putPackages, RECORD } from "./folder.ts";
-import { Line } from "./line.ts";
+import { Line, type Params } from "./line.ts";
 import { Login } from "./login.ts";
 import { lastRun, makePlace, stopPrograms } from "./programs.ts";
 import { RoomRecord } from "./record.ts";
@@ -61,13 +62,18 @@ export async function openRoom(options: RoomOptions) {
   /** They count from when the room can be used. */
   let until = Number.POSITIVE_INFINITY;
   const sites = new Sites([...new Set([new URL(options.start).origin, ...options.allow])], mayBePrivate);
-  // A site that cannot be reached is better known now than from an empty page.
+  // What cannot be reached is better known now than from an empty page or a sign-in that fails.
   await sites.addressOfUrl(new URL(options.start));
+  for (const { name, site } of options.secrets ?? []) {
+    const { origin } = new URL(site);
+    if (!sites.allowsUrl(new URL(site)))
+      throw new Error(`${name} is for ${origin}, which is not a site of this room: allow that site too`);
+  }
   lockFolder(folder);
   const record = new RoomRecord(join(folder, RECORD), options.start);
-  const downloads = join(folder, "downloads");
+  const downloadFolder = join(folder, "downloads");
   makePlace(home);
-  for (const path of [home, join(home, "staged"), downloads, join(folder, ".tmp")])
+  for (const path of [home, join(home, "staged"), downloadFolder, join(folder, ".tmp")])
     mkdirSync(path, { recursive: true, mode: 0o700 });
   const secrets = new StandIns(options.secrets ?? []);
   const isLate = () => (Date.now() > until ? `the room's ${minutes} minutes are over` : undefined);
@@ -96,14 +102,18 @@ export async function openRoom(options: RoomOptions) {
   let door: Door | undefined;
   let sockets: Sockets | undefined;
   let film: Film | undefined;
-  const line = await Line.open(chrome.address, (method, params, sessionId) => {
+  let downloads: Downloads | undefined;
+  const line = new Line(chrome.pipe, (method, params, sessionId) => {
     if (method === "Fetch.requestPaused") door?.onPaused(params);
     else if (method === "Network.loadingFinished")
       door?.onThrough(String(params.requestId), sessionId).catch(() => {});
     else if (method === "Network.loadingFailed") door?.onCut(String(params.requestId));
+    else if (method.startsWith("Browser.download")) downloads?.onEvent(method, params);
     else if (method.startsWith("Page.")) film?.onEvent(method, params, sessionId);
     else sockets?.onEvent(method, params, sessionId);
   });
+  // Chrome lets everything pass once the room does not hear of it.
+  void line.ended.then(() => wall.close());
   door = new Door(line, sites, secrets, record, spent, isReadOnly);
   if (options.film) film = new Film(options.film, line);
   sockets = new Sockets({
@@ -121,9 +131,11 @@ export async function openRoom(options: RoomOptions) {
     env: secrets.env,
   };
   /** Done by a program in the room, which reaches nothing else, whatever leads out of the folder by now. */
-  const inside = (command: string[], alsoWrites?: string) => {
+  const inside = async (command: string[], alsoWrites?: string) => {
     const { command: whole, env } = inRoom({ ...shell, alsoWrites }, command);
-    return Bun.spawnSync(whole, { env, cwd: folder, stderr: "pipe" });
+    const child = Bun.spawn(whole, { env, cwd: folder, stdout: "ignore", stderr: "pipe" });
+    const said = await new Response(child.stderr).text();
+    return (await child.exited) ? said.trim() || "it failed" : undefined;
   };
   let copies = 0;
   const stage = async (path: string) => {
@@ -131,23 +143,27 @@ export async function openRoom(options: RoomOptions) {
     const place = join(home, "staged", String(copies));
     mkdirSync(place);
     const copy = join(place, basename(path));
-    const { exitCode, stderr } = inside(["/bin/cp", path, copy], place);
-    if (exitCode) throw new Error(`${path} cannot be read in the room: ${stderr.toString().trim()}`);
+    const trouble = await inside(["/bin/cp", path, copy], place);
+    if (trouble) throw new Error(`${path} cannot be read in the room: ${trouble}`);
     return copy;
   };
-  const saveDownloads = () =>
-    line
-      .send("Browser.setDownloadBehavior", {
-        behavior: "allowAndName",
-        downloadPath: downloads,
-        eventsEnabled: true,
-      })
-      .catch(() => {});
+  downloads = new Downloads({
+    folder: downloadFolder,
+    stage,
+    onFiled: (name, url) => record.downloaded(`downloads/${name}`, secrets.hide(url)),
+  });
+  const onDownloadsTo = (params: Params) =>
+    line.send("Browser.setDownloadBehavior", { ...params, eventsEnabled: true }).catch(() => {});
+  const saveDownloads = () => onDownloadsTo({ behavior: "allowAndName", downloadPath: downloadFolder });
   await saveDownloads();
   const relay = openRelay(
     {
-      ...{ chrome: chrome.address, folder, downloads, secrets, stage },
+      ...{ chrome: chrome.address, folder, downloads: downloadFolder, secrets, stage, onDownloadsTo },
       socketFile: socketFile("browser"),
+      filed: (guid) => Promise.resolve(downloads?.filed(guid)),
+      onCommand: (message) => {
+        for (const [name, origin] of secrets.namesIn(message)) record.typed(name, origin);
+      },
       onPerson: (what) => {
         record.person(what);
         if (film) film.isPaused = what === "took over";
@@ -173,23 +189,34 @@ export async function openRoom(options: RoomOptions) {
   const drop = (why: string) => {
     if (isDropped) return;
     isDropped = true;
+    // Before its programs end: whoever ran them asks the record why.
+    door?.end();
+    record.closed(why);
     relay.close();
     stopPrograms(home);
     chrome.kill();
     wall.close();
-    door?.end();
-    record.closed(why);
     film?.end(record.path);
     rmSync(home, { recursive: true, force: true });
   };
   return {
-    ended: chrome.ended,
+    /** Why, if it ends by itself. */
+    ended: Promise.race([
+      chrome.ended.then(() => "its browser ended"),
+      line.ended.then(async (why) => {
+        if (why) return why;
+        // It is the browser that ended, most of the time.
+        await Bun.sleep(200);
+        return "it could not hear its browser any more";
+      }),
+    ]),
     chromePid: chrome.pid,
     ...relay.outside,
     lastUse: () => Math.max(relay.lastUse(), lastRun(home)),
     page,
     /** How many requests that took. */
     opening: record.sent,
+    isNewLogin: login?.isNew,
     until,
     shell: {
       ...shell,
@@ -209,7 +236,7 @@ export async function openRoom(options: RoomOptions) {
       door?.end();
       record.closed(why, kept);
       // Not the locks in there, which are the room's.
-      inside(["/bin/sh", "-c", "/bin/rm -rf .tmp/* .tmp/.[!.]*"]);
+      await inside(["/bin/sh", "-c", "/bin/rm -rf .tmp/* .tmp/.[!.]*"]);
       drop(why);
     },
   };

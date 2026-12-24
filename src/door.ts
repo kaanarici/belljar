@@ -95,7 +95,8 @@ export class Door {
     const parts = (request.postDataEntries ?? []).map(({ bytes }) => bytes);
     const body = parts.map((part) => Buffer.from(part ?? "", "base64").toString("latin1")).join("");
     const text = toText(body);
-    const all = `${url.href}\n${Object.values(headers).join("\n")}\n${text}`;
+    const unpacked = Object.values(headers).map((header) => this.secrets.unpack(header));
+    const all = `${url.href}\n${unpacked.join("\n")}\n${text}`;
     const why =
       this.spent() ??
       (this.sites.allowsUrl(url) ? undefined : NOT_A_SITE) ??
@@ -129,7 +130,7 @@ export class Door {
       method,
       shown,
       this.secrets.hide(text) || (request.hasPostData && !body ? "(a file)" : ""),
-      this.secrets.asStandIns(url, all),
+      this.secrets.sort(url, all),
     );
     if (interceptResponse) this.#open.set(requestId, READS.test(method) ? 0 : n);
     await this.line.send("Fetch.continueRequest", { requestId, interceptResponse, ...change });

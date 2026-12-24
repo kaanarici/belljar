@@ -19,6 +19,8 @@ interface Box {
   /** Within what it writes, what it only reads. */
   readonly keeps?: readonly string[];
   readonly carries: readonly Carry[];
+  /** Files that are open for the command, by number: 3, 4 and so on. */
+  readonly pipes?: readonly number[];
   readonly at: string;
 }
 
@@ -44,7 +46,7 @@ const bind = (how: string, places: readonly Place[]) =>
   places.flatMap((place) => (typeof place === "string" ? [how, place, place] : [how, ...place]));
 
 /** What to put before a command so that it runs in the box. */
-export function box({ reads, writes, keeps = [], carries, at }: Box): string[] {
+export function box({ reads, writes, keeps = [], carries, pipes = [], at }: Box): string[] {
   const program = Bun.which(OWN) ?? Bun.which("bwrap");
   if (!program) throw new Error("Rooms on Linux need bubblewrap: apt install bubblewrap");
   const all = [process.execPath, import.meta.dir, ...reads].filter((place) => existsSync(outside(place)));
@@ -65,7 +67,12 @@ export function box({ reads, writes, keeps = [], carries, at }: Box): string[] {
     ...bind("--ro-bind", keeps),
     ...["--chdir", at, "--"],
     ...(carries.length
-      ? [process.execPath, resolve(import.meta.dir, "inside.ts"), JSON.stringify(carries)]
+      ? [
+          process.execPath,
+          resolve(import.meta.dir, "inside.ts"),
+          JSON.stringify(carries),
+          JSON.stringify(pipes),
+        ]
       : []),
   ];
 }

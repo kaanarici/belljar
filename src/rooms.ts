@@ -36,6 +36,8 @@ export interface RoomState {
   readonly page?: FirstPage;
   /** How many requests opening it took. */
   readonly opening: number;
+  /** Whether its login had not been saved before. */
+  readonly isNewLogin?: boolean;
   readonly note?: string;
   readonly shell: ShellOptions;
 }
@@ -211,9 +213,9 @@ async function live(): Promise<void> {
   for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"] as const)
     process.on(signal, () => end("it was told to"));
   // A browser that died has nothing to say any more, least of all for a saved login.
-  void room.ended.then(() => {
+  void room.ended.then((why) => {
     if (isEnding) return;
-    room.drop("its browser ended");
+    room.drop(why);
     process.exit(1);
   });
   setTimeout(end, room.until - Date.now(), "its minutes are over");
@@ -229,9 +231,9 @@ async function live(): Promise<void> {
         end(`nobody used it for ${options.idle} minutes`);
     }, 250);
   }
-  const { chromePid, until, browser, person, page, opening, shell } = room;
+  const { chromePid, until, browser, person, page, opening, isNewLogin, shell } = room;
   const state: RoomState = {
-    ...{ pid: process.pid, chromePid, home, until, browser, person, page, opening, note, shell },
+    ...{ pid: process.pid, chromePid, home, until, browser, person, page, opening, isNewLogin, note, shell },
   };
   writeFileSync(`${stateFile(home)}.new`, JSON.stringify(state), { mode: 0o600 });
   renameSync(`${stateFile(home)}.new`, stateFile(home));

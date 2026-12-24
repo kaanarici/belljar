@@ -3,6 +3,7 @@
 // own site only, and taken out again of what comes back.
 import { randomInt } from "node:crypto";
 import { type Codes, codesOf } from "./codes.ts";
+import type { SecretsOf } from "./record.ts";
 
 export interface Secret {
   readonly name: string;
@@ -16,6 +17,7 @@ const LETTERS = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const some = (alphabet: string, length: number) =>
   Array.from({ length }, () => alphabet[randomInt(alphabet.length)]).join("");
 const MIN_LENGTH = 6;
+const BASIC = /^Basic ([A-Za-z0-9+/=]+)$/i;
 
 const inJson = (text: string) => JSON.stringify(text).slice(1, -1);
 const inForm = (text: string) => new URLSearchParams([["", text]]).toString().slice(1);
@@ -81,17 +83,33 @@ export class StandIns {
     return this.#swap(url, url.href, encodeURIComponent);
   }
   fillHeader(url: URL, header: string): string | undefined {
-    const [, basic] = /^Basic ([A-Za-z0-9+/=]+)$/i.exec(header) ?? [];
-    if (!basic) return this.#swap(url, header, String);
-    const filled = this.fill(url, Buffer.from(basic, "base64").toString("latin1"));
+    if (!BASIC.test(header)) return this.#swap(url, header, String);
+    const filled = this.fill(url, this.unpack(header));
     return filled && `Basic ${Buffer.from(filled, "latin1").toString("base64")}`;
   }
 
-  /** Secrets that go out as stand-ins, and where they would not. */
-  asStandIns(url: URL, text: string): string[] {
+  /** The secrets whose stand-ins are in a text, by name, and their sites. */
+  namesIn(text: string): [name: string, origin: string][] {
     return this.#all
-      .filter(({ site, standIn }) => !url.href.startsWith(site) && text.includes(standIn))
-      .map(({ name, site }) => `$${name} goes to ${site} only`);
+      .filter(({ standIn }) => text.includes(standIn))
+      .map(({ name, origin }) => [`$${name}`, origin]);
+  }
+  sort(url: URL, text: string): SecretsOf {
+    const isTheirs = ({ site }: Secret) => url.href.startsWith(site);
+    const all = this.#all.filter(({ standIn }) => text.includes(standIn));
+    const filled = all.filter(isTheirs).map(({ name }) => `$${name}`);
+    const standIns = all
+      .filter((secret) => !isTheirs(secret))
+      .map(({ name, site, origin }) => {
+        const wider = origin === url.origin ? `. --secret ${name}@${origin} covers all of that site` : "";
+        return `$${name} goes to ${site} only${wider}`;
+      });
+    return { ...(filled.length && { filled }), ...(standIns.length && { standIns }) };
+  }
+  /** A header as it can be read: that of a sign-in is packed. */
+  unpack(header: string): string {
+    const [, basic] = BASIC.exec(header) ?? [];
+    return basic ? Buffer.from(basic, "base64").toString("latin1") : header;
   }
 
   /** Whether a real value is on its way to a site that is not its own. */
