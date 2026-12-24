@@ -114,7 +114,9 @@ export async function openRoom(options: RoomOptions) {
   });
   // Chrome lets everything pass once the room does not hear of it.
   void line.ended.then(() => wall.close());
-  door = new Door(line, sites, secrets, record, spent, isReadOnly);
+  // A page's own frame has the name of the page.
+  const onLeaving = (frameId: string) => film?.onLeaving(sockets?.lines.get(frameId));
+  door = new Door(line, sites, secrets, record, spent, isReadOnly, onLeaving);
   if (options.film) film = new Film(options.film, line);
   sockets = new Sockets({
     ...{ line, secrets, record, isReadOnly },

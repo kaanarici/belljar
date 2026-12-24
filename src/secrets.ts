@@ -28,6 +28,20 @@ const inBytes = (text: string) => Buffer.from(text).toString("latin1");
 const inHex = (text: string) => Buffer.from(text).toString("hex");
 const inBase64 = (text: string) => Buffer.from(text).toString("base64").replace(/=+$/, "");
 
+/** The same bytes with some words in the place of others, all of them one character a byte. */
+function replaced(bytes: Buffer, from: string, to: string): Buffer {
+  const pieces: Buffer[] = [];
+  let at = 0;
+  for (let next = bytes.indexOf(from, 0, "latin1"); next >= 0; next = bytes.indexOf(from, at, "latin1")) {
+    pieces.push(bytes.subarray(at, next), Buffer.from(to, "latin1"));
+    at = next + from.length;
+  }
+  return pieces.length ? Buffer.concat([...pieces, bytes.subarray(at)]) : bytes;
+}
+const isBytes = (text: string) => [...text].every((one) => one <= "\xff");
+/** Whether these words are in a request, wherever. */
+type Has = (words: string) => boolean;
+
 export class StandIns {
   readonly #all: readonly (Secret & {
     readonly origin: string;
@@ -67,10 +81,14 @@ export class StandIns {
     return this.#all.some((secret) => secret.origin === origin);
   }
 
-  /** The same bytes, one character each, with the real values in them; nothing if there is none for this site. */
-  fill(url: URL, body: string, contentType = ""): string | undefined {
+  /** A body with the real values in it; nothing if there is none for this site. */
+  fill(url: URL, body: Buffer, contentType = ""): Buffer | undefined {
     const write = /json/i.test(contentType) ? inJson : /urlencoded/i.test(contentType) ? inForm : String;
-    return this.#swap(url, body, (value) => inBytes(write(value)));
+    let filled = body;
+    for (const { site, standIn, value, codes } of this.#all)
+      if (url.href.startsWith(site))
+        filled = replaced(filled, standIn, inBytes(write(codes?.now() ?? value)));
+    return filled === body ? undefined : filled;
   }
   #swap(url: URL, text: string, write: (value: string) => string): string | undefined {
     let filled = text;
@@ -84,8 +102,8 @@ export class StandIns {
   }
   fillHeader(url: URL, header: string): string | undefined {
     if (!BASIC.test(header)) return this.#swap(url, header, String);
-    const filled = this.fill(url, this.unpack(header));
-    return filled && `Basic ${Buffer.from(filled, "latin1").toString("base64")}`;
+    const filled = this.fill(url, Buffer.from(this.unpack(header), "latin1"));
+    return filled && `Basic ${filled.toString("base64")}`;
   }
 
   /** The secrets whose stand-ins are in a text, by name, and their sites. */
@@ -94,9 +112,9 @@ export class StandIns {
       .filter(({ standIn }) => text.includes(standIn))
       .map(({ name, origin }) => [`$${name}`, origin]);
   }
-  sort(url: URL, text: string): SecretsOf {
+  sort(url: URL, has: Has): SecretsOf {
     const isTheirs = ({ site }: Secret) => url.href.startsWith(site);
-    const all = this.#all.filter(({ standIn }) => text.includes(standIn));
+    const all = this.#all.filter(({ standIn }) => has(standIn));
     const filled = all.filter(isTheirs).map(({ name }) => `$${name}`);
     const standIns = all
       .filter((secret) => !isTheirs(secret))
@@ -113,10 +131,8 @@ export class StandIns {
   }
 
   /** Whether a real value is on its way to a site that is not its own. */
-  leaks(target: string, text: string): boolean {
-    return this.#all.some(
-      ({ origin, forms }) => origin !== target && forms.some((form) => text.includes(form)),
-    );
+  leaks(target: string, has: Has): boolean {
+    return this.#all.some(({ origin, forms }) => origin !== target && forms.some(has));
   }
 
   /** The text as it may be seen in the room. */
@@ -124,6 +140,13 @@ export class StandIns {
     let hidden = text;
     for (const { forms, standIn } of this.#all)
       for (const form of forms) if (hidden.includes(form)) hidden = hidden.replaceAll(form, standIn);
+    return hidden;
+  }
+  /** An answer as it may be seen in the room: the same one, if no real value is in it. */
+  hideInBytes(bytes: Buffer): Buffer {
+    let hidden = bytes;
+    for (const { forms, standIn } of this.#all)
+      for (const form of forms) if (isBytes(form)) hidden = replaced(hidden, form, standIn);
     return hidden;
   }
   /** A message of Chrome's as it may be seen in the room. */

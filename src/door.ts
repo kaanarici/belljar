@@ -11,6 +11,7 @@ interface Paused {
   /** The same request as Chrome's Network events name it. */
   readonly networkId?: string;
   readonly redirectedRequestId?: string;
+  readonly frameId: string;
   readonly resourceType: string;
   readonly request: {
     readonly url: string;
@@ -39,20 +40,18 @@ const SHOWN =
   /^(?:text\/(?:html|plain|xml|css|javascript)|application\/(?:json|xml|xhtml\+xml|javascript))\b/i;
 /** More than this is not held in memory to be looked through. */
 const MAX_LOOK = 64 * 1024 * 1024;
-const toBytes = (text: string) => Buffer.from(text, "latin1").toString("base64");
-/** One character per byte, so that nothing changes but the secret. */
-const fromBody = ({ body, base64Encoded }: Body) =>
-  Buffer.from(body, base64Encoded ? "base64" : "utf8").toString("latin1");
-const toText = (latin1: string) => Buffer.from(latin1, "latin1").toString();
+/** So much of what is sent is read for the record, which keeps less. */
+const BEGINNING = 16 * 1024;
+const fromBody = ({ body, base64Encoded }: Body) => Buffer.from(body, base64Encoded ? "base64" : "utf8");
 const MARKS: Record<string, string> = { "\xff\xfe": "utf-16le", "\xfe\xff": "utf-16be" };
 /** In the encoding that its first bytes, its type or a page's first lines name. */
-function read(latin1: string, type: string): string {
-  const head = /html/i.test(type) ? latin1.slice(0, 1024) : "";
+function read(bytes: Buffer, type: string): string {
+  const head = /html/i.test(type) ? bytes.toString("latin1", 0, 1024) : "";
   const [, named = "utf-8"] = /charset\s*=\s*["']?([\w-]+)/i.exec(`${type}\n${head}`) ?? [];
   try {
-    return new TextDecoder(MARKS[latin1.slice(0, 2)] ?? named).decode(Buffer.from(latin1, "latin1"));
+    return new TextDecoder(MARKS[bytes.toString("latin1", 0, 2)] ?? named).decode(bytes);
   } catch {
-    return toText(latin1);
+    return bytes.toString();
   }
 }
 
@@ -71,6 +70,8 @@ export class Door {
     private readonly spent: () => string | undefined,
     /** Whether it may look only. */
     private readonly isReadOnly: boolean,
+    /** Before a frame goes to another page. */
+    private readonly onLeaving: (frameId: string) => Promise<void> | undefined,
   ) {}
 
   onPaused(params: Params): void {
@@ -86,23 +87,24 @@ export class Door {
     return this.line.send("Fetch.failRequest", { requestId, errorReason });
   }
 
-  async #goOut({ requestId, request, redirectedRequestId }: Paused): Promise<void> {
+  async #goOut(paused: Paused): Promise<void> {
+    const { requestId, request, redirectedRequestId } = paused;
     const { method, headers } = request;
     if (HARMLESS.test(request.url))
       return void (await this.line.send("Fetch.continueRequest", { requestId }));
     const url = new URL(request.url);
     const { origin } = url;
     const parts = (request.postDataEntries ?? []).map(({ bytes }) => bytes);
-    const body = parts.map((part) => Buffer.from(part ?? "", "base64").toString("latin1")).join("");
-    const text = toText(body);
+    const body = Buffer.concat(parts.map((part) => Buffer.from(part ?? "", "base64")));
     const unpacked = Object.values(headers).map((header) => this.secrets.unpack(header));
-    const all = `${url.href}\n${unpacked.join("\n")}\n${text}`;
+    const head = `${url.href}\n${unpacked.join("\n")}`;
+    const has = (words: string) => head.includes(words) || body.includes(words, 0, "latin1");
     const why =
       this.spent() ??
       (this.sites.allowsUrl(url) ? undefined : NOT_A_SITE) ??
       (this.isReadOnly && !READS.test(method) ? READ_ONLY : undefined) ??
       // A redirect takes the filled body along.
-      (this.secrets.leaks(origin, all) ? "a secret may not go there" : undefined);
+      (this.secrets.leaks(origin, has) ? "a secret may not go there" : undefined);
     const shown = this.secrets.hide(url.href);
     if (why) {
       this.record.held(method, shown, why);
@@ -114,7 +116,7 @@ export class Door {
       const filled = this.secrets.fill(url, body, type);
       // Parts without bytes are files, which would be lost.
       if (filled !== undefined && parts.every((part) => part !== undefined))
-        change.postData = toBytes(filled);
+        change.postData = filled.toString("base64");
       const address = this.secrets.fillAddress(url);
       if (address) change.url = address;
       const own = Object.entries(headers).map(([name, value]) => ({
@@ -129,10 +131,13 @@ export class Door {
     const n = this.record.left(
       method,
       shown,
-      this.secrets.hide(text) || (request.hasPostData && !body ? "(a file)" : ""),
-      this.secrets.sort(url, all),
+      this.secrets.hide(body.toString("utf8", 0, BEGINNING)) ||
+        (request.hasPostData && !body.length ? "(a file)" : ""),
+      this.secrets.sort(url, has),
+      body.length > BEGINNING ? body.length : undefined,
     );
     if (interceptResponse) this.#open.set(requestId, READS.test(method) ? 0 : n);
+    if (paused.resourceType === "Document") await this.onLeaving(paused.frameId);
     await this.line.send("Fetch.continueRequest", { requestId, interceptResponse, ...change });
   }
 
@@ -178,9 +183,9 @@ export class Door {
     }
     if (isLarge) return void (await this.#pass(requestId, status, responseHeaders));
     const body = fromBody(await this.line.send<Body>("Fetch.getResponseBody", { requestId }));
-    const seen = this.secrets.hide(body);
+    const seen = this.secrets.hideInBytes(body);
     // Once it is read a secret may be in it that its bytes did not show.
-    this.#said(nameOf(paused), this.secrets.hide(read(seen, type)));
+    if (n) this.#said(nameOf(paused), this.secrets.hide(read(seen, type)));
     await this.#pass(requestId, status, responseHeaders, seen === body ? undefined : seen, body);
   }
 
@@ -189,8 +194,8 @@ export class Door {
     requestId: string,
     responseCode: number,
     headers: NonNullable<Paused["responseHeaders"]>,
-    changed?: string,
-    body?: string,
+    changed?: Buffer,
+    body?: Buffer,
   ): Promise<void> {
     const shown = headers.map(({ name, value }) => ({ name, value: this.secrets.hide(value) }));
     const isSame = shown.every(({ value }, i) => value === headers[i]?.value);
@@ -206,7 +211,7 @@ export class Door {
       requestId,
       responseCode,
       responseHeaders: shown.filter(({ name }) => !/^content-(?:length|encoding)$/i.test(name)),
-      body: toBytes(changed ?? body ?? ""),
+      body: (changed ?? body)?.toString("base64"),
     });
   }
 
@@ -229,7 +234,9 @@ export class Door {
     if (!this.#texts.has(networkId)) return;
     const text = await this.line
       .send<Body>("Network.getResponseBody", { requestId: networkId }, sessionId)
-      .then((body) => toText(fromBody(body)) || "(not kept: empty, or a service worker handed it on unread)")
+      .then(
+        (body) => fromBody(body).toString() || "(not kept: empty, or a service worker handed it on unread)",
+      )
       .catch(() => "(not kept: too long, or its page is gone)");
     this.#said(networkId, this.secrets.hide(text));
   }

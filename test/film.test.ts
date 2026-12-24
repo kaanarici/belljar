@@ -78,7 +78,7 @@ test("a page is in the film however soon the next one comes, as it looked", asyn
     "run",
     "bun",
     "-e",
-    `import { page } from "belljar"; for (let i = 1; i <= 9; i++) { await page.goto("${start}/quick" + i); await page.textContent("h1"); }`,
+    `import { page } from "belljar"; for (let i = 1; i <= 9; i++) { await page.goto("${start}/quick" + i, { waitUntil: "commit" }); }`,
   );
   await cli("close");
   const list = readFileSync(join(folder, "film/pictures.js"), "utf8");
@@ -169,7 +169,8 @@ test("a page has two pictures a second at most and one as it was left, and one t
   expect(Math.min(...gaps)).toBeGreaterThan(450);
   const again = mine.filter(([, , url]) => url.endsWith("/again"));
   expect(again.length).toBeGreaterThan(1);
-  expect(again.length).toBeLessThan(7);
+  const seconds = ((again.at(-1)?.[1] ?? 0) - (again[0]?.[1] ?? 0)) / 1_000;
+  expect(again.length).toBeLessThanOrEqual(seconds * 2.2 + 2);
 }, 30_000);
 
 test("a film on a server is watched while it is made and after, and no program in the room can pass for it", async () => {

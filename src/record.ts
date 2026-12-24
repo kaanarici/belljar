@@ -8,9 +8,10 @@ export const READ_ONLY = "this room only reads";
 export const READS = /^(?:GET|HEAD|OPTIONS)$/;
 /** So much of a text is kept. */
 const SHOWN = 2_000;
-/** By characters, of which an emoji is one and not two. */
-const short = (text = "") => {
+/** By characters, of which an emoji is one and not two. If the text is only the beginning, `bytes` is how long all is. */
+const short = (text = "", bytes?: number) => {
   const shown = [...text.slice(0, SHOWN * 2)].slice(0, SHOWN).join("");
+  if (bytes) return `${shown}… (${bytes} bytes)`;
   if (shown.length === text.length) return text || undefined;
   const all = text.length - (text.match(/[\ud800-\udbff]/g)?.length ?? 0);
   return `${shown}… (${all} characters)`;
@@ -84,12 +85,13 @@ export class RoomRecord {
     appendFileSync(this.path, `${JSON.stringify({ at: new Date().toISOString(), ...line })}\n`);
   }
 
-  left(method: string, url: string, body?: string, { filled, standIns }: SecretsOf = {}): number {
+  left(method: string, url: string, body?: string, secrets: SecretsOf = {}, bytes?: number): number {
+    const { filled, standIns } = secrets;
     this.sent += 1;
     this.#last += 1;
     if (!READS.test(method) || filled)
       this.#typed = this.#typed.filter(([, origin]) => URL.parse(url)?.origin !== origin);
-    this.#write({ n: this.#last, method, url, body: short(body), filled, standIns });
+    this.#write({ n: this.#last, method, url, body: short(body, bytes), filled, standIns });
     return this.#last;
   }
   /** A program gave the stand-in of a secret to the browser. It may do so several times on its way into one form. */
