@@ -118,6 +118,8 @@ curl -X DELETE "$LINK/files"                              # and do away with the
 
 With the key, `GET /rooms` lists the open rooms with their notes, `DELETE /rooms/<id>` ends one, and `GET /logins` and `DELETE /logins/<name>` are about saved logins. A full server answers 503.
 
+**How many rooms fit** depends on their pages. With small ones, thirty rooms at once worked on a Linux server with four processors and 16 GB: they opened in about ten seconds and took some 200 MB each. `--rooms` sets the limit.
+
 Each room is a separate process: you can stop, update and restart the server while rooms keep running. Remote programs then have to reconnect. Put a proxy with TLS in front of it before you open it to a network.
 
 **In a container:**
