@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-// What a page can do in plain Chrome it can do in a room: the same page tries it in both, and says the same.
+// What a page or a script can do with plain Chrome it can do in a room: the same one tries it in both, and says the same.
 import { afterAll, expect, test } from "bun:test";
-import { writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
 import { newBase, person } from "./help.ts";
+import { tryScripts } from "./script.ts";
 
 const base = newBase();
 const js = (text: string) => new Response(text, { headers: { "content-type": "text/javascript" } });
@@ -19,6 +20,13 @@ onfetch = (e) => { if (e.request.url.endsWith("/made")) e.respondWith(new Respon
   "/audio.js": `registerProcessor("quiet", class extends AudioWorkletProcessor { constructor() { super(); this.port.postMessage("audio"); } process() { return false; } });`,
   "/paint.js": `registerPaint("dot", class { paint() {} });`,
 };
+const SITE = `<!doctype html><title>Site</title><h1>Hello</h1><script>var here = 1</script>
+<a href=/popup target=_blank>open</a> <a id=get href=/report>get</a> <iframe src=/press></iframe>
+<form action=/upload method=post enctype=multipart/form-data><input id=file name=file type=file multiple><button>send</button></form>
+<input id=word><select id=choice><option>a<option>b</select><div id=host></div>
+<div id=from draggable=true>drag</div><div id=to ondragover="event.preventDefault()" ondrop="this.textContent = 'dropped'">to</div>
+<div style="height: 3000px"></div><p id=low>low</p>
+<script>host.attachShadow({ mode: "open" }).innerHTML = "<button>shadow</button>"</script>`;
 const site = Bun.serve({
   port: 0,
   hostname: "127.0.0.1",
@@ -33,6 +41,12 @@ const site = Bun.serve({
       const form = await request.formData();
       const file = form.get("file") as File;
       return text(`${form.get("word")} ${file.name} ${(await file.text()).length}`);
+    }
+    if (pathname === "/across") {
+      const allowed = { "access-control-allow-origin": "*", "access-control-allow-headers": "x-mine" };
+      if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: allowed });
+      if (searchParams.has("there")) return text(`there ${request.headers.get("x-mine")}`, allowed);
+      return text(null, { ...allowed, location: "/across?there" }, 302);
     }
     if (pathname === "/method") return text(request.method, { "access-control-allow-origin": "*" });
     if (pathname === "/events")
@@ -68,6 +82,29 @@ const site = Bun.serve({
       return request.headers.get("authorization")
         ? text("in")
         : text("who?", { "www-authenticate": 'Bearer realm="x"' }, 401);
+    if (pathname === "/headers") {
+      const [mine, language, agent, cookie] = ["x-mine", "accept-language", "user-agent", "cookie"].map(
+        (name) => request.headers.get(name),
+      );
+      return Response.json({ mine, language, agent, cookie });
+    }
+    if (pathname === "/basic") {
+      const given = request.headers.get("authorization")?.slice(6);
+      return given ? text(atob(given)) : text("who?", { "www-authenticate": 'Basic realm="x"' }, 401);
+    }
+    if (pathname === "/report")
+      return text("a,b\n1,2\n", { "content-disposition": 'attachment; filename="report.csv"' });
+    if (pathname === "/favicon.ico") return new Response(null, { status: 404 });
+    if (pathname === "/press")
+      return text(`<button onclick="this.textContent = 'pressed'">press</button>`, {
+        "content-type": "text/html",
+      });
+    if (pathname === "/upload") {
+      const files = (await request.formData()).getAll("file") as File[];
+      return text(`<p id=got>${files.map(({ name, size }) => `${name} ${size}`)}</p>`, {
+        "content-type": "text/html",
+      });
+    }
     if (pathname === "/nothing") return new Response(null, { status: 204 });
     if (pathname === "/inner")
       return text(`<script>parent.postMessage("inner " + (window.origin === "null"), "*")</script>`, {
@@ -77,7 +114,7 @@ const site = Bun.serve({
       return text(`<title>Popup</title><script>opener.postMessage("popup", "*"); close()</script>`, {
         "content-type": "text/html",
       });
-    return text("<!doctype html><title>Site</title><p>hello</p>", {
+    return text(SITE, {
       "content-type": "text/html",
       "cross-origin-opener-policy": searchParams.has("isolated") ? "same-origin" : "unsafe-none",
       "cross-origin-embedder-policy": searchParams.has("isolated") ? "require-corp" : "unsafe-none",
@@ -86,6 +123,9 @@ const site = Bun.serve({
   websocket: { message: (socket, message) => void socket.send(message) },
 });
 const start = `http://127.0.0.1:${site.port}`;
+/** What does not work in plain Chrome either proves nothing. */
+const failures = (said: Record<string, string>) =>
+  Object.entries(said).filter(([, word]) => /^(?:nothing in|failed)/.test(word));
 afterAll(() => site.stop(true));
 
 /** Runs in the page. Whatever does not answer in time says so, instead of holding up the others. */
@@ -198,6 +238,10 @@ const tryAll = async () => {
       return `${answer.redirected} ${new URL(answer.url).pathname} ${await answer.text()}`;
     },
     again: () => post("/again", "sent on"),
+    across: () =>
+      fetch(`${location.origin.replace("127.0.0.1", "localhost")}/across`, {
+        headers: { "x-mine": "yes" },
+      }).then((answer) => answer.text()),
     byHand: async () => (await fetch("/hop", { redirect: "manual" })).type,
     async locked() {
       const [no, yes] = await Promise.all([
@@ -340,7 +384,7 @@ await page.goto("${start}/?isolated"); said.isolated = await page.evaluate(() =>
       return said;
     };
     const inRoom = async () => {
-      await run("open", start, ...options);
+      await run("open", start, "--allow", start.replace("127.0.0.1", "localhost"), ...options);
       writeFileSync(
         join(folder, "all.mjs"),
         `import { page } from "belljar"; ${before} ${tryBoth} console.log(JSON.stringify(said)); process.exit();`,
@@ -351,8 +395,32 @@ await page.goto("${start}/?isolated"); said.isolated = await page.evaluate(() =>
     };
     const [plain, room] = await Promise.all([inPlain(), inRoom()]);
     expect(room).toEqual(plain);
-    // What does not work in plain Chrome either would prove nothing.
-    expect(Object.entries(plain).filter(([, word]) => /^(?:nothing in|failed)/.test(String(word)))).toEqual(
-      [],
-    );
+    expect(failures(plain)).toEqual([]);
   }, 60_000);
+
+test("a script can do in a room what it can with plain Chrome", async () => {
+  const inPlain = async () => {
+    const folder = join(base, "by-itself");
+    mkdirSync(folder);
+    const browser = await chromium.launch({ channel: "chrome" });
+    const said = await tryScripts(await (await browser.newContext()).newPage(), start, folder);
+    await browser.close();
+    return said;
+  };
+  const inRoom = async () => {
+    const { folder, run } = person(join(base, "script"));
+    await run("open", start);
+    cpSync(join(import.meta.dir, "script.ts"), join(folder, "script.ts"));
+    writeFileSync(
+      join(folder, "all.ts"),
+      `import { page } from "belljar"; import { tryScripts } from "./script.ts";
+console.log(JSON.stringify(await tryScripts(page, "${start}", "."))); process.exit();`,
+    );
+    const said = JSON.parse(await run("run", "bun", "all.ts"));
+    await run("close");
+    return said;
+  };
+  const [plain, room] = await Promise.all([inPlain(), inRoom()]);
+  expect(room).toEqual(plain);
+  expect(failures(plain)).toEqual([]);
+}, 90_000);

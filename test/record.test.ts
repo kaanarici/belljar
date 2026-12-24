@@ -42,6 +42,11 @@ const site = Bun.serve({
       return new Response("order=9&paid=yes", {
         headers: { "content-type": "application/x-www-form-urlencoded" },
       });
+    if (pathname === "/pass.js")
+      return new Response(
+        "onactivate = (event) => event.waitUntil(clients.claim()); onfetch = (event) => event.respondWith(fetch(event.request));",
+        { headers: { "content-type": "text/javascript" } },
+      );
     if (pathname === "/nothing") return new Response("", { headers: { "content-type": "text/plain" } });
     if (pathname === "/choices")
       return new Response("this or that", { status: 300, headers: { "content-type": "text/plain" } });
@@ -82,18 +87,14 @@ return new TextDecoder().decode(value) + (performance.now() - t < 1500); }));`),
 test("every answer to a write has its text, or why not, once: looked through for secrets or not", async () => {
   const cut = "(not kept: it was cut off, or saved as a file)";
   const all = [
-    ...[
-      ["order", '{"order":7}'],
-      ["receipt", "order=9&paid=yes"],
-      ["choices", "this or that"],
-      ["nothing", ""],
-    ],
-    ...[
-      ["label", "(not kept: application/pdf)"],
-      ["slow", cut],
-      ["slow?closed", cut],
-      ["slow?end", cut],
-    ],
+    ["order", '{"order":7}'],
+    ["receipt", "order=9&paid=yes"],
+    ["choices", "this or that"],
+    ["nothing", ""],
+    ["label", "(not kept: application/pdf)"],
+    ["slow", cut],
+    ["slow?closed", cut],
+    ["slow?end", cut],
   ];
   for (const name of ["plain", "secret"]) {
     const { run, record } = person(join(base, name), { PIN: "471100" });
@@ -106,14 +107,19 @@ test("every answer to a write has its text, or why not, once: looked through for
 for (const path of ["order", "receipt", "choices", "nothing", "label"]) await post(page, path, 9_000);
 await post(page, "slow", 300);
 const other = await page.context().newPage(); await other.goto("${start}"); void post(other, "slow?closed", 9_000).catch(() => {}); await other.waitForTimeout(300); await other.close();
-void post(page, "slow?end", 9_000).catch(() => {}); await page.waitForTimeout(300); process.exit();`),
+void post(page, "slow?end", 9_000).catch(() => {});
+const third = await page.context().newPage(); await third.goto("${start}"); await third.evaluate(async () => { await navigator.serviceWorker.register("/pass.js"); while (!navigator.serviceWorker.controller) await new Promise((r) => setTimeout(r, 20)); });
+await post(third, "order?passed", 9_000); await page.waitForTimeout(300); process.exit();`),
     );
     await run("close");
-    const said = all.map(([path]) => {
+    // Chrome has none of what a service worker hands on without reading it.
+    const passed =
+      name === "secret" ? '{"order":7}' : "(not kept: empty, or a service worker handed it on unread)";
+    const said = [...all, ["order?passed"]].map(([path]) => {
       const { n } = record().find(({ url, method }) => url === `${start}${path}` && method === "POST");
       return [path, ...record().flatMap((one) => (one.n === n && one.text !== undefined ? [one.text] : []))];
     });
-    expect(said).toEqual(all);
+    expect(said).toEqual([...all, ["order?passed", passed]]);
   }
 }, 30_000);
 

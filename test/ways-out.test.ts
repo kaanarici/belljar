@@ -162,9 +162,12 @@ console.log(await tried(async () => { await page.goto("chrome://version"); retur
 await page.goto(own); const root = await cdp.send("DOM.getDocument"); const { nodeId } = await cdp.send("DOM.querySelector", { nodeId: root.root.nodeId, selector: "#f" });
 for (const file of [${JSON.stringify(hostFile)}, process.cwd() + "/link.txt"]) console.log(await tried(async () => { await cdp.send("DOM.setFileInputFiles", { nodeId, files: [file] }); return page.evaluate(() => document.querySelector("#f").files[0]?.text()); }));
 console.log(await tried(() => cdp.send("Input.dispatchDragEvent", { type: "drop", x: 5, y: 5, data: { items: [], files: [${JSON.stringify(hostFile)}], dragOperationsMask: 1 } })));
+for (const data of ["file://" + ${JSON.stringify(hostFile)}, "chrome://version"]) for (const type of ["dragEnter", "dragOver", "drop"]) await tried(() => cdp.send("Input.dispatchDragEvent", { type, x: 5, y: 5, data: { items: [{ mimeType: "text/uri-list", data }], dragOperationsMask: 19 } } as any));
+await Bun.sleep(300); console.log("pages", (await whole.send("Target.getTargets")).targetInfos.filter(({ type }: any) => type === "page").map(({ url }: any) => url).join());
 console.log(await tried(() => Bun.write("record.jsonl", "gone")));
 console.log(await tried(() => Bun.write(${JSON.stringify(join(base, "new.txt"))}, "x")));`);
   expect(said).not.toContain("PRIVATE");
+  expect(said).not.toMatch(/^pages.*(?:file|chrome):/m);
   expect(readFileSync(join(folder, "record.jsonl"), "utf8")).toContain('"method":"GET"');
   expect(await Bun.file(join(base, "new.txt")).exists()).toBe(false);
 }, 30_000);

@@ -27,7 +27,7 @@ const WHOLE = new Set(
 );
 /** Loads past the door, or believes any certificate. */
 const NEVER =
-  /^(?:Network\.loadNetworkResource|Security\.(?:setIgnoreCertificateErrors|handleCertificateError|setOverrideCertificateErrors)|Page\.setDownloadBehavior|Input\.setInterceptDrags)$/;
+  /^(?:Network\.loadNetworkResource|Security\.(?:setIgnoreCertificateErrors|handleCertificateError|setOverrideCertificateErrors)|Page\.setDownloadBehavior)$/;
 const PAGES = /^(?:https?|about|data|blob):/i;
 const MAX_FRAME = 512 * 1024 * 1024;
 
@@ -88,14 +88,9 @@ async function vet(
       return params;
     case "DOM.setFileInputFiles":
       return { ...params, files: await Promise.all((params.files as string[]).map(options.stage)) };
-    case "Input.dispatchDragEvent": {
-      const { files = [], items = [] } = (params.data ?? {}) as {
-        files?: unknown[];
-        items?: { data?: string }[];
-      };
-      if (files.length || items.some(({ data }) => /file:/i.test(String(data))))
+    case "Input.dispatchDragEvent":
+      if ((params.data as { files?: unknown[] } | undefined)?.files?.length)
         throw new Error("A drag cannot carry files: set them on the page's file input");
-    }
   }
   return params;
 }

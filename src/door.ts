@@ -143,6 +143,7 @@ export class Door {
     const isEmpty = isMoved || /^(?:204|205|304)$/.test(String(status));
     const isText = TEXT.test(type) && !STREAM.test(type);
     if (n && !isEmpty) this.#texts.set(nameOf(paused), n);
+    if (header("content-length") === "0") this.#said(nameOf(paused), "");
     if (!isText) this.#said(nameOf(paused), `(not kept: ${type || "of no known type"})`);
     if (isEmpty || STREAM.test(type) || !this.secrets.isNeeded(new URL(request.url).origin))
       return void (await this.#pass(requestId, status, responseHeaders));
@@ -208,7 +209,7 @@ export class Door {
     if (!this.#texts.has(networkId)) return;
     const text = await this.line
       .send<Body>("Network.getResponseBody", { requestId: networkId }, sessionId)
-      .then((body) => toText(fromBody(body)))
+      .then((body) => toText(fromBody(body)) || "(not kept: empty, or a service worker handed it on unread)")
       .catch(() => "(not kept: too long, or its page is gone)");
     this.#said(networkId, this.secrets.hide(text));
   }

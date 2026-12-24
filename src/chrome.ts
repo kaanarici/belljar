@@ -79,6 +79,10 @@ export async function startChrome({ profile, wall, reads, writes }: ChromeOption
     ...["--no-first-run", "--no-default-browser-check", "--no-pings", "--disable-sync"],
     ...["--use-mock-keychain", "--password-store=basic", "--disable-breakpad"],
     ...["--disable-background-networking", "--disable-component-update", "--disable-domain-reliability"],
+    // With pages kept for going back to, Playwright's page.goBack() never ends.
+    "--disable-back-forward-cache",
+    // They take a quarter of its memory, and nobody in a room has a use for them.
+    "--disable-component-extensions-with-background-pages",
     // WebGL for computers without a graphics card.
     ...["--enable-unsafe-swiftshader", "--window-size=1280,800", "--enable-automation"],
     `--disable-features=${OFF.join(",")}`,
