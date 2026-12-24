@@ -264,7 +264,7 @@ for (const type of ["text/plain", "application/octet-stream", "image/png", "vide
 
 test("what goes over a web socket is in the record, from a page, frames and a worker, and ends with the budget", async () => {
   const { folder: at, cli, run } = beside("three");
-  await run("open", ownUrl, "--requests", "14");
+  await run("open", ownUrl, "--requests", "24");
   writeFileSync(
     join(at, "a.ts"),
     `import { page } from "belljar"; await page.goto(${JSON.stringify(ownUrl)});
@@ -306,7 +306,10 @@ test("a service worker answers for its pages, and is held to what they are", asy
     expect(await run("run", "bun", "a.mjs")).toBe(`made by the worker,${said}`);
     await until(() => got.length >= from + 1 + sent.length, 1_000);
     expect(got.slice(from).map(({ path }) => path)).toEqual(["/service.js", ...sent]);
-    const left = record().filter(({ method, url }) => method && !url.endsWith("/favicon.ico"));
+    // That a socket was asked for does not say that it left.
+    const left = record().filter(
+      ({ method, url, body }) => method && !url.endsWith("/favicon.ico") && body !== "(asked for)",
+    );
     expect(left.length).toBe(1 + got.slice(from).length);
     await run("close");
   }

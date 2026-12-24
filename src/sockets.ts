@@ -4,7 +4,6 @@
 import type { Line, Params } from "./line.ts";
 import type { RoomRecord } from "./record.ts";
 import type { StandIns } from "./secrets.ts";
-import { placeOf } from "./sites.ts";
 
 /** What Chrome keeps of answers for a while, so that the record can have their text. */
 const KEPT = { maxTotalBufferSize: 10_000_000, maxResourceBufferSize: 5_000_000, maxPostDataSize: 0 };
@@ -29,9 +28,6 @@ self.WebSocket = class WebSocket extends EventTarget {
   close() {}
 };`;
 
-/** Within this a page tells of a socket that the wall has seen, or before. */
-const TOLD_MS = 1_000;
-
 interface SocketsOptions {
   readonly line: Line;
   readonly secrets: StandIns;
@@ -48,8 +44,6 @@ interface Target {
 
 export class Sockets {
   readonly #open = new Map<string, string>();
-  /** How many sockets there are to a place that no page has told of. */
-  readonly #untold = new Map<string, number>();
   /** The room's line to each page. */
   readonly lines = new Map<string, string>();
 
@@ -75,9 +69,7 @@ export class Sockets {
         );
       case "Network.webSocketCreated":
         this.#open.set(id, String(params.url));
-        this.#count(new URL(String(params.url)), -1);
-        // In a room that only reads it does not get past the wall, which says so.
-        return void (this.options.isReadOnly || this.#sent("SOCKET", String(params.url), "(opened)"));
+        return void this.#sent("SOCKET", String(params.url), "(asked for)");
       case "Network.webSocketClosed":
         return void this.#open.delete(id);
       case "Network.webTransportCreated":
@@ -92,17 +84,12 @@ export class Sockets {
       }
     }
   }
-  #count(url: URL, by: 1 | -1): void {
-    this.#untold.set(placeOf(url), (this.#untold.get(placeOf(url)) ?? 0) + by);
-  }
-  /** The wall saw one. Chrome shows some frames before it tells of them, and then nobody told what they opened first. */
-  onSeen(url: URL): void {
-    this.#count(url, 1);
-    setTimeout(() => {
-      if ((this.#untold.get(placeOf(url)) ?? 0) <= 0) return;
-      this.#count(url, -1);
-      this.#sent("SOCKET", url.href, "(opened)");
-    }, TOLD_MS);
+  /**
+   * The wall lets one through, and knows only where to. It says so of each, also of those that a page asked for:
+   * Chrome shows some frames before it tells of them, and what these ask for first nobody hears.
+   */
+  onOpened(url: URL): void {
+    this.#sent("SOCKET", url.href, "(opened)");
   }
   #sent(method: string, url: string, body: string): void {
     const { record, secrets, onSent } = this.options;

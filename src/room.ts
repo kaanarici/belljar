@@ -97,7 +97,7 @@ export async function openRoom(options: RoomOptions) {
   const wall = await buildWall({
     ...{ sites, isAsked, isReadOnly, spent: overspent, proxy: options.proxy, socketFile: socketFile("wall") },
     onRefused: (what, why) => void (CHROMES_OWN.test(what) || record.held("CONNECT", what, why)),
-    onSocket: (url) => sockets?.onSeen(url),
+    onSocket: (url) => sockets?.onOpened(url),
   });
   const profile = join(home, "profile");
   const login = options.login === undefined ? undefined : new Login(options.login);

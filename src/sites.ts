@@ -11,7 +11,7 @@ interface Site {
   readonly port?: number;
 }
 
-const portOf = (url: URL) => Number(url.port) || (/^(?:https|wss):$/.test(url.protocol) ? 443 : 80);
+const portOf = (url: URL) => Number(url.port) || (url.protocol === "https:" ? 443 : 80);
 const nameOf = (host: string) =>
   host
     .toLowerCase()
