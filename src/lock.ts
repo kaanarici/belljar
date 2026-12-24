@@ -9,9 +9,10 @@ const held = new Set<Database>();
 function attempt(file: string, how: string, waitMs: number): Database | undefined {
   const lock = new Database(file, { create: true });
   try {
+    // First, as the next line has to wait too.
+    lock.run(`PRAGMA busy_timeout = ${waitMs}`);
     // Nothing is ever written, so nothing has to be put right after a holder that was killed.
     lock.run("PRAGMA journal_mode = MEMORY");
-    lock.run(`PRAGMA busy_timeout = ${waitMs}`);
     lock.run(how);
     return lock;
   } catch (error) {

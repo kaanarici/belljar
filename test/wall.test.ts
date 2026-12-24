@@ -23,7 +23,7 @@ await new Promise<void>((ready) => proxy.listen(0, "127.0.0.1", ready));
 const { port } = proxy.address() as net.AddressInfo;
 afterAll(() => proxy.close());
 
-/** Says a line to the wall as Chrome does and gives what comes back within a moment. */
+/** Says a line to the wall as Chrome does and gives what comes back. */
 async function through(wall: { place: number | string }, first: string, then = ""): Promise<string> {
   const socket = net.connect(Number(wall.place), "127.0.0.1");
   let got = "";
@@ -32,7 +32,16 @@ async function through(wall: { place: number | string }, first: string, then = "
     got += chunk;
   });
   socket.write(`${first}\r\n\r\n`);
-  await Promise.race([new Promise((ended) => socket.once("close", ended)), Bun.sleep(300)]);
+  // Until it is closed, or has said something and then nothing for a while. Its name has to be looked up first.
+  let isClosed = false;
+  socket.once("close", () => {
+    isClosed = true;
+  });
+  let last = "";
+  for (const end = Date.now() + 8_000; !isClosed && Date.now() < end; last = got) {
+    await Bun.sleep(150);
+    if (got && got === last) break;
+  }
   socket.destroy();
   return got;
 }

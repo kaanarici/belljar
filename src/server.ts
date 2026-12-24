@@ -147,8 +147,6 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
     const { method } = request;
     const folder = folderOf(id);
     if (!existsSync(folder)) return say(404, "There is no such room");
-    if (what === "files" && method === "GET")
-      return files({ shell: { folder, readOnly: [folder], env: {} }, home: reading }, path, request);
     if (method === "DELETE" && (!what || (what === "files" && path === "./"))) {
       // Ending it again changes nothing: only asking for that does away with its files, all of them.
       if (what) forget(id);
@@ -239,6 +237,12 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
       const state = findRoom(homeOf(id));
       const path = `./${rest.map(decodeURIComponent).join("/")}`;
       if (what === "film") return film(id, rest.join("/"), url);
+      // Whether the room is open, ending or closed: its files are there to be read.
+      if (what === "files" && method === "GET") {
+        const folder = folderOf(id);
+        if (!existsSync(folder)) return say(404, "There is no such room");
+        return files({ shell: { folder, readOnly: [folder], env: {} }, home: reading }, path, request);
+      }
       if (!state) return afterwards(id, what, path, request);
       if (what === "show") return showPage();
       if (what === "browser" || what === "person") {

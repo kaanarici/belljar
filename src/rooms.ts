@@ -53,7 +53,12 @@ export function findRoom(home: string): RoomState | undefined {
     clear(home);
     return undefined;
   }
-  return JSON.parse(readFileSync(stateFile(home), "utf8"));
+  try {
+    return JSON.parse(readFileSync(stateFile(home), "utf8"));
+  } catch {
+    // It ended just now.
+    return undefined;
+  }
 }
 
 /** Does away with a room that no process has any more. */
@@ -109,8 +114,10 @@ export async function startRoom(options: RoomOptions): Promise<RoomState> {
       await Bun.sleep(5);
     }
     child.unref();
+    const state = findRoom(home);
+    if (!state) throw new Error("The room closed as soon as it was open: its record says why");
     writeFileSync(knownFile(home), "");
-    return JSON.parse(readFileSync(stateFile(home), "utf8"));
+    return state;
   } finally {
     release();
   }
