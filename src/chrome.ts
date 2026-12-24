@@ -95,6 +95,8 @@ export async function startChrome({ profile, wall, reads, writes }: ChromeOption
     "--disable-back-forward-cache",
     // They take a quarter of its memory, and nobody in a room has a use for them.
     "--disable-component-extensions-with-background-pages",
+    // A page behind another would nearly stand still on a busy computer.
+    ...["--disable-renderer-backgrounding", "--disable-background-timer-throttling"],
     // WebGL for computers without a graphics card.
     ...["--enable-unsafe-swiftshader", "--window-size=1280,800", "--enable-automation"],
     `--disable-features=${OFF.join(",")}`,
