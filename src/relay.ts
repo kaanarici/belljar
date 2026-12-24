@@ -117,8 +117,8 @@ export interface Relay {
   /** As this computer does, for programs elsewhere and for a person. */
   readonly outside: { readonly browser: string; readonly person: string };
   readonly place: NonNullable<ShellOptions["browser"]>;
-  /** Whether anyone has a line to the browser. */
-  isUsed(): boolean;
+  /** When somebody last had a line to the browser; now, if one has. */
+  lastUse(): number;
   close(): void;
 }
 
@@ -126,6 +126,7 @@ export function openRelay(options: RelayOptions, onLeft: () => void): Relay {
   const secretPath = () => `/${randomBytes(24).toString("base64url")}`;
   /** Programs know the first. The second is the person's, who can make them wait. */
   const [path, personPath] = [secretPath(), secretPath()];
+  let lastLeft = 0;
   /** The people who have the browser. Programs wait for them. */
   const people = new Set<object>();
   let handedBack = Promise.withResolvers<void>();
@@ -208,6 +209,7 @@ export function openRelay(options: RelayOptions, onLeft: () => void): Relay {
         const { client } = socket.data;
         client?.chrome.close();
         if (client) hold(client, false);
+        lastLeft = Date.now();
         onLeft();
       },
     },
@@ -221,7 +223,7 @@ export function openRelay(options: RelayOptions, onLeft: () => void): Relay {
     address: `${inside}${path}`,
     outside: { browser: `${outside}${path}`, person: `${outside}${personPath}` },
     place: { port, socketFile },
-    isUsed: () => server.pendingWebSockets > 0,
+    lastUse: () => (server.pendingWebSockets ? Date.now() : lastLeft),
     close: () => void server.stop(true),
   };
 }

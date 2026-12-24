@@ -21,6 +21,11 @@ const site = Bun.serve({
   fetch(request) {
     const { pathname } = new URL(request.url);
     if (pathname === "/away") return Response.redirect(`http://127.0.0.1:${other.port}/www`);
+    if (pathname === "/busy")
+      return new Response(
+        "<title>Busy</title><script>for (const end = Date.now() + 14000; Date.now() < end; );</script>",
+        { headers: { "content-type": "text/html" } },
+      );
     if (pathname === "/file")
       return new Response("a,b", { headers: { "content-disposition": "attachment" } });
     return new Response("<title>Not here</title>", { status: 404, headers: { "content-type": "text/html" } });
@@ -66,8 +71,20 @@ test("a page that is an error of the site's is a page, and its status is said", 
   await run("close");
 }, 20_000);
 
+test("a page that is too busy to answer holds nobody up for long", async () => {
+  const { run } = person(join(base, "busy"));
+  const before = performance.now();
+  expect(await run("open", `${at}/busy`)).toContain(
+    `The browser is on its way to ${at}/busy: that takes long`,
+  );
+  expect(performance.now() - before).toBeLessThan(13_000);
+  await run("close");
+}, 30_000);
+
 test("an address that is a file opens a room all the same", async () => {
   const { run } = person(join(base, "file"));
-  expect(await run("open", `${at}/file`)).toContain(`The browser starts at ${at}/file.`);
+  expect(await run("open", `${at}/file`)).toContain(
+    `The browser is on its way to ${at}/file: that takes long, or is a file.`,
+  );
   await run("close");
 }, 20_000);

@@ -6,10 +6,10 @@ import { startChrome } from "./chrome.ts";
 import { Door } from "./door.ts";
 import { Film } from "./film.ts";
 import { goToFirst } from "./first-page.ts";
-import { checkNames, FILM, putPackages, RECORD } from "./folder.ts";
+import { checkNames, claimFolder, FILM, putPackages, RECORD } from "./folder.ts";
 import { Line } from "./line.ts";
 import { Login } from "./login.ts";
-import { hasPrograms, makePlace, stopPrograms } from "./programs.ts";
+import { lastRun, makePlace, stopPrograms } from "./programs.ts";
 import { RoomRecord } from "./record.ts";
 import { openRelay } from "./relay.ts";
 import { type Secret, StandIns } from "./secrets.ts";
@@ -64,6 +64,7 @@ export async function openRoom(options: RoomOptions) {
   const sites = new Sites([...new Set([new URL(options.start).origin, ...options.allow])], mayBePrivate);
   // A site that cannot be reached is better known now than from an empty page.
   await sites.addressOfUrl(new URL(options.start));
+  const claim = claimFolder(folder);
   const record = new RoomRecord(join(folder, RECORD), options.start);
   const downloads = join(folder, "downloads");
   makePlace(home);
@@ -116,7 +117,7 @@ export async function openRoom(options: RoomOptions) {
 
   const shell: ShellOptions = {
     folder,
-    readOnly: [record.path, downloads, join(folder, FILM)].filter((path) => existsSync(path)),
+    readOnly: [record.path, downloads, claim, join(folder, FILM)].filter((path) => existsSync(path)),
     env: secrets.env,
   };
   let copies = 0;
@@ -157,27 +158,32 @@ export async function openRoom(options: RoomOptions) {
   const first = targetInfos.find(({ type }) => type === "page");
   const { targetId } =
     first ?? (await line.send<{ targetId: string }>("Target.createTarget", { url: "about:blank" }));
-  const page = await goToFirst(line, targetId, options.start, record).catch((error) => {
+  const page = await goToFirst(line, sockets.lines.get(targetId), options.start, record).catch((error) => {
     record.closed(error.message);
+    rmSync(claim, { force: true });
     throw error;
   });
   until = Date.now() + minutes * 60_000;
 
+  let isDropped = false;
   /** At once, and nothing is saved. */
   const drop = (why: string) => {
+    if (isDropped) return;
+    isDropped = true;
     relay.close();
     stopPrograms(home);
     chrome.kill();
     wall.close();
     record.closed(why);
     film?.end(record.path);
+    rmSync(claim, { force: true });
     rmSync(home, { recursive: true, force: true });
   };
   return {
     ended: chrome.ended,
     chromePid: chrome.pid,
     ...relay.outside,
-    isUsed: () => relay.isUsed() || hasPrograms(home),
+    lastUse: () => Math.max(relay.lastUse(), lastRun(home)),
     page,
     until,
     shell: {
@@ -192,7 +198,7 @@ export async function openRoom(options: RoomOptions) {
       stopPrograms(home);
       await film?.takeLast();
       const saved = login?.save(line, profile, chrome.ended).then(
-        () => `saved as ${options.login}`,
+        (how) => `saved as ${options.login}${how}`,
         (error) => `The login was not saved: ${error.message}`,
       );
       record.closed(why, await saved);

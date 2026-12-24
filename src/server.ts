@@ -155,10 +155,11 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
     if (!existsSync(folder)) return say(404, "There is no such room");
     if (what === "files" && method === "GET")
       return files({ shell: { folder, readOnly: [folder], env: {} }, home: reading }, path, request);
-    const isDone = method === "DELETE" && (!what || what === "files");
-    // Ending it again changes nothing: only asking for that does away with its files.
-    if (what === "files" && isDone) forget(id);
-    if (isDone) return new Response(null, { status: 204 });
+    if (method === "DELETE" && (!what || (what === "files" && path === "./"))) {
+      // Ending it again changes nothing: only asking for that does away with its files, all of them.
+      if (what) forget(id);
+      return new Response(null, { status: 204 });
+    }
     const last = readEntries(readFileSync(join(folder, RECORD), "utf8")).findLast(({ room }) => room);
     return say(410, `This room is closed: ${last?.why ?? "it failed"}. Its files can still be read`);
   };
@@ -194,10 +195,11 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
         {
           link,
           browser: `${link.replace(/^http/, "ws")}/browser`,
-          page,
+          // None yet if it takes long.
+          page: page ?? null,
           // What to type for each secret: the variables of the room.
           secrets: Object.fromEntries((asked.secrets ?? []).map(({ name }) => [name, shell.env[name]])),
-          about: aboutRoom(asked, "The run command", page),
+          about: aboutRoom(asked, "The run command", page ?? null),
           until: new Date(until).toISOString(),
         },
         { status: 201 },

@@ -197,6 +197,8 @@ test("what is wrong with a request for a room is said in a sentence", async () =
   );
   expect(await said({ secrets: [{ name: "PW", site: start }] })).toBe('The secret PW has no "value"');
   expect(await said({ minutes: 0 })).toBe('"minutes" has to be a number above 0');
+  expect(await said({ requests: 1.5 })).toBe('"requests" has to be a whole number above 0');
+  expect(await said({ secrets: [null] })).toBe('Each of "secrets" needs a "name" of letters, digits and _');
   expect(await said({ mayBePrivate: true })).toStartWith('A room has no "mayBePrivate"');
 });
 
@@ -219,6 +221,8 @@ test("what a room left can be read after it, not changed, until somebody is done
       { error: "This room is closed: it was told to. Its files can still be read" },
     ]);
   }
+  expect((await fetch(`${link}/files/result.csv`, { method: "DELETE" })).status).toBe(410);
+  expect(await (await fetch(`${link}/files/result.csv`)).text()).toBe("1,2");
   expect((await fetch(`${link}/files`, { method: "DELETE" })).status).toBe(204);
   expect((await fetch(`${link}/files/result.csv`)).status).toBe(404);
   // Whoever has no link learns nothing, not even that there was a room.
@@ -247,8 +251,13 @@ test("whoever opened rooms finds them again by their notes, and learns why one i
 
 test("a room nobody uses ends, and one that is used does not", async () => {
   const [used, left] = await Promise.all([opened({ idle: 0.02 }), opened({ idle: 0.02 })]);
+  // Commands so short that nobody sees them run count as well.
+  for (let i = 0; i < 4; i++) {
+    await run(used.link, "true");
+    await Bun.sleep(700);
+  }
   const browser = await chromium.connectOverCDP(used.browser);
-  await Bun.sleep(2_600);
+  await Bun.sleep(1_600);
   expect(await (await fetch(left.link)).json()).toEqual({
     error: "This room is closed: nobody used it for 0.02 minutes. Its files can still be read",
   });

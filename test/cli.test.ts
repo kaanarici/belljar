@@ -8,6 +8,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  symlinkSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -34,6 +35,13 @@ async function said(cwd: string, ...args: string[]): Promise<string> {
 
 test("a room is never opened over everything that is yours", async () => {
   mkdirSync(join(base, "home"));
+  // A home may be reached by a link, as /tmp is on macOS.
+  const link = `${base}-link`;
+  symlinkSync(base, link);
+  const linked = { ...env, HOME: link, BELLJAR_HOME: join(tmpdir(), "belljar-elsewhere") };
+  const child = Bun.spawn(["bun", CLI, "open", start], { cwd: base, env: linked, stderr: "pipe" });
+  expect(await new Response(child.stderr).text()).toContain("would have all that is yours in it");
+  unlinkSync(link);
   for (const folder of ["/", homedir(), join(homedir(), ".."), base])
     expect(await said(folder, "open", start)).toMatch(/^2 A room in .* would have all that is yours in it/);
 });
@@ -47,7 +55,7 @@ test("a room writes over no file of yours, and goes on with the record there is"
   ] as const) {
     writeFileSync(join(at, name), text);
     expect(await said(at, "open", start)).toMatch(
-      /^2 The room did not open: .* is yours\. A room writes its record there: open it in another folder$/,
+      /^2 The room did not open: .* is yours\. A room writes there: open it in another folder$/,
     );
     expect(readFileSync(join(at, name), "utf8")).toBe(text);
     unlinkSync(join(at, name));
@@ -185,6 +193,15 @@ test("an assistant neither takes nor closes a room that is not its own, and has 
   expect(await ask([], "echo mine")).toEqual(["This folder has a room already. `belljar close` ends it"]);
   expect(await said(at, "run", "true")).toStartWith("0 ");
   await said(at, "close");
+  // Cancelled while the room was still opening: it is not run.
+  const hasty = Bun.spawn(["bun", CLI, "mcp", start, "--folder", at], { env, stdin: "pipe", stdout: "pipe" });
+  const send = (message: object) => hasty.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+  send({ id: 1, method: "tools/call", params: { name: "run", arguments: { command: "touch hasty" } } });
+  send({ method: "notifications/cancelled", params: { requestId: 1 } });
+  await Bun.sleep(3_000);
+  hasty.stdin.end();
+  expect(await new Response(hasty.stdout).text()).toContain("Cancelled before it began");
+  expect(existsSync(join(at, "hasty"))).toBe(false);
   expect(await ask(["--minutes", "0.03"], "echo one", 4_500, "echo two")).toEqual([
     "one",
     "The room is closed: its minutes are over",

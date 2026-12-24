@@ -7,7 +7,7 @@ import { killChrome } from "./chrome.ts";
 import type { FirstPage } from "./first-page.ts";
 import { RECORD } from "./folder.ts";
 import { HOME } from "./home.ts";
-import { stopPrograms } from "./programs.ts";
+import { isAlive, stopPrograms } from "./programs.ts";
 import { readEntries } from "./record.ts";
 import { openRoom, type RoomOptions } from "./room.ts";
 import type { ShellOptions } from "./shell.ts";
@@ -30,13 +30,6 @@ export interface RoomState {
 
 export const homeOf = (id: string) => join(HOME, "rooms", id);
 const stateFile = (home: string) => join(home, "room.json");
-const isAlive = (pid: number) => {
-  try {
-    return process.kill(pid, 0);
-  } catch {
-    return false;
-  }
-};
 
 export function findRoom(home: string): RoomState | undefined {
   if (!existsSync(stateFile(home))) return undefined;
@@ -131,11 +124,10 @@ async function live(): Promise<void> {
   const { owner } = options;
   if (owner) setInterval(() => isAlive(owner) || end("whoever opened it is gone"), 500);
   if (options.idle) {
-    const most = options.idle * 60_000;
-    let last = Date.now();
+    const [most, opened] = [options.idle * 60_000, Date.now()];
     setInterval(() => {
-      if (room.isUsed()) last = Date.now();
-      else if (Date.now() - last > most) end(`nobody used it for ${options.idle} minutes`);
+      if (Date.now() - Math.max(opened, room.lastUse()) > most)
+        end(`nobody used it for ${options.idle} minutes`);
     }, 250);
   }
   const { chromePid, until, browser, person, page, shell } = room;

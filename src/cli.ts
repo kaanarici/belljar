@@ -86,7 +86,7 @@ function readRoom(args: string[]): RoomOptions {
   if (values.folder) mkdirSync(values.folder, { recursive: true });
   const folder = values.folder ? realpathSync(values.folder) : here;
   // All of the folder is in the room.
-  for (const kept of [homedir(), HOME])
+  for (const kept of [realpathSync(homedir()), HOME])
     if (`${kept}/`.startsWith(folder === "/" ? folder : `${folder}/`))
       fail(`A room in ${folder} would have all that is yours in it. Make a folder for it and open it there.`);
   return {
@@ -109,7 +109,7 @@ function readRoom(args: string[]): RoomOptions {
 async function open(args: string[]): Promise<void> {
   const options = readRoom(args);
   const { page } = await startRoom(options);
-  console.log(aboutRoom(options, "`belljar run <command>`", page));
+  console.log(aboutRoom(options, "`belljar run <command>`", page ?? null));
 }
 
 async function mcp(args: string[]): Promise<void> {

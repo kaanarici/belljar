@@ -49,14 +49,16 @@ const byKey = (cookies: readonly Cookie[]) => new Map(cookies.map((cookie) => [k
 
 /** Several rooms may have the same login at once, and each saves only what it changed: one that never signed in does
  * not sign out another that did. */
-export function mergeCookies(
+function mergeCookies(
   before: readonly Cookie[],
   mine: readonly Cookie[],
   saved: readonly Cookie[],
 ): Cookie[] {
   const [was, is, all] = [byKey(before), byKey(mine), byKey(saved)];
   for (const key of was.keys()) if (!is.has(key)) all.delete(key);
-  for (const [key, cookie] of is) if (was.get(key)?.value !== cookie.value) all.set(key, cookie);
+  // Not its value only: a site may just have made it last longer.
+  const isSame = (one: Cookie, other?: Cookie) => JSON.stringify(one) === JSON.stringify(other);
+  for (const [key, cookie] of is) if (!isSame(cookie, was.get(key))) all.set(key, cookie);
   return [...all.values()];
 }
 
@@ -94,8 +96,9 @@ export class Login {
     this.#before = (await line.send<{ cookies: Cookie[] }>("Storage.getCookies")).cookies;
   }
 
-  /** Closes Chrome, which then has written everything down. The old one goes only when the new one is in its place. */
-  async save(line: Line, profile: string, ended: Promise<unknown>): Promise<void> {
+  /** Closes Chrome, which then has written everything down. The old one goes only when the new one is in its place.
+   * Returns what has to be said besides. */
+  async save(line: Line, profile: string, ended: Promise<unknown>): Promise<string> {
     const { cookies } = await line.send<{ cookies: Cookie[] }>("Storage.getCookies");
     line.send("Browser.close").catch(() => {});
     await Promise.race([ended, Bun.sleep(CLOSING_MS)]);
@@ -106,9 +109,11 @@ export class Login {
       writeFileSync(join(next, COOKIES), JSON.stringify(all), { mode: 0o600 });
       // Page storage cannot be merged: that of a room which saved meanwhile stays.
       const isNewer = this.#when() !== this.#savedAt;
+      const besides = isNewer ? ", with the page storage of another room that saved it meanwhile" : "";
       copyStorage(isNewer ? this.#folder : join(profile, "Default"), next);
       if (existsSync(this.#folder)) renameSync(this.#folder, before);
       renameSync(next, this.#folder);
+      return besides;
     } catch (error) {
       if (existsSync(before) && !existsSync(this.#folder)) renameSync(before, this.#folder);
       throw error;

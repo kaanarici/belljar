@@ -6,11 +6,14 @@ import type { RoomState } from "./rooms.ts";
 export function aboutRoom(
   { start, allow, readOnly, secrets = [] }: Pick<RoomOptions, "start" | "allow" | "readOnly" | "secrets">,
   how: string,
-  page?: RoomState["page"],
+  /** Nothing before there is a room, null if its first page takes long. */
+  page?: RoomState["page"] | null,
 ): string {
   const at = page
     ? `The browser is at ${page.url}${page.title && `, "${page.title}"`}${(page.status ?? 0) >= 400 ? `, which answered ${page.status}` : ""}.`
-    : `The browser starts at ${start}.`;
+    : page === null
+      ? `The browser is on its way to ${start}: that takes long, or is a file.`
+      : `The browser starts at ${start}.`;
   const reach = allow.includes("*")
     ? "every public site"
     : `${[...new Set([new URL(start).origin, ...allow])].join(", ")} and nothing else`;

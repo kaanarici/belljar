@@ -22,7 +22,7 @@ const FIELDS: Record<keyof Asked, readonly [isRight: (value: unknown) => boolean
   readOnly: [(value) => typeof value === "boolean", "true or false"],
   film: [(value) => typeof value === "boolean", "true or false"],
   minutes: [isCount, "a number above 0"],
-  requests: [isCount, "a number above 0"],
+  requests: [(value) => isCount(value) && Number.isInteger(value), "a whole number above 0"],
   idle: [isCount, "a number of minutes above 0"],
   note: [isText, "some words"],
 };
@@ -37,7 +37,8 @@ export function readAsked(asked: unknown): Asked {
     if (!isRight(value)) throw new Error(`"${name}" has to be ${is}`);
   }
   const { secrets = [] } = asked as Asked;
-  for (const { name, site, value } of secrets) {
+  for (const secret of secrets) {
+    const { name, site, value } = secret ?? {};
     if (!isText(name) || !/^\w+$/.test(name))
       throw new Error('Each of "secrets" needs a "name" of letters, digits and _');
     if (!isAddress(site)) throw new Error(`The "site" of ${name} has to be ${ADDRESS}`);

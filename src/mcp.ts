@@ -117,7 +117,10 @@ export async function serveMcp(open: () => Promise<RoomState>, about: string): P
         const cancelled = new AbortController();
         running.set(id, cancelled);
         try {
-          return await run(await enter(), command, seconds, cancelled.signal);
+          const state = await enter();
+          // Opening takes a moment, in which they may have thought better of it.
+          if (cancelled.signal.aborted) throw new Error("Cancelled before it began");
+          return await run(state, command, seconds, cancelled.signal);
         } catch (error) {
           return { content: [{ type: "text", text: (error as Error).message }], isError: true };
         } finally {

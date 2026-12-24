@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// A film of the room: a picture whenever the page looks different, twice a second at most, and a page to watch it on
+// A film of the room: a picture whenever a page looks different, twice a second at most of each, and a page to watch it on
 // beside the record. The room makes it, so nothing in the room can change it.
 import {
   appendFileSync,
@@ -58,7 +58,10 @@ export class Film {
     mkdirSync(folder, { recursive: true });
     copyFileSync(PLAYER, join(folder, "index.html"));
     // A folder has one film, as it has one record.
-    this.#last = readdirSync(folder).filter((name) => name.endsWith(".jpg")).length;
+    this.#last = Math.max(
+      0,
+      ...readdirSync(folder).map((name) => Number(/^(\d+)\.jpg$/.exec(name)?.[1] ?? 0)),
+    );
     const list = join(folder, "pictures.js");
     if (!existsSync(list)) writeFileSync(list, "const pictures = [];\n");
   }

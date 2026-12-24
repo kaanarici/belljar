@@ -7,7 +7,7 @@ export const NOT_A_SITE = "not a site of this room";
 export const READ_ONLY = "this room only reads";
 export const READS = /^(?:GET|HEAD|OPTIONS)$/;
 /** So much of a text is kept. */
-export const SHOWN = 2_000;
+const SHOWN = 2_000;
 const short = (text = "") =>
   text.length > SHOWN ? `${text.slice(0, SHOWN)}… (${text.length} characters)` : text || undefined;
 
@@ -36,6 +36,12 @@ export function readEntries(text: string): Entry[] {
   });
 }
 
+/** Whether a file can be a record's: it is not there, or empty, or one. */
+export function isRecord(path: string): boolean {
+  const [first = ""] = existsSync(path) ? readFileSync(path, "utf8").split("\n") : [];
+  return !first || readEntries(first).length > 0;
+}
+
 export class RoomRecord {
   /** By this room. */
   sent = 0;
@@ -53,9 +59,6 @@ export class RoomRecord {
   }
   /** What was sent before is what the next one has to know most of all. */
   #goOn(text: string): void {
-    const [first = ""] = text.split("\n");
-    if (first && !readEntries(first).length)
-      throw new Error(`${this.path} is yours. A room writes its record there: open it in another folder`);
     this.#last = readEntries(text).reduce((last, { n = 0 }) => Math.max(last, n), 0);
     if (text && !text.endsWith("\n")) appendFileSync(this.path, "\n");
   }

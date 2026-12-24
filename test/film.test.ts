@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // The film of a room, watched in a browser of its own, from a folder and from a server.
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Browser, chromium } from "playwright-core";
@@ -89,6 +97,17 @@ test("a film from a folder shows each page, and what was sent when", async () =>
   await cli("close");
   expect((await watch(`file://${folder}/film/index.html`)).last).toBe(`${start}/four`);
 }, 60_000);
+
+test("a film goes on after its last picture, whatever else is there", async () => {
+  const [first, late, next] = ["000001", "000900", "000901"].map((name) =>
+    join(folder, "film", `${name}.jpg`),
+  ) as [string, string, string];
+  copyFileSync(first, late);
+  await cli("open", `${start}/more`, "--film");
+  await cli("close");
+  expect(readFileSync(late).equals(readFileSync(first))).toBe(true);
+  expect(existsSync(next)).toBe(true);
+}, 30_000);
 
 test("the last picture is of the end, and no two are closer than half a second", async () => {
   await cli("open", `${start}/end`, "--film");

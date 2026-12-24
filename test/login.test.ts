@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Stay signed in: one room signs in, later ones find themselves signed in, as in a browser closed and opened again.
 import { afterAll, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -91,6 +99,14 @@ test("of two rooms with one login at once, the one that did nothing does not und
   await one("run", SIGN_IN);
   await one("close");
   await two("close");
+  const last =
+    readFileSync(join(base, "looks-on", "record.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .at(-1) ?? "";
+  expect(JSON.parse(last).login).toBe(
+    "saved as eve, with the page storage of another room that saved it meanwhile",
+  );
   await three("open", start, "--login", "eve");
   expect(await three("run", SEE)).toBe("session=ada; remember=ada | ada | ada");
   // Signing out is something done.

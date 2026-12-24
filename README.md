@@ -43,13 +43,13 @@ belljar open https://shop.example --secret SHOP_PASSWORD@https://shop.example --
 
 - **A password** is `$SHOP_PASSWORD` in the room, something like `SHOP_PASSWORD_hTr4kWzNx7`. A script types it into the form as if it were real. A longer address narrows where it may go. That has to be the address the form posts to, which is often not the one of the page: `record.jsonl` shows it, and `belljar run` says so when a stand-in went out unfilled.
 - **A one-time code** works the same way. Give the variable the `otpauth://` address from the site's QR code: the room has a number, and the code of that moment is put in as it leaves.
-- **`--login shop`** starts from the saved login of that name, if there is one, and saves it when the room ends. Whoever can read `~/.belljar/logins` is signed in, so keep it as you keep a browser's profile.
+- **`--login shop`** starts from the saved login of that name, if there is one, and saves it when the room ends. Of two rooms with one login at once, each saves the cookies it changed, and the first to end saves the page storage. Whoever can read `~/.belljar/logins` is signed in, so keep it as you keep a browser's profile.
 - **Session cookies** stay in the browser. The ones a site marks HttpOnly are sent as always, but no program in the room can read their value.
 - **What only a person can do**, such as a CAPTCHA or a code sent to their phone: `belljar show` prints an address where they see the browser live, take it over while programs wait, and hand it back.
 
 ## Seeing what happened
 
-`--film` keeps a picture whenever the page looks different, twice a second at most. `film/index.html` plays them beside the record: what was sent, when, and what the site said. Nothing in the room can change either. While a person has the browser, nothing is filmed.
+`--film` keeps a picture whenever a page looks different, twice a second at most of each. `film/index.html` plays them beside the record: what was sent, when, and what the site said. Nothing in the room can change either. While a person has the browser, nothing is filmed.
 
 ## In an assistant without a shell
 

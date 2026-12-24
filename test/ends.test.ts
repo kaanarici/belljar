@@ -84,6 +84,27 @@ test("a program ends with a signal that is meant for it, and the room does not",
   await run("close");
 }, 30_000);
 
+test("what a command leaves running ends with the command", async () => {
+  const { folder, run } = place("background");
+  await run("open", start);
+  await run("run", "(sleep 1; touch late) > /dev/null 2>&1 & echo done");
+  await Bun.sleep(1_300);
+  expect(existsSync(join(folder, "late"))).toBe(false);
+  await run("close");
+}, 30_000);
+
+test("a folder has one room, whatever home it goes by", async () => {
+  const [one, two] = [place("shared"), place("shared", { BELLJAR_HOME: join(base, "another-home") })];
+  await one.run("open", start);
+  expect((await two.cli("open", start)).err).toContain(
+    "This folder has a room already, under another BELLJAR_HOME",
+  );
+  expect(await one.run("run", "echo untouched")).toBe("untouched");
+  await one.run("close");
+  await two.run("open", start);
+  await two.run("close");
+}, 30_000);
+
 test("two that open a room in one folder at once get one room", async () => {
   const { cli, run, record } = place("both");
   const both = await Promise.all([cli("open", `${start}slow`), cli("open", `${start}other`)]);

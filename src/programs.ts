@@ -8,6 +8,14 @@ import { inRoom } from "./shell.ts";
 
 const placeOf = (home: string) => join(home, "programs");
 
+export function isAlive(pid: number): boolean {
+  try {
+    return process.kill(pid, 0);
+  } catch {
+    return false;
+  }
+}
+
 /** It and all it started. */
 export function stop(pid: number, signal: NodeJS.Signals = "SIGKILL"): void {
   try {
@@ -39,22 +47,15 @@ export function startProgram<Output extends "inherit" | "pipe">(
     stop(child.pid);
     throw new Error("The room is closed");
   }
-  void child.exited.then(() => rmSync(note, { force: true }));
+  // What it left running ends with it, as on Linux, where its box goes.
+  void child.exited.then(() => {
+    stop(child.pid);
+    rmSync(note, { force: true });
+  });
   return child;
 }
 
 export const makePlace = (home: string) => mkdirSync(placeOf(home), { recursive: true });
-
-/** When the processes with these numbers began. */
-function beganAt(pids: readonly string[]): Map<string, number> {
-  const { stdout } = Bun.spawnSync(["ps", "-o", "pid=,lstart=", "-p", pids.join(",")], {
-    env: { LC_ALL: "C" },
-  });
-  const lines = stdout.toString().trim().split("\n");
-  return new Map(
-    lines.map((line) => [line.trim().split(" ")[0] ?? "", Date.parse(line.trim().replace(/^\d+ +/, ""))]),
-  );
-}
 
 /** Ends every program of a room. */
 export function stopPrograms(home: string): void {
@@ -63,12 +64,22 @@ export function stopPrograms(home: string): void {
     pids = readdirSync(placeOf(home));
   } catch {}
   if (!pids.length) return;
-  const began = beganAt(pids);
+  const { stdout } = Bun.spawnSync(["ps", "-axo", "pid=,pgid=,lstart="], {
+    env: { PATH: "/bin:/usr/bin", LC_ALL: "C" },
+  });
+  const all = stdout
+    .toString()
+    .split("\n")
+    .map((line) => /^ *(\d+) +(\d+) +(.+)$/.exec(line) ?? []);
   for (const pid of pids) {
-    // If its starter was killed the note may be old, and the number somebody else's by now.
     const { mtimeMs } = statSync(join(placeOf(home), pid), { throwIfNoEntry: false }) ?? { mtimeMs: 0 };
-    if ((began.get(pid) ?? Number.POSITIVE_INFINITY) <= mtimeMs) stop(Number(pid));
+    const [, , , began] = all.find(([, one]) => one === pid) ?? [];
+    // If its starter was killed the note may be old, and the number somebody else's by now. A group whose first process
+    // is gone keeps its number while any of it runs.
+    if (!began || Date.parse(began) <= mtimeMs) stop(Number(pid));
   }
 }
 
-export const hasPrograms = (home: string) => readdirSync(placeOf(home)).length > 0;
+/** When a program last began or ended in there; now, if one runs. */
+export const lastRun = (home: string) =>
+  readdirSync(placeOf(home)).length ? Date.now() : statSync(placeOf(home)).mtimeMs;

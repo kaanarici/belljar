@@ -6,7 +6,7 @@ import type { RoomRecord } from "./record.ts";
 import type { StandIns } from "./secrets.ts";
 
 /** What Chrome keeps of answers for a while, so that the record can have their text. */
-const KEPT = { maxTotalBufferSize: 4_000_000, maxResourceBufferSize: 1_000_000, maxPostDataSize: 0 };
+const KEPT = { maxTotalBufferSize: 10_000_000, maxResourceBufferSize: 5_000_000, maxPostDataSize: 0 };
 /** A WebSocket as one that cannot connect, which sites are ready for. */
 const NO_SOCKETS = `for (const name of ["WebSocket", "WebSocketStream"]) if (name in self) delete self[name];
 self.WebSocket = class WebSocket extends EventTarget {
@@ -37,8 +37,15 @@ export interface SocketsOptions {
   readonly onPage: (sessionId: string) => void;
 }
 
+interface Target {
+  readonly type: string;
+  readonly targetId: string;
+}
+
 export class Sockets {
   readonly #open = new Map<string, string>();
+  /** The room's line to each page. */
+  readonly lines = new Map<string, string>();
 
   constructor(private readonly options: SocketsOptions) {}
 
@@ -55,7 +62,7 @@ export class Sockets {
     const id = `${sessionId}:${params.requestId ?? params.transportId}`;
     switch (method) {
       case "Target.attachedToTarget":
-        return void this.#attached(String(params.sessionId), params.targetInfo as { type: string });
+        return void this.#attached(String(params.sessionId), params.targetInfo as unknown as Target);
       case "Network.webSocketCreated":
         this.#open.set(id, String(params.url));
         // In a room that only reads it does not get past the wall, which says so.
@@ -76,7 +83,8 @@ export class Sockets {
     onSent();
   }
 
-  async #attached(sessionId: string, { type }: { type: string }): Promise<void> {
+  async #attached(sessionId: string, { type, targetId }: Target): Promise<void> {
+    if (type === "page") this.lines.set(targetId, sessionId);
     const { line, isReadOnly, onPage } = this.options;
     const send = (method: string, params: Params) => line.send(method, params, sessionId);
     // Some kinds of target have no network, no children or no pages.

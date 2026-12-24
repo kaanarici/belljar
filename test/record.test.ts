@@ -33,6 +33,13 @@ const site = Bun.serve({
         { headers: { "content-type": "text/plain" } },
       );
     if (pathname === "/order") return Response.json({ order: 7 });
+    if (pathname === "/moved")
+      return new Response("moved", {
+        status: 303,
+        headers: { location: "/form", "content-type": "text/plain" },
+      });
+    if (pathname === "/long")
+      return new Response("w".repeat(3_000_000), { headers: { "content-type": "text/plain" } });
     if (pathname === "/form")
       return new Response("<title>Thanks</title>order 8", { headers: { "content-type": "text/html" } });
     return new Response("<title>Shop</title><form method=post action=/form><button>Buy</button></form>", {
@@ -78,6 +85,19 @@ test("what the site said to a write is in the record too, by script and by form"
   };
   await until(() => Boolean(textOf("order") && textOf("form")), 2_000);
   expect([textOf("order"), textOf("form")]).toEqual(['{"order":7}', "<title>Thanks</title>order 8"]);
+  // A long one is cut, and one that leads elsewhere does not get the words of the page it leads to.
+  await run(
+    "run",
+    "bun",
+    "-e",
+    page(
+      `await page.evaluate(async () => { for (const path of ["/long", "/moved"]) await fetch(path, { method: "POST" }).then((r) => r.text()); });`,
+    ),
+  );
+  await until(() => Boolean(textOf("long")), 2_000);
+  expect(textOf("long")).toBe(`${"w".repeat(2_000)}… (3000000 characters)`);
+  await Bun.sleep(300);
+  expect(textOf("moved")).toBe("/form");
   await run("close");
 }, 30_000);
 

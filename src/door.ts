@@ -137,7 +137,8 @@ export class Door {
     if (n) this.record.answered(n, status, this.secrets.hide(header("location")));
     const isEmpty = /^(?:204|205|3..)$/.test(String(status));
     if (isEmpty || STREAM.test(type) || !this.secrets.isNeeded(new URL(request.url).origin)) {
-      if (n && networkId && TEXT.test(type)) this.#texts.set(networkId, n);
+      // Where it leads to has the same name, but not the text of this one.
+      if (n && networkId && !isEmpty && TEXT.test(type)) this.#texts.set(networkId, n);
       return void (await this.#pass(requestId, status, responseHeaders));
     }
     // A link that saves its target asks without this header, which every visit to a page has.
@@ -188,9 +189,10 @@ export class Door {
     const n = this.#texts.get(networkId);
     this.#texts.delete(networkId);
     if (!n) return;
-    const text = fromBody(
-      await this.line.send<Body>("Network.getResponseBody", { requestId: networkId }, sessionId),
-    );
-    this.record.said(n, this.secrets.hide(toText(text)));
+    const text = await this.line
+      .send<Body>("Network.getResponseBody", { requestId: networkId }, sessionId)
+      .then((body) => toText(fromBody(body)))
+      .catch(() => "(not kept: too long, or its page is gone)");
+    this.record.said(n, this.secrets.hide(text));
   }
 }

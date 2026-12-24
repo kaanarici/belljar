@@ -19,21 +19,19 @@ export interface FirstPage {
  * takes too long; an error if it cannot be had, as nobody can do anything with a page of Chrome's that says so. */
 export async function goToFirst(
   line: Line,
-  targetId: string,
+  /** The room's own to the page. */
+  sessionId: string | undefined,
   start: string,
   record: RoomRecord,
 ): Promise<FirstPage | undefined> {
-  const { sessionId } = await line.send<{ sessionId: string }>("Target.attachToTarget", {
-    targetId,
-    flatten: true,
-  });
   const until = Date.now() + FIRST_PAGE_MS;
   const going = line.send<{ errorText?: string; isDownload?: boolean }>(
     "Page.navigate",
     { url: start },
     sessionId,
   );
-  const went = await Promise.race([going, Bun.sleep(FIRST_PAGE_MS)]);
+  const late = Bun.sleep(FIRST_PAGE_MS).then(() => undefined);
+  const went = await Promise.race([going, late]);
   if (went?.errorText && !went.isDownload) {
     const { url, why } = record.lastHeld ?? {};
     if (why === NOT_A_SITE)
@@ -43,11 +41,12 @@ export async function goToFirst(
   let found = "";
   for (; !found && !went?.isDownload && Date.now() < until; await Bun.sleep(10)) {
     // It fails while one document makes way for the next.
-    const answer = await line
+    const asked = line
       .send<{ result: { value?: string } }>("Runtime.evaluate", { expression: WHERE }, sessionId)
       .catch(() => undefined);
+    // A page that is busy does not answer.
+    const answer = await Promise.race([asked, late]);
     found = answer?.result.value ?? "";
   }
-  await line.send("Target.detachFromTarget", { sessionId });
   return found ? JSON.parse(found) : undefined;
 }
