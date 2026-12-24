@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# The main process of the container, with which all others end. When it is stopped, the server first closes its rooms,
+# which saves their logins. When only the server crashes, the rooms go on, and the next server finds them.
+trap 'stopped=1; kill "$server"' TERM INT
+while :; do
+  belljar serve --host 0.0.0.0 --close-rooms "$@" &
+  server=$!
+  wait "$server"
+  code=$?
+  # A signal interrupts `wait`, but the server is still closing its rooms.
+  while kill -0 "$server" 2>/dev/null; do
+    wait "$server"
+    code=$?
+  done
+  # It has been stopped, or it has said why it cannot start.
+  [ -z "$stopped" ] && [ "$code" -ne 0 ] && [ "$code" -ne 2 ] || exit "$code"
+  echo "{\"at\":\"$(date -u +%FT%TZ)\",\"event\":\"crashed\",\"why\":\"exit code $code\"}"
+  sleep 1
+done

@@ -14,11 +14,10 @@ RUN bun install --frozen-lockfile --production --backend=copyfile
 COPY bin ./bin
 COPY src ./src
 COPY page ./page
-RUN ln -s /opt/belljar/bin/belljar /usr/local/bin/belljar && useradd --create-home belljar && install -d -o belljar /data
+RUN ln -s /opt/belljar/bin/belljar /opt/belljar/bin/serve-in-container /usr/local/bin/ && useradd --create-home belljar && install -d -o belljar /data
 USER belljar
 ENV BELLJAR_HOME=/data
 VOLUME /data
 EXPOSE 8790
 HEALTHCHECK CMD curl -fsS http://127.0.0.1:8790 || exit 1
-# Rooms cannot outlive their container, so they are closed first, which saves their logins.
-ENTRYPOINT ["belljar", "serve", "--host", "0.0.0.0", "--close-rooms"]
+ENTRYPOINT ["serve-in-container"]
