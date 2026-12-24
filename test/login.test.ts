@@ -85,52 +85,25 @@ test("a room whose browser dies ends, and the login is as it was", async () => {
   await two("close");
 }, 60_000);
 
-test("of two rooms with one login at once, the one that did nothing does not undo the other's sign-in", async () => {
-  const [one, two, three] = [folder("signs-in"), folder("looks-on"), folder("finds")];
-  await Promise.all([one("open", start, "--login", "eve"), two("open", start, "--login", "eve")]);
+test("of rooms with one login the first saves it, and the others say from the start that they do not", async () => {
+  const [one, two, three] = [folder("first"), folder("second"), folder("third")];
+  expect(await one("open", start, "--login", "eve")).toContain('There is no saved login "eve" yet');
+  const second = await two("open", start, "--login", "eve");
+  expect(second).toContain('Another open room has the login "eve" too and will save it');
   await one("run", SIGN_IN);
   await one("close");
+  // Nobody signed in here, and it ends last.
   await two("close");
-  const last =
-    readFileSync(join(base, "looks-on", "record.jsonl"), "utf8")
-      .trim()
-      .split("\n")
-      .at(-1) ?? "";
-  expect(JSON.parse(last).login).toBe(
-    "saved as eve, with the page storage of another room that saved it meanwhile",
-  );
+  const log = readFileSync(join(base, "second", "requests.jsonl"), "utf8")
+    .trim()
+    .split("\n");
+  expect(JSON.parse(log.at(-1) ?? "").login).toEqual({
+    ...{ name: "eve", isSaved: false },
+    why: "another room was opened with it before",
+  });
   await three("open", start, "--login", "eve");
   expect(await three("run", SEE)).toBe("session=ada; remember=ada | ada | ada");
-  // Signing out is something done.
-  await three(
-    "run",
-    `bun -e 'import { context } from "belljar"; await context.clearCookies({ name: "session" });'`,
-  );
   await three("close");
-  await one("open", start, "--login", "eve");
-  expect(await one("run", SEE)).toBe("remember=ada | ada | ada");
-  await one("close");
-}, 60_000);
-
-test("rooms that end at the same moment all save what they changed", async () => {
-  const names = ["a", "b", "c", "d", "e"];
-  const all = names.map((name) => folder(`same-${name}`));
-  await Promise.all(all.map((one) => one("open", start, "--login", "many")));
-  await Promise.all(
-    all.map((one, i) =>
-      one(
-        "run",
-        `bun -e 'import { page } from "belljar"; await page.evaluate(() => { document.cookie = "from-${names[i]}=1; max-age=9999"; });'`,
-      ),
-    ),
-  );
-  await Promise.all(all.map((one) => one("close")));
-  const last = folder("same-last");
-  await last("open", start, "--login", "many");
-  expect((await last("run", SEE)).split(" | ")[0]?.split("; ").sort()).toEqual(
-    names.map((name) => `from-${name}=1`),
-  );
-  await last("close");
 }, 60_000);
 
 test("a login whose saving was cut off between old and new is whole again", async () => {
@@ -139,7 +112,7 @@ test("a login whose saving was cut off between old and new is whole again", asyn
   await one("run", SIGN_IN);
   await one("close");
   const place = join(base, "home", "logins", "zoe");
-  renameSync(place, `${place}.before~`);
+  renameSync(place, `${place}.old~`);
   await one("open", start, "--login", "zoe");
   expect(await one("run", SEE)).toBe("session=ada; remember=ada | ada | ada");
   await one("close");
@@ -162,6 +135,6 @@ test("a login that could not be saved is said, and the one before stays", async 
 
 test("a name for a login is a name, not a path", async () => {
   const one = folder("name");
-  for (const name of ["../x", "a/b", ".", ""])
+  for (const name of ["../x", "a/b", "."])
     await expect(one("open", start, "--login", name)).rejects.toThrow("Not a name for a login");
 }, 30_000);

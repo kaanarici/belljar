@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: Apache-2.0
+// The room's own connection to Chrome: a pipe with the DevTools protocol, on which a message ends with a zero byte.
+// Chrome lets every request pass once nobody listens there, so when this connection ends, the room has to end too.
+import type { Readable, Writable } from "node:stream";
+
+export type Params = Record<string, unknown>;
+export type Listener = (method: string, params: Params, sessionId: string) => void;
+export interface Pipe {
+  readonly to: Writable;
+  readonly from: Readable;
+}
+interface Waiting {
+  readonly resolve: (result: unknown) => void;
+  readonly reject: (error: Error) => void;
+}
+
+/** A request with an upload of some 200 MB. More would not fit into the memory of a small server. */
+const MAX_MESSAGE = 512 * 1024 * 1024;
+const LARGE = 1024 * 1024;
+
+/** Chrome tells what a request carries as text and as bytes. For large ones the bytes will do, for half the memory. */
+function withoutText(message: Buffer): Buffer {
+  if (message.length < LARGE || !message.subarray(0, 40).includes("Fetch.requestPaused")) return message;
+  // Neither can be in what a page wrote: there the quotes are escaped.
+  const [before, after] = ['"postData":"', '","hasPostData":'];
+  const from = message.indexOf(before);
+  const to = message.indexOf(after, from);
+  if (from < 0 || to < 0) return message;
+  return Buffer.concat([message.subarray(0, from + before.length), message.subarray(to)]);
+}
+
+export class DevTools {
+  readonly #listeners: Listener[] = [];
+  readonly #waiting = new Map<number, Waiting>();
+  readonly #ended = Promise.withResolvers<string | undefined>();
+  /** Once it is over; with the reason, if that is not Chrome's end. */
+  readonly ended = this.#ended.promise;
+  #isOver = false;
+  #lastId = 0;
+
+  constructor(private readonly pipe: Pipe) {
+    const { from, to } = pipe;
+    let parts: Buffer[] = [];
+    let size = 0;
+    from.on("data", (chunk: Buffer) => {
+      let rest = chunk;
+      for (let end = rest.indexOf(0); end >= 0 && !this.#isOver; end = rest.indexOf(0)) {
+        const message = Buffer.concat([...parts, rest.subarray(0, end)]);
+        rest = rest.subarray(end + 1);
+        parts = [];
+        size = 0;
+        this.#onMessage(withoutText(message).toString());
+      }
+      if (rest.length) parts.push(rest);
+      size += rest.length;
+      if (size > MAX_MESSAGE) this.#end("a page was to send more at once than a room can look through");
+    });
+    for (const event of ["close", "error"]) {
+      from.on(event, () => this.#end());
+      to.on(event, () => this.#end());
+    }
+  }
+
+  /** Every event of the browser and of each target it is attached to. */
+  listen(listener: Listener): void {
+    this.#listeners.push(listener);
+  }
+
+  send<Result = Params>(method: string, params: Params = {}, sessionId?: string): Promise<Result> {
+    this.#lastId += 1;
+    const id = this.#lastId;
+    return new Promise<Result>((resolve, reject) => {
+      if (this.#isOver) return reject(new Error("Chrome is gone"));
+      this.#waiting.set(id, { resolve: resolve as Waiting["resolve"], reject });
+      this.pipe.to.write(`${JSON.stringify({ id, method, params, sessionId })}\0`);
+    });
+  }
+
+  #onMessage(text: string): void {
+    const { id, method, params, result, error, sessionId = "" } = JSON.parse(text);
+    if (id === undefined) {
+      for (const listener of this.#listeners) listener(method, params, sessionId);
+      return;
+    }
+    const waiting = this.#waiting.get(id);
+    this.#waiting.delete(id);
+    if (error) waiting?.reject(new Error(error.message));
+    else waiting?.resolve(result);
+  }
+
+  #end(why?: string): void {
+    if (this.#isOver) return;
+    this.#isOver = true;
+    for (const { reject } of this.#waiting.values()) reject(new Error("Chrome is gone"));
+    this.#ended.resolve(why);
+  }
+}

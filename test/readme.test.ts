@@ -3,7 +3,7 @@
 import { afterAll, expect, test } from "bun:test";
 import { chmodSync, cpSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { PLAYWRIGHT } from "../src/shell.ts";
+import { PLAYWRIGHT } from "../src/sandbox/index.ts";
 import { newBase } from "./help.ts";
 
 const base = newBase();
@@ -99,7 +99,7 @@ test("a server", async () => {
     await shell("server", at([block("belljar serve &"), wait, block("-X POST localhost")].join("\n"))),
   );
   expect(Object.keys(opened)).toEqual(
-    expect.arrayContaining(["link", "browser", "about", "secrets", "page", "until"]),
+    expect.arrayContaining(["link", "browser", "instructions", "secrets", "page", "until"]),
   );
   const script = 'import { page } from "belljar"; await Bun.write("result.csv", await page.title());';
   const said = await shell(

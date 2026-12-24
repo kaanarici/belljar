@@ -2,17 +2,23 @@
 // Rooms for others, over HTTP. Whoever has a key opens rooms; each room is one link, and whoever has the link has that
 // room and nothing else. The server itself remembers nothing: rooms are processes of their own and outlast it.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { aboutRoom } from "./about.ts";
-import { type Asked, readAsked } from "./asked.ts";
-import { RECORD } from "./folder.ts";
-import { HOME } from "./home.ts";
-import { forgetLogin, isLoginName, listLogins } from "./login.ts";
-import { makePlace, startProgram, stop } from "./programs.ts";
-import { readEntries, sinceThen } from "./record.ts";
-import { endRoom, findRoom, homeOf, listRooms, type RoomState, startRoom } from "./rooms.ts";
-import { type Pipe, pipes, showPage } from "./show.ts";
+import { liveViewPage, type Pipe, websocketPipes } from "./browser/live-view.ts";
+import { forgetLogin, isLoginName, listLogins } from "./browser/saved-login.ts";
+import { instructions } from "./instructions.ts";
+import { parseRequest, type RoomRequest } from "./options.ts";
+import { makeProgramsFolder, startProgram, stop } from "./sandbox/programs.ts";
+import { HOME } from "./storage/home.ts";
+import { lastRoomIn, REQUEST_LOG, summaryFrom } from "./storage/request-log.ts";
+import {
+  endRoom,
+  findRoom,
+  homeOf,
+  listRooms,
+  type RoomState,
+  startRoom,
+} from "./supervision/room-process.ts";
 
 interface ServerOptions {
   /** Each opens rooms: with two, one can be replaced while the other still works. */
@@ -28,18 +34,22 @@ interface ServerOptions {
   readonly keep: number;
 }
 
+const HOUR_MS = 3_600_000;
+const MAX_UPLOAD = 4 * 1024 ** 3;
+
 const digest = (text: string) => createHash("sha256").update(text).digest("base64url");
 /** A room's name on this computer. The link cannot be told from it. */
 const idOf = (token: string) => digest(token).slice(0, 16);
 const folderOf = (id: string) => join(HOME, "folders", id);
 /** Not in the room's folder: whoever watches is to see what the room made, not a program in it. */
-const filmOf = (id: string) => join(HOME, "films", id);
+const recordingOf = (id: string) => join(HOME, "recordings", id);
 /** Removes what a closed room left. */
-const forget = (id: string) => {
-  for (const place of [folderOf(id), filmOf(id)]) rmSync(place, { recursive: true, force: true });
+const forgetRoom = (id: string) => {
+  for (const place of [folderOf(id), recordingOf(id)]) rmSync(place, { recursive: true, force: true });
 };
+
 /** An extension that the owner of this server put there. */
-function extensionOf(name: string): string {
+function extensionFolder(name: string): string {
   const place = join(HOME, "extensions", name);
   if (!isLoginName(name) || !existsSync(join(place, "manifest.json")))
     throw new Error(
@@ -47,35 +57,48 @@ function extensionOf(name: string): string {
     );
   return realpathSync(place);
 }
-const DAY_MS = 24 * 3_600_000;
-const say = (status: number, error: string) => Response.json({ error }, { status });
 
-/** A proxy in front of this one may have taken the TLS off. */
-const askedAt = ({ headers }: Request) =>
-  `${headers.get("x-forwarded-proto") ?? "http"}://${headers.get("host")}`;
-
+const problem = (status: number, error: string, headers?: Record<string, string>) =>
+  Response.json({ error }, { status, headers });
+const done = () => new Response(null, { status: 204 });
+const notFound = () => problem(404, "Not found");
 const inputOf = ({ body }: Request) => (body ? new Response(body) : "ignore");
 /** Ends a program with the request it is for. */
 const endWith = ({ signal }: Request, { pid }: { pid: number }) =>
   signal.addEventListener("abort", () => stop(pid));
 
-/** Lines of JSON: {"out"} and {"err"} as they come, {"exit", "room"} last. */
+/** Output as text while it is one, and from the first byte that is none in base64: {"out"} or {"out", "base64"}. */
+async function* encodeOutput(name: "out" | "err", from: ReadableStream<Uint8Array>): AsyncGenerator<object> {
+  let isText = true;
+  let rest: Buffer = Buffer.alloc(0);
+  for await (const chunk of from) {
+    const bytes: Buffer = Buffer.concat([rest, chunk]);
+    // A character may come in two pieces: up to three bytes wait for the next.
+    const lead = bytes.subarray(-3).findLastIndex((byte) => byte >= 0xc0);
+    const end: number = isText && lead >= 0 ? bytes.length - Math.min(3, bytes.length) + lead : bytes.length;
+    const whole: string = bytes.subarray(0, end).toString();
+    isText &&= !whole.includes("\ufffd");
+    rest = isText ? bytes.subarray(end) : Buffer.alloc(0);
+    if (!isText) yield { [name]: bytes.toString("base64"), base64: true };
+    else if (whole) yield { [name]: whole };
+  }
+  if (rest.length) yield { [name]: rest.toString("base64"), base64: true };
+}
+
+/** Lines of JSON: what the command prints as it comes, and {"exit", "room"} last. */
 function run(state: RoomState, command: string, request: Request): Response {
-  const recordFile = join(state.shell.folder, RECORD);
-  const size = statSync(recordFile).size;
+  const summary = summaryFrom(join(state.sandbox.folder, REQUEST_LOG));
   const child = startProgram(state, ["/bin/sh", "-c", command], inputOf(request), "pipe");
   endWith(request, child);
   const lines = new ReadableStream<string>({
     async start(to) {
+      const say = (line: object) => to.enqueue(`${JSON.stringify(line)}\n`);
       const pass = async (name: "out" | "err", from: ReadableStream<Uint8Array>) => {
-        const decoder = new TextDecoder();
-        for await (const chunk of from)
-          to.enqueue(`${JSON.stringify({ [name]: decoder.decode(chunk, { stream: true }) })}\n`);
+        for await (const line of encodeOutput(name, from)) say(line);
       };
       await Promise.all([pass("out", child.stdout), pass("err", child.stderr)]);
       const exit = await child.exited;
-      const room = await sinceThen(recordFile, size, state.until);
-      to.enqueue(`${JSON.stringify({ exit, room })}\n`);
+      say({ exit, room: await summary(state.until) });
       to.close();
     },
     cancel: () => stop(child.pid),
@@ -85,16 +108,15 @@ function run(state: RoomState, command: string, request: Request): Response {
   });
 }
 
-/** Files are read and written as a program in the room would: what it cannot reach, this cannot either. */
-async function files(room: Pick<RoomState, "shell" | "home">, path: string, request: Request) {
-  if (request.method === "PUT") {
-    const write = 'mkdir -p "$(dirname "$1")" && cat > "$1"';
-    const child = startProgram(room, ["/bin/sh", "-c", write, "sh", path], inputOf(request), "pipe");
-    endWith(request, child);
-    return (await child.exited)
-      ? say(409, (await new Response(child.stderr).text()).trim())
-      : new Response(null, { status: 204 });
-  }
+type FileAccess = Pick<RoomState, "sandbox" | "home">;
+// Files are read and written as a program in the room would: what it cannot reach, these cannot either.
+async function writeFile(room: FileAccess, path: string, request: Request): Promise<Response> {
+  const write = 'mkdir -p "$(dirname "$1")" && cat > "$1"';
+  const child = startProgram(room, ["/bin/sh", "-c", write, "sh", path], inputOf(request), "pipe");
+  endWith(request, child);
+  return (await child.exited) ? problem(409, (await new Response(child.stderr).text()).trim()) : done();
+}
+async function readFile(room: FileAccess, path: string, request: Request): Promise<Response> {
   // Another kind of file, such as a pipe, may never end.
   const read =
     'if [ -d "$1" ]; then ls -1p "$1"; elif [ -e "$1" ] && [ ! -f "$1" ]; then echo "$1: not a file" >&2; exit 1; else cat "$1"; fi';
@@ -106,122 +128,188 @@ async function files(room: Pick<RoomState, "shell" | "home">, path: string, requ
   if (first.done && (await child.exited)) {
     const why = (await new Response(child.stderr).text()).trim();
     const hint = "A download is there once it is complete: in Playwright, after `await download.failure()`";
-    return say(404, path.startsWith("./downloads/") ? `${why}. ${hint}` : why);
+    return problem(404, path.startsWith("./downloads/") ? `${why}. ${hint}` : why);
   }
-  return new Response(
-    new ReadableStream({
-      start: (to) => (first.value ? to.enqueue(first.value) : to.close()),
-      async pull(to) {
-        const { done, value } = await reader.read();
-        if (done) to.close();
-        else to.enqueue(value);
-      },
-      cancel: () => stop(child.pid),
-    }),
-    { headers: { "content-type": "application/octet-stream" } },
-  );
+  const stream = new ReadableStream({
+    start: (to) => (first.value ? to.enqueue(first.value) : to.close()),
+    async pull(to) {
+      const { done, value } = await reader.read();
+      if (done) to.close();
+      else to.enqueue(value);
+    },
+    cancel: () => stop(child.pid),
+  });
+  return new Response(stream, { headers: { "content-type": "application/octet-stream" } });
 }
 
-const about = ({ note, until }: RoomState) => ({ note, until: new Date(until).toISOString() });
+/** The recording, at …/recording/ so that its pictures are beside it. */
+function recording(id: string, name: string, url: URL): Response {
+  if (!existsSync(recordingOf(id))) return problem(404, "This room has no recording");
+  if (!name && !url.pathname.endsWith("/")) return Response.redirect(`${url.pathname}/`, 302);
+  if (name === REQUEST_LOG) return new Response(Bun.file(join(folderOf(id), name)));
+  if (!/^(?:\d+\.jpg|\w+\.js)?$/.test(name)) return notFound();
+  return new Response(Bun.file(join(recordingOf(id), name || "index.html")));
+}
 
+const inList = ({ note, until }: RoomState) => ({ note, until: new Date(until).toISOString() });
 async function end(state: RoomState): Promise<Response> {
   const trouble = await endRoom(state);
-  return trouble ? Response.json({ trouble }) : new Response(null, { status: 204 });
+  return trouble ? Response.json({ trouble }) : done();
 }
 
-/** The film, at …/film/ so that its pictures are beside it. */
-function film(id: string, name: string, url: URL): Response {
-  if (!existsSync(filmOf(id))) return say(404, "This room has no film");
-  if (!name && !url.pathname.endsWith("/")) return Response.redirect(`${url.pathname}/`, 302);
-  if (name === RECORD) return new Response(Bun.file(join(folderOf(id), name)));
-  if (!/^(?:\d+\.jpg|\w+\.js)?$/.test(name)) return say(404, "Not found");
-  return new Response(Bun.file(join(filmOf(id), name || "index.html")));
+/** The folders of closed rooms, for as long as they are kept. */
+class ClosedRooms {
+  /** Where programs are written down that read what a closed room left. */
+  readonly #home = join(HOME, "reading");
+
+  constructor(private readonly keepDays: number) {
+    makeProgramsFolder(this.#home);
+    this.#tidy();
+    setInterval(() => this.#tidy(), HOUR_MS).unref();
+  }
+  /** A folder's time is that of its log, which its room wrote last. */
+  #tidy(): void {
+    const place = join(HOME, "folders");
+    mkdirSync(place, { recursive: true, mode: 0o700 });
+    for (const id of readdirSync(place)) {
+      const log = statSync(join(place, id, REQUEST_LOG), { throwIfNoEntry: false });
+      const { mtimeMs } = log ?? statSync(join(place, id));
+      if (Date.now() - mtimeMs > this.keepDays * 24 * HOUR_MS && !findRoom(homeOf(id))) forgetRoom(id);
+    }
+  }
+  /** To read only, whether its room is open, ending or closed. */
+  read(id: string, path: string, request: Request): Promise<Response> | Response {
+    const folder = folderOf(id);
+    if (!existsSync(folder)) return problem(404, "There is no such room");
+    return readFile({ sandbox: { folder, readOnly: [folder], env: {} }, home: this.#home }, path, request);
+  }
+  answer(id: string, what: string | undefined, path: string, { method }: Request): Response {
+    const folder = folderOf(id);
+    if (!existsSync(folder)) return problem(404, "There is no such room");
+    // Ending it again changes nothing. Only asking for its files does away with them, all of them.
+    if (method === "DELETE" && !what) return done();
+    if (method === "DELETE" && what === "files" && path === "./") {
+      forgetRoom(id);
+      return done();
+    }
+    const why = lastRoomIn(join(folder, REQUEST_LOG))?.why ?? "it failed";
+    return problem(410, `This room is closed: ${why}. Its files can still be read`);
+  }
 }
 
 export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, keep }: ServerOptions) {
+  const closedRooms = new ClosedRooms(keep);
+  /** Rooms on their way: they are not in the list yet. */
+  const opening = new Set<string>();
   const isKey = (request: Request) => {
     const given = digest(request.headers.get("authorization")?.replace(/^Bearer /i, "") ?? "");
     return keys.some((key) => timingSafeEqual(Buffer.from(given), Buffer.from(digest(key))));
   };
-  /** Files of rooms that ended long ago. A folder's time is that of its record, which its room wrote last. */
-  const tidy = () => {
-    const place = join(HOME, "folders");
-    mkdirSync(place, { recursive: true, mode: 0o700 });
-    for (const id of readdirSync(place)) {
-      const record = statSync(join(place, id, RECORD), { throwIfNoEntry: false });
-      const { mtimeMs } = record ?? statSync(join(place, id));
-      if (Date.now() - mtimeMs > keep * DAY_MS && !findRoom(homeOf(id))) forget(id);
-    }
-  };
-  tidy();
-  /** Where programs are written down that read what a closed room left. */
-  const reading = join(HOME, "reading");
-  makePlace(reading);
-  setInterval(tidy, 3_600_000).unref();
-  /** What a closed room left can be read, until somebody is done with it or its days are over. */
-  const afterwards = (id: string, what: string | undefined, path: string, request: Request) => {
-    const { method } = request;
-    const folder = folderOf(id);
-    if (!existsSync(folder)) return say(404, "There is no such room");
-    if (method === "DELETE" && (!what || (what === "files" && path === "./"))) {
-      // Ending it again changes nothing: only asking for that does away with its files, all of them.
-      if (what) forget(id);
-      return new Response(null, { status: 204 });
-    }
-    const last = readEntries(readFileSync(join(folder, RECORD), "utf8")).findLast(({ room }) => room);
-    return say(410, `This room is closed: ${last?.why ?? "it failed"}. Its files can still be read`);
-  };
-  /** Rooms on their way: they are not in the list yet. */
-  const opening = new Set<string>();
+  /** A proxy in front of this server may have taken the TLS off. */
+  const askedAt = ({ headers }: Request) =>
+    `${headers.get("x-forwarded-proto") ?? "http"}://${headers.get("host")}`;
+
   const open = async (request: Request): Promise<Response> => {
-    let asked: Asked;
+    const isFull = new Set([...listRooms().map(([id]) => id), ...opening]).size >= rooms;
+    if (isFull) return problem(503, `All ${rooms} rooms are taken`, { "retry-after": "10" });
+    let asked: RoomRequest;
+    let extensionOptions = {};
     try {
-      asked = readAsked(await request.json().catch(() => undefined));
+      asked = parseRequest(await request.json().catch(() => undefined));
+      if (asked.extension) extensionOptions = { extensionFolder: extensionFolder(asked.extension) };
     } catch (error) {
-      return say(400, (error as Error).message);
+      return problem(400, (error as Error).message);
     }
-    if (new Set([...listRooms().map(([id]) => id), ...opening]).size >= rooms)
-      return Response.json(
-        { error: `All ${rooms} rooms are taken` },
-        { status: 503, headers: { "retry-after": "10" } },
-      );
     const token = randomBytes(24).toString("base64url");
     const id = idOf(token);
+    const folder = folderOf(id);
+    const { recording, extension, ...rest } = asked;
     opening.add(id);
     try {
-      const folder = folderOf(id);
       mkdirSync(folder, { recursive: true, mode: 0o700 });
       const room = await startRoom({
-        ...asked,
-        film: asked.film ? filmOf(id) : undefined,
-        extension: asked.extension && extensionOf(asked.extension),
-        folder,
-        home: homeOf(id),
-        mayBePrivate,
+        ...rest,
+        ...extensionOptions,
+        ...(recording && { recordingFolder: recordingOf(id) }),
+        ...{ folder, home: homeOf(id), mayBePrivate },
       });
-      const { until, page, shell } = room;
+      const { page, refused, sandbox } = room;
       const link = `${address ?? askedAt(request)}/r/${token}`;
+      const placeholders = (asked.secrets ?? []).map(({ name }) => [name, sandbox.env[name]]);
       return Response.json(
         {
           link,
           browser: `${link.replace(/^http/, "ws")}/browser`,
           // None yet if it takes long.
           page: page ?? null,
-          refused: room.refused,
-          // What to type for each secret: the variables of the room.
-          secrets: Object.fromEntries((asked.secrets ?? []).map(({ name }) => [name, shell.env[name]])),
+          refused,
+          // What to type for each: the variables of the room.
+          secrets: Object.fromEntries(placeholders),
           // Either somebody works in the room, or an extension does.
-          ...(asked.extension
-            ? { inside: shell.env.BROWSER }
-            : { about: aboutRoom(asked, "The run command", room) }),
-          until: new Date(until).toISOString(),
+          ...(extension
+            ? { inside: sandbox.env.BROWSER }
+            : { instructions: instructions(asked, "The run command", room) }),
+          until: inList(room).until,
         },
         { status: 201 },
       );
     } catch (error) {
-      return say(400, (error as Error).message);
+      // What was asked for is right, but its site or this computer does not give it.
+      return problem(502, (error as Error).message);
     } finally {
       opening.delete(id);
+    }
+  };
+
+  /** /rooms and /logins, for whoever has a key. */
+  const manage = async (request: Request, area: string, name?: string): Promise<Response> => {
+    if (!isKey(request)) return problem(401, "Send the server's key: Authorization: Bearer …");
+    const { method } = request;
+    if (area === "rooms" && !name) {
+      if (method === "POST") return open(request);
+      const all = listRooms().map(([id, state]) => ({ id, ...inList(state) }));
+      return method === "GET" ? Response.json({ rooms: all, most: rooms }) : notFound();
+    }
+    if (area === "logins" && !name)
+      return method === "GET" ? Response.json({ logins: listLogins() }) : notFound();
+    if (method !== "DELETE" || !name) return notFound();
+    if (area === "rooms") {
+      const state = findRoom(homeOf(name));
+      return state ? end(state) : problem(404, "No such room is open");
+    }
+    if (!listLogins().includes(name)) return problem(404, "No such login");
+    return forgetLogin(name)
+      ? done()
+      : problem(409, "An open room has this login and will save it: end that first");
+  };
+
+  /** What can be done with an open room, for whoever has its link. */
+  const use = (request: Request, state: RoomState, what: string | undefined, path: string, url: URL) => {
+    const { method } = request;
+    switch (`${method} ${what ?? ""}`) {
+      case "GET ":
+        return Response.json(inList(state));
+      case "DELETE ":
+        return end(state);
+      case "GET show":
+        return liveViewPage();
+      case "PUT files":
+        // Without the browser, which writing a file has no use for.
+        return writeFile({ ...state, sandbox: { ...state.sandbox, browser: undefined } }, path, request);
+      case "DELETE files":
+        return problem(409, "The room is still open: end it first");
+      case "POST run": {
+        if (state.hasExtension)
+          return problem(409, "No programs run in a room with an extension: they could do all that it may");
+        const command = url.searchParams.get("command");
+        if (command) return run(state, command, request);
+        return problem(
+          400,
+          "What to run goes into the address: /run?command=bun%20job.ts. The body is its input",
+        );
+      }
+      default:
+        return notFound();
     }
   };
 
@@ -229,67 +317,32 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
     hostname: host,
     port,
     idleTimeout: 0,
-    maxRequestBodySize: 4 * 1024 ** 3,
+    maxRequestBodySize: MAX_UPLOAD,
     async fetch(request, server) {
       const url = new URL(request.url);
-      const [, area, name = "", what, ...rest] = url.pathname.split("/");
-      const { method } = request;
+      const [area, name, what, ...rest] = url.pathname.split("/").slice(1).map(decodeURIComponent);
       if (!area) return new Response("Belljar\n");
-      if (area === "rooms" || area === "logins") {
-        if (!isKey(request)) return say(401, "Send the server's key: Authorization: Bearer …");
-        if (method === "GET" && !name)
-          return Response.json(
-            area === "rooms"
-              ? { rooms: listRooms().map(([id, state]) => ({ id, ...about(state) })), most: rooms }
-              : { logins: listLogins() },
-          );
-        if (area === "rooms" && method === "POST") return open(request);
-        if (method !== "DELETE" || !name) return say(404, "Not found");
-        if (area === "rooms") {
-          const state = findRoom(homeOf(name));
-          return state ? end(state) : say(404, "No such room is open");
-        }
-        const login = decodeURIComponent(name);
-        if (!isLoginName(login) || !listLogins().includes(login)) return say(404, "No such login");
-        forgetLogin(login);
-        return new Response(null, { status: 204 });
-      }
-      if (area !== "r") return say(404, "Not found");
+      if (area === "rooms" || area === "logins") return what ? notFound() : manage(request, area, name);
+      if (area !== "r" || !name) return notFound();
       const id = idOf(name);
+      if (what === "recording") return recording(id, rest.join("/"), url);
+      const path = `./${rest.join("/")}`;
+      if (what === "files" && request.method === "GET") return closedRooms.read(id, path, request);
       const state = findRoom(homeOf(id));
-      const path = `./${rest.map(decodeURIComponent).join("/")}`;
-      if (what === "film") return film(id, rest.join("/"), url);
-      // Whether the room is open, ending or closed: its files are there to be read.
-      if (what === "files" && method === "GET") {
-        const folder = folderOf(id);
-        if (!existsSync(folder)) return say(404, "There is no such room");
-        return files({ shell: { folder, readOnly: [folder], env: {} }, home: reading }, path, request);
-      }
-      if (!state) return afterwards(id, what, path, request);
-      if (what === "show") return showPage();
+      if (!state) return closedRooms.answer(id, what, path, request);
+      if (rest.length && what !== "files") return notFound();
       if (what === "browser" || what === "person") {
-        const data: Pipe = { address: state[what], early: [] };
-        return server.upgrade(request, { data })
-          ? undefined
-          : say(426, "Connect to this with Playwright or Puppeteer, over CDP");
+        const data: Pipe = {
+          address: what === "browser" ? state.ownerAddress : state.personAddress,
+          early: [],
+        };
+        if (server.upgrade(request, { data })) return undefined;
+        return problem(426, "Connect to this with Playwright or Puppeteer, over CDP");
       }
-      if (what === "run" && method === "POST") {
-        if (state.hasExtension)
-          return say(409, "No programs run in a room with an extension: they could do all that it may");
-        const command = url.searchParams.get("command");
-        return command
-          ? run(state, command, request)
-          : say(400, "What to run goes into the address: /run?command=bun%20job.ts. The body is its input");
-      }
-      if (what === "files" && method === "DELETE") return say(409, "The room is still open: end it first");
-      if (what === "files")
-        return files({ ...state, shell: { ...state.shell, browser: undefined } }, path, request);
-      if (what || !/^(?:GET|DELETE)$/.test(method)) return say(404, "Not found");
-      if (method === "DELETE") return end(state);
-      return Response.json(about(state));
+      return use(request, state, what, path, url);
     },
-    websocket: pipes(),
+    websocket: websocketPipes(),
     // An address with a wrong % in it, for one.
-    error: (error) => say(400, error.message),
+    error: (error) => problem(400, error.message),
   });
 }

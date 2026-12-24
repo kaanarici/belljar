@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: Apache-2.0
+// Which commands of the DevTools protocol a program may send. All that a page can do is allowed. What reaches past the
+// page is not: this computer's files, other proxies, the room's own request gate.
+
+/** Domains that concern one page. */
+const PAGE_DOMAINS = new Set(
+  `Accessibility Animation Audits CSS CacheStorage Console DOM DOMDebugger DOMSnapshot DOMStorage Debugger Emulation
+  EventBreakpoints Fetch HeapProfiler IO IndexedDB Input Inspector LayerTree Log Media Memory Network Overlay Page
+  Performance PerformanceTimeline Preload Profiler Runtime Security ServiceWorker Storage WebAudio WebAuthn
+  WebMCP`.split(/\s+/),
+);
+const BROWSER_COMMANDS = new Set(
+  `Browser.getVersion Browser.getWindowForTarget Browser.getWindowBounds Browser.setWindowBounds Browser.setPermission
+  Browser.grantPermissions Browser.resetPermissions Browser.setDownloadBehavior Browser.cancelDownload Browser.close
+  Target.getTargets Target.getTargetInfo Target.getBrowserContexts Target.createBrowserContext Target.createTarget
+  Target.disposeBrowserContext Target.setDiscoverTargets Target.setAutoAttach Target.autoAttachRelated
+  Target.attachToTarget Target.attachToBrowserTarget Target.detachFromTarget Target.activateTarget
+  Target.closeTarget`.split(/\s+/),
+);
+/** They load past the request gate, believe any certificate, or write files elsewhere. */
+const REFUSED = new Set(
+  `Network.loadNetworkResource Security.setIgnoreCertificateErrors Security.handleCertificateError
+  Security.setOverrideCertificateErrors Page.setDownloadBehavior`.split(/\s+/),
+);
+const WEB_PAGE = /^(?:https?|about|data|blob):/i;
+const EXTENSION_PAGE = /^chrome-extension:/i;
+
+interface Command {
+  readonly method: string;
+  readonly params: Readonly<Record<string, unknown>>;
+  /** Whether it is for the whole browser and not for a page. */
+  readonly isForBrowser: boolean;
+  /** Whether the room has an extension, which whoever drives it has to find. */
+  readonly hasExtension: boolean;
+}
+
+/** Why a command is refused; undefined if it is not. */
+export function whyRefused({ method, params, isForBrowser, hasExtension }: Command): string | undefined {
+  const [domain = ""] = method.split(".");
+  // For the whole browser, Fetch is how the room itself holds requests.
+  const isKnown = PAGE_DOMAINS.has(domain)
+    ? domain !== "Fetch" || !isForBrowser
+    : BROWSER_COMMANDS.has(method);
+  const isAboutExtension = hasExtension && method === "Extensions.getExtensions";
+  if (REFUSED.has(method) || !(isKnown || isAboutExtension)) return `${method} reaches out of the room`;
+  if (method === "Target.setAutoAttach" || method === "Target.attachToTarget") {
+    const isDetaching = params.autoAttach === false;
+    return params.flatten === true || isDetaching ? undefined : `${method} needs flatten: true`;
+  }
+  if ((method === "Page.navigate" || method === "Target.createTarget") && params.url) {
+    const url = String(params.url);
+    const isPage = WEB_PAGE.test(url) || (hasExtension && EXTENSION_PAGE.test(url));
+    return isPage ? undefined : `${url} is not a page of the web`;
+  }
+  const { files } = (params.data ?? {}) as { files?: unknown[] };
+  if (method === "Input.dispatchDragEvent" && files?.length)
+    return "A drag cannot carry files: set them on the page's file input";
+  return undefined;
+}

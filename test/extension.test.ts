@@ -75,44 +75,41 @@ const open = async (body: object) => {
   return [answer.status, await answer.json()];
 };
 
-for (const readOnly of [false, true])
-  test(`an extension drives its room${readOnly ? ", also one that only reads" : ""}, and what it asks for passes the door`, async () => {
-    const [status, room] = await open({ extension: "helper", readOnly });
-    expect([status, room.about]).toEqual([201, undefined]);
-    const send = await line(room.browser);
-    expect(await send("Extensions.getExtensions")).toMatchObject({ extensions: [{ name: "Helper" }] });
-    const { targetInfos } = await send("Target.getTargets");
-    const { targetId } = targetInfos.find(({ type }: { type: string }) => type === "service_worker");
-    const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
-    const helper = async (expression: string) => {
-      const asked = { expression, awaitPromise: true, returnByValue: true };
-      const { result } = await send("Runtime.evaluate", asked, sessionId);
-      return result.value ?? result.description;
-    };
-    // Its worker is there before its script has run.
-    for (let i = 0; i < 100 && (await helper("typeof titleBy")) !== "function"; i++) await Bun.sleep(20);
-    expect(await helper(`titleBy("${room.inside}")`)).toBe("Shop");
-    got.length = 0;
-    expect(await helper(`ask("${start}order", "POST")`)).toBe(readOnly ? "refused" : 200);
-    expect(await helper(`ask("http://localhost:${site.port}/elsewhere")`)).toBe("refused");
-    expect(got).toEqual(readOnly ? [] : ["POST /order"]);
-    const record = await (await fetch(`${room.link}/files/record.jsonl`)).text();
-    expect(record).toContain(
-      readOnly ? `"refused":"POST ${start}order"` : `"method":"POST","url":"${start}order"`,
-    );
-    expect(record).toContain(`"refused":"GET http://localhost:${site.port}/elsewhere"`);
-    // Its line to the browser is not one that leaves.
-    expect(record).not.toContain("SOCKET");
-    // A program could do through it all that it may.
-    const run = await fetch(`${room.link}/run?command=true`, { method: "POST" });
-    expect([run.status, await run.text()]).toEqual([
-      409,
-      expect.stringContaining("No programs run in a room with an extension"),
-    ]);
-    await fetch(room.link, { method: "DELETE" });
-  }, 30_000);
+test("an extension drives its room, and what it asks for passes the request gate", async () => {
+  const [status, room] = await open({ extension: "helper" });
+  expect([status, room.instructions]).toEqual([201, undefined]);
+  const send = await line(room.browser);
+  expect(await send("Extensions.getExtensions")).toMatchObject({ extensions: [{ name: "Helper" }] });
+  const { targetInfos } = await send("Target.getTargets");
+  const { targetId } = targetInfos.find(({ type }: { type: string }) => type === "service_worker");
+  const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+  const helper = async (expression: string) => {
+    const asked = { expression, awaitPromise: true, returnByValue: true };
+    const { result } = await send("Runtime.evaluate", asked, sessionId);
+    return result.value ?? result.description;
+  };
+  // Its worker is there before its script has run.
+  for (let i = 0; i < 100 && (await helper("typeof titleBy")) !== "function"; i++) await Bun.sleep(20);
+  expect(await helper(`titleBy("${room.inside}")`)).toBe("Shop");
+  got.length = 0;
+  expect(await helper(`ask("${start}order", "POST")`)).toBe(200);
+  expect(await helper(`ask("http://localhost:${site.port}/elsewhere")`)).toBe("refused");
+  expect(got).toEqual(["POST /order"]);
+  const record = await (await fetch(`${room.link}/files/requests.jsonl`)).text();
+  expect(record).toContain(`"method":"POST","url":"${start}order"`);
+  expect(record).toContain(`"refused":"GET http://localhost:${site.port}/elsewhere"`);
+  // Its line to the browser is not one that leaves.
+  expect(record).not.toContain("SOCKET");
+  // A program could do through it all that it may.
+  const run = await fetch(`${room.link}/run?command=true`, { method: "POST" });
+  expect([run.status, await run.text()]).toEqual([
+    409,
+    expect.stringContaining("No programs run in a room with an extension"),
+  ]);
+  await fetch(room.link, { method: "DELETE" });
+}, 30_000);
 
-test("an extension comes before the door: it sees no secret, and where it leads a request is looked at anew", async () => {
+test("an extension comes before the request gate: it sees no secret, and where it leads a request is looked at anew", async () => {
   const value = "correct-horse-7";
   const secrets = [{ name: "PW", site: `${start}login`, value }];
   const [, room] = await open({ extension: "helper", secrets });

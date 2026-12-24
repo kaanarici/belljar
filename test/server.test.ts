@@ -100,16 +100,16 @@ test("a program elsewhere drives the room's browser with Playwright, and its sec
     true,
     true,
   ]);
-  const { out: standIn, err } = await run(link, "printf %s $PASSWORD");
-  expect(standIn + err).toMatch(/^PASSWORD_\w+$/);
+  const { out: placeholder, err } = await run(link, "printf %s $PASSWORD");
+  expect(placeholder + err).toMatch(/^PASSWORD_\w+$/);
   // Whoever types from elsewhere has it from the answer.
-  expect(room.secrets).toEqual({ PASSWORD: standIn });
+  expect(room.secrets).toEqual({ PASSWORD: placeholder });
   const browser = await chromium.connectOverCDP(address);
   const page = browser.contexts()[0]!.pages()[0]!;
   expect(await page.title()).toBe("Site /");
   await page.evaluate(
     (password) => fetch("/in", { method: "POST", body: new URLSearchParams({ password }) }),
-    standIn,
+    placeholder,
   );
   expect(got.at(-1)).toBe(`password=${VALUE}`);
   await browser.close();
@@ -161,7 +161,7 @@ test("files go in and out, and only those a program in the room could reach", as
   expect((await fetch(`${link}/files/in/a%20b.bin`, { method: "PUT", body: bytes })).status).toBe(204);
   expect(new Uint8Array(await (await fetch(`${link}/files/in/a%20b.bin`)).arrayBuffer())).toEqual(bytes);
   expect(await (await fetch(`${link}/files/`)).text()).toContain("in/\n");
-  expect(await (await fetch(`${link}/files/record.jsonl`)).text()).toContain(start);
+  expect(await (await fetch(`${link}/files/requests.jsonl`)).text()).toContain(start);
   expect((await fetch(`${link}/files/none`)).status).toBe(404);
   // Whoever sends the command as the body would otherwise hear that all went well.
   const nothing = await fetch(`${link}/run`, { method: "POST", body: "echo hi" });
@@ -172,7 +172,7 @@ test("files go in and out, and only those a program in the room could reach", as
     `${link}/files/${encodeURIComponent(`../../../../../../../../../..${base}/home`)}`,
   );
   expect((await above.text()).trim()).not.toContain("rooms");
-  expect((await fetch(`${link}/files/record.jsonl`, { method: "PUT", body: "gone" })).status).toBe(409);
+  expect((await fetch(`${link}/files/requests.jsonl`, { method: "PUT", body: "gone" })).status).toBe(409);
   // A pipe never ends by itself: whoever reads it would wait for good.
   await run(link, "mkfifo pipe");
   expect((await fetch(`${link}/files/pipe`)).status).toBe(404);
@@ -218,10 +218,10 @@ test("a server's own computer and network are no site of its rooms unless it say
   }
   careful.kill();
   expect(said).toEqual([
-    "400 The room did not open: 127.0.0.1 is this computer. A server started with --private lets rooms reach it",
-    "400 The room did not open: localhost is this computer. A server started with --private lets rooms reach it",
-    "400 The room did not open: 169.254.169.254 is inside this network",
-    "400 The room did not open: 10.0.0.1 is inside this network",
+    "502 The room did not open: 127.0.0.1 is this computer. A server started with --private lets rooms reach it",
+    "502 The room did not open: localhost is this computer. A server started with --private lets rooms reach it",
+    "502 The room did not open: 169.254.169.254 is inside this network",
+    "502 The room did not open: 10.0.0.1 is inside this network",
   ]);
 }, 30_000);
 
@@ -231,7 +231,7 @@ test("what is wrong with a request for a room is said in a sentence", async () =
     '"start" has to be an address that begins with https:// or http://',
   );
   expect(await said({ sites: ["https://x.example"] })).toBe(
-    'A room has no "sites". It has: start, allow, secrets, login, extension, proxy, readOnly, film, minutes, requests, idle, note',
+    'A room has no "sites". It has: start, allow, secrets, login, recording, minutes, idle, requests, proxy, extension, note',
   );
   expect(await said({ allow: "https://x.example" })).toBe(
     '"allow" has to be a list such as ["https://cdn.example"]',
@@ -250,7 +250,7 @@ test("what a room left can be read after it, not changed, until somebody is done
   // A service that always closes does no harm, however often it does.
   for (let i = 0; i < 3; i++) expect((await end(link)).status).toBe(204);
   expect(await (await fetch(`${link}/files/result.csv`)).text()).toBe("1,2");
-  expect(await (await fetch(`${link}/files/`)).text()).toContain("record.jsonl\n");
+  expect(await (await fetch(`${link}/files/`)).text()).toContain("requests.jsonl\n");
   for (const [path, method] of [
     ["/files/result.csv", "PUT"],
     ["/run?command=true", "POST"],
@@ -308,9 +308,19 @@ test("a room nobody uses ends, and one that is used does not", async () => {
   expect((await fetch(used.link)).status).toBe(410);
 }, 30_000);
 
-test("saved logins are listed and forgotten with the key only", async () => {
+test("saved logins are listed and forgotten with the key only, and not while a room would save them again", async () => {
   const headers = { authorization };
-  await end((await opened({ login: "ada@shop" })).link);
+  const { link } = await opened({ login: "ada@shop" });
+  const early = await fetch(`${at}/logins`, { headers });
+  expect(await early.json()).toEqual({ logins: [] });
+  await end(link);
+  const { link: later } = await opened({ login: "ada@shop" });
+  const busy = await fetch(`${at}/logins/ada%40shop`, { method: "DELETE", headers });
+  expect([busy.status, await busy.text()]).toEqual([
+    409,
+    expect.stringContaining("An open room has this login"),
+  ]);
+  await end(later);
   expect(await (await fetch(`${at}/logins`, { headers })).json()).toEqual({ logins: ["ada@shop"] });
   expect((await fetch(`${at}/logins`)).status).toBe(401);
   for (const [name, status] of [
@@ -327,7 +337,7 @@ test("rooms outlast the server", async () => {
   await fetch(`${link}/files/kept.txt`, { method: "PUT", body: "still here" });
   // Of rooms long gone, one ended eight days ago and one six.
   for (const days of [8, 6]) {
-    const record = join(base, "real", "folders", `ended-${days}`, "record.jsonl");
+    const record = join(base, "real", "folders", `ended-${days}`, "requests.jsonl");
     mkdirSync(dirname(record));
     writeFileSync(record, "");
     utimesSync(record, new Date(), new Date(Date.now() - days * 24 * 3_600_000));
@@ -341,6 +351,26 @@ test("rooms outlast the server", async () => {
   ]);
   const { out } = await run(link, `bun -e 'import { page } from "belljar"; console.log(await page.title())'`);
   expect(out).toBe("Site /\n");
+  await end(link);
+}, 30_000);
+
+test("what a command prints arrives byte by byte, a picture too", async () => {
+  const { link } = await opened();
+  const picture = Uint8Array.from({ length: 200_000 }, (_, i) => (i * 7) % 256);
+  const text = "é😀x".repeat(30_000);
+  await fetch(`${link}/files/a.png`, { method: "PUT", body: picture });
+  await fetch(`${link}/files/a.txt`, { method: "PUT", body: text });
+  const printed = (command: string) => {
+    const child = Bun.spawn(["bun", CLI, "run", command], {
+      env: { ...env, BELLJAR_ROOM: link },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    return new Response(child.stdout).bytes();
+  };
+  expect(Buffer.compare(await printed("cat a.png"), picture)).toBe(0);
+  expect(Buffer.from(await printed("cat a.txt")).toString()).toBe(text);
   await end(link);
 }, 30_000);
 

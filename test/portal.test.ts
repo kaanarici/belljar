@@ -10,7 +10,7 @@ const PASSWORD = "correct-horse-7";
 const base = newBase();
 const env = { ...process.env, BELLJAR_HOME: join(base, "home"), BELLJAR_KEY: "a-key-for-these-tests" };
 
-/** What the portal knows. A statement is another one each time, and always called statement.csv. */
+/** What the portal knows. A statement is another one each time, and always called "Q4#1.csv". */
 const portal = {
   sessions: new Set<string>(),
   signIns: 0,
@@ -45,7 +45,7 @@ const site = Bun.serve({
       // It takes its time over them.
       await Bun.sleep(150);
       return new Response(text, {
-        headers: { "content-disposition": 'attachment; filename="statement.csv"' },
+        headers: { "content-disposition": 'attachment; filename="Q4#1.csv"' },
       });
     }
     return html(
@@ -99,7 +99,7 @@ const file = async ({ link }: Room, path: string) => (await fetch(`${link}/files
 async function statement(room: Room, page: Page, account: string): Promise<string> {
   const [download] = await Promise.all([page.waitForEvent("download"), page.click(`#${account}`)]);
   expect(await download.failure()).toBeNull();
-  return file(room, `downloads/${encodeURIComponent(download.suggestedFilename())}`);
+  return file(room, `downloads/${download.suggestedFilename()}`);
 }
 
 test("the same export every month: signed in once, each statement the right one, and what failed can be told", async () => {
@@ -124,7 +124,7 @@ test("the same export every month: signed in once, each statement the right one,
   server = await serve();
   const three = await connect(second);
   expect(await three.page.title()).toBe("Accounts");
-  expect(await file(second, "downloads/statement.csv")).toBe(before);
+  expect(await file(second, "downloads/Q4_1.csv")).toBe(before);
   expect(await statement(second, three.page, "north")).toBe(portal.statements.get("north") ?? "");
 
   // The portal is down for one statement: the script hears of it, and the record says why, also afterwards.
@@ -134,13 +134,13 @@ test("the same export every month: signed in once, each statement the right one,
   expect(await three.page.textContent("body")).toBe("try later");
   await three.leave();
   await fetch(second.link, { method: "DELETE" });
-  const record = (await file(second, "record.jsonl")).trim().split("\n");
+  const record = (await file(second, "requests.jsonl")).trim().split("\n");
   const lines = record.map((line) => JSON.parse(line));
   const asked = lines.findLast(({ url }) => url === `${start}statement?account=south`);
-  expect(lines.find(({ n, answer }) => n === asked.n && answer)?.answer).toBe(503);
+  expect(lines.find(({ n, status }) => n === asked.n && status)?.status).toBe(503);
   expect(lines.flatMap(({ download }) => download ?? [])).toEqual([
-    "downloads/statement.csv",
-    "downloads/statement (1).csv",
+    "downloads/Q4_1.csv",
+    "downloads/Q4_1 (1).csv",
   ]);
   expect(portal.signIns).toBe(1);
   expect(record.join()).not.toContain(PASSWORD);

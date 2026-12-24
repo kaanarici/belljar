@@ -61,9 +61,9 @@ const DOES = `await page.goto("${start}"); await page.evaluate(async () => {
 }); await page.goto("${start}last"); await page.waitForTimeout(1500);`;
 const writes = (all: readonly string[]) => all.filter((one) => !/^(?:GET|HEAD) /.test(one));
 
-// The room's box on Linux has no Chrome that a script of this test could start.
+// The room's sandbox on Linux has no Chrome that a script of this test could start.
 test.skipIf(process.platform === "linux")(
-  "what Chrome sends by itself is in the record, and does not leave a room that only reads",
+  "what Chrome sends by itself is in the log, or does not leave",
   async () => {
     const plain = await chromium.launch({ executablePath: chrome });
     const page = await plain.newPage();
@@ -73,21 +73,17 @@ test.skipIf(process.platform === "linux")(
     for (const one of ["POST /net", "POST /report", "POST /report-uri", "GET /who.json", "HEAD /pay"])
       expect(arrived).toContain(one);
 
-    for (const options of [[], ["--read-only"]]) {
-      arrived = [];
-      const env = { BELLJAR_CHROME_PATH: chrome };
-      const { folder, run, record } = person(join(base, options[0] ?? "room"), env);
-      await run("open", start, ...options);
-      writeFileSync(join(folder, "a.mjs"), `import { page } from "belljar"; ${DOES} process.exit();`);
-      await run("run", "bun", "a.mjs");
-      await run("close");
-      const left = record().flatMap(({ method, url }) =>
-        method ? [`${method} ${new URL(url).pathname}`] : [],
-      );
-      for (const one of arrived) expect(left).toContain(one);
-      if (options.length) expect(writes(arrived)).toEqual([]);
-      else expect(writes(arrived)).toEqual(["POST /report-uri"]);
-    }
+    arrived = [];
+    const { folder, run, record } = person(join(base, "room"), { BELLJAR_CHROME_PATH: chrome });
+    await run("open", start);
+    writeFileSync(join(folder, "a.mjs"), `import { page } from "belljar"; ${DOES} process.exit();`);
+    await run("run", "bun", "a.mjs");
+    await run("close");
+    const left = record().flatMap(({ method, url }) =>
+      method ? [`${method} ${new URL(url).pathname}`] : [],
+    );
+    for (const one of arrived) expect(left).toContain(one);
+    expect(writes(arrived)).toEqual(["POST /report-uri"]);
   },
   90_000,
 );
