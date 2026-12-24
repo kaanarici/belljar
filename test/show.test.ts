@@ -94,7 +94,7 @@ test("they watch without touching, take over while programs wait, and hand back"
   expect(await program).toBe("Zoë 日本|pressed|400");
   expect(await said).toBe("They have handed the browser back.");
   expect(await ended).toBe(0);
-  const record = readFileSync(join(folder, "record.jsonl"), "utf8");
+  const record = readFileSync(join(folder, "requests.jsonl"), "utf8");
   expect(record).toMatch(/"person":"took over"[\s\S]*"person":"handed back"/);
   await page.close();
 }, 40_000);

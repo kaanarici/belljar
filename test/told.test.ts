@@ -24,7 +24,6 @@ const site = Bun.serve({
       return new Response("odd", { headers: { "content-disposition": 'attachment; filename="../../.odd"' } });
     return new Response(
       `<title>Shop</title><form method=post action=/in enctype=multipart/form-data><input id=pw name=pw type=password><input id=code name=code><input id=f name=f type=file><button>Sign in</button></form>
-<button id=hash onclick="crypto.subtle.digest('SHA-256', new TextEncoder().encode(pw.value)).then((it) => fetch('/hashed', { method: 'POST', body: new Uint8Array(it).toHex?.() ?? 'hashed' })).then(() => { document.title = 'sent' })">Hash</button>
 <a id=report href=/report>report</a> <a id=odd href=/odd>odd</a>`,
       { headers: { "content-type": "text/html" } },
     );
@@ -40,49 +39,17 @@ const script = (body: string) => [
   `import { page } from "belljar";\n${body}\nprocess.exit();`,
 ];
 
-test("a password that its page hashed is told from one that was sent, and the record says what was put in", async () => {
-  const { cli, run, record } = person(join(base, "hash"), env);
+test("a sign-in form with a file beside it gets its secrets, and the log says which", async () => {
+  const { run, record } = person(join(base, "form"), env);
   await run("open", start, "--secret", `PW@${start}`, "--secret", `CODE@${start}/in`);
-  const lost = "$PW was given to the page, but nothing sent since has it";
-  const hashed = await cli(
-    ...script(
-      `await page.fill("#pw", process.env.PW); await page.click("#hash"); await page.waitForFunction(() => document.title === "sent");`,
-    ),
-  );
-  expect(hashed.err).toContain(lost);
-  expect(hashed.err).toContain("`belljar show`");
-  // Key by key, and a value that goes in an address.
-  const slowly = await cli(
-    ...script(
-      `await page.goto("${start}"); await page.locator("#pw").pressSequentially(process.env.PW); await page.click("#hash"); await page.waitForFunction(() => document.title === "sent");`,
-    ),
-  );
-  expect(slowly.err).toContain(lost);
-  const searched = await cli(
-    ...script(
-      `await page.evaluate((pw) => fetch("/search?q=" + pw), process.env.PW); await page.evaluate(() => fetch("/ping", { method: "POST" }));`,
-    ),
-  );
-  expect(searched.err).not.toContain(lost);
-  const sent = await cli(
-    ...script(
-      `await page.goto("${start}"); await page.fill("#pw", process.env.PW); await page.fill("#code", process.env.CODE); await page.click("form button"); await page.waitForURL("**/in");`,
-    ),
-  );
-  expect(sent.err).not.toContain("[room] $PW");
-  expect(got.at(-1)).toContain(VALUE);
-  expect(record().findLast(({ method }) => method === "POST").filled).toEqual(["$PW", "$CODE"]);
-
-  // With a file beside it both arrive.
   await run(
     ...script(
-      `await page.goto("${start}"); await Bun.write("up.txt", "a file"); await page.setInputFiles("#f", "up.txt"); await page.fill("#pw", process.env.PW); await page.click("form button"); await page.waitForURL("**/in");`,
+      `await Bun.write("up.txt", "a file"); await page.setInputFiles("#f", "up.txt"); await page.fill("#pw", process.env.PW); await page.fill("#code", process.env.CODE); await page.click("form button"); await page.waitForURL("**/in");`,
     ),
   );
   expect(got.at(-1)).toContain(VALUE);
   expect(got.at(-1)).toContain("a file");
-  // Each time anew: whoever tries again is to hear it again.
-  expect(record().flatMap(({ typed }) => typed ?? [])).toEqual(["$PW", "$PW", "$PW", "$PW", "$CODE", "$PW"]);
+  expect(record().findLast(({ method }) => method === "POST").secrets).toEqual(["$PW", "$CODE"]);
   await run("close");
 }, 40_000);
 
@@ -117,7 +84,7 @@ const apart = await (await page.context().browser().newContext()).newPage(); awa
 test("a program that had to wait for a person hears of them", async () => {
   const { cli, run, state } = person(join(base, "person"));
   await run("open", start);
-  const them = new WebSocket(state().person);
+  const them = new WebSocket(state().personAddress);
   await new Promise((ready) => {
     them.onopen = ready;
   });

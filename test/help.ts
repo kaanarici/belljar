@@ -3,7 +3,7 @@
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { RoomState } from "../src/rooms.ts";
+import type { RoomState } from "../src/supervision/rooms.ts";
 
 export const CLI = join(import.meta.dir, "../src/cli.ts");
 
@@ -61,7 +61,7 @@ export function person(folder: string, env: Record<string, string> = {}) {
       JSON.parse(readFileSync(join(home, "rooms", rooms()[0] ?? "", "room.json"), "utf8")),
     // biome-ignore lint/suspicious/noExplicitAny: entries of many shapes
     record: (): any[] =>
-      readFileSync(join(folder, "record.jsonl"), "utf8")
+      readFileSync(join(folder, "requests.jsonl"), "utf8")
         .split("\n")
         .filter(Boolean)
         .map((line) => JSON.parse(line)),

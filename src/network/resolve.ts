@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: Apache-2.0
+// Where to connect for a site of a room. A name must not lead into the network that the room runs in.
+import dns from "node:dns/promises";
+import { type Allowlist, hostName, NOT_ALLOWED } from "../policy/allowlist.ts";
+import { ipBytes, isLoopbackHost, isLoopbackIp, isPrivateOrReservedIp } from "../policy/ip.ts";
+
+export interface Reach {
+  readonly allowlist: Allowlist;
+  /** Whether a site may be this computer or in its network, if it is listed as such an address itself. */
+  readonly mayBePrivate: boolean;
+}
+
+/** The addresses to try, in this order; an error says why there are none. */
+export async function resolve(rawHost: string, port: number, reach: Reach): Promise<readonly string[]> {
+  const { allowlist, mayBePrivate } = reach;
+  const host = hostName(rawHost);
+  if (!allowlist.allows(host, port)) throw new Error(NOT_ALLOWED);
+  if (isLoopbackHost(host)) {
+    if (!mayBePrivate)
+      throw new Error(`${host} is this computer. A server started with --private lets rooms reach it`);
+    return ipBytes(host) ? [host] : ["127.0.0.1", "::1"];
+  }
+  const found = await dns.lookup(host, { all: true, verbatim: true }).catch(({ code }) => {
+    throw new Error(`${host} was not found by DNS (${code})`);
+  });
+  for (const { address } of found) {
+    const isPrivate = isPrivateOrReservedIp(address) || isLoopbackIp(address);
+    if (isPrivate && !(mayBePrivate && allowlist.names(address)))
+      throw new Error(`${host} ${address === host ? "is" : `leads to ${address},`} inside this network`);
+  }
+  return found.map(({ address }) => address);
+}

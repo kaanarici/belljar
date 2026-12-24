@@ -1,21 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
-// The room for assistants without a shell of their own: a Model Context Protocol server on stdin and stdout with one
+// A room for assistants without a shell of their own: a Model Context Protocol server on stdin and stdout with one
 // tool, which runs a command in the room. Whoever writes the assistant's settings decides what the room is.
-import { statSync } from "node:fs";
 import { join } from "node:path";
-import { RECORD } from "./folder.ts";
-import { startProgram, stop } from "./programs.ts";
-import { sinceThen } from "./record.ts";
-import { endRoom, findRoom, type RoomState } from "./rooms.ts";
+import { startProgram, stop } from "./sandbox/programs.ts";
+import { REQUEST_LOG, summaryFrom } from "./storage/request-log.ts";
+import { endRoom, findRoom, type RoomState } from "./supervision/rooms.ts";
 
 const VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_SECONDS = 120;
 /** More than this fills an assistant's head and helps nobody. */
 const MAX_TEXT = 30_000;
-const IMAGES = [
+const PICTURES = [
   { mimeType: "image/png", starts: Buffer.from("89504e47", "hex") },
   { mimeType: "image/jpeg", starts: Buffer.from("ffd8ff", "hex") },
 ];
+const UNKNOWN_METHOD = -32601;
+const WRONG_PARAMS = -32602;
 
 interface Request {
   readonly id?: number | string;
@@ -29,10 +29,10 @@ interface Request {
 }
 
 /** What a command prints: a picture whole, a text's beginning and end, however long it goes on. */
-async function hear(from: ReadableStream<Uint8Array>): Promise<{ text: string; image?: object }> {
+async function readOutput(from: ReadableStream<Uint8Array>): Promise<{ text: string; picture?: object }> {
   const decoder = new TextDecoder();
   const half = MAX_TEXT / 2;
-  const picture: Uint8Array[] = [];
+  const chunks: Uint8Array[] = [];
   let mimeType: string | undefined;
   let text = "";
   let left = 0;
@@ -42,56 +42,76 @@ async function hear(from: ReadableStream<Uint8Array>): Promise<{ text: string; i
   };
   for await (const chunk of from) {
     if (!text)
-      mimeType ??= IMAGES.find(({ starts }) => starts.equals(chunk.subarray(0, starts.length)))?.mimeType;
-    if (mimeType) picture.push(chunk);
+      mimeType ??= PICTURES.find(({ starts }) => starts.equals(chunk.subarray(0, starts.length)))?.mimeType;
+    if (mimeType) chunks.push(chunk);
     else text += decoder.decode(chunk, { stream: true });
     if (text.length > MAX_TEXT * 10) cut();
   }
   if (mimeType)
-    return { text, image: { type: "image", data: Buffer.concat(picture).toString("base64"), mimeType } };
+    return { text, picture: { type: "image", data: Buffer.concat(chunks).toString("base64"), mimeType } };
   if (text.length > MAX_TEXT) cut();
-  const why = `\n… (${left} characters left out: write to a file and read it in parts) …\n`;
-  return { text: left ? text.slice(0, half) + why + text.slice(half) : text };
+  const note = `\n… (${left} characters left out: write to a file and read it in parts) …\n`;
+  return { text: left ? text.slice(0, half) + note + text.slice(half) : text };
 }
 
-async function run(state: RoomState, size: number, line: string, seconds: number, signal: AbortSignal) {
-  const recordFile = join(state.shell.folder, RECORD);
-  const limit = AbortSignal.timeout(seconds * 1000);
-  const child = startProgram(state, ["/bin/sh", "-c", line], "ignore", "pipe");
-  AbortSignal.any([signal, limit]).addEventListener("abort", () => stop(child.pid));
-  const [out, err] = await Promise.all([hear(child.stdout), hear(child.stderr)]);
-  const code = await child.exited;
-  const ended = limit.aborted
-    ? `Stopped after ${seconds} s. "seconds" allows more.`
-    : code
-      ? `Exit code ${code}.`
-      : "";
-  const text = [out.text, err.text, ended, await sinceThen(recordFile, size, state.until)];
-  return {
-    content: [...(out.image ? [out.image] : []), { type: "text", text: text.filter(Boolean).join("\n") }],
-    isError: code !== 0,
-  };
-}
+/** The one room of an assistant: opened when it is first needed, and again if it failed. */
+class AssistantsRoom {
+  #last?: RoomState;
+  #opening?: Promise<RoomState>;
 
-/** Answers until its input ends. The room is opened when it is first needed, and is this one's alone. */
-export async function serveMcp(folder: string, open: () => Promise<RoomState>, about: string): Promise<void> {
-  /** The last room there was. */
-  let last: RoomState | undefined;
-  let entering: Promise<RoomState> | undefined;
-  const isOpen = ({ home, pid }: RoomState) => findRoom(home)?.pid === pid;
-  /** The room there is, or a new one if it failed. One whose time was over stays over. */
-  const enter = async (): Promise<RoomState> => {
-    if (last && isOpen(last)) return last;
-    if (last && Date.now() >= last.until)
+  constructor(private readonly open: () => Promise<RoomState>) {}
+
+  get #isOpen(): boolean {
+    return this.#last !== undefined && findRoom(this.#last.home)?.pid === this.#last.pid;
+  }
+  async enter(): Promise<RoomState> {
+    if (this.#last && this.#isOpen) return this.#last;
+    if (this.#last && Date.now() >= this.#last.until)
       throw new Error("The room is closed: its minutes are over. --minutes in the settings gives it more");
     // Several commands may come at once, before there is one.
-    entering ??= open().finally(() => {
-      entering = undefined;
+    this.#opening ??= this.open().finally(() => {
+      this.#opening = undefined;
     });
-    last = await entering;
-    return last;
-  };
+    this.#last = await this.#opening;
+    return this.#last;
+  }
+  async end(): Promise<void> {
+    await this.#opening?.catch(() => {});
+    if (this.#last && this.#isOpen) await endRoom(this.#last);
+  }
+}
+
+/** Answers until its input ends. `about` is what the assistant is told. */
+export async function serveMcp(folder: string, open: () => Promise<RoomState>, about: string): Promise<void> {
+  const room = new AssistantsRoom(open);
   const running = new Map<number | string, AbortController>();
+
+  const run = async (command: string, seconds: number, cancelled: AbortSignal) => {
+    // Before the room is opened, if it is for this command: what its first page asked for in vain counts too.
+    const summary = summaryFrom(join(folder, REQUEST_LOG));
+    const state = await room.enter();
+    // Opening takes a moment, in which they may have thought better of it.
+    if (cancelled.aborted) throw new Error("Cancelled before it began");
+    const limit = AbortSignal.timeout(seconds * 1000);
+    const child = startProgram(state, ["/bin/sh", "-c", command], "ignore", "pipe");
+    AbortSignal.any([cancelled, limit]).addEventListener("abort", () => stop(child.pid));
+    const [out, err] = await Promise.all([readOutput(child.stdout), readOutput(child.stderr)]);
+    const code = await child.exited;
+    const text = [
+      out.text,
+      err.text,
+      limit.aborted ? `Stopped after ${seconds} s. "seconds" allows more.` : code && `Exit code ${code}.`,
+      await summary(state.until),
+    ];
+    return {
+      content: [
+        ...(out.picture ? [out.picture] : []),
+        { type: "text", text: text.filter(Boolean).join("\n") },
+      ],
+      isError: code !== 0,
+    };
+  };
+
   const tool = {
     name: "run",
     description: `${about}\nRuns a command there. A command that prints a PNG or JPEG file, such as \`cat shot.png\`, shows it to you.`,
@@ -104,40 +124,35 @@ export async function serveMcp(folder: string, open: () => Promise<RoomState>, a
       required: ["command"],
     },
   };
-  const answer = async ({ id = "", method, params = {} }: Request): Promise<object | undefined> => {
-    switch (method) {
-      case "initialize": {
-        const { protocolVersion = "" } = params;
-        return {
-          protocolVersion: VERSIONS.includes(protocolVersion) ? protocolVersion : VERSIONS[0],
-          capabilities: { tools: {} },
-          serverInfo: { name: "belljar", version: "0.2.0" },
-        };
-      }
-      case "ping":
-        return {};
-      case "tools/list":
-        return { tools: [tool] };
-      case "tools/call": {
-        const { command, seconds = DEFAULT_SECONDS } = params.arguments ?? {};
-        if (params.name !== tool.name || !command)
-          throw new Error('The one tool is "run", and it takes a "command"');
-        const cancelled = new AbortController();
-        running.set(id, cancelled);
-        try {
-          // Also what the first page asked for in vain, if this opens the room.
-          const { size } = statSync(join(folder, RECORD), { throwIfNoEntry: false }) ?? { size: 0 };
-          const state = await enter();
-          // Opening takes a moment, in which they may have thought better of it.
-          if (cancelled.signal.aborted) throw new Error("Cancelled before it began");
-          return await run(state, size, command, seconds, cancelled.signal);
-        } catch (error) {
-          return { content: [{ type: "text", text: (error as Error).message }], isError: true };
-        } finally {
-          running.delete(id);
-        }
-      }
+  const callTool = async (
+    id: number | string,
+    { name, arguments: given = {} }: NonNullable<Request["params"]>,
+  ) => {
+    const { command, seconds = DEFAULT_SECONDS } = given;
+    if (name !== tool.name || !command) throw new Error('The one tool is "run", and it takes a "command"');
+    const cancelled = new AbortController();
+    running.set(id, cancelled);
+    try {
+      return await run(command, seconds, cancelled.signal);
+    } catch (error) {
+      return { content: [{ type: "text", text: (error as Error).message }], isError: true };
+    } finally {
+      running.delete(id);
     }
+  };
+  /** Undefined for a method that it does not know. */
+  const answer = async ({ id = "", method, params = {} }: Request): Promise<object | undefined> => {
+    if (method === "initialize") {
+      const { protocolVersion = "" } = params;
+      return {
+        protocolVersion: VERSIONS.includes(protocolVersion) ? protocolVersion : VERSIONS[0],
+        capabilities: { tools: {} },
+        serverInfo: { name: "belljar", version: "0.2.0" },
+      };
+    }
+    if (method === "ping") return {};
+    if (method === "tools/list") return { tools: [tool] };
+    if (method === "tools/call") return callTool(id, params);
     return undefined;
   };
   const say = (message: object) =>
@@ -148,13 +163,12 @@ export async function serveMcp(folder: string, open: () => Promise<RoomState>, a
     const { id, method, params } = request;
     if (method === "notifications/cancelled") running.get(params?.requestId ?? "")?.abort();
     if (id === undefined) continue;
+    const unknown = { code: UNKNOWN_METHOD, message: `No method ${method}` };
     void answer(request).then(
-      (result) =>
-        say(result ? { id, result } : { id, error: { code: -32601, message: `No method ${method}` } }),
-      (error) => say({ id, error: { code: -32602, message: error.message } }),
+      (result) => say(result ? { id, result } : { id, error: unknown }),
+      (error) => say({ id, error: { code: WRONG_PARAMS, message: error.message } }),
     );
   }
   // When the assistant ends without a word instead, the room notices by itself.
-  await entering?.catch(() => {});
-  if (last && isOpen(last)) await endRoom(last);
+  await room.end();
 }

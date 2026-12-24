@@ -64,12 +64,12 @@ test("a room says what it can see, what it used and how it ended, and leaves no 
   };
   const opened = await all("open", start, "--requests", "9");
   expect(opened).toContain("[room] Programs in it can read what was in this folder: .env");
-  expect(opened).toMatch(/may send 9 requests in all\. Opening the first page took [12] of them\./);
+  expect(opened).toMatch(/may send 9 requests in all\./);
   await all("run", "bun", "-e", 'import "belljar"; process.exit()');
   await all("run", `mkdir .tmp/some; ln -s ${outside} .tmp/some/out; ln -s ${outside} .tmp/.out`);
-  expect(await all("close")).toBe("Closed. record.jsonl says what left the room.\n");
+  expect(await all("close")).toBe("Closed. requests.jsonl says what left the room.\n");
   expect(readdirSync(join(at, ".tmp")).sort()).toEqual(["opening.lock", "room.lock"]);
-  expect(readdirSync(at).sort()).toEqual([".env", ".tmp", "downloads", "node_modules", "record.jsonl"]);
+  expect(readdirSync(at).sort()).toEqual([".env", ".tmp", "downloads", "node_modules", "requests.jsonl"]);
   expect(readdirSync(outside)).toEqual(["theirs"]);
   expect(await all("run", "true")).toBe(
     "The room of this folder is closed: it was told to. `belljar open <url>` opens one.\n",
@@ -82,8 +82,8 @@ test("a room writes over no file of yours, and goes on with the record there is"
   const at = join(base, "yours");
   mkdirSync(at);
   for (const [name, text] of [
-    ["record.jsonl", '{"song": "Low"}\n'],
-    ["record.jsonl", "notes"],
+    ["requests.jsonl", '{"song": "Low"}\n'],
+    ["requests.jsonl", "notes"],
   ] as const) {
     writeFileSync(join(at, name), text);
     expect(await said(at, "open", start)).toMatch(
@@ -93,7 +93,7 @@ test("a room writes over no file of yours, and goes on with the record there is"
     unlinkSync(join(at, name));
   }
   const numbers = () =>
-    readFileSync(join(at, "record.jsonl"), "utf8")
+    readFileSync(join(at, "requests.jsonl"), "utf8")
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line))
@@ -121,8 +121,12 @@ test("what is wrong with a command is said in a sentence", async () => {
   expect(await said(at, "open", start, "--secret", "NOPE")).toBe(
     "2 --secret takes the name of a variable and an address with https:// or http://: PASSWORD@https://site",
   );
-  expect(await said(at, "open", start, "--minutes", "soon")).toBe("2 Not a number above 0: soon");
-  expect(await said(at, "open", start, "--requests", "1.5")).toBe("2 Not a whole number: 1.5");
+  expect(await said(at, "open", start, "--minutes", "soon")).toBe(
+    "2 --minutes soon: it has to be a number above 0",
+  );
+  expect(await said(at, "open", start, "--requests", "1.5")).toBe(
+    "2 --requests 1.5: it has to be a whole number above 0",
+  );
   expect(await said(at, "run", "true")).toBe(
     "2 No room is open in this folder. `belljar open <url>` opens one.",
   );
@@ -230,7 +234,7 @@ test("an assistant without a shell has the same room, sees pictures, and leaves 
   child.kill("SIGKILL");
   for (let i = 0; i < 150 && readdirSync(join(base, "home", "rooms")).length; i++) await Bun.sleep(20);
   expect(readdirSync(join(base, "home", "rooms"))).toEqual([]);
-  expect(existsSync(join(at, "record.jsonl"))).toBe(true);
+  expect(existsSync(join(at, "requests.jsonl"))).toBe(true);
 }, 30_000);
 
 test("an assistant neither takes nor closes a room that is not its own, and has none once its time is over", async () => {

@@ -1,93 +1,95 @@
 // SPDX-License-Identifier: Apache-2.0
-// How sites write a password that they show, and what they call the field for one.
+// Where a secret goes: into the right field of a request to the right address, written as that request writes things.
 import { expect, test } from "bun:test";
-import { isForSecrets } from "../src/fields.ts";
-import { StandIns } from "../src/secrets.ts";
+import { isSecretField, Secrets } from "../src/policy/secrets.ts";
 
 const VALUE = `Tr0ub4&dor'é/9<Q \\"x😀+`;
-const site = "https://shop.example";
-const secrets = new StandIns([{ name: "PW", value: VALUE, site }]);
+const SITE = "https://shop.example";
+const secrets = new Secrets([{ name: "PW", value: VALUE, site: SITE }]);
+const { PW = "" } = secrets.placeholders;
 
-const json = JSON.stringify(VALUE);
-const units = (text: string, which: RegExp) =>
-  text.replace(which, (one) => `\\u${one.charCodeAt(0).toString(16).padStart(4, "0")}`);
-const html = (text: string) =>
-  text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;").replaceAll("'", "&#x27;");
-const inBase64 = (text: string) => Buffer.from(text).toString("base64");
-
-test.each([
-  ["as it is", VALUE],
-  ["JSON", json],
-  ["JSON of Go", units(json, /[&<>]/g)],
-  ["JSON of Python", units(json, /[^\0-~]/g)],
-  ["JSON of PHP", json.replaceAll("/", "\\/")],
-  ["JSON in JSON", JSON.stringify(json)],
-  ["HTML", html(VALUE)],
-  ["HTML twice", html(html(VALUE))],
-  ["HTML in JSON of Go", units(JSON.stringify(html(VALUE)), /[&<>]/g)],
-  ["HTML in numbers", [...VALUE].map((one) => `&#${one.codePointAt(0)};`).join("")],
-  ["an address", encodeURIComponent(VALUE)],
-  ["an address in small letters", encodeURIComponent(VALUE).toLowerCase()],
-  ["an address in an address", encodeURIComponent(encodeURIComponent(VALUE))],
-  ["a form", new URLSearchParams([["", VALUE]]).toString()],
-  ["capitals", VALUE.toUpperCase()],
-  ["hex", Buffer.from(VALUE).toString("hex")],
-  ["base64", inBase64(VALUE)],
-  ["base64 behind one letter", inBase64(`a${VALUE}b`)],
-  ["base64 behind two letters", inBase64(`ab${VALUE}cd`)],
-  ["base64 for addresses", Buffer.from(`a${VALUE}`).toString("base64url")],
-])("a password that a site shows is hidden: %s", (_, shown) => {
-  const { PW = "" } = secrets.env;
-  for (const seen of [
-    secrets.hide(`<${shown}>`),
-    secrets.hideInBytes(Buffer.from(`<${shown}>`)).toString(),
-  ]) {
-    expect(seen).toContain(PW);
-    expect(seen.length).toBeLessThan(PW.length + 10);
-  }
-});
-
-test("an answer without it is the same one, and looking through a long one takes no time", () => {
-  const long = Buffer.alloc(20_000_000, "Lorem & Tr0ub4 \\u0026 &amp; é ");
-  const before = performance.now();
-  expect(secrets.hideInBytes(long)).toBe(long);
-  expect(performance.now() - before).toBeLessThan(2_000);
-});
-
-test("a site cannot send what takes long to look through", () => {
-  const before = performance.now();
-  for (const value of [VALUE, "\\back\\\\slash&&", "%25%25%25", "aaaaaaaab"]) {
-    const known = new StandIns([{ name: "PW", value, site }]);
-    for (const run of ["\\", "&amp;", "&", "&#0", "&#x0", "%25", "\\u{0", "0", "a", " "])
-      known.hideInBytes(Buffer.from(`&${run.repeat(20_000)}`));
-  }
-  expect(performance.now() - before).toBeLessThan(5_000);
-});
+const send = (body: string, type: string, url = `${SITE}/in`, by = secrets) =>
+  by.inject({ url: new URL(url), headers: { "Content-Type": type }, body: Buffer.from(body), isWhole: true });
 
 test("a field for secrets is known by its name", () => {
   const theirs =
-    "password Passwd pw user[password] a.b.password password_confirmation passwordRepeat password2 j_password ctl00$Main$txtPassword motDePasse contraseña şifre x-api-key Authorization access_token api_key current-password wpPassword pin key";
+    "password Passwd pw user[password] a.b.password password_confirmation passwordRepeat password2 j_password ctl00$Main$txtPassword contraseña şifre x-api-key Authorization access_token api_key current-password wpPassword pin";
   const others =
-    "q p comment comment[body] password_hint token_name token[note] password[comment] search_key keywords monkey user-agent cookie referer passenger author email key_title mapping spin";
-  expect(theirs.split(" ").filter((name) => !isForSecrets(name))).toEqual([]);
-  expect(["", ...others.split(" ")].filter(isForSecrets)).toEqual([]);
+    "q p comment comment[body] password_hint token_name token[note] password[comment] keywords monkey user-agent cookie referer passenger author email key_title mapping spin shipping";
+  expect(theirs.split(" ").filter((name) => !isSecretField(name))).toEqual([]);
+  expect(["", ...others.split(" ")].filter(isSecretField)).toEqual([]);
 });
 
-test("nothing leads up again out of the address that a secret is for", () => {
-  const narrow = new StandIns([{ name: "PW", value: VALUE, site: `${site}/login/` }]);
-  const isFilled = (address: string) => {
-    const body = Buffer.from(JSON.stringify({ password: narrow.env.PW }));
-    return narrow.fill({ url: new URL(address), headers: {}, body, isWhole: true }).body !== undefined;
+test("it is written as its form or its JSON writes things, and the rest of the request stays as it was", async () => {
+  // A number that JSON.parse would round, and a name that is there twice.
+  const json = `{"id": 9007199254740993, "a": 1, "a": 2, "password": "${PW}"}`;
+  const inJson = await send(json, "application/json");
+  expect(inJson.changes.body?.toString()).toBe(json.replace(PW, JSON.stringify(VALUE).slice(1, -1)));
+  expect(inJson.injected).toEqual(["$PW"]);
+
+  const form = await send(`name=a%20b&password=${PW}`, "application/x-www-form-urlencoded");
+  expect(form.changes.body?.toString()).toStartWith("name=a%20b&password=");
+  expect(new URLSearchParams(form.changes.body?.toString()).get("password")).toBe(VALUE);
+
+  const boundary = "x-y-z";
+  const part = `--${boundary}\r\nContent-Disposition: form-data; name="password"\r\n\r\n${PW}\r\n--${boundary}--\r\n`;
+  const parts = await send(part, `multipart/form-data; boundary=${boundary}`);
+  expect(parts.changes.body?.toString()).toBe(part.replace(PW, VALUE));
+
+  const basic = (text: string) => `Basic ${Buffer.from(text).toString("base64")}`;
+  const signIn = { url: new URL(SITE), body: Buffer.alloc(0), isWhole: true };
+  const { changes } = await secrets.inject({ ...signIn, headers: { Authorization: basic(`ada:${PW}`) } });
+  expect(changes.headers).toEqual([{ name: "Authorization", value: basic(`ada:${VALUE}`) }]);
+});
+
+test("in a comment, beside a comment or in no field at all the placeholder stays, and the reason names the field", async () => {
+  for (const body of [`{"comment":"${PW}"}`, `{"password":"${PW}","comment":"${PW}"}`]) {
+    const { changes, withheld } = await send(body, "application/json");
+    expect(changes).toEqual({});
+    expect(withheld[0]).toContain(
+      "comment does not sound like one. If it is, --secret PW@https://shop.example/#comment",
+    );
+  }
+  // Which of the two its site takes, nobody knows.
+  const twice = await send(`{"comment":"${PW}","comment":"x","password":"${PW}"}`, "application/json");
+  expect(twice.changes).toEqual({});
+  expect((await send(PW, "text/plain")).withheld[0]).toContain("this request has none");
+  const named = new Secrets([{ name: "PW", value: VALUE, site: `${SITE}#kod` }]);
+  const { changes } = await send(
+    `user[kod]=${named.placeholders.PW}`,
+    "application/x-www-form-urlencoded",
+    SITE,
+    named,
+  );
+  expect(changes.body).toBeDefined();
+});
+
+test("one that is too short to be told from other text is not taken", () => {
+  expect(() => new Secrets([{ name: "PIN", value: "12345", site: SITE }])).toThrow("PIN is shorter than 6");
+});
+
+test("nothing leads up again out of the address that a secret is for", async () => {
+  const narrow = new Secrets([{ name: "PW", value: VALUE, site: `${SITE}/login/` }]);
+  const isIn = async (path: string) => {
+    const body = JSON.stringify({ password: narrow.placeholders.PW });
+    return (await send(body, "application/json", SITE + path, narrow)).injected.length > 0;
   };
-  for (const path of ["/login/", "/login/x?to=..%2fhome", "/login/a.b"])
-    expect(isFilled(site + path)).toBe(true);
-  for (const path of [
-    "/",
-    "/login/../me",
-    "/login/..%2fme",
-    "/login/%2e%2e%2fme",
-    "/login/..;/me",
-    "/login/%252e./me",
-  ])
-    expect([path, isFilled(site + path)]).toEqual([path, false]);
+  for (const path of ["/login/", "/login/x?to=..%2fhome", "/login/a.b"]) expect(await isIn(path)).toBe(true);
+  for (const path of ["/", "/login/../me", "/login/..%2fme", "/login/%2e%2e%2fme", "/login/..;/me"])
+    expect([path, await isIn(path)]).toEqual([path, false]);
+});
+
+test("a real value on its way to another site is noticed, and is taken out of what Chrome says", () => {
+  const texts = [
+    VALUE,
+    JSON.stringify(VALUE),
+    encodeURIComponent(VALUE),
+    new URLSearchParams([["", VALUE]]).toString(),
+  ];
+  for (const text of texts) {
+    expect(secrets.leakIn("https://other.example", text)).toBe("PW");
+    expect(secrets.leakIn(SITE, text)).toBeUndefined();
+    expect(secrets.redact(`<${text}>`)).toContain(PW);
+    expect(secrets.redact(`<${text}>`).length).toBeLessThan(PW.length + 10);
+  }
 });

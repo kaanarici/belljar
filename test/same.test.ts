@@ -372,15 +372,9 @@ const tryAll = async () => {
   return said;
 };
 
-for (const [name, options, before, but] of [
-  ["a page", [], "", {}],
-  [
-    "a page whose answers are looked through for secrets",
-    ["--secret", `WORD@${start}`],
-    `await page.evaluate((word) => fetch("/echo", { method: "POST", body: word }), process.env.WORD);`,
-    // A secret could be in two of them, half in each.
-    { piece: "failed: TypeError: Failed to fetch" },
-  ],
+for (const [name, options] of [
+  ["a page", []],
+  ["a page of a site that has a secret", ["--secret", `WORD@${start}`]],
 ] as const)
   test(`${name} can do in a room what it can in plain Chrome`, async () => {
     const { folder, run } = person(join(base, options.length ? "secret" : "plain"), {
@@ -401,14 +395,14 @@ await page.goto("${start}/?isolated"); said.isolated = await page.evaluate(() =>
       await run("open", start, "--allow", start.replace("127.0.0.1", "localhost"), ...options);
       writeFileSync(
         join(folder, "all.mjs"),
-        `import { page } from "belljar"; ${before} ${tryBoth} console.log(JSON.stringify(said)); process.exit();`,
+        `import { page } from "belljar"; ${tryBoth} console.log(JSON.stringify(said)); process.exit();`,
       );
       const said = JSON.parse(await run("run", "bun", "all.mjs"));
       await run("close");
       return said;
     };
     const [plain, room] = await Promise.all([inPlain(), inRoom()]);
-    expect(room).toEqual({ ...plain, ...but });
+    expect(room).toEqual(plain);
     expect(failures(plain)).toEqual([]);
   }, 60_000);
 

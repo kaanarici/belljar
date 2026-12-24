@@ -6,9 +6,9 @@ A room takes the place of a session. `POST /rooms` opens it, and `browser` in th
 | --------------------------------------- | ---------------------------------------------------------------- |
 | a session and its connect URL           | `POST /rooms` and `browser`                                      |
 | a context, to stay signed in            | `"login": "a-name"`                                              |
-| a password in your code, a TOTP library | `"secrets"`, and in the code the stand-ins from the answer       |
+| a password in your code, a TOTP library | `"secrets"`, and in the code the placeholders from the answer    |
 | the live view                           | `$LINK/show`, where a person can take over                       |
-| the session's recording and inspector   | `"film": true`, and `$LINK/files/record.jsonl`                   |
+| the session's recording and inspector   | `"recording": true`, and `$LINK/files/requests.jsonl`            |
 | the downloads API                       | `$LINK/files/downloads/`                                         |
 | a timeout and keep-alive                | `"minutes"` and `"idle"`                                         |
 | managed proxies                         | `"proxy"`, one of your own                                       |
@@ -51,7 +51,7 @@ const stagehand = await Stagehand.create({ browser, model: { generate } });
 
 In Python these are `local_browser.connect(cdp_url=…, extension_cdp_url=…)`.
 
-`generate` is your own function that asks a model, from your program. With a `modelName` instead, Stagehand asks it from the browser: allow its site, such as `https://api.openai.com`, and give its key as a secret for that site. Then `apiKey` is the stand-in from `room.secrets`.
+`generate` is your own function that asks a model, from your program. With a `modelName` instead, Stagehand asks it from the browser: allow its site, such as `https://api.openai.com`, and give its key as a secret for that site. Then `apiKey` is the placeholder from `room.secrets`.
 
 Version 3 (tried: 3.7.5) and its Python version 0.5 (tried: 0.5.14) need no extension:
 
@@ -68,4 +68,4 @@ const stagehand = new Stagehand({
 agent = Agent(task="…", llm=llm, browser=Browser(cdp_url=room["browser"]))  # tried: 1.0.12
 ```
 
-Its agent writes Python that runs where your program runs, which is outside the room: the browser is behind the wall, that Python is not. Files it downloads are in `$LINK/files/downloads/`, and not in its own list.
+Its agent writes Python that runs where your program runs, which is outside the room: the browser is held to its sites, that Python is not. Files it downloads are in `$LINK/files/downloads/`, and not in its own list.
