@@ -37,6 +37,26 @@ jobs:
           bash -e allow.sh
       - run: bun test
 
+  container:
+    name: The container, as the README starts it
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - run: bun install --frozen-lockfile
+      - run: docker build -t belljar .
+      - name: The message for an Ubuntu host, and doing what it says without its first line
+        run: |
+          options="--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined"
+          said=$(docker run --rm --init $options --workdir /tmp --entrypoint belljar belljar open https://example.com 2>&1 || true)
+          echo "$said"
+          echo "$said" | grep -A9 "allow it once" | grep -E "^ +(printf|sudo apparmor_parser) " > allow.sh
+          bash -e allow.sh
+      - run: BELLJAR_IMAGE=belljar bun test test/container.test.ts
+
   macos:
     name: Tests on macOS with Google Chrome
     runs-on: macos-latest

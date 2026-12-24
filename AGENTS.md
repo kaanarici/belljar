@@ -37,6 +37,6 @@ A room is one Chrome and one folder with a sandbox around both. The room sets th
 | `room.ts`                       | assembles a room and shuts it down                                                                                           | all of the above    |
 | `supervision/`                  | the separate process of a room, and the cleanup after one is killed                                                          | `room.ts`           |
 | `options.ts`                    | the options for opening a room, shared by all entry points                                                                   | `policy/`           |
-| `cli.ts`, `server.ts`, `mcp.ts` | the three entry points; `instructions.ts` is the text that an agent gets                                                     | everything          |
+| `cli.ts`, `server.ts`, `mcp.ts` | the three entry points; `instructions.ts` is the text that an agent gets, `room-records.ts` what a server knows of its rooms | everything          |
 
 `page/` is the package behind `import { page } from "belljar"` in a room. `docs/` has the exact limits of the sandbox, and says how to move here from other browser services.

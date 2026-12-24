@@ -16,24 +16,25 @@ import { isAlive, startProgram, stop } from "./sandbox/programs.ts";
 import { serveRooms } from "./server.ts";
 import { HOME } from "./storage/home.ts";
 import { lastRoomIn, REQUEST_LOG, summaryFrom } from "./storage/request-log.ts";
-import { endRoom, findRoom, homeOf, startRoom } from "./supervision/rooms.ts";
+import { endRoom, findRoom, homeOf, listRooms, startRoom } from "./supervision/rooms.ts";
 
 const HELP = `belljar open <url> [options]
   A browser at <url> and this folder, in a sandbox. It reaches the site of the url and those of --allow.
 ${FLAGS_HELP}
   BELLJAR_PROXY=http://user:password@host:port is a proxy to go through.
 belljar run <command>
-  Runs a command in the room: bun, node, python3, a shell line.
+  Runs a command in the room, such as bun job.ts or a shell line.
 belljar show
   Prints an address where a person sees the browser live, and can take it over to sign in or to decide something.
   Programs in the room wait meanwhile. It ends when they hand the browser back.
 belljar close
 belljar mcp <url> [options] [--folder <path>]
   The same room for an assistant without a shell, over the Model Context Protocol on stdin and stdout.
-belljar serve [--port 8790] [--host 127.0.0.1] [--address <url>] [--rooms <n>] [--keep 7] [--private]
+belljar serve [--port 8790] [--host 127.0.0.1] [--address <url>] [--rooms <n>] [--keep 7] [--private] [--close-rooms]
   Rooms for others over HTTP. The variable BELLJAR_KEY is the key that opens them, or several with commas
   between. A room's files stay for --keep days after it. --address is where others reach this server, for its links.
   With --private rooms may name this computer and addresses of its network as sites.
+  Rooms stay open when the server stops, so that it can be updated. With --close-rooms it closes them first.
   With BELLJAR_ROOM=<link>, run, show and close are about that room.`;
 
 /** A message for the user, and not a fault in the program. */
@@ -191,7 +192,10 @@ async function serve(args: string[]): Promise<void> {
   const text = { type: "string" } as const;
   const { values } = parseArgs({
     args,
-    options: { port: text, host: text, address: text, rooms: text, keep: text, private: { type: "boolean" } },
+    options: {
+      ...{ port: text, host: text, address: text, rooms: text, keep: text },
+      ...{ private: { type: "boolean" }, "close-rooms": { type: "boolean" } },
+    },
   });
   const keys = (process.env.BELLJAR_KEY ?? "").split(",");
   if (keys.some((key) => key.length < MIN_KEY))
@@ -212,6 +216,13 @@ async function serve(args: string[]): Promise<void> {
     keep: positive("keep", values.keep) ?? DEFAULTS.keep,
   });
   console.log(`Rooms at ${server.url}, ${rooms} at once at most.`);
+  if (!values["close-rooms"]) return;
+  for (const signal of ["SIGTERM", "SIGINT"] as const)
+    process.once(signal, async () => {
+      void server.stop();
+      await Promise.all(listRooms().map(([, state]) => endRoom(state)));
+      process.exit(0);
+    });
 }
 
 const COMMANDS: Record<string, (args: string[]) => Promise<void>> = { open, run, show, close, mcp, serve };

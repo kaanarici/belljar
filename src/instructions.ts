@@ -4,6 +4,9 @@ import type { RoomRequest } from "./options.ts";
 import { REQUEST_LOG } from "./storage/request-log.ts";
 import type { RoomState } from "./supervision/rooms.ts";
 
+/** What this computer has of the programs that agents use most. Rooms run on it, so they have the same. */
+const PROGRAMS = ["bun", "node", "python3"].filter((name) => Bun.which(name));
+
 /** `runner` says how to run a command in the room. Without a `room`, the text describes one that is not open yet. */
 export function instructions(
   { start, allow = [], secrets = [], requests, login }: RoomRequest,
@@ -24,7 +27,7 @@ export function instructions(
   const names = secrets.map(({ name, site }) => `$${name} for ${site}`).join(", ");
   const parts = [
     `You have a browser and a folder, in a sandbox. ${place}`,
-    `${runner} runs anything in there: bun, node, python3, a shell line.
+    `${runner} runs anything in there: ${PROGRAMS.join(", ")}, a shell line.
 In a script, import { page } from "belljar" is the browser's Playwright page; $BROWSER is its CDP address for anything
 else. The browser stays as you leave it between runs.`,
     `It reaches ${reach}, and only the browser does: a script's own fetch or

@@ -7,6 +7,7 @@ import {
   readdirSync,
   readFileSync,
   renameSync,
+  statfsSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -122,10 +123,20 @@ export function listRooms(): [id: string, state: RoomState][] {
   });
 }
 
+/** What a new Chrome and the first pages write. */
+const NEEDED_BYTES = 200e6;
+function checkDisk(): void {
+  const { bavail, bsize } = statfsSync(HOME);
+  const free = bavail * bsize;
+  if (free < NEEDED_BYTES)
+    throw new Error(`The disk is full: ${Math.floor(free / 1e6)} MB are left where ${HOME} is`);
+}
+
 /** Opens a room in a new process and returns once it can be used. */
 export async function startRoom(options: RoomOptions): Promise<RoomState> {
   const { home, folder, secrets = [] } = options;
   checkNames(folder, options.recordingFolder);
+  checkDisk();
   const release = lockOpening(folder);
   try {
     if (findRoom(home)) throw new Error("This folder has a room already. `belljar close` ends it");

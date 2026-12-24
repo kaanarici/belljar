@@ -25,8 +25,13 @@ export async function resolve(rawHost: string, port: number, reach: Reach): Prom
   });
   for (const { address } of found) {
     const isPrivate = isPrivateOrReservedIp(address) || isLoopbackIp(address);
-    if (isPrivate && !(allowsPrivate && allowlist.listsHost(address)))
-      throw new Error(`${host} ${address === host ? "is" : `leads to ${address},`} inside this network`);
+    if (isPrivate && !(allowsPrivate && allowlist.listsHost(address))) {
+      const where = address === host ? "is" : `leads to ${address},`;
+      const how = allowsPrivate
+        ? `Allow ${address} too, to reach it`
+        : "A server started with --private lets rooms reach it";
+      throw new Error(`${host} ${where} inside this network. ${how}`);
+    }
   }
   return found.map(({ address }) => address);
 }

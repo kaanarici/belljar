@@ -16,6 +16,7 @@ const site = Bun.serve({
   hostname: "127.0.0.1",
   fetch(request) {
     const { pathname } = new URL(request.url);
+    if (pathname === "/book") return new Response("ledger locked", { status: 500 });
     return new Response(
       `<title>x</title>${pathname === "/again" ? "<script>sessionStorage.n = Number(sessionStorage.n ?? 0) + 1; if (sessionStorage.n < 30) setTimeout(() => location.reload(), 30)</script>" : ""}<body style="background:white"><h1 style="font-size:90px">${pathname}</h1>`,
       { headers: { "content-type": "text/html" } },
@@ -33,7 +34,7 @@ async function cli(...args: string[]): Promise<string> {
   return out.trim();
 }
 /** Visits three pages, each long enough to have a picture, and sends an order from the second. */
-const WORK = `import { page } from "belljar"; for (const at of ["one", "two", "three"]) { await page.goto("${start}/" + at); await page.waitForTimeout(700); if (at === "two") await page.evaluate(() => fetch("/order", { method: "POST", body: "2 lamps" })); }`;
+const WORK = `import { page } from "belljar"; for (const at of ["one", "two", "three"]) { await page.goto("${start}/" + at); await page.waitForTimeout(700); if (at === "two") await page.evaluate(() => fetch("/order", { method: "POST", body: "2 lamps" })); } await page.evaluate(() => fetch("/book", { method: "POST" }));`;
 
 let browser: Browser;
 beforeAll(async () => {
@@ -50,7 +51,9 @@ async function watch(address: string) {
   const wrong: string[] = [];
   page.on("pageerror", ({ message }) => wrong.push(message));
   await page.goto(address);
+  const first = await page.locator("#address").textContent();
   const listed = await page.locator("#list li").allInnerTexts();
+  const failed = await page.locator("#list li.failed").allInnerTexts();
   await page.getByRole("button", { name: "Play" }).click();
   await page.getByRole("button", { name: "Play" }).waitFor({ timeout: 8_000 });
   const last = await page.locator("#address").textContent();
@@ -60,7 +63,8 @@ async function watch(address: string) {
     .locator("#picture")
     .evaluate((image: HTMLImageElement) => image.decode().then(() => image.naturalWidth > 500));
   await page.close();
-  return { listed: listed.map((line) => line.replace(/\s+/g, " ")), last, atOrder, isShown, wrong };
+  const inOneLine = (texts: string[]) => texts.map((text) => text.replace(/\s+/g, " "));
+  return { first, listed: inOneLine(listed), failed: inOneLine(failed), last, atOrder, isShown, wrong };
 }
 
 test("a recording that is opened from a folder shows each page, and what was sent at what time", async () => {
@@ -69,10 +73,14 @@ test("a recording that is opened from a folder shows each page, and what was sen
   await expect(cli("run", "echo mine > recording/index.html")).rejects.toThrow();
   await cli("close");
   const seen = await watch(`file://${folder}/recording/index.html`);
+  const failed = `POST 127.0.0.1:${site.port}/book 500 ledger locked`;
   expect(seen).toEqual({
+    first: `${start}/`,
+    failed: [failed],
     listed: [
       `Room opened 127.0.0.1:${site.port}/`,
       `POST 127.0.0.1:${site.port}/order 200`,
+      failed,
       "Room closed it was asked to close",
     ],
     last: `${start}/three`,

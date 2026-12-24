@@ -3,7 +3,7 @@
 // beacon. A request is either refused, or logged and sent on with its secrets.
 import { type Allowlist, NOT_ALLOWED } from "../policy/allowlist.ts";
 import type { Secrets } from "../policy/secrets.ts";
-import { isWrite, type RequestLog } from "../storage/request-log.ts";
+import { isFailure, isWrite, type RequestLog } from "../storage/request-log.ts";
 import type { DevTools, Params } from "./devtools.ts";
 
 interface PausedRequest {
@@ -123,8 +123,7 @@ export class RequestGate {
     if (later.length) this.#unanswered.set(id, later);
     else this.#unanswered.delete(id);
     if (!request) return undefined;
-    const isFailure = typeof status === "string" || status >= 400;
-    if (isFailure || request.isWrite) this.options.log.answered(request.n, status);
+    if (isFailure(status) || request.isWrite) this.options.log.answered(request.n, status);
     return request;
   }
   async #keepText(id: string, sessionId: string): Promise<void> {
