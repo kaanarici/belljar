@@ -59,6 +59,9 @@ function readSecret(text: string, env: Environment): Secret {
   return { name, site: new URL(site).href, value };
 }
 
+/** How long a room is open if nobody says. */
+export const DEFAULT_MINUTES = 60;
+
 const OPTIONS: Record<keyof RoomRequest, Option> = {
   start: { isRight: isAddress, expects: ADDRESS },
   allow: {
@@ -101,7 +104,12 @@ otpauth:// address in the variable gives one-time codes`,
   minutes: {
     isRight: isPositive,
     expects: "a number above 0",
-    flag: { name: "minutes", value: "60", about: "after so many the room ends", read: Number },
+    flag: {
+      name: "minutes",
+      value: String(DEFAULT_MINUTES),
+      about: "after so many the room ends",
+      read: Number,
+    },
   },
   idle: {
     isRight: isPositive,

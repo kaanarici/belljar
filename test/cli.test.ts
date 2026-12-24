@@ -286,8 +286,9 @@ test("an assistant neither takes nor closes a room that is not its own, and has 
   hasty.stdin.end();
   expect(await new Response(hasty.stdout).text()).toContain("Cancelled before it began");
   expect(existsSync(join(at, "hasty"))).toBe(false);
-  expect(await ask(["--minutes", "0.03"], "echo one", 4_500, "echo two")).toEqual([
+  expect(answers.at(-1)).toMatchObject({ result: {} });
+  expect(await ask(["--minutes", "0.1"], "echo one", 9_000, "echo two")).toEqual([
     "one",
     "The room is closed: its minutes are over. --minutes in the settings gives it more",
   ]);
-}, 40_000);
+}, 60_000);

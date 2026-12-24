@@ -3,7 +3,7 @@
 
 import { Database } from "bun:sqlite";
 import { afterAll, expect, test } from "bun:test";
-import { existsSync, renameSync } from "node:fs";
+import { existsSync, readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { isAlive, newBase, person, until } from "./help.ts";
 
@@ -237,3 +237,18 @@ test("two that open a room in one folder at once get one room", async () => {
   expect(record().filter(({ room }) => room === "opened").length).toBe(1);
   await run("close");
 }, 30_000);
+
+test("the process of a room has no secret in its environment, and an hour if nobody says otherwise", async () => {
+  const value = "correct-horse-7";
+  const { run, state } = person(join(base, "environment"), { PASSWORD: value });
+  await run("open", start, "--secret", `PASSWORD@${start}`);
+  const { pid, until: end } = state();
+  const environment =
+    process.platform === "linux"
+      ? readFileSync(`/proc/${pid}/environ`, "utf8")
+      : await Bun.$`ps -wwE -o command= -p ${pid}`.text();
+  expect(environment).toContain("PATH=");
+  expect(environment).not.toContain(value);
+  expect(Math.round((end - Date.now()) / 60_000)).toBe(60);
+  await run("close");
+}, 20_000);

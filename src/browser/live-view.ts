@@ -8,7 +8,7 @@ const MAX_FRAME = 512 * 1024 * 1024;
 const DONE = 4000;
 
 /** A line from outside to a room's browser. */
-export interface Pipe {
+export interface ForwardedConnection {
   readonly address: string;
   readonly early: string[];
   room?: WebSocket;
@@ -26,12 +26,12 @@ export const liveViewPage = () =>
     },
   });
 
-export const websocketPipes = (onDone?: () => void) => ({
+export const forwardWebSockets = (onDone?: () => void) => ({
   maxPayloadLength: MAX_FRAME,
   backpressureLimit: MAX_FRAME,
   // Seconds in which a peer does not even answer a ping: a person whose computer went to sleep holds the browser no more.
   idleTimeout: 300,
-  open(socket: Bun.ServerWebSocket<Pipe>) {
+  open(socket: Bun.ServerWebSocket<ForwardedConnection>) {
     const { data } = socket;
     const room = new WebSocket(data.address);
     data.room = room;
@@ -41,11 +41,11 @@ export const websocketPipes = (onDone?: () => void) => ({
     room.onmessage = (event) => void socket.send(event.data);
     room.onclose = () => socket.close(1001, "the room is closed");
   },
-  message({ data }: Bun.ServerWebSocket<Pipe>, message: string | Buffer) {
+  message({ data }: Bun.ServerWebSocket<ForwardedConnection>, message: string | Buffer) {
     if (data.room?.readyState === WebSocket.OPEN) data.room.send(String(message));
     else data.early.push(String(message));
   },
-  close({ data }: Bun.ServerWebSocket<Pipe>, code: number) {
+  close({ data }: Bun.ServerWebSocket<ForwardedConnection>, code: number) {
     data.room?.close();
     if (code === DONE) onDone?.();
   },
@@ -55,17 +55,17 @@ export const websocketPipes = (onDone?: () => void) => ({
 export function serveLiveView(person: string): { url: string; done: Promise<void> } {
   const base = `/${randomBytes(16).toString("base64url")}`;
   const { promise: done, resolve } = Promise.withResolvers<void>();
-  const server = Bun.serve<Pipe>({
+  const server = Bun.serve<ForwardedConnection>({
     hostname: "127.0.0.1",
     port: 0,
     fetch(request, server) {
       const { pathname } = new URL(request.url);
       if (pathname === `${base}/show`) return liveViewPage();
-      const data: Pipe = { address: person, early: [] };
+      const data: ForwardedConnection = { address: person, early: [] };
       if (pathname === `${base}/person` && server.upgrade(request, { data })) return undefined;
       return new Response("Not found", { status: 404 });
     },
-    websocket: websocketPipes(resolve),
+    websocket: forwardWebSockets(resolve),
   });
   return { url: `http://127.0.0.1:${server.port}${base}/show`, done };
 }

@@ -4,7 +4,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { liveViewPage, type Pipe, websocketPipes } from "./browser/live-view.ts";
+import { type ForwardedConnection, forwardWebSockets, liveViewPage } from "./browser/live-view.ts";
 import { forgetLogin, isLoginName, listLogins } from "./browser/saved-login.ts";
 import { TIMELINE_FILE, timelineScript } from "./browser/timeline.ts";
 import { instructions } from "./instructions.ts";
@@ -229,7 +229,9 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
         ...rest,
         ...extensionOptions,
         ...(recording && { recordingFolder: recordingOf(id) }),
-        ...{ folder, home: homeOf(id), mayBePrivate },
+        folder,
+        home: homeOf(id),
+        mayBePrivate,
       });
       const { page, refused, sandbox } = room;
       const link = `${address ?? publicOrigin(request)}/r/${token}`;
@@ -311,7 +313,7 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
     }
   };
 
-  return Bun.serve<Pipe>({
+  return Bun.serve<ForwardedConnection>({
     hostname: host,
     port,
     idleTimeout: 0,
@@ -330,7 +332,7 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
       if (!state) return closedRooms.answer(id, action, path, request);
       if (rest.length && action !== "files") return notFound();
       if (action === "browser" || action === "person") {
-        const data: Pipe = {
+        const data: ForwardedConnection = {
           address: action === "browser" ? state.ownerAddress : state.personAddress,
           early: [],
         };
@@ -339,7 +341,7 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
       }
       return use(request, state, action, path, url);
     },
-    websocket: websocketPipes(),
+    websocket: forwardWebSockets(),
     // An address with a wrong % in it, for one.
     error: (error) => problem(400, error.message),
   });

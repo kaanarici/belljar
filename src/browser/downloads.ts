@@ -10,12 +10,12 @@ const WAIT_MS = 3_000;
 const MAX_STEM = 180;
 const MAX_ENDING = 20;
 
-interface Download {
+export interface DownloadStart {
   readonly guid: string;
   readonly url?: string;
   readonly suggestedFilename?: string;
 }
-interface Known {
+interface TrackedDownload {
   name?: string;
   url: string;
   readonly filed: PromiseWithResolvers<void>;
@@ -36,14 +36,14 @@ const safeName = (name: string) =>
   name.replace(/[/\\#?%\x00-\x1f]/g, "_").replace(/^\.+/, "_") || "download";
 
 export class Downloads {
-  readonly #all = new Map<string, Known>();
+  readonly #all = new Map<string, TrackedDownload>();
   /** Names of those that are not there yet, in small letters: for some disks that is one name. */
   readonly #reserved = new Set<string>();
 
   constructor(private readonly options: DownloadsOptions) {
     options.devtools.listen((method, params) => {
       const { guid = "", state, filePath } = params as Record<string, string>;
-      if (method === "Browser.downloadWillBegin") this.nameOf(params as unknown as Download);
+      if (method === "Browser.downloadWillBegin") this.nameOf(params as unknown as DownloadStart);
       if (method === "Browser.downloadProgress" && state !== "inProgress")
         void this.#onEnd(guid, state === "completed" ? (filePath ?? join(options.folder, guid)) : undefined);
     });
@@ -51,14 +51,14 @@ export class Downloads {
   #pathOf(name: string): string {
     return join(basename(this.options.folder), name);
   }
-  #of(guid: string): Known {
+  #of(guid: string): TrackedDownload {
     const known = this.#all.get(guid) ?? { url: "", filed: Promise.withResolvers<void>() };
     this.#all.set(guid, known);
     return known;
   }
 
   /** What a download is called in the folder, whoever hears of it first: the room or a program. */
-  nameOf({ guid, url, suggestedFilename = "" }: Download): string {
+  nameOf({ guid, url, suggestedFilename = "" }: DownloadStart): string {
     const download = this.#of(guid);
     download.url ||= url ?? "";
     if (download.name) return download.name;

@@ -35,14 +35,14 @@ interface RequestGateOptions {
   /** How many requests may leave in all. */
   readonly maxRequests: number;
 }
-interface Sent {
+interface UnansweredRequest {
   readonly n: number;
   readonly isWrite: boolean;
 }
 
 export class RequestGate {
   /** Requests without an answer yet, by Chrome's name for them. One that is redirected keeps its name. */
-  readonly #unanswered = new Map<string, Sent[]>();
+  readonly #unanswered = new Map<string, UnansweredRequest[]>();
   /** Writes whose answer is still coming in: their numbers in the log. */
   readonly #answering = new Map<string, number>();
 
@@ -118,7 +118,7 @@ export class RequestGate {
   }
 
   /** The log has the answers of reads only if they failed: the others say nothing that the page does not. */
-  #onStatus(id: string, status: number | string): Sent | undefined {
+  #onStatus(id: string, status: number | string): UnansweredRequest | undefined {
     const [request, ...later] = this.#unanswered.get(id) ?? [];
     if (later.length) this.#unanswered.set(id, later);
     else this.#unanswered.delete(id);

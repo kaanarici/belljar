@@ -65,7 +65,7 @@ export function isLog(path: string): boolean {
   return !first || parseLog(first).length > 0;
 }
 
-interface Sent {
+interface SentRequest {
   readonly method: string;
   readonly url: string;
   readonly body?: string;
@@ -97,11 +97,13 @@ export class RequestLog {
   }
 
   /** Returns the number of the request. */
-  sent({ method, url, body = "", secrets = [], withheld = [] }: Sent): number {
+  sent({ method, url, body = "", secrets = [], withheld = [] }: SentRequest): number {
     this.count += 1;
     this.#n += 1;
     this.#write({
-      ...{ n: this.#n, method, url },
+      n: this.#n,
+      method,
+      url,
       ...(body && { body: short(body) }),
       ...(secrets.length && { secrets }),
       ...(withheld.length && { withheld }),

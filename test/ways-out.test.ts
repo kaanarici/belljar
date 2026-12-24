@@ -567,9 +567,18 @@ test("no request is too large to be stopped, written down and filled, and one th
   expect(await run(...script(`console.log(${send("/large-form", 30)});`))).toBe("200");
   expect(arrived("own", "/large-form")[0]?.body).toContain(VALUE);
   expect(record().findLast(({ method }) => method === "POST")).toMatchObject({ secrets: ["$SITE_PASSWORD"] });
-  const { err } = await cli(...script(`console.log(${send("/too-large", 90)});`));
+  // Others go on while the room breaks. Chrome lets everything pass once nobody hears of it, but not out of the room.
+  const { err } = await cli(
+    ...script(
+      `await page.evaluate(() => { let n = 0; setInterval(() => fetch("/tick?" + n++).catch(() => {}), 5); }); console.log(${send("/too-large", 90)});`,
+    ),
+  );
   expect(err).toContain("The room is closed: a page was to send more at once than a room can look through.");
   expect(arrived("own", "/too-large")).toEqual([]);
+  const ticks = arrived("own", "/tick").map(({ url }) => url);
+  const logged = new Set(record().map(({ url }) => url));
+  expect(ticks.length).toBeGreaterThan(0);
+  expect(ticks.filter((url) => !logged.has(url))).toEqual([]);
 }, 90_000);
 
 test("ten scripts in a row each get the page, and closing the browser does not end the room", async () => {

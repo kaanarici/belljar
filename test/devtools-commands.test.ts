@@ -29,6 +29,8 @@ test("what loads past the request gate, trusts any certificate or takes the gate
   for (const method of [
     "Network.loadNetworkResource",
     "Security.setIgnoreCertificateErrors",
+    "Security.handleCertificateError",
+    "Security.setOverrideCertificateErrors",
     "Page.setDownloadBehavior",
   ])
     expect(why(method)).toContain("reaches out of the room");

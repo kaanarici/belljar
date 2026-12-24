@@ -72,7 +72,9 @@ function localOptions({ recording, extension, ...request }: RoomRequest, folder:
   checkFolder(folder);
   return {
     ...request,
-    ...{ folder, home: homeFor(folder), mayBePrivate: true },
+    folder,
+    home: homeFor(folder),
+    mayBePrivate: true,
     ...(recording && { recordingFolder: join(folder, RECORDING) }),
   };
 }

@@ -4,7 +4,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Browser, chromium } from "playwright-core";
-import { CLI, newBase } from "./help.ts";
+import { CLI, newBase, until } from "./help.ts";
 
 const base = newBase();
 const folder = join(base, "room");
@@ -115,6 +115,31 @@ test("a page has two pictures a second at most and one as it was left, and one t
   expect(again.length).toBeGreaterThan(1);
   const seconds = ((again.at(-1)?.[1] ?? 0) - (again[0]?.[1] ?? 0)) / 1_000;
   expect(again.length).toBeLessThanOrEqual(seconds * 2.2 + 2);
+}, 30_000);
+
+test("while a person has the browser, nothing they do is recorded", async () => {
+  await cli("open", `${start}/shared`, "--recording");
+  await cli(
+    "run",
+    "bun",
+    "-e",
+    `import { page } from "belljar"; await page.evaluate(() => { setInterval(() => { document.body.style.background = "hsl(" + performance.now() + " 90% 60%)"; }, 50); });`,
+  );
+  const [file = ""] = [...new Bun.Glob("home/rooms/*/room.json").scanSync(base)];
+  const them = new WebSocket(JSON.parse(readFileSync(join(base, file), "utf8")).personAddress);
+  await new Promise((ready) => {
+    them.onopen = ready;
+  });
+  const pictures = () => readdirSync(join(folder, "recording")).length;
+  them.send('{"hold":true}');
+  await Bun.sleep(300);
+  const before = pictures();
+  await Bun.sleep(1_500);
+  expect(pictures()).toBe(before);
+  them.send('{"hold":false}');
+  expect(await until(() => pictures() > before)).toBe(true);
+  them.close();
+  await cli("close");
 }, 30_000);
 
 test("a recording on a server is watched while it is made and after, and no program in the room can pass for it", async () => {

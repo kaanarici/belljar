@@ -38,5 +38,7 @@ test("a password is not taken for an authenticator, and a wrong address says wha
   expect(totpOf("GEZDGNBVGY3TQOJQ")).toBeUndefined();
   expect(() => totpOf("otpauth://hotp/x?secret=GEZDGNBV")).toThrow("by the clock");
   expect(() => totpOf("otpauth://totp/x")).toThrow("no secret");
+  for (const wrong of ["digits=abc", "digits=0", "period=x", "algorithm=MD5"])
+    expect(() => totpOf(`otpauth://totp/x?secret=GEZDGNBV&${wrong}`)).toThrow(wrong);
   expect(() => totpOf("otpauth://totp/x?secret=GEZ1")).toThrow("Not a letter of a one-time code's key: 1");
 });

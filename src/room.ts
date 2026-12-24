@@ -6,7 +6,7 @@ import type { FirstPage } from "./browser/first-page.ts";
 import { profileIn, RoomBrowser } from "./browser/room-browser.ts";
 import { type EgressProxy, startEgressProxy } from "./network/egress-proxy.ts";
 import { type Reach, resolve } from "./network/resolve.ts";
-import type { RoomRequest } from "./options.ts";
+import { DEFAULT_MINUTES, type RoomRequest } from "./options.ts";
 import { Allowlist, portOf } from "./policy/allowlist.ts";
 import { Secrets } from "./policy/secrets.ts";
 import { DOWNLOADS, lockFolder, ownPlaces, putPackages } from "./room-folder.ts";
@@ -31,7 +31,6 @@ export interface RoomOptions extends Omit<RoomRequest, "recording" | "extension"
   readonly owner?: number;
 }
 
-const DEFAULT_MINUTES = 60;
 const MAX_MINUTES = 30_000;
 /** Linux takes 107 characters for a socket file, and the longest name here is profile/control.sock. */
 const MAX_HOME = 107 - 21;
@@ -151,15 +150,28 @@ export async function openRoom(options: RoomOptions): Promise<Room> {
     process.platform === "linux" ? join(home, `${name}.sock`) : undefined;
 
   const egress = await startEgressProxy({
-    ...{ allowlist, mayBePrivate, upstream: options.proxy, socketFile: socketFile("proxy") },
+    allowlist,
+    mayBePrivate,
+    upstream: options.proxy,
+    socketFile: socketFile("proxy"),
     onRefused: (host, why) => void (CHROMES_OWN.test(host) || log.refused("CONNECT", host, why)),
     ownBrowser: extensionFolder ? () => browser.proxy : undefined,
   });
   const browser = await RoomBrowser.start({
-    ...{ allowlist, secrets, log, maxRequests: options.requests ?? Number.POSITIVE_INFINITY },
-    ...{ folder, downloadFolder, stagedFolder, stage: stager(sandbox, stagedFolder) },
-    ...{ profile: profileIn(home), egress: egress.endpoint, socketFile: socketFile("browser") },
-    ...{ login: options.login, recordingFolder, extensionFolder },
+    allowlist,
+    secrets,
+    log,
+    maxRequests: options.requests ?? Number.POSITIVE_INFINITY,
+    folder,
+    downloadFolder,
+    stagedFolder,
+    stage: stager(sandbox, stagedFolder),
+    profile: profileIn(home),
+    egress: egress.endpoint,
+    socketFile: socketFile("browser"),
+    login: options.login,
+    recordingFolder,
+    extensionFolder,
   });
   void browser.unwatched.then(() => egress.close());
   try {

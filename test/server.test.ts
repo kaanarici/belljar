@@ -291,6 +291,10 @@ test("whoever opened rooms finds them again by their notes, and learns why one i
 }, 30_000);
 
 test("a room nobody uses ends, and one that is used does not", async () => {
+  // One command that takes longer than the room may be idle.
+  const { link: busy } = await opened({ idle: 0.02 });
+  expect((await run(busy, "sleep 3; echo through")).out).toBe("through\n");
+  await end(busy);
   const [used, left] = await Promise.all([opened({ idle: 0.02 }), opened({ idle: 0.02 })]);
   // Commands so short that nobody sees them run count as well.
   for (let i = 0; i < 4; i++) {

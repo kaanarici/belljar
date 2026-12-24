@@ -51,7 +51,7 @@ export class Allowlist {
     );
   }
   /** Whether this host itself is listed, and not only covered by a pattern. */
-  names(host: string): boolean {
+  listsHost(host: string): boolean {
     return this.#sites.some((site) => !site.isWild && site.host === hostName(host));
   }
   allowsUrl(url: URL): boolean {

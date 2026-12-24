@@ -26,6 +26,9 @@ const NETWORK = [
   "[fe80::1]",
   "[fd00::1]",
   "100.64.0.1",
+  // The cloud's metadata and this computer, as a network that translates IPv6 to IPv4 would reach them.
+  "[64:ff9b::a9fe:a9fe]",
+  "[64:ff9b::7f00:1]",
   ...(lan ? [lan] : []),
 ];
 

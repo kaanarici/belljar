@@ -3,6 +3,7 @@
 import { createHmac } from "node:crypto";
 
 const LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+const ALGORITHMS = new Set(["SHA1", "SHA256", "SHA512"]);
 
 function fromBase32(text: string): Buffer {
   const bits = [...text.toUpperCase().replace(/[\s=-]/g, "")]
@@ -28,9 +29,16 @@ export function totpOf(text: string): Totp | undefined {
     throw new Error("Only one-time codes that go by the clock are known: otpauth://totp/…");
   const key = fromBase32(searchParams.get("secret") ?? "");
   if (!key.length) throw new Error("The otpauth:// address has no secret in it");
-  const digits = Number(searchParams.get("digits") ?? 6);
-  const seconds = Number(searchParams.get("period") ?? 30);
+  const number = (name: string, usual: number) => {
+    const text = searchParams.get(name);
+    if (text === null) return usual;
+    if (!/^[1-9]\d?$/.test(text)) throw new Error(`Not a one-time code's ${name}=${text}`);
+    return Number(text);
+  };
+  const digits = number("digits", 6);
+  const seconds = number("period", 30);
   const algorithm = searchParams.get("algorithm") ?? "SHA1";
+  if (!ALGORITHMS.has(algorithm)) throw new Error(`Not known for one-time codes: algorithm=${algorithm}`);
   return {
     digits,
     now() {

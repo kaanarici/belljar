@@ -9,9 +9,10 @@ import { hideHttpOnlyCookies } from "../policy/cookies.ts";
 import { whyRefused } from "../policy/devtools-commands.ts";
 import type { Secrets } from "../policy/secrets.ts";
 import type { Params } from "./devtools.ts";
-import type { Downloads } from "./downloads.ts";
+import type { DownloadStart, Downloads } from "./downloads.ts";
 
 const MAX_MESSAGE = 512 * 1024 * 1024;
+const MAY_BE_DOWNLOAD = /"(?:Browser|Page)\.download/;
 
 interface DevToolsProxyOptions {
   /** Chrome's own address. */
@@ -172,37 +173,45 @@ class Connection {
     return params;
   }
 
+  /** Most messages are large and pass as they are. Only one that may concern the proxy is read. */
   #onChromeMessage(raw: string): void {
-    const { downloads, secrets, hasExtension } = this.options;
-    let text = raw;
-    let isDownloaded: Promise<unknown> | undefined;
-    if (
-      raw.startsWith('{"method":"Browser.download') ||
-      raw.startsWith('{"method":"Page.downloadWillBegin')
-    ) {
-      const event = JSON.parse(raw);
-      const { guid, state } = event.params;
+    if (this.#attaching.size) this.#noteAttached(raw);
+    if (MAY_BE_DOWNLOAD.test(raw)) this.#onDownloadEvent(JSON.parse(raw), raw);
+    else this.#passOn(raw);
+  }
+  #noteAttached(raw: string): void {
+    const { id, result } = JSON.parse(raw);
+    if (this.#attaching.delete(id) && result) this.#browserSessions.add(result.sessionId);
+  }
+  #onDownloadEvent(event: { method?: string; params?: Params }, raw: string): void {
+    const { method, params = {} } = event;
+    const { downloads } = this.options;
+    if (method === "Browser.downloadWillBegin" || method === "Page.downloadWillBegin") {
       // The name it has in the room, which is another one for a second file of the same name.
-      if (event.method.endsWith("WillBegin")) event.params.suggestedFilename = downloads.nameOf(event.params);
-      else if (state !== "inProgress") isDownloaded = downloads.whenFiled(guid);
-      text = JSON.stringify(event);
+      const suggestedFilename = downloads.nameOf(params as unknown as DownloadStart);
+      this.#passOn(JSON.stringify({ ...event, params: { ...params, suggestedFilename } }));
+    } else if (method === "Browser.downloadProgress" && params.state !== "inProgress")
+      this.#passOn(raw, downloads.whenFiled(String(params.guid)));
+    else this.#passOn(raw);
+  }
+  /** After what came before it, and after `ready`. */
+  #passOn(text: string, ready?: Promise<unknown>): void {
+    if (!ready && !this.#fromChrome) {
+      this.#toClient(text);
+      return;
     }
-    if (this.#attaching.size && raw.startsWith('{"id":')) {
-      const { id, result } = JSON.parse(raw);
-      if (this.#attaching.delete(id) && result) this.#browserSessions.add(result.sessionId);
-    }
-    const pass = () => {
-      const redacted = secrets.redactJson(text);
-      // Whoever opened the room may save the state of its browser. An extension's room has no programs in it.
-      const isTrusted = this.role !== "program" || hasExtension;
-      void this.client.send(isTrusted ? redacted : hideHttpOnlyCookies(redacted));
-    };
-    if (!isDownloaded && !this.#fromChrome) return void pass();
-    const turn = Promise.all([this.#fromChrome, isDownloaded]).then(() => {
-      pass();
+    const turn = Promise.all([this.#fromChrome, ready]).then(() => {
+      this.#toClient(text);
       if (this.#fromChrome === turn) this.#fromChrome = undefined;
     });
     this.#fromChrome = turn;
+  }
+  #toClient(text: string): void {
+    const { secrets, hasExtension } = this.options;
+    const redacted = secrets.redactJson(text);
+    // Whoever opened the room may save the state of its browser. An extension's room has no programs in it.
+    const isTrusted = this.role !== "program" || hasExtension;
+    this.client.send(isTrusted ? redacted : hideHttpOnlyCookies(redacted));
   }
 }
 

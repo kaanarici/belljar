@@ -72,7 +72,10 @@ export class RoomBrowser {
     const login = options.login === undefined ? undefined : new SavedLogin(options.login);
     login?.restoreStorage(profile);
     const chrome = await startChrome({
-      ...{ profile, proxy: egress, writes: [folder], hasExtension: extensionFolder !== undefined },
+      profile,
+      proxy: egress,
+      writes: [folder],
+      hasExtension: extensionFolder !== undefined,
       reads: [stagedFolder, ...(extensionFolder ? [extensionFolder] : [])],
     });
     const browser = new RoomBrowser(options, chrome, login);
@@ -94,16 +97,25 @@ export class RoomBrowser {
     this.#devtools = devtools;
     this.#recorder = recordingFolder ? new Recorder(recordingFolder, devtools) : undefined;
     this.#targets = new Targets({
-      ...{ devtools, secrets, log },
+      devtools,
+      secrets,
+      log,
       ownAddress: () => this.proxy.address,
       onPage: (sessionId) => void this.#recorder?.addPage(sessionId).catch(() => {}),
     });
     const downloads = new Downloads({
-      ...{ devtools, folder: downloadFolder, stage },
+      devtools,
+      folder: downloadFolder,
+      stage,
       onFiled: (path, url, lost) => log.downloaded(path, secrets.redact(url), lost),
     });
     this.proxy = startDevToolsProxy({
-      ...{ chrome: chrome.address, folder, downloadFolder, downloads, secrets, stage },
+      chrome: chrome.address,
+      folder,
+      downloadFolder,
+      downloads,
+      secrets,
+      stage,
       hasExtension: options.extensionFolder !== undefined,
       socketFile: options.socketFile,
       onDownloadBehavior: (params) => this.#setDownloadBehavior(params),

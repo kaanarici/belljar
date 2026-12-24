@@ -2,6 +2,7 @@
 // A room for assistants without a shell of their own: a Model Context Protocol server on stdin and stdout with one
 // tool, which runs a command in the room. Whoever writes the assistant's settings decides what the room is.
 import { join } from "node:path";
+import { name, version } from "../package.json";
 import { type Call, serveCalls } from "./json-rpc.ts";
 import { startProgram, stop } from "./sandbox/programs.ts";
 import { REQUEST_LOG, summaryFrom } from "./storage/request-log.ts";
@@ -136,7 +137,7 @@ export async function serveMcp(folder: string, open: () => Promise<RoomState>, a
         return {
           protocolVersion: VERSIONS.includes(asked) ? asked : VERSIONS[0],
           capabilities: { tools: {} },
-          serverInfo: { name: "belljar", version: "0.2.0" },
+          serverInfo: { name, version },
         };
       }
       case "ping":
