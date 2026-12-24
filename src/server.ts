@@ -9,6 +9,7 @@ import { forgetLogin, isLoginName, listLogins } from "./browser/saved-login.ts";
 import { TIMELINE_FILE, timelineScript } from "./browser/timeline.ts";
 import { instructions } from "./instructions.ts";
 import { parseRequest, type RoomRequest } from "./options.ts";
+import { type RoomRecord, RoomRecords } from "./room-records.ts";
 import { makeProgramsFolder, startProgram, stop } from "./sandbox/programs.ts";
 import { HOME } from "./storage/home.ts";
 import { lastRoomIn, REQUEST_LOG, summaryFrom } from "./storage/request-log.ts";
@@ -37,9 +38,13 @@ const idOf = (token: string) => digest(token).slice(0, 16);
 const folderOf = (id: string) => join(HOME, "folders", id);
 /** Not in the room's folder: viewers have to see what the room recorded, and not what a program in it wrote. */
 const recordingOf = (id: string) => join(HOME, "recordings", id);
-const forgetRoom = (id: string) => {
-  for (const place of [folderOf(id), recordingOf(id)]) rmSync(place, { recursive: true, force: true });
-};
+const logOf = (id: string) => join(folderOf(id), REQUEST_LOG);
+
+/** The server's own log: a line of JSON for whatever its owner may want to be told about. It never has a link. */
+const say = (
+  event: "opened" | "closed" | "not opened" | "refused",
+  { id, note, site, why }: Partial<RoomRecord>,
+) => console.log(JSON.stringify({ at: new Date().toISOString(), event, id, note, site, why }));
 
 /** The folder of an extension that the owner of this server installed. */
 function extensionFolder(name: string): string {
@@ -141,7 +146,7 @@ function recording(id: string, name: string, url: URL): Response {
   if (!name && !url.pathname.endsWith("/")) return Response.redirect(`${url.pathname}/`, 302);
   // Generated for each request, because the room may still be open.
   if (name === TIMELINE_FILE)
-    return new Response(timelineScript(join(folderOf(id), REQUEST_LOG)), {
+    return new Response(timelineScript(logOf(id)), {
       headers: { "content-type": "text/javascript" },
     });
   if (!/^(?:\d+\.jpg|\w+\.js)?$/.test(name)) return notFound();
@@ -154,12 +159,15 @@ async function end(state: RoomState): Promise<Response> {
   return trouble ? Response.json({ trouble }) : done();
 }
 
-/** The folders of closed rooms, until their time to be kept is over. */
+/** The files of closed rooms, until their time to be kept is over. */
 class ClosedRooms {
   /** The home folder for the programs that read the files of closed rooms. */
   readonly #home = join(HOME, "reading");
 
-  constructor(private readonly keepDays: number) {
+  constructor(
+    private readonly keepDays: number,
+    private readonly records: RoomRecords,
+  ) {
     makeProgramsFolder(this.#home);
     this.#tidy();
     setInterval(() => this.#tidy(), HOUR_MS).unref();
@@ -169,10 +177,14 @@ class ClosedRooms {
     const place = join(HOME, "folders");
     mkdirSync(place, { recursive: true, mode: 0o700 });
     for (const id of readdirSync(place)) {
-      const log = statSync(join(place, id, REQUEST_LOG), { throwIfNoEntry: false });
+      const log = statSync(logOf(id), { throwIfNoEntry: false });
       const { mtimeMs } = log ?? statSync(join(place, id));
-      if (Date.now() - mtimeMs > this.keepDays * 24 * HOUR_MS && !findRoom(homeOf(id))) forgetRoom(id);
+      if (Date.now() - mtimeMs > this.keepDays * 24 * HOUR_MS && !findRoom(homeOf(id))) this.forget(id);
     }
+  }
+  forget(id: string): void {
+    for (const place of [folderOf(id), recordingOf(id)]) rmSync(place, { recursive: true, force: true });
+    this.records.forget(id);
   }
   /** Read-only access, whether the room is open, ending or closed. */
   read(id: string, path: string, request: Request): Promise<Response> | Response {
@@ -186,16 +198,17 @@ class ClosedRooms {
     // Ending a room again changes nothing. Its files are deleted only on request, and only all at once.
     if (method === "DELETE" && !action) return done();
     if (method === "DELETE" && action === "files" && path === "./") {
-      forgetRoom(id);
+      this.forget(id);
       return done();
     }
-    const why = lastRoomIn(join(folder, REQUEST_LOG))?.why ?? "it failed";
+    const why = lastRoomIn(logOf(id))?.why ?? "it failed";
     return problem(410, `This room is closed: ${why}. Its files can still be read`);
   }
 }
 
 export function serveRooms({ keys, host, port, address, rooms, allowsPrivate, keep }: ServerOptions) {
-  const closedRooms = new ClosedRooms(keep);
+  const records = new RoomRecords(logOf, (record) => say("closed", record));
+  const closedRooms = new ClosedRooms(keep, records);
   /** Rooms that are still opening, which are not in the list yet. */
   const opening = new Set<string>();
   const isKey = (request: Request) => {
@@ -205,10 +218,15 @@ export function serveRooms({ keys, host, port, address, rooms, allowsPrivate, ke
   /** A reverse proxy in front of this server may have terminated TLS. */
   const publicOrigin = ({ headers }: Request) =>
     `${headers.get("x-forwarded-proto") ?? "http"}://${headers.get("host")}`;
+  const linkOf = (token: string, request: Request) => `${address ?? publicOrigin(request)}/r/${token}`;
 
   const open = async (request: Request): Promise<Response> => {
     const isFull = new Set([...listRooms().map(([id]) => id), ...opening]).size >= rooms;
-    if (isFull) return problem(503, `All ${rooms} rooms are taken`, { "retry-after": "10" });
+    if (isFull) {
+      const why = `All ${rooms} rooms are taken`;
+      say("not opened", { why });
+      return problem(503, why, { "retry-after": "10" });
+    }
     let asked: RoomRequest;
     let extensionOptions = {};
     try {
@@ -221,9 +239,12 @@ export function serveRooms({ keys, host, port, address, rooms, allowsPrivate, ke
     const id = idOf(token);
     const folder = folderOf(id);
     const { recording, extension, ...rest } = asked;
+    const site = new URL(asked.start).origin;
+    const record = { id, token, site, note: asked.note, opened: new Date().toISOString() };
     opening.add(id);
     try {
       mkdirSync(folder, { recursive: true, mode: 0o700 });
+      records.save(record);
       const room = await startRoom({
         ...rest,
         ...extensionOptions,
@@ -232,8 +253,10 @@ export function serveRooms({ keys, host, port, address, rooms, allowsPrivate, ke
         home: homeOf(id),
         allowsPrivate,
       });
-      const { page, refused, sandbox } = room;
-      const link = `${address ?? publicOrigin(request)}/r/${token}`;
+      records.follow(record);
+      say("opened", record);
+      const { page, refused, sandbox, login } = room;
+      const link = linkOf(token, request);
       const placeholders = (asked.secrets ?? []).map(({ name }) => [name, sandbox.env[name]]);
       return Response.json(
         {
@@ -244,6 +267,7 @@ export function serveRooms({ keys, host, port, address, rooms, allowsPrivate, ke
           refused,
           // The placeholder for each secret, from the environment variables of the room.
           secrets: Object.fromEntries(placeholders),
+          login,
           // No programs run in a room with an extension, so it needs the browser's address and no instructions.
           ...(extension
             ? { inside: sandbox.env.BROWSER }
@@ -254,7 +278,10 @@ export function serveRooms({ keys, host, port, address, rooms, allowsPrivate, ke
       );
     } catch (error) {
       // The request was valid, but the site or this computer could not fulfill it.
-      return problem(502, (error as Error).message);
+      const why = (error as Error).message;
+      closedRooms.forget(id);
+      say("not opened", { ...record, why });
+      return problem(502, why);
     } finally {
       opening.delete(id);
     }
@@ -262,12 +289,22 @@ export function serveRooms({ keys, host, port, address, rooms, allowsPrivate, ke
 
   /** Handles /rooms and /logins, for clients with a key. */
   const manage = async (request: Request, area: string, name?: string): Promise<Response> => {
-    if (!isKey(request)) return problem(401, "Send the server's key: Authorization: Bearer …");
     const { method } = request;
+    if (!isKey(request)) {
+      say("refused", { why: `a wrong key, or none, for ${method} /${area}` });
+      return problem(401, "Send the server's key: Authorization: Bearer …");
+    }
     if (area === "rooms" && !name) {
       if (method === "POST") return open(request);
-      const all = listRooms().map(([id, state]) => ({ id, ...forCallers(state) }));
+      const all = listRooms().map(([id, state]) => {
+        const token = records.tokenOf(id);
+        return { id, link: token && linkOf(token, request), ...forCallers(state) };
+      });
       return method === "GET" ? Response.json({ rooms: all, most: rooms }) : notFound();
+    }
+    if (area === "rooms" && name === "closed" && method === "GET") {
+      const all = records.closed().map(({ token, ...rest }) => ({ ...rest, link: linkOf(token, request) }));
+      return Response.json({ rooms: all });
     }
     if (area === "logins" && !name)
       return method === "GET" ? Response.json({ logins: listLogins() }) : notFound();

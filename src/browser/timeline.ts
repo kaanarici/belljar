@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // The rows that the player of a recording shows next to the pictures, one for each event in the request log.
-import { type Entry, isWrite, readLog } from "../storage/request-log.ts";
+import { type Entry, isFailure, isWrite, readLog } from "../storage/request-log.ts";
 
 interface Row {
   /** Milliseconds since 1970, like the times of the pictures. */
@@ -10,10 +10,14 @@ interface Row {
   readonly about: string;
   /** The status of the response. */
   readonly status: number | string;
+  readonly hasFailed?: boolean;
+  /** For a write that failed: the beginning of what the site answered. */
+  readonly answer?: string;
   /** Everything known about the event, for the tooltip. */
   readonly details: string;
 }
 
+const MAX_ANSWER = 300;
 /** Removes the scheme and the query, which is often longer than all the rest. */
 const short = (url = "") => url.replace(/^\w+:\/\//, "").replace(/\?.*$/, "?…");
 
@@ -34,9 +38,12 @@ export function timeline(entries: readonly Entry[]): Row[] {
       return [{ at, kind: "refused", what: "Refused", about, status: "", details: `${refused}\n\n${why}` }];
     }
     if (!method) return [];
-    const details = [url, body, texts.get(n)].filter(Boolean).join("\n\n");
+    const [status = "", text] = [statuses.get(n), texts.get(n)];
+    const details = [url, body, text].filter(Boolean).join("\n\n");
     const kind = isWrite(method) ? "write" : "read";
-    return [{ at, kind, what: method, about: short(url), status: statuses.get(n) ?? "", details }];
+    const hasFailed = isFailure(status);
+    const answer = hasFailed ? text?.slice(0, MAX_ANSWER) : undefined;
+    return [{ at, kind, what: method, about: short(url), status, hasFailed, answer, details }];
   });
 }
 

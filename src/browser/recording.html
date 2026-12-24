@@ -103,8 +103,13 @@
       color: var(--write);
       font-weight: 600;
     }
-    li.refused {
+    li.refused,
+    li.failed {
       color: var(--refused);
+    }
+    small {
+      grid-column: 2 / -1;
+      font-weight: 400;
     }
     input[type="range"] {
       flex: 1;
@@ -165,15 +170,17 @@
       last?.scrollIntoView({ block: "nearest" });
     }
     function fill() {
-      const wanted = timeline.filter(({ kind }) => all.checked || kind !== "read");
+      const wanted = timeline.filter(({ kind, hasFailed }) => all.checked || hasFailed || kind !== "read");
       list.replaceChildren(
-        ...wanted.map(({ at, kind, what, about, status, details }) => {
+        ...wanted.map(({ at, kind, what, about, status, hasFailed, answer, details }) => {
           const [item, button] = [document.createElement("li"), document.createElement("button")];
           item.className = kind;
+          item.classList.toggle("failed", Boolean(hasFailed));
           item.dataset.at = at;
           button.type = "button";
           if (details) button.title = details;
           for (const part of [what, about, status]) button.append(Object.assign(document.createElement("span"), { textContent: part }));
+          if (answer) button.append(Object.assign(document.createElement("small"), { textContent: answer }));
           button.onclick = () => {
             const i = pictures.findIndex(([, moment]) => moment >= at);
             show(clock[i < 0 ? clock.length - 1 : i]);
@@ -207,6 +214,8 @@
       requestAnimationFrame(step);
     }
     play.onclick = toggle;
+    // Before the first page, every room shows an empty one.
+    shown = pictures.findIndex(([, , url]) => url !== "about:blank");
     fill();
     if (!pictures.length) address.textContent = "Nothing was recorded";
   </script>

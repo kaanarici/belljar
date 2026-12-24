@@ -8,6 +8,9 @@ import { NOT_ALLOWED } from "../policy/allowlist.ts";
 export const REQUEST_LOG = "requests.jsonl";
 /** Whether a request may have changed something at its site. Opening a WebSocket or WebTransport alone does not. */
 export const isWrite = (method = "") => !/^(?:GET|HEAD|OPTIONS|SOCKET|TRANSPORT)$/.test(method);
+/** Whether the status of a response says that the request failed. A text says why there was no response. */
+export const isFailure = (status: number | string) =>
+  typeof status === "string" ? status !== "" : status >= 400;
 const MAX_TEXT = 2_000;
 const short = (text: string) => (text.length > MAX_TEXT ? `${text.slice(0, MAX_TEXT)}…` : text);
 

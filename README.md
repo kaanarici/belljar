@@ -91,6 +91,7 @@ curl -X POST localhost:8790/rooms -H "Authorization: Bearer $BELLJAR_KEY" \
 - **Downloads** are at `$LINK/files/downloads/` followed by `download.suggestedFilename()`. Wait until one is complete: `await download.failure()` returns `null` then. `saveAs` does not work here, because it looks for the file on your computer.
 - **`instructions`** is what an agent has to know about its room, for your prompt. **`secrets`** has the placeholder to type for each secret.
 - **`page`** is the page that the browser is on, with the status of the response. If the site cannot be loaded, no room opens, and the error says why. If it takes more than ten seconds, or is a file, `page` is `null`. **`refused`** has the sites that the page requested but the room does not allow: if the page is empty or broken, `allow` those too.
+- **`login`** says whether the saved login is new (`isNew`), and whether this room will save it (`isSavedHere`).
 - **`link`** gives full access to this room, and to nothing else:
 
 ```bash
@@ -99,6 +100,7 @@ curl -X POST "$LINK/run?command=bun%20job.ts"             # run a command: lines
 curl "$LINK/files/result.csv"                             # read a file
 open "$LINK/show"                                         # a person watches, or takes over
 curl -L "$LINK/recording"                                 # what happened, if it was opened with "recording": true
+curl "$LINK"                                              # until when it is open, or why it was closed
 curl -X DELETE "$LINK"                                    # end it; its files can still be read for a week
 curl -X DELETE "$LINK/files"                              # and do away with them sooner
 ```
@@ -111,14 +113,18 @@ curl -X DELETE "$LINK/files"                              # and do away with the
 | `secrets`                        | a list of `{"name", "site", "value"}`                                                                                                                                 |
 | `login`                          | the name of a saved login                                                                                                                                             |
 | `recording`                      | `true`                                                                                                                                                                |
-| `minutes`, `idle`, `requests`    | its budget: how long at most, how long unused, how many requests                                                                                                      |
+| `minutes`, `idle`, `requests`    | its budget: how long at most (60), how long unused, how many requests                                                                                                 |
 | `note`                           | your own text, to find the room by                                                                                                                                    |
 | `proxy`                          | `http://user:password@host:port`                                                                                                                                      |
 | `extension`                      | the name of a Chrome extension that the server's owner put into `~/.belljar/extensions/`, for [Stagehand 4](docs/moving.md#stagehand). No programs run in such a room |
 
-With the key, `GET /rooms` lists the open rooms with their notes, `DELETE /rooms/<id>` ends one, and `GET /logins` and `DELETE /logins/<name>` are about saved logins. A full server answers 503.
+With the key, `GET /rooms` lists the open rooms with their links and notes, `DELETE /rooms/<id>` ends one, and `GET /logins` and `DELETE /logins/<name>` are about saved logins. A full server answers 503.
 
-**How many rooms fit** depends on their pages. With small ones, thirty rooms at once worked on a Linux server with four processors and 16 GB: they opened in about ten seconds and took some 200 MB each. `--rooms` sets the limit.
+**When something went wrong,** `GET /rooms/closed` lists the rooms of the last week with their notes, why each one closed, and the links to their files and recordings. The server prints a line of JSON when a room opens, closes or cannot open, and when a key is wrong, for whatever collects your logs. `GET /` answers for as long as the server runs.
+
+**How many rooms fit** depends on their pages. With small ones, thirty rooms at once worked on a Linux server with four processors and 16 GB: they opened in about ten seconds and took some 200 MB each. Unless `--rooms` sets another limit, it is one room for every 700 MB of memory. All rooms share the disk, and a full one stops new rooms from opening.
+
+**Sites in your own network** are refused unless the server was started with `--private`. A room still has to name each one.
 
 Each room is a separate process: you can stop, update and restart the server while rooms keep running. Remote programs then have to reconnect. Put a proxy with TLS in front of it before you open it to a network.
 
@@ -126,11 +132,13 @@ Each room is a separate process: you can stop, update and restart the server whi
 
 ```bash
 docker build -t belljar https://github.com/kaanarici/belljar.git
-docker run -d --init -p 127.0.0.1:8790:8790 -v belljar:/data -e BELLJAR_KEY \
+docker run -d --init --restart unless-stopped -p 127.0.0.1:8790:8790 -v belljar:/data -e BELLJAR_KEY \
   --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined belljar
 ```
 
-The three options let the container create the sandboxes for its rooms. An Ubuntu host has to allow that once as well: the error of the first room that does not open says how.
+Options for the server, such as `--private`, go at the end. Its rooms have Bun and Python 3; build your own image on this one to add more. Rooms end with their container: `docker stop` closes them properly and saves their logins, a crash does not. For a new Chrome, build again with `--pull --no-cache`.
+
+The three security options let the container create the sandboxes for its rooms. An Ubuntu host has to allow that once as well: the error of the first room that does not open says how. For a container, leave out its first line, `sudo install`.
 
 **Several servers** do not have to share anything. Start each with its own address, such as `--address https://rooms-1.example`, and let any load balancer distribute `POST /rooms` among them: the link leads to the server that has the room. Saved logins and the files of closed rooms are on the server that made them, so send jobs with the same `login` to the same one.
 

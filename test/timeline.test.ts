@@ -32,6 +32,20 @@ test("each event in the log becomes one row, with its result", () => {
   ]);
 });
 
+test("a request that failed is marked as failed, with what the site answered", () => {
+  const log = `
+{"at":"2026-12-24T10:00:02.000Z","n":1,"method":"POST","url":"https://shop.example/book"}
+{"at":"2026-12-24T10:00:03.000Z","n":1,"status":500}
+{"at":"2026-12-24T10:00:03.100Z","n":1,"text":"ledger locked"}
+{"at":"2026-12-24T10:00:04.000Z","n":2,"method":"GET","url":"https://shop.example/list"}
+{"at":"2026-12-24T10:00:05.000Z","n":2,"status":"none: net::ERR_FAILED"}`;
+  expect(timeline(parseLog(log)).map(({ hasFailed, answer }) => [hasFailed, answer])).toEqual([
+    [true, "ledger locked"],
+    [true, undefined],
+  ]);
+  expect(timeline(parseLog(LOG)).some(({ hasFailed }) => hasFailed)).toBe(false);
+});
+
 test("a row has the text of the response, because a site can report an error with a status of 200", () => {
   const order = timeline(parseLog(LOG)).find(({ kind }) => kind === "write");
   expect(order?.details).toBe("https://shop.example/order\n\n2 lamps\n\nout of stock");

@@ -220,8 +220,8 @@ test("rooms cannot reach the server's own computer or network unless it was star
   expect(said).toEqual([
     "502 The room did not open: 127.0.0.1 is this computer. A server started with --private lets rooms reach it",
     "502 The room did not open: localhost is this computer. A server started with --private lets rooms reach it",
-    "502 The room did not open: 169.254.169.254 is inside this network",
-    "502 The room did not open: 10.0.0.1 is inside this network",
+    "502 The room did not open: 169.254.169.254 is inside this network. A server started with --private lets rooms reach it",
+    "502 The room did not open: 10.0.0.1 is inside this network. A server started with --private lets rooms reach it",
   ]);
 }, 30_000);
 
@@ -274,10 +274,11 @@ test("open rooms can be found by their notes, and a closed one says why it ended
   const headers = { authorization };
   const [mine, late] = await Promise.all([opened({ note: "job 17" }), opened({ minutes: 0.03 })]);
   const { rooms, most } = (await (await fetch(`${at}/rooms`, { headers })).json()) as {
-    rooms: { id: string; note?: string }[];
+    rooms: { id: string; link: string; note?: string }[];
     most: number;
   };
   expect([rooms.length, most]).toEqual([2, 2]);
+  expect(rooms.map(({ link }) => link).sort()).toEqual([mine.link, late.link].sort());
   const full = await open();
   expect([full.status, full.headers.get("retry-after")]).toEqual([503, "10"]);
   const { id } = rooms.find(({ note }) => note === "job 17")!;
@@ -356,6 +357,52 @@ test("rooms survive a restart of the server, which deletes the files of old room
   const { out } = await run(link, `bun -e 'import { page } from "belljar"; console.log(await page.title())'`);
   expect(out).toBe("Site /\n");
   await end(link);
+}, 30_000);
+
+test("a server knows how each room ended, even if that was while the server was not running", async () => {
+  const headers = { authorization };
+  const { link } = await opened({ note: "night job", minutes: 0.05 });
+  server.kill("SIGKILL");
+  await server.exited;
+  await Bun.sleep(3_500);
+  server = await serve(port, "--private", "--address", `${named}/`);
+  const closed = async () => {
+    const answer = await fetch(`${at}/rooms/closed`, { headers });
+    return ((await answer.json()) as { rooms: { link: string }[] }).rooms;
+  };
+  const [last] = await closed();
+  expect(last).toMatchObject({
+    link,
+    note: "night job",
+    site: start.slice(0, -1),
+    why: "its minutes are over",
+  });
+  expect((await fetch(`${at}/rooms/closed`)).status).toBe(401);
+  const said = new TextDecoder().decode((await server.stdout.getReader().read()).value);
+  // The first line is for people.
+  const [, line = ""] = said.split("\n");
+  expect(JSON.parse(line)).toMatchObject({ event: "closed", note: "night job", why: "its minutes are over" });
+  // The log can go anywhere, so it must not have what gives access to a room.
+  expect(said).not.toContain(link.split("/").at(-1));
+  expect((await fetch(`${link}/files`, { method: "DELETE" })).status).toBe(204);
+  expect((await closed()).some((room) => room.link === link)).toBe(false);
+}, 30_000);
+
+test("with --close-rooms, a server that is stopped closes its rooms and saves their logins first", async () => {
+  const other = await serve(port + 2, "--private", "--close-rooms");
+  const headers = { authorization };
+  const answer = await fetch(`http://127.0.0.1:${port + 2}/rooms`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ start, login: "night" }),
+  });
+  const { link, login } = (await answer.json()) as { link: string; login: object };
+  expect(login).toEqual({ isNew: true, isSavedHere: true });
+  other.kill("SIGTERM");
+  expect(await other.exited).toBe(0);
+  expect((await fetch(link.replace(String(port + 2), String(port)))).status).toBe(410);
+  expect(await (await fetch(`${at}/logins`, { headers })).json()).toEqual({ logins: ["night"] });
+  await fetch(`${at}/logins/night`, { method: "DELETE", headers });
 }, 30_000);
 
 test("the output of a command arrives unchanged, even if it is binary", async () => {

@@ -1,0 +1,86 @@
+// SPDX-License-Identifier: Apache-2.0
+// The container as the README starts it. Needs Docker on Linux and the image: BELLJAR_IMAGE=belljar bun test container
+import { afterAll, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+
+const image = process.env.BELLJAR_IMAGE;
+const KEY = "a-key-for-these-tests";
+const headers = { authorization: `Bearer ${KEY}` };
+const names: string[] = [];
+const docker = (...args: string[]) => Bun.$`docker ${args}`.env({ ...process.env, BELLJAR_KEY: KEY }).text();
+afterAll(async () => {
+  if (names.length) await docker("rm", "--force", "--volumes", ...names);
+});
+
+const site = Bun.serve({
+  port: 0,
+  fetch: () =>
+    new Response("<title>Shop</title>", {
+      headers: { "content-type": "text/html", "set-cookie": "session=ada; Max-Age=9999" },
+    }),
+});
+
+async function hasStarted(at: string) {
+  for (let i = 0; i < 100 && !(await fetch(at).catch(() => undefined)); i++) await Bun.sleep(100);
+}
+/** Runs the command in the README under another name and port, and with `--private`, for a site of this computer. */
+async function container(name: string, port: number, data = ["-v", `${name}:/data`]) {
+  names.push(name);
+  const gateway = await docker("network", "inspect", "bridge", "-f", "{{(index .IPAM.Config 0).Gateway}}");
+  const start = `http://${gateway.trim()}:${site.port}/`;
+  const readme = readFileSync(join(import.meta.dir, "../README.md"), "utf8");
+  const [, command = ""] = /^docker (run [\s\S]*? belljar)\n/m.exec(readme) ?? [];
+  const [run = "", ...options] = command
+    .replace(" -v belljar:/data", "")
+    .replace("127.0.0.1:8790:", `127.0.0.1:${port}:`)
+    .replace(/ belljar$/, "")
+    .split(/[\s\\]+/);
+  await docker(run, ...options, ...data, "--name", name, image as string, "--private");
+  const at = `http://127.0.0.1:${port}`;
+  await hasStarted(at);
+  const open = async (more: object = {}) => {
+    const body = JSON.stringify({ start, ...more });
+    const answer = await fetch(`${at}/rooms`, { method: "POST", headers, body });
+    return (await answer.json()) as Record<string, string>;
+  };
+  return { at, open };
+}
+
+test.skipIf(!image)(
+  "a room has the programs that its instructions name, and is closed properly when the container stops",
+  async () => {
+    const { at, open } = await container("belljar-kept", 28_790);
+    const { link = "", instructions, error } = await open({ login: "night", note: "job 1" });
+    expect(error).toBeUndefined();
+    const [, named = ""] = /anything in there: (.*), a shell line/.exec(instructions ?? "") ?? [];
+    expect(named).toBe("bun, python3");
+    const command = named
+      .split(", ")
+      .map((name) => `${name} --version`)
+      .join(" && ");
+    const said = await fetch(`${link}/run?command=${encodeURIComponent(command)}`, { method: "POST" });
+    expect(await said.text()).toContain('"exit":0');
+
+    await docker("stop", "belljar-kept");
+    await docker("start", "belljar-kept");
+    await hasStarted(at);
+    const get = async (path: string) => (await fetch(`${at}/${path}`, { headers })).json();
+    expect(await get("logins")).toEqual({ logins: ["night"] });
+    expect(await get("rooms/closed")).toMatchObject({
+      rooms: [{ link, note: "job 1", why: "it was asked to close" }],
+    });
+    expect(await docker("logs", "belljar-kept")).toContain('"event":"closed"');
+  },
+  120_000,
+);
+
+test.skipIf(!image)(
+  "a full disk is named as the reason why no room opens",
+  async () => {
+    const { open } = await container("belljar-full", 28_791, ["--tmpfs", "/data:size=100m"]);
+    expect((await open()).error).toMatch(/^The disk is full: \d+ MB are left/);
+    expect(await docker("logs", "belljar-full")).toContain('"event":"not opened"');
+  },
+  60_000,
+);
