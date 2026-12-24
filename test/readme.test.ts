@@ -36,10 +36,10 @@ const bin = join(base, "bin");
 mkdirSync(bin);
 // The way Bun installs it: Playwright is next to Belljar, not below it.
 const packages = join(base, "node_modules");
-for (const name of ["package.json", "src", "page"])
+for (const name of ["package.json", "bin", "src", "page"])
   cpSync(join(import.meta.dir, "..", name), join(packages, "belljar", name), { recursive: true });
 symlinkSync(PLAYWRIGHT, join(packages, "playwright-core"));
-symlinkSync(join(packages, "belljar/src/cli.ts"), join(bin, "belljar"));
+symlinkSync(join(packages, "belljar/bin/belljar"), join(bin, "belljar"));
 // The real one would open a browser window on this computer.
 writeFileSync(join(bin, "open"), '#!/bin/sh\ncurl -s "$1" | grep -o "<title>.*</title>"\n');
 chmodSync(join(bin, "open"), 0o755);

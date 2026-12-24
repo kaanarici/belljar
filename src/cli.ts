@@ -1,10 +1,10 @@
-#!/usr/bin/env bun
 // SPDX-License-Identifier: Apache-2.0
 // belljar open | run | show | close | mcp | serve
+// `bin/belljar` starts this in / and passes the folder that the user is in as the first argument.
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, realpathSync } from "node:fs";
 import { cpus, homedir, totalmem } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { serveLiveView } from "./browser/live-view.ts";
 import { instructions } from "./instructions.ts";
@@ -47,7 +47,7 @@ const ROOM_BYTES = 700e6;
 const note = (text: string) => console.error(`[room] ${text}`);
 /** The link to a room on a server, if the command is about one. */
 const remote = process.env.BELLJAR_ROOM?.replace(/\/$/, "");
-const here = realpathSync(process.cwd());
+const [here = "", verb = "", ...rest] = process.argv.slice(2);
 const homeFor = (folder: string) =>
   homeOf(createHash("sha256").update(folder).digest("base64url").slice(0, 16));
 
@@ -61,13 +61,16 @@ function localRoom() {
   );
 }
 
-/** Programs in a room can read all of its folder, so it must not contain the home folder or Belljar's own data. */
+/** Programs in a room can read and write all of its folder, so it must not contain the home folder, Belljar's own data,
+ * or Belljar and the Bun that runs it. */
 function checkFolder(folder: string): void {
-  for (const kept of [realpathSync(homedir()), HOME])
-    if (`${kept}/`.startsWith(folder === "/" ? folder : `${folder}/`))
-      throw new UsageError(
-        `A room in ${folder} would give its programs your whole home folder. Create a folder for it and open it there.`,
-      );
+  const kept = {
+    "give its programs your whole home folder": [realpathSync(homedir()), HOME],
+    "let its programs change Belljar itself": [resolve(import.meta.dir, ".."), process.execPath],
+  };
+  for (const [what, places] of Object.entries(kept))
+    if (places.some((place) => `${place}/`.startsWith(folder === "/" ? folder : `${folder}/`)))
+      throw new UsageError(`A room in ${folder} would ${what}. Create a folder for it and open it there.`);
 }
 function localOptions({ recording, extension, ...request }: RoomRequest, folder: string): RoomOptions {
   checkFolder(folder);
@@ -100,7 +103,7 @@ async function open(args: string[]): Promise<void> {
 async function mcp(args: string[]): Promise<void> {
   if (!args.length) throw new UsageError(HELP);
   const { request, flags } = parseCommandLine(args, process.env, ["folder"]);
-  const path = typeof flags.folder === "string" ? flags.folder : here;
+  const path = resolve(here, typeof flags.folder === "string" ? flags.folder : "");
   mkdirSync(path, { recursive: true });
   const folder = realpathSync(path);
   const options = { ...localOptions(request, folder), owner: process.pid };
@@ -226,16 +229,15 @@ async function serve(args: string[]): Promise<void> {
 }
 
 const COMMANDS: Record<string, (args: string[]) => Promise<void>> = { open, run, show, close, mcp, serve };
-const [verb = "", ...args] = process.argv.slice(2);
 // After `run`, --help belongs to the command in the room.
-if (/^(?:-h|--help|help)$/.test(verb) || (verb !== "run" && args.includes("--help"))) {
+if (/^(?:-h|--help|help)$/.test(verb) || (verb !== "run" && rest.includes("--help"))) {
   console.log(HELP);
   process.exit(0);
 }
 try {
   const command = Object.hasOwn(COMMANDS, verb) ? COMMANDS[verb] : undefined;
   if (!command) throw new UsageError(HELP);
-  await command(args);
+  await command(rest);
 } catch (error) {
   console.error((error as Error).message);
   process.exit(2);

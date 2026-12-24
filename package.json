@@ -15,10 +15,10 @@
     "bun": ">=1.4.4"
   },
   "bin": {
-    "belljar": "src/cli.ts"
+    "belljar": "bin/belljar"
   },
   "scripts": {
-    "belljar": "bun src/cli.ts",
+    "belljar": "bin/belljar",
     "check:static": "tsc && biome check . && bun scripts/check-docs.ts",
     "check": "bun run check:static && bun test"
   },

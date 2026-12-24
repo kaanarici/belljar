@@ -25,7 +25,7 @@ const site = Bun.serve({
 });
 const start = `http://127.0.0.1:${site.port}`;
 async function cli(...args: string[]): Promise<string> {
-  const child = Bun.spawn(["bun", CLI, ...args], { cwd: folder, env, stdout: "pipe", stderr: "pipe" });
+  const child = Bun.spawn([CLI, ...args], { cwd: folder, env, stdout: "pipe", stderr: "pipe" });
   const [out, err] = await Promise.all([
     new Response(child.stdout).text(),
     new Response(child.stderr).text(),
@@ -152,7 +152,7 @@ test("nothing is recorded while a person has taken over the browser", async () =
 
 test("a recording on a server can be watched while the room is open and afterwards, and no program can fake it", async () => {
   const port = 30_000 + Math.floor(Math.random() * 9_000);
-  const server = Bun.spawn(["bun", CLI, "serve", "--port", String(port), "--private"], {
+  const server = Bun.spawn([CLI, "serve", "--port", String(port), "--private"], {
     env,
     stdout: "ignore",
   });

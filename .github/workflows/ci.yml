@@ -31,7 +31,7 @@ jobs:
           }
       - name: The message for a Linux that refuses boxes, and doing what it says
         run: |
-          said=$(BELLJAR_HOME=/tmp/refused bun src/cli.ts open https://example.com 2>&1 || true)
+          said=$(BELLJAR_HOME=/tmp/refused bin/belljar open https://example.com 2>&1 || true)
           echo "$said"
           echo "$said" | grep -A9 "allow it once" | grep -E "^ +(printf|sudo) " > allow.sh
           bash -e allow.sh

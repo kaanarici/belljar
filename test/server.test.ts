@@ -39,7 +39,7 @@ const named = `http://localhost:${port}`;
 const authorization = `Bearer ${KEY}`;
 
 async function serve(port: number, ...more: string[]) {
-  const child = Bun.spawn(["bun", CLI, "serve", "--port", String(port), "--rooms", "2", ...more], {
+  const child = Bun.spawn([CLI, "serve", "--port", String(port), "--rooms", "2", ...more], {
     env,
     stderr: "inherit",
   });
@@ -412,7 +412,7 @@ test("the output of a command arrives unchanged, even if it is binary", async ()
   await fetch(`${link}/files/a.png`, { method: "PUT", body: picture });
   await fetch(`${link}/files/a.txt`, { method: "PUT", body: text });
   const printed = (command: string) => {
-    const child = Bun.spawn(["bun", CLI, "run", command], {
+    const child = Bun.spawn([CLI, "run", command], {
       env: { ...env, BELLJAR_ROOM: link },
       stdin: "ignore",
       stdout: "pipe",
@@ -427,7 +427,7 @@ test("the output of a command arrives unchanged, even if it is binary", async ()
 
 test("the command line works with a room on a server as it does with a local one", async () => {
   const { link } = await opened();
-  const child = Bun.spawn(["bun", CLI, "run", "cat > in.txt; wc -c < in.txt; exit 4"], {
+  const child = Bun.spawn([CLI, "run", "cat > in.txt; wc -c < in.txt; exit 4"], {
     env: { ...env, BELLJAR_ROOM: link },
     stdin: new Blob(["four"]),
     stdout: "pipe",

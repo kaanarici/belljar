@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RoomState } from "../src/supervision/rooms.ts";
 
-export const CLI = join(import.meta.dir, "../src/cli.ts");
+export const CLI = join(import.meta.dir, "../bin/belljar");
 
 export const bases: string[] = [];
 /** Creates a folder that is deleted after the tests. */
@@ -27,7 +27,7 @@ export function person(folder: string, env: Record<string, string> = {}) {
   const home = env.BELLJAR_HOME ?? `${folder}-home`;
   const all = { ...process.env, BELLJAR_HOME: home, ...env };
   const start = (...args: string[]) =>
-    Bun.spawn(["bun", CLI, ...args], { cwd: folder, env: all, stdout: "pipe", stderr: "pipe" });
+    Bun.spawn([CLI, ...args], { cwd: folder, env: all, stdout: "pipe", stderr: "pipe" });
   const cli = async (...args: string[]): Promise<Said> => {
     const child = start(...args);
     const [out, err] = await Promise.all([

@@ -3,7 +3,7 @@
 // and connect to the room's browser and nothing else. The same limits apply to every process they start.
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import type { Endpoint } from "../network/egress-proxy.ts";
 import { linuxSandbox } from "./linux.ts";
 
@@ -82,6 +82,20 @@ ${browser ? `(allow network-outbound (remote ip "localhost:${browser.port}"))` :
   return ["/usr/bin/sandbox-exec", "-p", profile];
 }
 
+/** What is in the room's folder and on the PATH, such as an active virtual environment. Programs in the room must not
+ * change it, because outside the sandbox the user's shell, and Belljar too, run what they find there. This is all of
+ * the topmost folder, as a program could replace a parent of the one on the PATH. */
+function placesOnPath(folder: string, path: string): string[] {
+  const topmost = path.split(":").map((entry) => {
+    const place = resolve(folder, entry);
+    return relative(folder, existsSync(place) ? realpathSync(place) : place).split("/")[0] ?? "";
+  });
+  return [...new Set(topmost)]
+    .filter((name) => name && name !== "..")
+    .map((name) => join(folder, name))
+    .filter((place) => existsSync(place));
+}
+
 /** Puts temporary files and caches into the folder that is emptied when the room ends. */
 const temporary = (folder: string) => ({
   TMPDIR: `${folder}/.tmp`,
@@ -96,12 +110,13 @@ export function sandboxed(
   command: readonly string[],
 ): { command: string[]; env: Record<string, string> } {
   const { PATH = "", LANG = "en_US.UTF-8", TERM = "dumb" } = process.env;
-  const { folder, readOnly, browser, alsoWrites } = options;
+  const { folder, browser, alsoWrites } = options;
+  const readOnly = [...options.readOnly, ...placesOnPath(folder, PATH)];
   const { port, endpoint } = browser ?? {};
   const socketFile = typeof endpoint === "string" ? endpoint : undefined;
   const sandbox =
     process.platform === "darwin"
-      ? macosSandbox(options)
+      ? macosSandbox({ ...options, readOnly })
       : linuxSandbox({
           reads: [...runtimes(), PLAYWRIGHT, ...(socketFile ? [socketFile] : [])],
           // A mount point cannot be renamed, so programs cannot move .tmp away with the room's own files in it.

@@ -21,7 +21,7 @@ const site = Bun.serve({
 });
 const start = `http://127.0.0.1:${site.port}/one`;
 const spawn = (...args: string[]) =>
-  Bun.spawn(["bun", CLI, ...args], { cwd: folder, env, stdout: "pipe", stderr: "pipe" });
+  Bun.spawn([CLI, ...args], { cwd: folder, env, stdout: "pipe", stderr: "pipe" });
 async function run(script: string): Promise<string> {
   const file = `s${Bun.randomUUIDv7()}.ts`;
   writeFileSync(join(folder, file), `import { context, page } from "belljar";\n${script}\nprocess.exit();`);

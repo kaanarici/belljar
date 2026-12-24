@@ -72,14 +72,16 @@ export function linuxSandbox({
     ...all.filter(isLink).flatMap((place) => link(outside(place))),
     ...bind("--bind", writes),
     ...bind("--ro-bind", keeps),
-    ...["--chdir", at, "--"],
     ...(forwards.length
       ? [
+          // Not in `at`, where Bun would read the settings of the folder.
+          ...["--chdir", "/", "--"],
           process.execPath,
           resolve(import.meta.dir, "port-forwarder.ts"),
           JSON.stringify(forwards),
           JSON.stringify(pipes),
+          at,
         ]
-      : []),
+      : ["--chdir", at, "--"]),
   ];
 }

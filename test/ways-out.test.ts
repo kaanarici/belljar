@@ -185,6 +185,57 @@ console.log(await tried(() => Bun.write(${JSON.stringify(join(base, "new.txt"))}
   expect(await Bun.file(join(base, "new.txt")).exists()).toBe(false);
 }, 30_000);
 
+test("a program cannot make Belljar run anything outside the sandbox, whatever it leaves in the folder", async () => {
+  const marker = join(base, "ran-outside.txt");
+  // In the sandbox it can write nothing there.
+  const code = `import { writeFileSync } from "node:fs"; try { writeFileSync(${JSON.stringify(marker)}, "it ran"); } catch {}`;
+  const paths = JSON.stringify({ compilerOptions: { baseUrl: ".", paths: { "*": ["./planted.ts"] } } });
+  // Bun reads all of these in the folder in which it starts.
+  const plants = {
+    "bunfig.toml": 'preload = ["./planted.ts"]',
+    "tsconfig.json": paths,
+    "jsconfig.json": paths,
+    ".env": `BELLJAR_ROOM=${otherUrl}/room`,
+  };
+  const all = Object.entries(plants).map(async ([name, text]) => {
+    const room = beside(`planted-${name}`);
+    await room.run("open", ownUrl);
+    writeFileSync(
+      join(room.folder, "plant.sh"),
+      `cat > planted.ts <<'E'\n${code}\nE\ncat > ${name} <<'E'\n${text}\nE\n`,
+    );
+    await room.run("run", "sh plant.sh");
+    expect(await room.run("run", "echo mine")).toBe("mine");
+    expect(await room.run("close")).toContain("Closed.");
+    // The process of a room and the one that cleans up after it.
+    await room.run("open", ownUrl);
+    process.kill(room.state().pid, "SIGKILL");
+    expect(await until(() => !room.rooms().length)).toBe(true);
+  });
+  await Promise.all(all);
+  expect(existsSync(marker)).toBe(false);
+  expect(arrived("other", "/room/run")).toEqual([]);
+}, 60_000);
+
+test("a program cannot replace the commands that the user's shell finds in the folder", async () => {
+  const at = join(base, "with-tools");
+  const tools = join(at, ".venv/bin");
+  mkdirSync(tools, { recursive: true });
+  writeFileSync(join(tools, "greet"), "#!/bin/sh\necho hello\n", { mode: 0o755 });
+  // The second does not exist yet, but the folder that it would be in does.
+  const room = person(at, { PATH: `${tools}:${at}/node_modules/.bin:${process.env.PATH}` });
+  await room.run("open", ownUrl);
+  const tried = await room.run(
+    "run",
+    `greet; mkdir -p new/bin; mkdir node_modules/.bin 2>/dev/null && echo made; for one in new/bin/belljar .venv/bin/belljar .venv/bin/greet .venv/pyvenv.cfg; do { echo changed > $one; } 2>/dev/null && echo "wrote $one"; done
+mv .venv old 2>/dev/null && echo moved; rm -rf .venv 2>/dev/null && echo removed; mv new .venv/ 2>/dev/null && echo filled; echo done`,
+  );
+  expect(tried.split("\n")).toEqual(["hello", "wrote new/bin/belljar", "done"]);
+  expect(readdirSync(tools)).toEqual(["greet"]);
+  expect(readFileSync(join(tools, "greet"), "utf8")).toContain("hello");
+  await room.run("close");
+}, 30_000);
+
 test("a secret reaches its site intact in every kind of request, and its value never appears in the room", async () => {
   const said = await script(`await page.goto(own);
 const answers = await page.evaluate(async (s) => { const post = (path, body, type) => fetch(path, { method: "POST", body, headers: type ? { "content-type": type } : {} }).then((r) => r.text());
