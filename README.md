@@ -83,7 +83,7 @@ curl -X POST localhost:8790/rooms -H "Authorization: Bearer $BELLJAR_KEY" \
 # {"link": "http://localhost:8790/r/3v…", "browser": "ws://localhost:8790/r/3v…/browser", "about": "You have a browser…", …}
 ```
 
-- **`browser`** goes into `connectOverCDP` of Playwright (`connect_over_cdp` in Python), or `connect` of Puppeteer, from anywhere. There is no SDK to install. Uploads come from your side; a download stays in the room, as `$LINK/files/downloads/` and the last part of `await download.path()`.
+- **`browser`** goes into `connectOverCDP` of Playwright (`connect_over_cdp` in Python), or `connect` of Puppeteer, from anywhere. There is no SDK to install. Playwright uploads files from your side (Puppeteer only names one, which has to be in the room); a download stays in the room, as `$LINK/files/downloads/` and the last part of `await download.path()`.
 - **`about`** is what an agent has to know about its room, for your prompt. **`secrets`** is what to type for each.
 - **`page`** is where the browser is, with the status the site answered. A site that cannot be had opens no room, and the error says why. For one that takes more than ten seconds, or is a file, it is `null`.
 - **`link`** is all of the room. Whoever has it has that room and nothing else:
