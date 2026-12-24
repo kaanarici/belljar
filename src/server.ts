@@ -177,13 +177,14 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
     try {
       const folder = folderOf(id);
       mkdirSync(folder, { recursive: true, mode: 0o700 });
-      const { until, page, shell } = await startRoom({
+      const room = await startRoom({
         ...asked,
         film: asked.film ? filmOf(id) : undefined,
         folder,
         home: homeOf(id),
         mayBePrivate,
       });
+      const { until, page, shell } = room;
       const link = `${address ?? askedAt(request)}/r/${token}`;
       return Response.json(
         {
@@ -193,7 +194,7 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
           page: page ?? null,
           // What to type for each secret: the variables of the room.
           secrets: Object.fromEntries((asked.secrets ?? []).map(({ name }) => [name, shell.env[name]])),
-          about: aboutRoom(asked, "The run command", page ?? null),
+          about: aboutRoom(asked, "The run command", room),
           until: new Date(until).toISOString(),
         },
         { status: 201 },
@@ -253,8 +254,12 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
           ? undefined
           : say(426, "Connect to this with Playwright or Puppeteer, over CDP");
       }
-      if (what === "run" && method === "POST")
-        return run(state, url.searchParams.get("command") ?? "", request);
+      if (what === "run" && method === "POST") {
+        const command = url.searchParams.get("command");
+        return command
+          ? run(state, command, request)
+          : say(400, "What to run goes into the address: /run?command=bun%20job.ts. The body is its input");
+      }
       if (what === "files" && method === "DELETE") return say(409, "The room is still open: end it first");
       if (what === "files")
         return files({ ...state, shell: { ...state.shell, browser: undefined } }, path, request);

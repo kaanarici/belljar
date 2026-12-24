@@ -113,3 +113,11 @@ test("they see the page that opened last, and programs go on when their connecti
   await run("await context.pages().find((one) => one !== page)!.reload();");
   expect(await run("console.log(new URL(page.url()).pathname)")).toBe("/one");
 }, 40_000);
+
+test("the live view ends with its room and says why, so that nobody waits for good", async () => {
+  const child = spawn("show");
+  await child.stdout.getReader().read();
+  await spawn("close").exited;
+  expect(await child.exited).toBe(2);
+  expect((await new Response(child.stderr).text()).trim()).toBe("The room is closed: it was told to");
+}, 20_000);

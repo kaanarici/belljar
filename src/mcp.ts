@@ -75,7 +75,8 @@ export async function serveMcp(open: () => Promise<RoomState>, about: string): P
   /** The room there is, or a new one if it failed. One whose time was over stays over. */
   const enter = async (): Promise<RoomState> => {
     if (last && isOpen(last)) return last;
-    if (last && Date.now() >= last.until) throw new Error("The room is closed: its minutes are over");
+    if (last && Date.now() >= last.until)
+      throw new Error("The room is closed: its minutes are over. --minutes in the settings gives it more");
     // Several commands may come at once, before there is one.
     entering ??= open().finally(() => {
       entering = undefined;

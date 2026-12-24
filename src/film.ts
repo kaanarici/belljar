@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// A film of the room: a picture whenever a page looks different, twice a second at most of each, and a page to watch it on
+// A film of the room: a picture whenever a page looks different, twice a second at most, and a page to watch it on
 // beside the record. The room makes it, so nothing in the room can change it.
 import {
   appendFileSync,
@@ -33,6 +33,9 @@ interface Scene {
   /** The last picture that came during the pause: it may be the last for long. */
   next?: Picture;
   isPausing: boolean;
+  pause?: NodeJS.Timeout;
+  /** Has Chrome send the next one now. */
+  askNext?: () => void;
   /** When the last picture came. */
   at: number;
 }
@@ -84,7 +87,7 @@ export class Film {
     if (!scene) return;
     if (method === "Page.frameNavigated") {
       const { url, parentId } = params.frame as Frame;
-      if (!parentId) scene.url = url;
+      if (!parentId) this.#turnPage(scene, url);
     } else if (method === "Page.navigatedWithinDocument") scene.url = String(params.url);
     else if (method === "Page.loadEventFired") {
       const now = Date.now();
@@ -98,17 +101,39 @@ export class Film {
       }, PAUSE_MS);
     } else if (method === "Page.screencastFrame") {
       this.#onPicture(scene, { url: scene.url, data: String(params.data) });
+      let isAsked = false;
       // Chrome waits for this before it sends more. A page that closes meanwhile has no more.
-      setTimeout(
-        () =>
+      scene.askNext = () => {
+        if (!isAsked)
           this.line
             .send("Page.screencastFrameAck", { sessionId: params.sessionId }, sessionId)
-            .catch(() => {}),
-        PAUSE_MS,
-      );
+            .catch(() => {});
+        isAsked = true;
+      };
+      setTimeout(scene.askNext, PAUSE_MS);
     }
   }
 
+  /** Of each page there is one, as it was when it was left, however soon. One that only loads again is no other. */
+  #turnPage(scene: Scene, url: string): void {
+    if (url === scene.url) return;
+    if (scene.next && !this.isPaused) this.#keep(scene.next);
+    scene.url = url;
+    scene.next = undefined;
+    this.#pause(scene);
+    scene.askNext?.();
+  }
+  /** Then the last picture that came meanwhile is due. */
+  #pause(scene: Scene): void {
+    scene.isPausing = true;
+    clearTimeout(scene.pause);
+    scene.pause = setTimeout(() => {
+      const { next } = scene;
+      scene.isPausing = false;
+      scene.next = undefined;
+      if (next) this.#onPicture(scene, next);
+    }, PAUSE_MS);
+  }
   async #take(sessionId: string, { url }: Scene): Promise<Picture> {
     const how = { format: PICTURES.format, quality: PICTURES.quality };
     const { data } = await this.line.send<{ data: string }>("Page.captureScreenshot", how, sessionId);
@@ -132,13 +157,7 @@ export class Film {
       return;
     }
     this.#keep(picture);
-    scene.isPausing = true;
-    setTimeout(() => {
-      const { next } = scene;
-      scene.isPausing = false;
-      scene.next = undefined;
-      if (next) this.#onPicture(scene, next);
-    }, PAUSE_MS);
+    this.#pause(scene);
   }
   #keep({ url, data }: Picture): void {
     const name = this.#write(Buffer.from(data, "base64"));
