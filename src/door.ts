@@ -140,7 +140,7 @@ export class Door {
     if (n) this.record.answered(n, status, this.secrets.hide(header("location")));
     // Where an answer leads to has the same name as this one, but not its text.
     const isMoved = /^30[12378]$/.test(String(status)) && header("location") !== "";
-    const isEmpty = isMoved || /^(?:204|205|304)$/.test(String(status));
+    const isEmpty = isMoved || request.method === "HEAD" || /^(?:204|205|304)$/.test(String(status));
     const isText = TEXT.test(type) && !STREAM.test(type);
     if (n && !isEmpty) this.#texts.set(nameOf(paused), n);
     if (header("content-length") === "0") this.#said(nameOf(paused), "");
@@ -153,17 +153,18 @@ export class Door {
       resourceType === "Document" && (!isVisit || /^\s*attachment/i.test(header("content-disposition")));
     // A file may be of any size, and one of unknown size is not held in memory either.
     const isLarge = Number(header("content-length") || (isFile ? Number.POSITIVE_INFINITY : 0)) > MAX_LOOK;
-    // Half a secret would not be found. Films are asked for in pieces, and have none to read.
-    const isPiece = status === 206 && !/^(?:audio|video|image|font)\//i.test(type);
-    if (isLarge && isFile && !isPiece)
-      return void (await this.line.send("Fetch.continueRequest", { requestId }));
-    if (isLarge || isPiece) {
+    // Films are large, are asked for in pieces, and have nothing to read in them.
+    const isMedia = /^(?:audio|video|image|font)\//i.test(type);
+    // Half a secret would not be found.
+    const isPiece = status === 206 && !isMedia;
+    if (isPiece || (isLarge && !isFile && !isMedia)) {
       const why = isPiece
         ? "a piece of an answer cannot be looked through for secrets: ask for all of it"
         : "too large to be looked through for secrets: save it as a file";
       this.record.held(request.method, this.secrets.hide(request.url), why);
       return void (await this.#stop(requestId, "BlockedByResponse"));
     }
+    if (isLarge) return void (await this.#pass(requestId, status, responseHeaders));
     const body = fromBody(await this.line.send<Body>("Fetch.getResponseBody", { requestId }));
     const seen = this.secrets.hide(body);
     this.#said(nameOf(paused), toText(seen));

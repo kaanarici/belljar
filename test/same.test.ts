@@ -27,6 +27,7 @@ const SITE = `<!doctype html><title>Site</title><h1>Hello</h1><script>var here =
 <div id=from draggable=true>drag</div><div id=to ondragover="event.preventDefault()" ondrop="this.textContent = 'dropped'">to</div>
 <div style="height: 3000px"></div><p id=low>low</p>
 <script>host.attachShadow({ mode: "open" }).innerHTML = "<button>shadow</button>"</script>`;
+const FILM = new Uint8Array(70 * 1024 * 1024);
 const site = Bun.serve({
   port: 0,
   hostname: "127.0.0.1",
@@ -105,6 +106,10 @@ const site = Bun.serve({
         "content-type": "text/html",
       });
     }
+    if (pathname === "/film")
+      return request.method === "HEAD"
+        ? new Response(null, { headers: { "content-length": String(FILM.length) } })
+        : new Response(FILM, { headers: { "content-type": "video/mp4" } });
     if (pathname === "/nothing") return new Response(null, { status: 204 });
     if (pathname === "/inner")
       return text(`<script>parent.postMessage("inner " + (window.origin === "null"), "*")</script>`, {
@@ -213,6 +218,8 @@ const tryAll = async () => {
         )
       ).join(),
     head: async () => (await fetch("/method", { method: "HEAD" })).status,
+    howLarge: async () => (await fetch("/film", { method: "HEAD" })).headers.get("content-length"),
+    film: async () => (await (await fetch("/film")).arrayBuffer()).byteLength,
     xhr() {
       const request = new XMLHttpRequest();
       request.open("POST", "/echo", false);

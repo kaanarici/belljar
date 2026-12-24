@@ -131,7 +131,7 @@ The three options let it make the boxes its rooms run in. An Ubuntu host also ha
 
 - **A page that checks or hashes the password itself**, before it sends it, gets the stand-in and fails. There a person signs in once with `belljar show`, and `--login` keeps it.
 - **It solves no CAPTCHAs** and does not pretend to be a person: `navigator.webdriver` is `true`. A site that turns away automated browsers turns this one away.
-- **A download** larger than 64 MB, or of a size the site does not say, is not looked through for secrets that the site might send back.
+- **A download** larger than 64 MB, or of a size the site does not say, is not looked through for secrets that the site might send back. A page of a site that has a secret cannot fetch that much itself, unless it is a film or a picture.
 - **An answer that comes as a stream** (`text/event-stream` and lines of JSON) goes on as it comes, and is not looked through either. Nor is what comes over a WebSocket. Any other answer of a site that has a secret reaches the page in one piece, once it is complete, and one that is itself a piece (status 206) does not, unless it is a film or a picture.
 - **Another site** that shows a secret is not looked through: only the one the secret is for.
 - **What a person types** while they have the browser goes into the page like anything else: a program that was already listening there could read it.

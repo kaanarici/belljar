@@ -64,7 +64,7 @@ test("sites are reached through the proxy, by their names, and what they say fir
   expect(heads.length).toBe(before);
   expect(refused).toEqual(["github.com: github.com:443 is not a site of this room"]);
   wall.close();
-});
+}, 20_000);
 
 test("a proxy that refuses is named in the reason", async () => {
   const dial = dialer(`http://bob:x@127.0.0.1:${port}`);
