@@ -138,12 +138,11 @@ async function askBoxed(controlFile: string): Promise<string | undefined> {
   return `ws+unix://${controlFile}:${new URL(webSocketDebuggerUrl).pathname}`;
 }
 
-/** Ends the Chrome of a room at `home` whose process is gone, if it still `isTheirs`. The room may have been moved to
- * `place` since. Returns once nothing of it runs. */
-export function stopChromeOf(home: string, place = home, isTheirs = () => true): void {
+/** Ends the Chrome of a room at `home` whose process is gone, if it still `isTheirs`. Returns once nothing of it runs. */
+export function stopChromeOf(home: string, isTheirs: () => boolean): void {
   let pid = 0;
   try {
-    pid = Number(readFileSync(join(place, "profile.pid"), "utf8"));
+    pid = Number(readFileSync(join(home, "profile.pid"), "utf8"));
   } catch {
     // It had none yet, or somebody else is clearing it away.
     return;

@@ -84,18 +84,17 @@ export function findRoom(home: string): RoomState | undefined {
 function clear(home: string, id = readId(home)): void {
   const gone = `${home}${GONE}${process.pid}`;
   // First its Chrome, which would make its folder anew where it was. A new room has another id before it has a Chrome.
-  stopChromeOf(home, home, () => readId(home) === id);
+  stopChromeOf(home, () => readId(home) === id);
   try {
     renameSync(home, gone);
     if (readId(gone) !== id) return void renameSync(gone, home);
   } catch {
     return;
   }
-  finish(gone, home);
+  finish(gone);
 }
-function finish(gone: string, home: string): void {
+function finish(gone: string): void {
   stopPrograms(gone);
-  stopChromeOf(home, gone);
   removeProfile(gone);
 }
 
@@ -109,7 +108,7 @@ const placesLeft = (home: string) =>
 function clearAfter(home: string, folder: string, id: string): void {
   if (readId(home) === id) clear(home, id);
   // Or somebody else moved it away first, who may have been killed before the rest.
-  for (const place of placesLeft(home)) if (readId(place) === id) finish(place, home);
+  for (const place of placesLeft(home)) if (readId(place) === id) finish(place);
   // Unless a new room has the folder already, and has said so itself.
   const release = takeLock(lockFile(folder));
   if (release) noteKilled(join(folder, RECORD));
@@ -122,10 +121,9 @@ export function listRooms(): [id: string, state: RoomState][] {
   mkdirSync(place, { recursive: true, mode: 0o700 });
   return readdirSync(place).flatMap((id) => {
     const home = homeOf(id);
-    const [before = "", isGone] = id.split(GONE);
-    if (isGone) {
+    if (id.includes(GONE)) {
       // Whoever was clearing it away may have been killed too.
-      finish(home, homeOf(before));
+      finish(home);
       return [];
     }
     const state = findRoom(home);
