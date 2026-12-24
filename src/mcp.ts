@@ -2,6 +2,7 @@
 // A room for assistants without a shell of their own: a Model Context Protocol server on stdin and stdout with one
 // tool, which runs a command in the room. Whoever writes the assistant's settings decides what the room is.
 import { join } from "node:path";
+import { type Call, serveCalls } from "./json-rpc.ts";
 import { startProgram, stop } from "./sandbox/programs.ts";
 import { REQUEST_LOG, summaryFrom } from "./storage/request-log.ts";
 import { endRoom, findRoom, type RoomState } from "./supervision/rooms.ts";
@@ -14,19 +15,6 @@ const PICTURES = [
   { mimeType: "image/png", starts: Buffer.from("89504e47", "hex") },
   { mimeType: "image/jpeg", starts: Buffer.from("ffd8ff", "hex") },
 ];
-const UNKNOWN_METHOD = -32601;
-const WRONG_PARAMS = -32602;
-
-interface Request {
-  readonly id?: number | string;
-  readonly method: string;
-  readonly params?: {
-    readonly name?: string;
-    readonly requestId?: number | string;
-    readonly protocolVersion?: string;
-    readonly arguments?: { readonly command?: string; readonly seconds?: number };
-  };
-}
 
 /** What a command prints: a picture whole, a text's beginning and end, however long it goes on. */
 async function readOutput(from: ReadableStream<Uint8Array>): Promise<{ text: string; picture?: object }> {
@@ -81,94 +69,89 @@ class AssistantsRoom {
   }
 }
 
+const toolFor = (about: string) => ({
+  name: "run",
+  description: `${about}\nRuns a command there. A command that prints a PNG or JPEG file, such as \`cat shot.png\`, shows it to you.`,
+  inputSchema: {
+    type: "object",
+    properties: {
+      command: { type: "string", description: "A shell line" },
+      seconds: { type: "number", description: `How long it may take; ${DEFAULT_SECONDS} if left out` },
+    },
+    required: ["command"],
+  },
+});
+
+/** Runs a command in the room, which is opened for it if there is none, and says all that an assistant should hear. */
+async function runTool(
+  { room, folder }: { readonly room: AssistantsRoom; readonly folder: string },
+  { command, seconds }: { readonly command: string; readonly seconds: number },
+  cancelled: AbortSignal,
+): Promise<object> {
+  // Before the room is opened, if it is for this command: what its first page asked for in vain counts too.
+  const summary = summaryFrom(join(folder, REQUEST_LOG));
+  const state = await room.enter();
+  // Opening takes a moment, in which they may have thought better of it.
+  if (cancelled.aborted) throw new Error("Cancelled before it began");
+  const limit = AbortSignal.timeout(seconds * 1000);
+  const child = startProgram(state, ["/bin/sh", "-c", command], "ignore", "pipe");
+  AbortSignal.any([cancelled, limit]).addEventListener("abort", () => stop(child.pid));
+  const [out, err] = await Promise.all([readOutput(child.stdout), readOutput(child.stderr)]);
+  const code = await child.exited;
+  const text = [
+    out.text,
+    err.text,
+    limit.aborted ? `Stopped after ${seconds} s. "seconds" allows more.` : code && `Exit code ${code}.`,
+    await summary(state.until),
+  ];
+  const said = { type: "text", text: text.filter(Boolean).join("\n") };
+  return { content: [...(out.picture ? [out.picture] : []), said], isError: code !== 0 };
+}
+
 /** Answers until its input ends. `about` is what the assistant is told. */
 export async function serveMcp(folder: string, open: () => Promise<RoomState>, about: string): Promise<void> {
   const room = new AssistantsRoom(open);
-  const running = new Map<number | string, AbortController>();
+  const tool = toolFor(about);
+  const running = new Map<unknown, AbortController>();
 
-  const run = async (command: string, seconds: number, cancelled: AbortSignal) => {
-    // Before the room is opened, if it is for this command: what its first page asked for in vain counts too.
-    const summary = summaryFrom(join(folder, REQUEST_LOG));
-    const state = await room.enter();
-    // Opening takes a moment, in which they may have thought better of it.
-    if (cancelled.aborted) throw new Error("Cancelled before it began");
-    const limit = AbortSignal.timeout(seconds * 1000);
-    const child = startProgram(state, ["/bin/sh", "-c", command], "ignore", "pipe");
-    AbortSignal.any([cancelled, limit]).addEventListener("abort", () => stop(child.pid));
-    const [out, err] = await Promise.all([readOutput(child.stdout), readOutput(child.stderr)]);
-    const code = await child.exited;
-    const text = [
-      out.text,
-      err.text,
-      limit.aborted ? `Stopped after ${seconds} s. "seconds" allows more.` : code && `Exit code ${code}.`,
-      await summary(state.until),
-    ];
-    return {
-      content: [
-        ...(out.picture ? [out.picture] : []),
-        { type: "text", text: text.filter(Boolean).join("\n") },
-      ],
-      isError: code !== 0,
-    };
-  };
-
-  const tool = {
-    name: "run",
-    description: `${about}\nRuns a command there. A command that prints a PNG or JPEG file, such as \`cat shot.png\`, shows it to you.`,
-    inputSchema: {
-      type: "object",
-      properties: {
-        command: { type: "string", description: "A shell line" },
-        seconds: { type: "number", description: `How long it may take; ${DEFAULT_SECONDS} if left out` },
-      },
-      required: ["command"],
-    },
-  };
-  const callTool = async (
-    id: number | string,
-    { name, arguments: given = {} }: NonNullable<Request["params"]>,
-  ) => {
-    const { command, seconds = DEFAULT_SECONDS } = given;
-    if (name !== tool.name || !command) throw new Error('The one tool is "run", and it takes a "command"');
+  const callTool = async ({ id, params }: Call) => {
+    const { command, seconds = DEFAULT_SECONDS } = (params.arguments ?? {}) as Record<string, unknown>;
+    if (params.name !== tool.name || typeof command !== "string" || !command || !(Number(seconds) > 0))
+      throw new Error('The one tool is "run". It takes a "command", and "seconds" if you like');
     const cancelled = new AbortController();
     running.set(id, cancelled);
     try {
-      return await run(command, seconds, cancelled.signal);
+      return await runTool({ room, folder }, { command, seconds: Number(seconds) }, cancelled.signal);
     } catch (error) {
       return { content: [{ type: "text", text: (error as Error).message }], isError: true };
     } finally {
       running.delete(id);
     }
   };
-  /** Undefined for a method that it does not know. */
-  const answer = async ({ id = "", method, params = {} }: Request): Promise<object | undefined> => {
-    if (method === "initialize") {
-      const { protocolVersion = "" } = params;
-      return {
-        protocolVersion: VERSIONS.includes(protocolVersion) ? protocolVersion : VERSIONS[0],
-        capabilities: { tools: {} },
-        serverInfo: { name: "belljar", version: "0.2.0" },
-      };
+  await serveCalls(async (call) => {
+    const { method, params } = call;
+    switch (method) {
+      case "initialize": {
+        const asked = String(params.protocolVersion);
+        return {
+          protocolVersion: VERSIONS.includes(asked) ? asked : VERSIONS[0],
+          capabilities: { tools: {} },
+          serverInfo: { name: "belljar", version: "0.2.0" },
+        };
+      }
+      case "ping":
+        return {};
+      case "tools/list":
+        return { tools: [tool] };
+      case "tools/call":
+        return callTool(call);
+      case "notifications/cancelled":
+        running.get(params.requestId)?.abort();
+        return undefined;
+      default:
+        return undefined;
     }
-    if (method === "ping") return {};
-    if (method === "tools/list") return { tools: [tool] };
-    if (method === "tools/call") return callTool(id, params);
-    return undefined;
-  };
-  const say = (message: object) =>
-    void process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
-  for await (const line of console) {
-    if (!line.trim()) continue;
-    const request: Request = JSON.parse(line);
-    const { id, method, params } = request;
-    if (method === "notifications/cancelled") running.get(params?.requestId ?? "")?.abort();
-    if (id === undefined) continue;
-    const unknown = { code: UNKNOWN_METHOD, message: `No method ${method}` };
-    void answer(request).then(
-      (result) => say(result ? { id, result } : { id, error: unknown }),
-      (error) => say({ id, error: { code: WRONG_PARAMS, message: error.message } }),
-    );
-  }
+  });
   // When the assistant ends without a word instead, the room notices by itself.
   await room.end();
 }

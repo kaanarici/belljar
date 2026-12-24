@@ -170,11 +170,10 @@ async function close(): Promise<void> {
     if (trouble) throw new UsageError(trouble);
     return;
   }
-  const trouble = await endRoom(localRoom());
+  const room = localRoom();
+  const trouble = await endRoom(room);
   if (trouble) throw new UsageError(trouble);
-  const recording = existsSync(join(here, RECORDING))
-    ? `, and ${RECORDING}/index.html plays its recording`
-    : "";
+  const recording = room.hasRecording ? `, and ${RECORDING}/index.html plays its recording` : "";
   console.log(`Closed. ${REQUEST_LOG} says what left the room${recording}.`);
 }
 

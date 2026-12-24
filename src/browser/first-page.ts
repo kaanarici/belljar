@@ -26,27 +26,27 @@ export async function goToFirst(
   log: RequestLog,
 ): Promise<FirstPage | undefined> {
   const until = Date.now() + FIRST_PAGE_MS;
-  const going = devtools.send<{ errorText?: string; isDownload?: boolean }>(
+  const navigation = devtools.send<{ errorText?: string; isDownload?: boolean }>(
     "Page.navigate",
     { url: start },
     sessionId,
   );
   const late = Bun.sleep(FIRST_PAGE_MS).then(() => undefined);
-  const went = await Promise.race([going, late]);
-  if (went?.errorText && !went.isDownload) {
+  const result = await Promise.race([navigation, late]);
+  if (result?.errorText && !result.isDownload) {
     const { url, why } = log.lastRefused ?? {};
     if (why === NOT_ALLOWED)
       throw new Error(`${start} leads to ${url}, which is not a site of this room: allow it too`);
-    throw new Error(`${start} cannot be had: ${why ?? went.errorText}`);
+    throw new Error(`${start} cannot be had: ${why ?? result.errorText}`);
   }
   let found = "";
-  for (; !found && !went?.isDownload && Date.now() < until; await Bun.sleep(10)) {
+  for (; !found && !result?.isDownload && Date.now() < until; await Bun.sleep(10)) {
     // It fails while one document makes way for the next.
-    const asked = devtools
+    const evaluation = devtools
       .send<{ result: { value?: string } }>("Runtime.evaluate", { expression: WHERE }, sessionId)
       .catch(() => undefined);
     // A page that is busy does not answer.
-    const answer = await Promise.race([asked, late]);
+    const answer = await Promise.race([evaluation, late]);
     found = answer?.result.value ?? "";
   }
   return found ? JSON.parse(found) : undefined;

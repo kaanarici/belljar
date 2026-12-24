@@ -5,27 +5,29 @@ import { readFileSync } from "node:fs";
 import { dirname, join, normalize } from "node:path";
 
 const SRC = join(import.meta.dir, "../src");
-/** Each may import what comes before it, and its own neighbours. */
-const LAYERS = [
-  "policy",
-  "storage",
-  "network",
-  "sandbox",
-  "browser",
-  "room",
-  "supervision",
-  "entry",
-] as const;
-const SINGLE: Record<string, (typeof LAYERS)[number]> = {
-  "options.ts": "storage",
-  "room-folder.ts": "browser",
-  "room.ts": "room",
-  "instructions.ts": "entry",
+/** What each part may import besides its own files: the table in AGENTS.md. The ways in may import everything. */
+const MAY_IMPORT: Record<string, readonly string[]> = {
+  policy: [],
+  storage: ["policy"],
+  network: ["policy"],
+  sandbox: ["network"],
+  browser: ["policy", "storage", "network", "sandbox"],
+  "options.ts": ["policy"],
+  "room-folder.ts": ["policy", "storage", "network", "sandbox", "browser"],
+  "room.ts": ["policy", "storage", "network", "sandbox", "browser", "options.ts", "room-folder.ts"],
+  supervision: [
+    "policy",
+    "storage",
+    "network",
+    "sandbox",
+    "browser",
+    "options.ts",
+    "room-folder.ts",
+    "room.ts",
+  ],
+  "json-rpc.ts": [],
 };
-const layerOf = (file: string) => {
-  const folder = file.includes("/") ? file.split("/")[0] : undefined;
-  return LAYERS.indexOf(folder ? (folder as (typeof LAYERS)[number]) : (SINGLE[file] ?? "entry"));
-};
+const partOf = (file: string) => (file.includes("/") ? (file.split("/")[0] ?? "") : file);
 const files = [...new Bun.Glob("**/*.ts").scanSync(SRC)].filter((file) => !file.endsWith(".d.ts"));
 const imports = files.flatMap((file) => {
   const text = readFileSync(join(SRC, file), "utf8");
@@ -35,9 +37,12 @@ const imports = files.flatMap((file) => {
   }));
 });
 
-test("each part knows only of those below it", () => {
+test("each part imports only what the table in AGENTS.md allows", () => {
   expect(imports.length).toBeGreaterThan(60);
-  const wrong = imports.filter(({ file, to }) => layerOf(to) > layerOf(file));
+  const wrong = imports.filter(({ file, to }) => {
+    const [part, other] = [partOf(file), partOf(to)];
+    return part !== other && MAY_IMPORT[part] && !MAY_IMPORT[part].includes(other);
+  });
   expect(wrong).toEqual([]);
 });
 

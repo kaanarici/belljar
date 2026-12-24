@@ -134,30 +134,11 @@
     <label><input id="all" type="checkbox" /> Every request</label>
   </footer>
   <script src="pictures.js"></script>
-  <script src="requests.js"></script>
+  <script src="timeline.js"></script>
   <script type="module">
     const [picture, address, at, list, play, time, all] = ["picture", "address", "at", "list", "play", "time", "all"].map((id) =>
       document.getElementById(id),
     );
-    // On a server the log is there to be asked for. From a folder it is what the room wrote at its end.
-    const text = await fetch("requests.jsonl").then((answer) => (answer.ok ? answer.text() : ""), () => "");
-    const lines = text ? text.split("\n").filter(Boolean).map((line) => JSON.parse(line)) : (globalThis.requests ?? []);
-    const statuses = new Map(lines.filter(({ status }) => status !== undefined).map(({ n, status }) => [n, status]));
-    const texts = new Map(lines.filter(({ text }) => text).map(({ n, text }) => [n, text]));
-    const isWrite = (method) => !/^(?:GET|HEAD|OPTIONS|SOCKET|TRANSPORT)$/.test(method);
-    // What follows a ? is often longer than all the rest.
-    const short = (address) => address?.replace(/^https?:\/\//, "").replace(/\?.*$/, "?…");
-    const entries = lines
-      .filter(({ method, refused, person, room }) => method || refused || person || room)
-      .map(({ at, n, method, url, body, refused, why, person, room }) => ({
-        at: Date.parse(at),
-        kind: refused ? "refused" : room || person ? "note" : isWrite(method) ? "write" : "read",
-        what: method ?? (refused ? "Refused" : person ? "Person" : "Room"),
-        about: person ?? (room ? `${room} ${why ?? short(url)}` : short(url ?? refused.split(" ")[1])),
-        more: [url ?? refused, why, body, texts.get(n)].filter(Boolean).join("\n\n"),
-        end: method ? (statuses.get(n) ?? "") : "",
-      }));
-
     // Time in which nothing changes is cut to two seconds.
     const LONGEST = 2_000;
     let sum = 0;
@@ -184,15 +165,15 @@
       last?.scrollIntoView({ block: "nearest" });
     }
     function fill() {
-      const wanted = entries.filter(({ kind }) => all.checked || kind !== "read");
+      const wanted = timeline.filter(({ kind }) => all.checked || kind !== "read");
       list.replaceChildren(
-        ...wanted.map(({ at, kind, what, about, end, more }) => {
+        ...wanted.map(({ at, kind, what, about, status, details }) => {
           const [item, button] = [document.createElement("li"), document.createElement("button")];
           item.className = kind;
           item.dataset.at = at;
           button.type = "button";
-          if (more) button.title = more;
-          for (const part of [what, about, end]) button.append(Object.assign(document.createElement("span"), { textContent: part }));
+          if (details) button.title = details;
+          for (const part of [what, about, status]) button.append(Object.assign(document.createElement("span"), { textContent: part }));
           button.onclick = () => {
             const i = pictures.findIndex(([, moment]) => moment >= at);
             show(clock[i < 0 ? clock.length - 1 : i]);

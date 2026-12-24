@@ -47,7 +47,7 @@ test("when its process is told to stop, or is killed outright", async () => {
   const second = state();
   process.kill(second.pid, "SIGKILL");
   await until(() => !isAlive(second.pid));
-  // Nobody could tidy up then. Whoever looks next does.
+  // It could not tidy up then. Its guard does, whether anybody looks or not.
   expect((await cli("run", "true")).err).toContain("`belljar open <url>` opens one.");
   expect(await until(() => !isAlive(second.chromePid) && !rooms().length)).toBe(true);
   await run("open", start);
@@ -193,11 +193,11 @@ test("a room is cleared away though whoever began that was killed right after", 
   const { pid, chromePid, home } = state();
   const child = begin("run", "touch begun; sleep 3; touch late");
   await begun(folder);
-  // As they leave it who get no further: its Chrome has ended, and its place is moved away.
+  // As they leave it who get no further: its Chrome has ended, and its home is renamed as in supervision/rooms.ts.
   process.kill(pid, "SIGSTOP");
   process.kill(-chromePid, "SIGKILL");
   await Bun.sleep(300);
-  renameSync(home, `${home}.gone-1`);
+  renameSync(home, `${home}.removed-1`);
   process.kill(pid, "SIGKILL");
   expect(await until(() => !isAlive(chromePid) && !rooms().length)).toBe(true);
   expect(await child.exited).not.toBe(0);

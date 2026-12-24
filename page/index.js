@@ -3,11 +3,16 @@
 import http from "node:http";
 import { chromium } from "playwright-core";
 
-/** Connects, and lets a script end when it has nothing more to do, like one without a browser. */
+/** Connects, and lets a script end when it has nothing more to do, like one without a browser. For that it needs the
+ * socket below Playwright, which has no name for it: it is that of the one request for this address. */
 async function connect(address) {
   const { request } = http;
+  const { pathname } = new URL(address);
   let socket;
-  http.request = (...args) => request(...args).once("upgrade", (_, upgraded) => (socket = upgraded));
+  http.request = (...args) => {
+    const made = request(...args);
+    return made.path === pathname ? made.once("upgrade", (_, upgraded) => (socket = upgraded)) : made;
+  };
   const browser = await chromium.connectOverCDP(address).finally(() => (http.request = request));
   const { _connection: connection } = browser;
   if (!socket?.unref || !connection?.sendMessageToServer) return browser;
