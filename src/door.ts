@@ -60,6 +60,8 @@ export class Door {
   readonly #open = new Map<string, number>();
   /** Answers of which the record still owes the text, by name, and their numbers there. */
   readonly #texts = new Map<string, number>();
+  /** Requests that only read and have no answer yet, the same way. */
+  readonly #reads = new Map<string, number>();
 
   constructor(
     private readonly line: Line,
@@ -127,6 +129,7 @@ export class Door {
       body.length > BEGINNING ? body.length : undefined,
     );
     if (interceptResponse) this.#open.set(requestId, READS.test(method) ? 0 : n);
+    if (READS.test(method)) this.#reads.set(nameOf(paused), n);
     if (paused.resourceType === "Document") await this.onLeaving(paused.frameId);
     this.onAsked(url);
     await this.line.send("Fetch.continueRequest", { requestId, interceptResponse, ...change });
@@ -211,6 +214,20 @@ export class Door {
     const n = this.#texts.get(name);
     this.#texts.delete(name);
     if (n) this.record.said(n, text);
+  }
+  /** The record has the answers of reads only if they failed: the others say nothing that the page does not. */
+  onAnswered({ requestId, response }: Params): void {
+    const { status } = response as { status: number };
+    this.#read(String(requestId), status >= 400 ? status : undefined);
+  }
+  onFailed({ requestId, errorText, canceled }: Params): void {
+    this.#read(String(requestId), canceled ? undefined : `none: ${errorText}`);
+    this.onCut(String(requestId));
+  }
+  #read(name: string, failure?: number | string): void {
+    const n = this.#reads.get(name);
+    this.#reads.delete(name);
+    if (n && failure !== undefined) this.record.answered(n, failure);
   }
   /** An answer did not come to its end in the page. */
   onCut(name: string): void {

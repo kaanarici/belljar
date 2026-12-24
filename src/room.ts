@@ -116,9 +116,10 @@ export async function openRoom(options: RoomOptions) {
   let downloads: Downloads | undefined;
   const line = new Line(chrome.pipe, (method, params, sessionId) => {
     if (method === "Fetch.requestPaused") door?.onPaused(params);
+    else if (method === "Network.responseReceived") door?.onAnswered(params);
     else if (method === "Network.loadingFinished")
       door?.onThrough(String(params.requestId), sessionId).catch(() => {});
-    else if (method === "Network.loadingFailed") door?.onCut(String(params.requestId));
+    else if (method === "Network.loadingFailed") door?.onFailed(params);
     else if (method.startsWith("Browser.download")) downloads?.onEvent(method, params);
     else if (method.startsWith("Page.javascriptDialog")) dialogs?.onEvent(method, params, sessionId);
     else if (method.startsWith("Page.")) film?.onEvent(method, params, sessionId);
@@ -176,6 +177,7 @@ export async function openRoom(options: RoomOptions) {
     {
       ...{ chrome: chrome.address, folder, downloads: downloadFolder, secrets, stage, onDownloadsTo },
       socketFile: socketFile("browser"),
+      nameOf: (guid, suggested) => downloads?.nameOf(guid, suggested) ?? suggested,
       filed: (guid) => Promise.resolve(downloads?.filed(guid)),
       onCommand: (method, { type, text }, message) => {
         // Key by key it is in no single message.

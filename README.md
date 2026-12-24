@@ -7,8 +7,10 @@ The agent gets a shell in the room and works as it likes, in Playwright, plain C
 - **Sites.** The browser reaches the sites you list and nothing else. The agent's own programs reach only the browser.
 - **Secrets.** The agent gets a stand-in for a password. The real value is put in as the request leaves, for its own site only and only into a field for secrets, and is taken out of whatever that site sends back.
 - **Files.** Programs see the computer's tools and what is in the room's folder, also what you had there before. None of your other files.
-- **A record.** Every request is written down before it leaves, even one that Chrome then answers from its cache, with the site's answer to each write: its status, and the beginning of its text as far as Chrome still has it, which it may not after very long answers. The record says where it is missing. A text in an old encoding that it does not name can have wrong letters there. What goes over a WebSocket is written down as it leaves. Its opening has two lines: one when a page asks for it, with the whole address, and one when the wall lets it through, whoever asked. A frame in a sandbox can be so quick that only the second is there, which has the site and not the whole address. After a crash, the next run knows what was already sent.
+- **A record.** Every request of the browser is written down before it leaves, with what the site said to each write and to a read that failed. After a crash, the next run knows what was already sent.
 - **A budget.** Minutes, and requests if you like. When it is used up, nothing more leaves. With `--read-only`, nothing leaves that is meant to change something.
+
+[Where the wall ends](docs/boundary.md) has the exact limits of each. Coming from Browserbase, Stagehand or Browser Use? [Moving](docs/moving.md) says what becomes of your code.
 
 > Belljar has not been released yet, and anything in it can change.
 
@@ -32,7 +34,7 @@ EOF
 belljar run bun top.ts
 ```
 
-The browser stays as the script left it, so the next command goes on from there. What it downloads is in `downloads/`, under the name its site gives it. `belljar close` ends the room; the folder is yours and stays.
+The browser stays as the script left it, so the next command goes on from there. What it downloads is in `downloads/`, under the name its site gives it; a second `report.csv` is `report (1).csv`. `belljar close` ends the room; the folder is yours and stays.
 
 ## Signing in
 
@@ -83,7 +85,8 @@ curl -X POST localhost:8790/rooms -H "Authorization: Bearer $BELLJAR_KEY" \
 # {"link": "http://localhost:8790/r/3v…", "browser": "ws://localhost:8790/r/3v…/browser", "about": "You have a browser…", …}
 ```
 
-- **`browser`** goes into `connectOverCDP` of Playwright (`connect_over_cdp` in Python), or `connect` of Puppeteer, from anywhere. There is no SDK to install. Playwright uploads files from your side (Puppeteer only names one, which has to be in the room); a download is `$LINK/files/downloads/` and the name its site gives it, as soon as your script hears that it is there (`saveAs` looks for it on your side).
+- **`browser`** goes into `connectOverCDP` of Playwright (`connect_over_cdp` in Python), or `connect` of Puppeteer, from anywhere. There is no SDK to install. Playwright uploads files from your side (Puppeteer only names one, which has to be in the room).
+- **Downloads** are at `$LINK/files/downloads/` and the name your script hears, `download.suggestedFilename()`. Wait until one is complete: `await download.failure()` says `null` then. `saveAs` looks for the file on your side, where it is not.
 - **`about`** is what an agent has to know about its room, for your prompt. **`secrets`** is what to type for each.
 - **`page`** is where the browser is, with the status the site answered. A site that cannot be had opens no room, and the error says why. For one that takes more than ten seconds, or is a file, it is `null`.
 - **`link`** is all of the room. Whoever has it has that room and nothing else:
@@ -98,7 +101,7 @@ curl -X DELETE "$LINK"                                    # end it; its files ca
 curl -X DELETE "$LINK/files"                              # and do away with them sooner
 ```
 
-`BELLJAR_ROOM=$LINK belljar run bun job.ts` does the same from a shell. In the room, Bun and Node have Playwright ready; Python has it if the server does (`pip install playwright`).
+`BELLJAR_ROOM=$LINK belljar run bun job.ts` does the same from a shell. In the room, Bun and Node have Playwright ready; Python has it if the server was started with a Python that does: activate its environment first.
 
 | When it opens, a room also takes |                                                                  |
 | -------------------------------- | ---------------------------------------------------------------- |
@@ -125,24 +128,17 @@ docker run -d --init -p 127.0.0.1:8790:8790 -v belljar:/data -e BELLJAR_KEY \
 
 The three options let it make the boxes its rooms run in. An Ubuntu host also has to allow that once: the first room that does not open says how.
 
-**Several servers** need nothing between them. Start each with `--address https://rooms-1.example`, its own name, and let any load balancer spread `POST /rooms` over them: the link leads to the server that has the room.
+**Several servers** need nothing between them. Start each with `--address https://rooms-1.example`, its own name, and let any load balancer spread `POST /rooms` over them: the link leads to the server that has the room. Saved logins and the files of closed rooms are on the server that made them, so send jobs with the same `login` to the same one.
 
 ## What it does not do
 
-- **A page that checks or hashes the password itself**, before it sends it, gets the stand-in and fails. There a person signs in once with `belljar show`, and `--login` keeps it.
 - **It solves no CAPTCHAs** and does not pretend to be a person: `navigator.webdriver` is `true`. A site that turns away automated browsers turns this one away.
-- **A download** larger than 64 MB, or of a size the site does not say, is not looked through for secrets that the site might send back. A page of a site that has a secret cannot fetch that much itself, unless it is a film or a picture.
-- **Chrome looks by itself** now and then whether the script of a service worker is new, which is not in the record, and fetches a film in pieces, which stands there once. Both only read.
-- **Chrome's own services** are off, its list of dangerous sites among them: what would talk to its maker stays in the room.
-- **An upload** of more than some 200 MB cannot be looked through before it leaves, and closes the room. For a moment one takes some twelve times its size in memory.
-- **An answer that comes as a stream** (`text/event-stream` and lines of JSON) goes on as it comes, and is not looked through either. Nor is what comes over a WebSocket. Any other answer of a site that has a secret reaches the page in one piece, once it is complete, and one that is itself a piece (status 206) does not, unless it is a film or a picture.
-- **A site that shows a password it was given** has it hidden in any usual spelling, but not if it shows a part of it, or turns it round.
-- **A site where each request names its own fields**, as with GraphQL, can be asked to put what is called a password into a comment. Let a person sign in there with `belljar show`, and `--login` keeps it.
-- **Another site** that shows a secret is not looked through: only the one the secret is for.
+- **A page that checks or hashes the password itself**, before it sends it, gets the stand-in and fails. There a person signs in once with `belljar show`, and `--login` keeps it.
 - **What a person types** while they have the browser goes into the page like anything else: a program that was already listening there could read it.
-- **`--read-only`** goes by the method of a request, so a site that changes something on a GET still does. Pages in such a room have no WebSockets. A program that goes out of its way can still open one on a site that takes them over HTTP/2; the record shows it.
+- **`--read-only`** goes by the method of a request, so a site that changes something on a GET still does.
 - **Rooms of one server** run as one user. The walls between them are Chrome's sandbox and Linux namespaces, not virtual machines: give customers who must not trust each other a server each.
-- **On macOS** Chrome has no box of its own, and a program that leaves its process group outlives its room, though without the browser. Run servers on Linux.
+- **On macOS** Chrome has no box of its own. Run servers on Linux.
+- **Stagehand 4** does not connect yet; [version 3 does](docs/moving.md#stagehand).
 
 ## License
 

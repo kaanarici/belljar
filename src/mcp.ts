@@ -28,10 +28,31 @@ interface Request {
   };
 }
 
-const shorten = (text: string) =>
-  text.length <= MAX_TEXT
-    ? text
-    : `${text.slice(0, MAX_TEXT / 2)}\n… (${text.length - MAX_TEXT} characters left out: write to a file and read it in parts) …\n${text.slice(-MAX_TEXT / 2)}`;
+/** What a command prints: a picture whole, a text's beginning and end, however long it goes on. */
+async function hear(from: ReadableStream<Uint8Array>): Promise<{ text: string; image?: object }> {
+  const decoder = new TextDecoder();
+  const half = MAX_TEXT / 2;
+  const picture: Uint8Array[] = [];
+  let mimeType: string | undefined;
+  let text = "";
+  let left = 0;
+  const cut = () => {
+    left += text.length - MAX_TEXT;
+    text = text.slice(0, half) + text.slice(-half);
+  };
+  for await (const chunk of from) {
+    if (!text)
+      mimeType ??= IMAGES.find(({ starts }) => starts.equals(chunk.subarray(0, starts.length)))?.mimeType;
+    if (mimeType) picture.push(chunk);
+    else text += decoder.decode(chunk, { stream: true });
+    if (text.length > MAX_TEXT * 10) cut();
+  }
+  if (mimeType)
+    return { text, image: { type: "image", data: Buffer.concat(picture).toString("base64"), mimeType } };
+  if (text.length > MAX_TEXT) cut();
+  const why = `\n… (${left} characters left out: write to a file and read it in parts) …\n`;
+  return { text: left ? text.slice(0, half) + why + text.slice(half) : text };
+}
 
 async function run(state: RoomState, line: string, seconds: number, signal: AbortSignal) {
   const { folder } = state.shell;
@@ -40,28 +61,16 @@ async function run(state: RoomState, line: string, seconds: number, signal: Abor
   const limit = AbortSignal.timeout(seconds * 1000);
   const child = startProgram(state, ["/bin/sh", "-c", line], "ignore", "pipe");
   AbortSignal.any([signal, limit]).addEventListener("abort", () => stop(child.pid));
-  const [out, err] = await Promise.all([
-    new Response(child.stdout).arrayBuffer().then(Buffer.from),
-    new Response(child.stderr).text(),
-  ]);
+  const [out, err] = await Promise.all([hear(child.stdout), hear(child.stderr)]);
   const code = await child.exited;
-  const image = IMAGES.find(({ starts }) => out.subarray(0, starts.length).equals(starts));
   const ended = limit.aborted
     ? `Stopped after ${seconds} s. "seconds" allows more.`
     : code
       ? `Exit code ${code}.`
       : "";
-  const text = [
-    image ? "" : shorten(out.toString()),
-    shorten(err),
-    ended,
-    sinceThen(recordFile, size, state.until),
-  ];
+  const text = [out.text, err.text, ended, await sinceThen(recordFile, size, state.until)];
   return {
-    content: [
-      ...(image ? [{ type: "image", data: out.toString("base64"), mimeType: image.mimeType }] : []),
-      { type: "text", text: text.filter(Boolean).join("\n") },
-    ],
+    content: [...(out.image ? [out.image] : []), { type: "text", text: text.filter(Boolean).join("\n") }],
     isError: code !== 0,
   };
 }

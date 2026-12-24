@@ -2,8 +2,9 @@
 // The room's shell: programs may write to their folder, read the tools of this computer but nobody's files, and reach
 // the room's browser and nothing else. What they start is held to the same. macOS holds them by a sandbox profile,
 // Linux by a box.
-import { existsSync, realpathSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { box } from "./box.ts";
 
 /** On macOS: where programs and their libraries are. */
@@ -21,9 +22,29 @@ export interface ShellOptions {
   readonly alsoWrites?: string;
 }
 
+/** The Python that `python3` is, with its packages: one that is active, and the one it was made from. */
+function pythons(): string[] {
+  const found = Bun.which("python3");
+  if (!found) return [];
+  const active = resolve(dirname(found), "..");
+  const settings = join(active, "pyvenv.cfg");
+  const [, home = ""] =
+    (existsSync(settings) && /^home\s*=\s*(.+?)\s*$/m.exec(readFileSync(settings, "utf8"))) || [];
+  const isPython = (place: string) => {
+    const packages = join(place, "lib");
+    return existsSync(packages) && readdirSync(packages).some((name) => name.startsWith("python3"));
+  };
+  return (
+    [...(home ? [active, dirname(home)] : []), resolve(realpathSync(found), "../..")]
+      .filter(isPython)
+      .flatMap((place) => [place, realpathSync(place)])
+      // A python3 in ~/bin does not open your home.
+      .filter((place) => !`${realpathSync(homedir())}/`.startsWith(`${place}/`))
+  );
+}
 /** Bun and Node wherever they are installed, and nothing beside them; with Node, its npm. */
 function runtimes(): string[] {
-  return ["bun", "node"].flatMap((name) => {
+  const programs = ["bun", "node"].flatMap((name) => {
     const found = Bun.which(name);
     if (!found) return [];
     const program = realpathSync(found);
@@ -31,6 +52,7 @@ function runtimes(): string[] {
       existsSync(path),
     );
   });
+  return [...programs, ...pythons()];
 }
 /** Beside Belljar or below it, by how Belljar was installed. Bun may keep it in a store and only link to it. */
 export const PLAYWRIGHT = realpathSync(
