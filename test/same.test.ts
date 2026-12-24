@@ -28,6 +28,7 @@ const SITE = `<!doctype html><title>Site</title><h1>Hello</h1><script>var here =
 <div style="height: 3000px"></div><p id=low>low</p>
 <script>host.attachShadow({ mode: "open" }).innerHTML = "<button>shadow</button>"</script>`;
 const FILM = new Uint8Array(70 * 1024 * 1024);
+const pace = Promise.withResolvers<URLSearchParams>();
 const site = Bun.serve({
   port: 0,
   hostname: "127.0.0.1",
@@ -38,6 +39,10 @@ const site = Bun.serve({
     if (SCRIPTS[pathname]) return js(SCRIPTS[pathname]);
     if (pathname === "/socket" && server.upgrade(request)) return undefined;
     if (pathname === "/echo") return text(await request.arrayBuffer());
+    if (pathname === "/pace") {
+      pace.resolve(searchParams);
+      return text(null);
+    }
     if (pathname === "/form") {
       const form = await request.formData();
       const file = form.get("file") as File;
@@ -433,3 +438,21 @@ console.log(JSON.stringify(await tryScripts(page, "${start}", "."))); process.ex
   expect(room).toEqual(plain);
   expect(failures(plain)).toEqual([]);
 }, 90_000);
+
+test("a page behind another goes on as fast, also while no program is there", async () => {
+  const { folder, run } = person(join(base, "behind"));
+  await run("open", start);
+  writeFileSync(
+    join(folder, "a.mjs"),
+    `import { context, page } from "belljar"; await page.evaluate(() => void setTimeout(async () => {
+  const from = performance.now(); for (let i = 0; i < 20; i++) await new Promise((done) => setTimeout(done, 10));
+  await fetch("/pace?" + new URLSearchParams({ seen: document.visibilityState, ms: performance.now() - from })); }, 1000));
+await (await context.newPage()).bringToFront(); process.exit();`,
+  );
+  await run("run", "bun", "a.mjs");
+  const said = await pace.promise;
+  expect(said.get("seen")).toBe("hidden");
+  // Chrome gives a page that it holds back one timer a second.
+  expect(Number(said.get("ms"))).toBeLessThan(10_000);
+  await run("close");
+}, 60_000);

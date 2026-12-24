@@ -3,6 +3,7 @@
 import { mkdirSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import { startChrome } from "./chrome.ts";
+import { Dialogs } from "./dialogs.ts";
 import { Door } from "./door.ts";
 import { Downloads } from "./downloads.ts";
 import { Film } from "./film.ts";
@@ -15,7 +16,7 @@ import { RoomRecord } from "./record.ts";
 import { openRelay } from "./relay.ts";
 import { type Secret, StandIns } from "./secrets.ts";
 import { inRoom, type ShellOptions } from "./shell.ts";
-import { Sites } from "./sites.ts";
+import { placeOf, Sites } from "./sites.ts";
 import { Sockets } from "./sockets.ts";
 import { buildWall } from "./wall.ts";
 
@@ -86,9 +87,18 @@ export async function openRoom(options: RoomOptions) {
   /** Linux has no ports between room and computer, only files. */
   const socketFile = (name: string) =>
     process.platform === "linux" ? join(home, `${name}.sock`) : undefined;
+  /** Where requests of the room are on their way to. */
+  const asked = new Set<string>();
+  const onAsked = (url: URL) => void asked.add(placeOf(url));
+  const isAsked = async (place: string) => {
+    // Chrome connects before a page asks, if the page says that it is going to.
+    for (let i = 0; i < 50 && !asked.has(place); i++) await Bun.sleep(20);
+    return asked.has(place);
+  };
   const wall = await buildWall({
-    ...{ sites, isReadOnly, spent: overspent, proxy: options.proxy, socketFile: socketFile("wall") },
+    ...{ sites, isAsked, isReadOnly, spent: overspent, proxy: options.proxy, socketFile: socketFile("wall") },
     onRefused: (what, why) => void (CHROMES_OWN.test(what) || record.held("CONNECT", what, why)),
+    onSocket: (url) => sockets?.onOpened(url),
   });
   const profile = join(home, "profile");
   const login = options.login === undefined ? undefined : new Login(options.login);
@@ -102,6 +112,7 @@ export async function openRoom(options: RoomOptions) {
   let door: Door | undefined;
   let sockets: Sockets | undefined;
   let film: Film | undefined;
+  let dialogs: Dialogs | undefined;
   let downloads: Downloads | undefined;
   const line = new Line(chrome.pipe, (method, params, sessionId) => {
     if (method === "Fetch.requestPaused") door?.onPaused(params);
@@ -109,6 +120,7 @@ export async function openRoom(options: RoomOptions) {
       door?.onThrough(String(params.requestId), sessionId).catch(() => {});
     else if (method === "Network.loadingFailed") door?.onCut(String(params.requestId));
     else if (method.startsWith("Browser.download")) downloads?.onEvent(method, params);
+    else if (method.startsWith("Page.javascriptDialog")) dialogs?.onEvent(method, params, sessionId);
     else if (method.startsWith("Page.")) film?.onEvent(method, params, sessionId);
     else sockets?.onEvent(method, params, sessionId);
   });
@@ -116,7 +128,7 @@ export async function openRoom(options: RoomOptions) {
   void line.ended.then(() => wall.close());
   // A page's own frame has the name of the page.
   const onLeaving = (frameId: string) => film?.onLeaving(sockets?.lines.get(frameId));
-  door = new Door(line, sites, secrets, record, spent, isReadOnly, onLeaving);
+  door = new Door(line, sites, secrets, record, spent, isReadOnly, onAsked, onLeaving);
   if (options.film) film = new Film(options.film, line);
   sockets = new Sockets({
     ...{ line, secrets, record, isReadOnly },
@@ -178,16 +190,24 @@ export async function openRoom(options: RoomOptions) {
         if (film) film.isPaused = what === "took over";
       },
     },
-    saveDownloads,
+    () => {
+      void saveDownloads();
+      dialogs?.answer();
+    },
   );
+  dialogs = new Dialogs(line, relay.isTaken);
   putPackages(folder);
   // Chrome's own first page was there before the door, which is not told of what that page asks for.
-  const { targetInfos } = await line.send<{ targetInfos: { type: string; targetId: string }[] }>(
-    "Target.getTargets",
-  );
+  const pages = async () => {
+    type Targets = { targetInfos: { type: string; targetId: string }[] };
+    const { targetInfos } = await line.send<Targets>("Target.getTargets");
+    return targetInfos.flatMap((one) => (one.type === "page" ? [one.targetId] : []));
+  };
+  const old = await pages();
   const { targetId } = await line.send<{ targetId: string }>("Target.createTarget", { url: "about:blank" });
-  for (const { type, targetId: old } of targetInfos)
-    if (type === "page") await line.send("Target.closeTarget", { targetId: old });
+  for (const one of old) await line.send("Target.closeTarget", { targetId: one });
+  // It is closed a moment after Chrome says so, and no program is to find it.
+  for (let i = 0; i < 200 && (await pages()).some((one) => old.includes(one)); i++) await Bun.sleep(5);
   const page = await goToFirst(line, sockets.lines.get(targetId), options.start, record).catch((error) => {
     record.closed(error.message);
     throw error;

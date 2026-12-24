@@ -2,6 +2,7 @@
 // The wall and its proxy, against a proxy and a site that say what reached them.
 import { afterAll, expect, test } from "bun:test";
 import net from "node:net";
+import tls from "node:tls";
 import { Sites } from "../src/sites.ts";
 import { buildWall, dialer } from "../src/wall.ts";
 
@@ -48,8 +49,11 @@ async function through(wall: { place: number | string }, first: string, then = "
 
 test("sites are reached through the proxy, by their names, and what they say first is not lost", async () => {
   const refused: string[] = [];
+  const sockets: string[] = [];
   const wall = await buildWall({
-    sites: new Sites(["https://news.ycombinator.com"], false),
+    sites: new Sites(["https://news.ycombinator.com", "https://www.google.com"], false),
+    isAsked: async (place) => place === "news.ycombinator.com:443",
+    onSocket: ({ href }) => void sockets.push(href),
     proxy: `http://ada:p%40ss@127.0.0.1:${port}`,
     spent: () => undefined,
     isReadOnly: false,
@@ -63,6 +67,22 @@ test("sites are reached through the proxy, by their names, and what they say fir
   expect(await through(wall, "CONNECT github.com:443 HTTP/1.1")).toStartWith("HTTP/1.1 403");
   expect(heads.length).toBe(before);
   expect(refused).toEqual(["github.com: github.com:443 is not a site of this room"]);
+  // Chrome has wishes of its own, also for sites of the room, and nobody hears of its WebSockets but by their greeting.
+  sockets.length = 0;
+  const greet = async (host: string, protocols: string[]) => {
+    const socket = net.connect(Number(wall.place), "127.0.0.1");
+    socket.write(`CONNECT ${host}:443 HTTP/1.1\r\n\r\n`);
+    await new Promise((said) => socket.once("data", said));
+    const secure = tls.connect({ socket, servername: host, ALPNProtocols: protocols });
+    await new Promise((closed) => secure.once("error", closed).once("close", closed));
+    socket.destroy();
+  };
+  await greet("www.google.com", ["h2", "http/1.1"]);
+  expect([heads.length, sockets]).toEqual([before, []]);
+  await greet("news.ycombinator.com", ["h2", "http/1.1"]);
+  expect([heads.length, sockets]).toEqual([before + 1, []]);
+  await greet("www.google.com", ["http/1.1"]);
+  expect([heads.length, sockets]).toEqual([before + 2, ["wss://www.google.com/"]]);
   wall.close();
 }, 20_000);
 

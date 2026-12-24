@@ -18,6 +18,9 @@ const nameOf = (host: string) =>
     .replace(/^\[|\]$/g, "")
     .replace(/\.$/, "");
 
+/** Where a connection for this address goes. */
+export const placeOf = (url: URL) => `${nameOf(url.hostname)}:${portOf(url)}`;
+
 const EVERY = "*";
 
 function parseSite(entry: string): Site {

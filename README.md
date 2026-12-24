@@ -7,7 +7,7 @@ The agent gets a shell in the room and works as it likes, in Playwright, plain C
 - **Sites.** The browser reaches the sites you list and nothing else. The agent's own programs reach only the browser.
 - **Secrets.** A password never enters the room. The agent sees a stand-in; the real value is put in as the request leaves, for its own site only, and taken out of whatever that site sends back.
 - **Files.** Programs see the computer's tools and what is in the room's folder, also what you had there before. None of your other files.
-- **A record.** Every request is written down before it leaves, even one that Chrome then answers from its cache, with the site's answer to each write: its status, and the beginning of its text as far as Chrome still has it, which it may not after very long answers. The record says where it is missing. A text in an old encoding that it does not name can have wrong letters there. What goes over a WebSocket is written down as it leaves. After a crash, the next run knows what was already sent.
+- **A record.** Every request is written down before it leaves, even one that Chrome then answers from its cache, with the site's answer to each write: its status, and the beginning of its text as far as Chrome still has it, which it may not after very long answers. The record says where it is missing. A text in an old encoding that it does not name can have wrong letters there. What goes over a WebSocket is written down as it leaves. Its opening has two lines: one when a page asks for it, with the whole address, and one when the wall lets it through, whoever asked. A frame in a sandbox can be so quick that only the second is there, which has the site and not the whole address. After a crash, the next run knows what was already sent.
 - **A budget.** Minutes, and requests if you like. When it is used up, nothing more leaves. With `--read-only`, nothing leaves that is meant to change something.
 
 > Belljar has not been released yet, and anything in it can change.
@@ -132,7 +132,8 @@ The three options let it make the boxes its rooms run in. An Ubuntu host also ha
 - **A page that checks or hashes the password itself**, before it sends it, gets the stand-in and fails. There a person signs in once with `belljar show`, and `--login` keeps it.
 - **It solves no CAPTCHAs** and does not pretend to be a person: `navigator.webdriver` is `true`. A site that turns away automated browsers turns this one away.
 - **A download** larger than 64 MB, or of a size the site does not say, is not looked through for secrets that the site might send back. A page of a site that has a secret cannot fetch that much itself, unless it is a film or a picture.
-- **Chrome looks by itself** now and then whether the script of a service worker is new. That only reads, and is not in the record.
+- **Chrome looks by itself** now and then whether the script of a service worker is new, which is not in the record, and fetches a film in pieces, which stands there once. Both only read.
+- **Chrome's own services** are off, its list of dangerous sites among them: what would talk to its maker stays in the room.
 - **An upload** of more than some 200 MB cannot be looked through before it leaves, and closes the room. For a moment one takes some twelve times its size in memory.
 - **An answer that comes as a stream** (`text/event-stream` and lines of JSON) goes on as it comes, and is not looked through either. Nor is what comes over a WebSocket. Any other answer of a site that has a secret reaches the page in one piece, once it is complete, and one that is itself a piece (status 206) does not, unless it is a film or a picture.
 - **Another site** that shows a secret is not looked through: only the one the secret is for.

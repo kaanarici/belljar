@@ -69,17 +69,27 @@ export class Sockets {
         );
       case "Network.webSocketCreated":
         this.#open.set(id, String(params.url));
-        // In a room that only reads it does not get past the wall, which says so.
-        return void (this.options.isReadOnly || this.#sent("SOCKET", String(params.url), "(opened)"));
+        return void this.#sent("SOCKET", String(params.url), "(asked for)");
       case "Network.webSocketClosed":
         return void this.#open.delete(id);
       case "Network.webTransportCreated":
         return void this.#sent("TRANSPORT", String(params.url), "(what goes through it is not seen)");
       case "Network.webSocketFrameSent": {
         const { payloadData = "" } = (params.response ?? {}) as { payloadData?: string };
-        this.#sent("SOCKET", this.#open.get(id) ?? "", payloadData);
+        this.#sent(
+          "SOCKET",
+          this.#open.get(id) ?? "(not known: its frame was faster than the room)",
+          payloadData,
+        );
       }
     }
+  }
+  /**
+   * The wall lets one through, and knows only where to. It says so of each, also of those that a page asked for:
+   * Chrome shows some frames before it tells of them, and what these ask for first nobody hears.
+   */
+  onOpened(url: URL): void {
+    this.#sent("SOCKET", url.href, "(opened)");
   }
   #sent(method: string, url: string, body: string): void {
     const { record, secrets, onSent } = this.options;
@@ -94,9 +104,11 @@ export class Sockets {
     // The browser told of it already, and each of its pages does so again.
     if (type === "service_worker" && !isByBrowser)
       return void (await send("Runtime.runIfWaitingForDebugger", {}).catch(() => {}));
-    // In this order, and without waiting for one before the next: a service worker answers none before it runs.
+    // In this order, and without waiting for one before the next: a service worker or a popup answers none before it runs.
     const orders = [
       send("Network.enable", KEPT),
+      // Before the script below: without it Chrome takes that too, and does nothing.
+      send("Page.enable", {}),
       this.watch(sessionId),
       ...(isReadOnly
         ? [
