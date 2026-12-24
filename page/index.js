@@ -42,6 +42,9 @@ const since = (one) =>
 
 export const browser = await connect(process.env.BROWSER);
 export const context = browser.contexts()[0];
+// Playwright waits 30 seconds for an element that is not there. An agent can look at the page and correct itself sooner.
+context.setDefaultTimeout(10_000);
+context.setDefaultNavigationTimeout(30_000);
 const pages = context.pages();
 const times = pages.length > 1 ? await Promise.all(pages.map(since)) : [0];
 /** If several pages are open, the one that navigated last. The others are in context.pages(), in no set order. */
