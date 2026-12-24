@@ -54,10 +54,8 @@ async function hear(from: ReadableStream<Uint8Array>): Promise<{ text: string; i
   return { text: left ? text.slice(0, half) + why + text.slice(half) : text };
 }
 
-async function run(state: RoomState, line: string, seconds: number, signal: AbortSignal) {
-  const { folder } = state.shell;
-  const recordFile = join(folder, RECORD);
-  const { size } = statSync(recordFile);
+async function run(state: RoomState, size: number, line: string, seconds: number, signal: AbortSignal) {
+  const recordFile = join(state.shell.folder, RECORD);
   const limit = AbortSignal.timeout(seconds * 1000);
   const child = startProgram(state, ["/bin/sh", "-c", line], "ignore", "pipe");
   AbortSignal.any([signal, limit]).addEventListener("abort", () => stop(child.pid));
@@ -76,7 +74,7 @@ async function run(state: RoomState, line: string, seconds: number, signal: Abor
 }
 
 /** Answers until its input ends. The room is opened when it is first needed, and is this one's alone. */
-export async function serveMcp(open: () => Promise<RoomState>, about: string): Promise<void> {
+export async function serveMcp(folder: string, open: () => Promise<RoomState>, about: string): Promise<void> {
   /** The last room there was. */
   let last: RoomState | undefined;
   let entering: Promise<RoomState> | undefined;
@@ -127,10 +125,12 @@ export async function serveMcp(open: () => Promise<RoomState>, about: string): P
         const cancelled = new AbortController();
         running.set(id, cancelled);
         try {
+          // Also what the first page asked for in vain, if this opens the room.
+          const { size } = statSync(join(folder, RECORD), { throwIfNoEntry: false }) ?? { size: 0 };
           const state = await enter();
           // Opening takes a moment, in which they may have thought better of it.
           if (cancelled.signal.aborted) throw new Error("Cancelled before it began");
-          return await run(state, command, seconds, cancelled.signal);
+          return await run(state, size, command, seconds, cancelled.signal);
         } catch (error) {
           return { content: [{ type: "text", text: (error as Error).message }], isError: true };
         } finally {

@@ -207,6 +207,7 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
           browser: `${link.replace(/^http/, "ws")}/browser`,
           // None yet if it takes long.
           page: page ?? null,
+          refused: room.refused,
           // What to type for each secret: the variables of the room.
           secrets: Object.fromEntries((asked.secrets ?? []).map(({ name }) => [name, shell.env[name]])),
           // Either somebody works in the room, or an extension does.

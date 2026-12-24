@@ -139,12 +139,20 @@ async function open(args: string[]): Promise<void> {
       `[room] Programs in it can read what was in this folder: ${before.slice(0, 8).join(", ")}${more}`,
     );
   }
+  if (room.refused.length)
+    console.error(
+      `[room] The page asked for sites that this room does not reach. If it is empty or broken, open the room with them: ${room.refused.map((site) => `--allow ${site}`).join(" ")}`,
+    );
   console.log(aboutRoom(options, "`belljar run <command>`", room));
 }
 
 async function mcp(args: string[]): Promise<void> {
   const options = readRoom(args);
-  await serveMcp(() => startRoom({ ...options, owner: process.pid }), aboutRoom(options, "This tool"));
+  await serveMcp(
+    options.folder,
+    () => startRoom({ ...options, owner: process.pid }),
+    aboutRoom(options, "This tool"),
+  );
 }
 
 const quoted = (arg: string) => `'${arg.replaceAll("'", "'\\''")}'`;

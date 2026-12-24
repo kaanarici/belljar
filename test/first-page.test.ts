@@ -19,7 +19,7 @@ const untrusted = Bun.serve({
 const site = Bun.serve({
   port: 0,
   hostname: "127.0.0.1",
-  fetch(request) {
+  fetch(request): Response {
     const { pathname } = new URL(request.url);
     if (pathname === "/away") return Response.redirect(`http://127.0.0.1:${other.port}/www`);
     if (pathname === "/busy")
@@ -32,12 +32,18 @@ const site = Bun.serve({
         `<title>before</title><script>const ask = () => { alert("Welcome"); document.title = "said " + confirm("Sure?"); }; ask();</script>`,
         { headers: { "content-type": "text/html" } },
       );
+    if (pathname === "/parts")
+      return new Response(
+        `<title>Parts</title><img src="${elsewhere}/logo.png"><img src="${elsewhere}/photo.png"><script src="http://localhost:${site.port}/menu.js"></script>`,
+        { headers: { "content-type": "text/html" } },
+      );
     if (pathname === "/file")
       return new Response("a,b", { headers: { "content-disposition": "attachment" } });
     return new Response("<title>Not here</title>", { status: 404, headers: { "content-type": "text/html" } });
   },
 });
 const at = `http://127.0.0.1:${site.port}`;
+const elsewhere = `http://127.0.0.1:${other.port}`;
 afterAll(() => {
   for (const one of [other, untrusted, site]) one.stop(true);
 });
@@ -115,3 +121,16 @@ test("a page that shows an alert or asks something keeps nobody out, and a progr
   await script(ends);
   expect(await script("console.log(await page.title());")).toBe("said false");
 }, 40_000);
+
+test("whoever opens a room hears which sites its first page asked for in vain", async () => {
+  const { cli, run, state } = person(join(base, "parts"));
+  const menu = `http://localhost:${site.port}`;
+  const { err } = await cli("open", `${at}/parts`);
+  expect(err).toEndWith(`open the room with them: --allow ${elsewhere} --allow ${menu}`);
+  expect(state().refused).toEqual([elsewhere, menu]);
+  await run("close");
+  expect((await cli("open", `${at}/parts`, "--allow", elsewhere, "--allow", menu)).err).not.toContain(
+    "--allow",
+  );
+  await run("close");
+}, 30_000);

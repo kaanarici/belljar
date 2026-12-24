@@ -16,11 +16,15 @@ import { CLI, newBase, person } from "./help.ts";
 
 const base = newBase();
 const env = { ...process.env, BELLJAR_HOME: join(base, "home") };
+const elsewhere = "http://elsewhere.example";
 const site = Bun.serve({
   port: 0,
   hostname: "127.0.0.1",
-  fetch: () =>
-    new Response("<title>Site</title><h1>hello</h1>", { headers: { "content-type": "text/html" } }),
+  fetch: ({ url }) =>
+    new Response(
+      `<title>Site</title><h1>hello</h1>${url.endsWith("/parts") ? `<img src="${elsewhere}/logo.png">` : ""}`,
+      { headers: { "content-type": "text/html" } },
+    ),
 });
 const start = `http://127.0.0.1:${site.port}/`;
 afterAll(() => site.stop(true));
@@ -150,7 +154,7 @@ test("the Python that is active works in a room with its packages, and opens not
 
 test("an assistant without a shell has the same room, sees pictures, and leaves nothing behind", async () => {
   const at = join(base, "mcp");
-  const child = Bun.spawn(["bun", CLI, "mcp", start, "--folder", at], {
+  const child = Bun.spawn(["bun", CLI, "mcp", `${start}parts`, "--folder", at], {
     cwd: "/",
     env,
     stdin: "pipe",
@@ -188,6 +192,8 @@ test("an assistant without a shell has the same room, sees pictures, and leaves 
   const first = await run("bun a.ts");
   expect(first.isError).toBe(false);
   expect(first.content[0].text).toStartWith("Site\n");
+  // The room was opened for it, and its page asked for more than it got.
+  expect(first.content[0].text).toContain(`refused: ${elsewhere} (not a site of this room)`);
   const [image] = (await run("cat a.png")).content;
   expect(image).toMatchObject({ type: "image", mimeType: "image/png" });
   // However much a command prints, its beginning and its end.
