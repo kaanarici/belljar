@@ -2,7 +2,7 @@
 // The door: every request of the browser stops here last before the network, whoever made it: page, worker, frame,
 // beacon or a script's own interceptor. It is refused or written down, and gets its secrets.
 import type { Line, Params } from "./line.ts";
-import { NOT_A_SITE, READS, type RoomRecord } from "./record.ts";
+import { NOT_A_SITE, READ_ONLY, READS, type RoomRecord } from "./record.ts";
 import type { StandIns } from "./secrets.ts";
 import type { Sites } from "./sites.ts";
 
@@ -28,7 +28,6 @@ interface Body {
   readonly base64Encoded: boolean;
 }
 
-export const READ_ONLY = "this room only reads";
 const HARMLESS = /^(?:about|data|blob):/;
 /** They may never end, so they cannot be looked through first. */
 const STREAM = /^(?:text\/event-stream|application\/(?:x-ndjson|jsonl|x-jsonlines|stream\+json|grpc))/i;

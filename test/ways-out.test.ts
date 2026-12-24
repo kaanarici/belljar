@@ -409,6 +409,30 @@ test("a room that only reads sends nothing that changes something, by any reques
   expect(stderr.toString()).toContain(`refused: ${ownUrl} (this room only reads)`);
 }, 30_000);
 
+test("a socket made by a trick in a room that only reads says nothing", async () => {
+  const at = join(base, "trick");
+  await Bun.write(join(at, "x"), "");
+  const run = (...args: string[]) =>
+    Bun.$`bun ${join(import.meta.dir, "../src/cli.ts")} ${args}`
+      .cwd(at)
+      .env({ ...process.env, BELLJAR_HOME: join(base, "home") })
+      .quiet()
+      .nothrow();
+  await run("open", ownUrl, "--read-only");
+  const from = got.length;
+  // A world of its own in the page has a WebSocket that the page has not.
+  writeFileSync(
+    join(at, "a.mjs"),
+    `import { context, page } from "belljar"; const cdp = await context.newCDPSession(page);
+const { frameTree } = await cdp.send("Page.getFrameTree"); const { executionContextId } = await cdp.send("Page.createIsolatedWorld", { frameId: frameTree.frame.id });
+for (let i = 0; i < 20; i++) { await cdp.send("Runtime.evaluate", { contextId: executionContextId, expression: "{ const w = new WebSocket(location.origin.replace('http', 'ws') + '/ws'); w.onopen = () => w.send('out'); }" }); await page.waitForTimeout(40); }`,
+  );
+  const { stderr } = await run("run", "bun", "a.mjs");
+  await run("close");
+  expect(got.slice(from).filter(({ body }) => body === "out")).toEqual([]);
+  expect(stderr.toString()).toContain("this room only reads");
+}, 30_000);
+
 test("ten scripts in a row each get the page, and closing the browser does not end the room", async () => {
   for (let i = 0; i < 10; i++)
     expect(

@@ -55,7 +55,8 @@ const MAX_HOME = 107 - 21;
 const CHROMES_OWN = /(?:^|\.)(?:google|gstatic|googleapis)\.com(?::\d+)?$/;
 
 export async function openRoom(options: RoomOptions) {
-  const { folder, home, minutes = 60, requests = Number.POSITIVE_INFINITY, mayBePrivate = false } = options;
+  const { folder, home, minutes = 60, requests = Number.POSITIVE_INFINITY } = options;
+  const { mayBePrivate = false, readOnly: isReadOnly = false } = options;
   if (!(minutes > 0 && minutes <= MAX_MINUTES)) throw new Error(`minutes: from 1 to ${MAX_MINUTES}`);
   /** They count from when the room can be used. */
   let until = Number.POSITIVE_INFINITY;
@@ -80,7 +81,7 @@ export async function openRoom(options: RoomOptions) {
   const socketFile = (name: string) =>
     process.platform === "linux" ? join(home, `${name}.sock`) : undefined;
   const wall = await buildWall({
-    ...{ sites, spent: overspent, proxy: options.proxy, socketFile: socketFile("wall") },
+    ...{ sites, isReadOnly, spent: overspent, proxy: options.proxy, socketFile: socketFile("wall") },
     onRefused: (what, why) => void (CHROMES_OWN.test(what) || record.held("CONNECT", what, why)),
   });
   const profile = join(home, "profile");
@@ -92,7 +93,6 @@ export async function openRoom(options: RoomOptions) {
     reads: [join(home, "staged")],
     writes: [folder],
   });
-  const { readOnly: isReadOnly = false } = options;
   let door: Door | undefined;
   let sockets: Sockets | undefined;
   let film: Film | undefined;
@@ -106,7 +106,7 @@ export async function openRoom(options: RoomOptions) {
   door = new Door(line, sites, secrets, record, spent, isReadOnly);
   if (options.film) film = new Film(options.film, line);
   sockets = new Sockets({
-    ...{ line, secrets, record, isReadOnly, cut: wall.cut },
+    ...{ line, secrets, record, isReadOnly },
     onSent: () => void (overspent() && wall.cut()),
     onPage: (sessionId) => void film?.follow(sessionId).catch(() => {}),
   });

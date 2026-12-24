@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Messages over WebSockets do not pass the door. Chrome tells of each one it sends, in every page, frame and worker,
 // so they are written down too, just after they left instead of before.
-import { READ_ONLY } from "./door.ts";
 import type { Line, Params } from "./line.ts";
 import type { RoomRecord } from "./record.ts";
 import type { StandIns } from "./secrets.ts";
@@ -33,10 +32,7 @@ export interface SocketsOptions {
   readonly line: Line;
   readonly secrets: StandIns;
   readonly record: RoomRecord;
-  /** What is sent over a socket cannot be told from a write: a room that only reads has none. */
   readonly isReadOnly: boolean;
-  /** Ends every connection there is. */
-  readonly cut: () => void;
   readonly onSent: () => void;
   readonly onPage: (sessionId: string) => void;
 }
@@ -61,7 +57,9 @@ export class Sockets {
       case "Target.attachedToTarget":
         return void this.#attached(String(params.sessionId), params.targetInfo as { type: string });
       case "Network.webSocketCreated":
-        return void this.#created(id, String(params.url));
+        this.#open.set(id, String(params.url));
+        // In a room that only reads it does not get past the wall, which says so.
+        return void (this.options.isReadOnly || this.#sent("SOCKET", String(params.url), "(opened)"));
       case "Network.webSocketClosed":
         return void this.#open.delete(id);
       case "Network.webTransportCreated":
@@ -71,16 +69,6 @@ export class Sockets {
         this.#sent("SOCKET", this.#open.get(id) ?? "", payloadData);
       }
     }
-  }
-  #created(id: string, url: string): void {
-    const { isReadOnly, record, secrets, cut } = this.options;
-    if (!isReadOnly) {
-      this.#open.set(id, url);
-      return void this.#sent("SOCKET", url, "(opened)");
-    }
-    // Made by a trick, as pages have none. It takes a moment to connect, and does not get it.
-    cut();
-    record.held("SOCKET", secrets.hide(url), READ_ONLY);
   }
   #sent(method: string, url: string, body: string): void {
     const { record, secrets, onSent } = this.options;

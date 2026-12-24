@@ -2,7 +2,9 @@
 // The wall: the only way from Chrome to a network. It knows hosts, not contents, and sees what the door cannot,
 // such as WebSockets. One connection per plain-HTTP request keeps it from having to understand HTTP.
 import net from "node:net";
+import { offersHttp2, readHello } from "./hello.ts";
 import { isLoopbackIp, isPrivateOrReservedIp } from "./ip.ts";
+import { READ_ONLY } from "./record.ts";
 import type { Sites } from "./sites.ts";
 
 const MAX_HEAD = 64 * 1024;
@@ -22,6 +24,8 @@ export interface WallOptions {
   readonly proxy?: string;
   /** Why nothing may leave any more, if so. */
   readonly spent: () => string | undefined;
+  /** Whether no WebSocket gets through: what is said over one cannot be told from a write. */
+  readonly isReadOnly: boolean;
   readonly onRefused: (what: string, why: string) => void;
 }
 
@@ -81,7 +85,14 @@ export function dialer(proxy?: string): Dial {
   };
 }
 
-export async function buildWall({ socketFile, sites, proxy, spent, onRefused }: WallOptions): Promise<Wall> {
+export async function buildWall({
+  socketFile,
+  sites,
+  proxy,
+  spent,
+  isReadOnly,
+  onRefused,
+}: WallOptions): Promise<Wall> {
   const dial = dialer(proxy);
   const open = new Set<net.Socket>();
   const keep = (socket: net.Socket) => {
@@ -106,8 +117,14 @@ export async function buildWall({ socketFile, sites, proxy, spent, onRefused }: 
       return client.end("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     }
     if (client.destroyed) return site.destroy();
-    if (isTunnel) client.write("HTTP/1.1 200 OK\r\n\r\n");
-    else {
+    if (isTunnel) {
+      client.write("HTTP/1.1 200 OK\r\n\r\n");
+      if (isReadOnly && !offersHttp2(await readHello(client))) {
+        onRefused(url.host, `${READ_ONLY}, and this is a WebSocket`);
+        client.destroy();
+        return site.destroy();
+      }
+    } else {
       const kept = headers.filter((header) => !/^(?:proxy-)?connection:/i.test(header));
       const first = `${method} ${url.pathname}${url.search} HTTP/1.1`;
       site.write([first, ...kept, "Connection: close", "", ""].join("\r\n"), "latin1");

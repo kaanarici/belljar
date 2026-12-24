@@ -47,12 +47,6 @@ belljar open https://shop.example --secret SHOP_PASSWORD@https://shop.example --
 - **Session cookies** stay in the browser. The ones a site marks HttpOnly are sent as always, but no program in the room can read their value.
 - **What only a person can do**, such as a CAPTCHA or a code sent to their phone: `belljar show` prints an address where they see the browser live, take it over while programs wait, and hand it back.
 
-A page that checks or hashes the password itself, before it sends it, gets the stand-in and fails. There a person signs in once with `belljar show`, and `--login` keeps it.
-
-A file that a site sends as a download is looked through too, unless it is larger than 64 MB or the site does not say how large it is.
-
-What a person types while they have the browser is typed into the page like anything else: a program that was already listening there could read it.
-
 ## Seeing what happened
 
 `--film` keeps a picture whenever the page looks different, twice a second at most. `film/index.html` plays them beside the record: what was sent, when, and what the site said. Nothing in the room can change either. While a person has the browser, nothing is filmed.
@@ -133,7 +127,15 @@ The three options let it make the boxes its rooms run in. An Ubuntu host also ha
 
 **Several servers** need nothing between them. Start each with `--address https://rooms-1.example`, its own name, and let any load balancer spread `POST /rooms` over them: the link leads to the server that has the room.
 
-All rooms of a server run as one user. The walls between them are Chrome's sandbox and Linux namespaces, not virtual machines: give customers who must not trust each other a server each.
+## What it does not do
+
+- **A page that checks or hashes the password itself**, before it sends it, gets the stand-in and fails. There a person signs in once with `belljar show`, and `--login` keeps it.
+- **It solves no CAPTCHAs** and does not pretend to be somebody. A site that turns away automated browsers turns this one away.
+- **A download** larger than 64 MB, or of a size the site does not say, is not looked through for secrets that the site might send back.
+- **What a person types** while they have the browser goes into the page like anything else: a program that was already listening there could read it.
+- **`--read-only`** goes by the method of a request, so a site that changes something on a GET still does. Pages in such a room have no WebSockets. A program that goes out of its way can still open one on a site that takes them over HTTP/2; the record shows it.
+- **Rooms of one server** run as one user. The walls between them are Chrome's sandbox and Linux namespaces, not virtual machines: give customers who must not trust each other a server each.
+- **On macOS** Chrome has no box of its own, and a program that leaves its process group outlives its room, though without the browser. Run servers on Linux.
 
 ## License
 

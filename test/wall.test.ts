@@ -43,6 +43,7 @@ test("sites are reached through the proxy, by their names, and what they say fir
     sites: new Sites(["https://news.ycombinator.com"], false),
     proxy: `http://ada:p%40ss@127.0.0.1:${port}`,
     spent: () => undefined,
+    isReadOnly: false,
     onRefused: (what, why) => void refused.push(`${what}: ${why}`),
   });
   expect(await through(wall, "CONNECT news.ycombinator.com:443 HTTP/1.1", "hello")).toBe(

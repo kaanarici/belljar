@@ -4,6 +4,7 @@
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 
 export const NOT_A_SITE = "not a site of this room";
+export const READ_ONLY = "this room only reads";
 export const READS = /^(?:GET|HEAD|OPTIONS)$/;
 /** So much of a text is kept. */
 export const SHOWN = 2_000;
@@ -103,7 +104,10 @@ export function sinceThen(recordFile: string, size: number, until: number): stri
   const answers = new Map(entries.flatMap(({ n, answer }) => (answer === undefined ? [] : [[n, answer]])));
   const shown = writes
     .slice(-5)
-    .map(({ n, method, url }) => `${method} ${url} (${answers.get(n) ?? "no answer yet"})`);
+    // What goes over a socket has no answer of its own.
+    .map(({ n, method, url }) =>
+      method === "SOCKET" ? `${method} ${url}` : `${method} ${url} (${answers.get(n) ?? "no answer yet"})`,
+    );
   const standIns = left.flatMap(({ method, url, standIns = [] }) =>
     standIns.map((why) => `[room] ${method} ${url} got a stand-in, not the real value: ${why}`),
   );
