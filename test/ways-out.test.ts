@@ -485,7 +485,7 @@ raw.send('{"hold":true}'); console.log((await whole.send("Browser.getVersion")).
 }, 30_000);
 
 test("a room that only reads sends nothing that changes something, by any request a page can make", async () => {
-  const { folder: at, cli, run } = beside("reads");
+  const { folder: at, cli, run, record } = beside("reads");
   expect(await run("open", ownUrl, "--read-only")).toContain("This room only reads");
   const from = got.length;
   const change = async () => {
@@ -519,6 +519,8 @@ test("a room that only reads sends nothing that changes something, by any reques
       .filter(({ path }) => path !== "/")
       .map(({ path }) => path),
   ).toEqual(["/look"]);
+  // The wall stops a socket here, but not on a site that takes it inside an open HTTP/2 connection. So no page has any.
+  expect(record().filter(({ method }) => method === "SOCKET")).toEqual([]);
   expect(err).toContain(`refused: ${ownUrl} (this room only reads)`);
 }, 30_000);
 

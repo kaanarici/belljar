@@ -3,6 +3,7 @@
 import { mkdirSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import { startChrome } from "./chrome.ts";
+import { Dialogs } from "./dialogs.ts";
 import { Door } from "./door.ts";
 import { Downloads } from "./downloads.ts";
 import { Film } from "./film.ts";
@@ -111,6 +112,7 @@ export async function openRoom(options: RoomOptions) {
   let door: Door | undefined;
   let sockets: Sockets | undefined;
   let film: Film | undefined;
+  let dialogs: Dialogs | undefined;
   let downloads: Downloads | undefined;
   const line = new Line(chrome.pipe, (method, params, sessionId) => {
     if (method === "Fetch.requestPaused") door?.onPaused(params);
@@ -118,6 +120,7 @@ export async function openRoom(options: RoomOptions) {
       door?.onThrough(String(params.requestId), sessionId).catch(() => {});
     else if (method === "Network.loadingFailed") door?.onCut(String(params.requestId));
     else if (method.startsWith("Browser.download")) downloads?.onEvent(method, params);
+    else if (method.startsWith("Page.javascriptDialog")) dialogs?.onEvent(method, params, sessionId);
     else if (method.startsWith("Page.")) film?.onEvent(method, params, sessionId);
     else sockets?.onEvent(method, params, sessionId);
   });
@@ -187,8 +190,12 @@ export async function openRoom(options: RoomOptions) {
         if (film) film.isPaused = what === "took over";
       },
     },
-    saveDownloads,
+    () => {
+      void saveDownloads();
+      dialogs?.answer();
+    },
   );
+  dialogs = new Dialogs(line, relay.isTaken);
   putPackages(folder);
   // Chrome's own first page was there before the door, which is not told of what that page asks for.
   const pages = async () => {

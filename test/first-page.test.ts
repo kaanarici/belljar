@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // A site that cannot be had is said so when the room is opened, and never passes for a page.
 import { afterAll, expect, test } from "bun:test";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { newBase, person } from "./help.ts";
 
@@ -24,6 +25,11 @@ const site = Bun.serve({
     if (pathname === "/busy")
       return new Response(
         "<title>Busy</title><script>for (const end = Date.now() + 25000; Date.now() < end; );</script>",
+        { headers: { "content-type": "text/html" } },
+      );
+    if (pathname === "/asks")
+      return new Response(
+        `<title>before</title><script>const ask = () => { alert("Welcome"); document.title = "said " + confirm("Sure?"); }; ask();</script>`,
         { headers: { "content-type": "text/html" } },
       );
     if (pathname === "/file")
@@ -88,3 +94,24 @@ test("an address that is a file opens a room all the same", async () => {
   );
   await run("close");
 }, 20_000);
+
+test("a page that shows an alert or asks something keeps nobody out, and a program can still answer it", async () => {
+  const { folder, run, state } = person(join(base, "asks"));
+  const script = (code: string) => {
+    writeFileSync(join(folder, "a.mjs"), `import { page } from "belljar"; ${code}`);
+    return run("run", "bun", "a.mjs");
+  };
+  await run("open", `${at}/asks`);
+  expect(state().page).toEqual({ url: `${at}/asks`, title: "said false", status: 200 });
+  const answered = `page.on("dialog", (one) => one.accept()); await page.reload(); console.log(await page.title());`;
+  expect(await script(answered)).toBe("said true");
+  // While nobody is there, and by a program that ends with the question still open.
+  expect(await script(`await page.evaluate(() => { setTimeout(ask, 1500); }); console.log("left");`)).toBe(
+    "left",
+  );
+  await Bun.sleep(2_000);
+  expect(await script("console.log(await page.title());")).toBe("said false");
+  const ends = `page.on("dialog", () => process.exit()); await page.evaluate(() => { document.title = "open"; setTimeout(ask); }); await page.waitForTimeout(5000);`;
+  await script(ends);
+  expect(await script("console.log(await page.title());")).toBe("said false");
+}, 40_000);

@@ -134,6 +134,8 @@ interface Relay {
   /** As this computer does, for programs elsewhere and for a person. */
   readonly outside: { readonly browser: string; readonly person: string };
   readonly place: NonNullable<ShellOptions["browser"]>;
+  /** Whether a program has the browser, or a person has taken it. One who only looks on does not count. */
+  isTaken(): boolean;
   /** When somebody last had a line to the browser; now, if one has. */
   lastUse(): number;
   close(): void;
@@ -144,6 +146,7 @@ export function openRelay(options: RelayOptions, onLeft: () => void): Relay {
   /** Programs know the first. The second is the person's, who can make them wait. */
   const [path, personPath] = [secretPath(), secretPath()];
   let lastLeft = 0;
+  const programs = new Set<object>();
   /** The people who have the browser. Programs wait for them. */
   const people = new Set<object>();
   let handedBack = Promise.withResolvers<void>();
@@ -180,6 +183,7 @@ export function openRelay(options: RelayOptions, onLeft: () => void): Relay {
           turn: Promise.resolve(),
         };
         socket.data.client = client;
+        if (!socket.data.isPerson) programs.add(client);
         chrome.onopen = () => {
           for (const message of client.early.splice(0)) chrome.send(message);
         };
@@ -234,7 +238,10 @@ export function openRelay(options: RelayOptions, onLeft: () => void): Relay {
       close(socket) {
         const { client } = socket.data;
         client?.chrome.close();
-        if (client) hold(client, false);
+        if (client) {
+          programs.delete(client);
+          hold(client, false);
+        }
         lastLeft = Date.now();
         onLeft();
       },
@@ -249,6 +256,7 @@ export function openRelay(options: RelayOptions, onLeft: () => void): Relay {
     address: `${inside}${path}`,
     outside: { browser: `${outside}${path}`, person: `${outside}${personPath}` },
     place: { port, socketFile },
+    isTaken: () => programs.size + people.size > 0,
     lastUse: () => (server.pendingWebSockets ? Date.now() : lastLeft),
     close: () => void server.stop(true),
   };

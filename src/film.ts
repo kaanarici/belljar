@@ -74,7 +74,6 @@ export class Film {
   }
 
   async follow(sessionId: string): Promise<void> {
-    await this.line.send("Page.enable", {}, sessionId);
     const { frameTree } = await this.line.send<{ frameTree: { frame: Frame } }>(
       "Page.getFrameTree",
       {},

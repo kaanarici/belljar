@@ -107,6 +107,8 @@ export class Sockets {
     // In this order, and without waiting for one before the next: a service worker or a popup answers none before it runs.
     const orders = [
       send("Network.enable", KEPT),
+      // Before the script below: without it Chrome takes that too, and does nothing.
+      send("Page.enable", {}),
       this.watch(sessionId),
       ...(isReadOnly
         ? [
