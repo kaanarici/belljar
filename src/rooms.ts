@@ -39,6 +39,7 @@ export interface RoomState {
   /** Whether its login had not been saved before. */
   readonly isNewLogin?: boolean;
   readonly note?: string;
+  readonly hasExtension: boolean;
   readonly shell: ShellOptions;
 }
 
@@ -232,6 +233,7 @@ async function live(): Promise<void> {
   const { chromePid, until, browser, person, page, opening, isNewLogin, shell } = room;
   const state: RoomState = {
     ...{ pid: process.pid, chromePid, home, until, browser, person, page, opening, isNewLogin, note, shell },
+    hasExtension: options.extension !== undefined,
   };
   writeFileSync(`${stateFile(home)}.new`, JSON.stringify(state), { mode: 0o600 });
   renameSync(`${stateFile(home)}.new`, stateFile(home));

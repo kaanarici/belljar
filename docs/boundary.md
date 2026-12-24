@@ -30,4 +30,5 @@ An upload of more than some 200 MB cannot be looked through before it leaves, an
 ## Chrome
 
 - **Its own services** are off, its list of dangerous sites among them: what would talk to its maker stays in the room.
+- **An extension** may do in the browser of its room what its manifest asks for, such as read the values of cookies, and whoever has the link can use it. What it or a page sends still passes the door, which comes after it: it sees stand-ins, never a secret. On macOS it may also read files of yours, so use extensions on Linux.
 - **On macOS** it has no box of its own, and a program that leaves its process group outlives its room, though without the browser.

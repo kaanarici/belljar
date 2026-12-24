@@ -6,7 +6,11 @@ import type { RoomOptions } from "./room.ts";
 export type Asked = Pick<
   RoomOptions,
   "start" | "allow" | "secrets" | "login" | "proxy" | "readOnly" | "minutes" | "requests" | "idle" | "note"
-> & { readonly film?: boolean };
+> & {
+  readonly film?: boolean;
+  /** By its name on the server. */
+  readonly extension?: string;
+};
 
 const isText = (value: unknown): value is string => typeof value === "string" && value !== "";
 const isAddress = (value: unknown) => isText(value) && /^https?:\/\//.test(value) && URL.canParse(value);
@@ -18,6 +22,7 @@ const FIELDS: Record<keyof Asked, readonly [isRight: (value: unknown) => boolean
   allow: [(list) => Array.isArray(list) && list.every(isSite), 'a list such as ["https://cdn.example"]'],
   secrets: [Array.isArray, 'a list of {"name", "site", "value"}'],
   login: [isText, "a name"],
+  extension: [isText, "the name of one that this server has"],
   proxy: [isText, "http://user:password@host:port"],
   readOnly: [(value) => typeof value === "boolean", "true or false"],
   film: [(value) => typeof value === "boolean", "true or false"],

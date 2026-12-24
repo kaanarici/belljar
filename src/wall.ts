@@ -31,6 +31,8 @@ interface WallOptions {
   readonly onRefused: (what: string, why: string) => void;
   /** A WebSocket gets through. It shows by its first bytes, whatever page or worker it is of. */
   readonly onSocket: (url: URL) => void;
+  /** Where the room's own browser can be driven, if something in it may. */
+  readonly browser?: () => { readonly port: number; readonly socketFile?: string } | undefined;
 }
 
 const FORBIDDEN = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -113,6 +115,7 @@ export async function buildWall({
   isReadOnly,
   onRefused,
   onSocket,
+  browser,
 }: WallOptions): Promise<Wall> {
   const dial = dialer(proxy);
   const open = new Set<net.Socket>();
@@ -121,6 +124,12 @@ export async function buildWall({
     socket.on("close", () => open.delete(socket)).on("error", () => socket.destroy());
     return socket;
   };
+  const join = (client: net.Socket, site: net.Socket) => {
+    // When the site is done, what it sent may still be on its way to Chrome: only a failure ends that at once.
+    client.pipe(site).pipe(client);
+    site.on("error", () => client.destroy());
+    client.on("close", () => site.destroy());
+  };
   const serve = async (client: net.Socket) => {
     const [line = "", ...headers] = (await readHead(client)).split("\r\n");
     const [method = "", target = ""] = line.split(" ");
@@ -128,6 +137,14 @@ export async function buildWall({
     const url = URL.parse(isTunnel ? `https://${target}` : target);
     if (!url) return client.end("HTTP/1.1 400 Bad Request\r\n\r\n");
     const port = Number(url.port) || (isTunnel ? 443 : 80);
+    const own = browser?.();
+    if (isTunnel && own?.port === port && url.hostname === "127.0.0.1") {
+      client.write("HTTP/1.1 200 OK\r\n\r\n");
+      return join(
+        client,
+        keep(net.connect(own.socketFile ? { path: own.socketFile } : { host: url.hostname, port })),
+      );
+    }
     let site: net.Socket;
     let refuse = () => void client.end(FORBIDDEN);
     try {
@@ -155,10 +172,7 @@ export async function buildWall({
       const first = `${method} ${url.pathname}${url.search} HTTP/1.1`;
       site.write([first, ...kept, "Connection: close", "", ""].join("\r\n"), "latin1");
     }
-    // When the site is done, what it sent may still be on its way to Chrome: only a failure ends that at once.
-    client.pipe(site).pipe(client);
-    site.on("error", () => client.destroy());
-    client.on("close", () => site.destroy());
+    join(client, site);
   };
   const server = net.createServer((client) => {
     keep(client);
