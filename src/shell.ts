@@ -54,7 +54,7 @@ function seatbelt({ folder, readOnly, browser, alsoWrites }: ShellOptions): stri
 (allow file-write* ${subpaths(writes)})
 (allow file-write-data (literal "/dev/null") (literal "/dev/tty") (literal "/dev/stdout") (literal "/dev/stderr") (subpath "/dev/fd"))
 (allow file-ioctl (literal "/dev/tty") (literal "/dev/null"))
-${readOnly.length ? `(deny file-write* ${subpaths(readOnly)})` : ""}
+${readOnly.length ? `(deny file-write* ${subpaths(readOnly)} (literal ${JSON.stringify(`${folder}/.tmp`)}))` : ""}
 ${browser ? `(allow network-outbound (remote ip "localhost:${browser.port}"))` : ""}
 `;
   return ["/usr/bin/sandbox-exec", "-p", profile];
@@ -72,7 +72,10 @@ export function inRoom(
       ? seatbelt(options)
       : box({
           reads: [...runtimes(), PLAYWRIGHT, ...(socketFile ? [socketFile] : [])],
-          writes: [folder, ...(alsoWrites ? [alsoWrites] : [])],
+          // What is mounted cannot be moved away, with the room's own files in it.
+          writes: [folder, `${folder}/.tmp`, ...(alsoWrites ? [alsoWrites] : [])].filter((path) =>
+            existsSync(path),
+          ),
           keeps: readOnly,
           carries: port && socketFile ? [[port, socketFile]] : [],
           at: folder,

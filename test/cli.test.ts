@@ -53,7 +53,7 @@ test("a room writes over no file of yours, and goes on with the record there is"
   ] as const) {
     writeFileSync(join(at, name), text);
     expect(await said(at, "open", start)).toMatch(
-      /^2 The room did not open: .* is yours\. A room writes there: open it in another folder$/,
+      /^2 .* is yours\. A room writes there: open it in another folder$/,
     );
     expect(readFileSync(join(at, name), "utf8")).toBe(text);
     unlinkSync(join(at, name));

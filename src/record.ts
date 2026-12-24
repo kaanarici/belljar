@@ -80,8 +80,9 @@ export class RoomRecord {
     this.#write({ n: this.#last, method, url, body: short(body), ...more });
     return this.#last;
   }
-  answered(n: number, status: number | string, text?: string): void {
-    this.#write({ n, answer: status, text: short(text) });
+  /** `to` is where it points to. */
+  answered(n: number, status: number | string, to?: string): void {
+    this.#write({ n, answer: status, to: short(to) });
   }
   /** What an answer said, once it was through. */
   said(n: number, text: string): void {

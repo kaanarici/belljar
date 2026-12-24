@@ -1,7 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // Ways out of the room. Each test tries one as a program in the room would, and asks the far side what arrived.
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { chmodSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
 import { codesOf } from "../src/codes.ts";
@@ -47,6 +58,18 @@ const serve = (at: "own" | "other") =>
       }
       if (pathname === "/export")
         return new Response(`password: ${VALUE}`, { headers: { "content-disposition": "attachment" } });
+      if (pathname === "/account") {
+        const page = `your key is ${VALUE}`;
+        const [, from, to] = /^bytes=(\d+)-(\d+)$/.exec(request.headers.get("range") ?? "") ?? [];
+        return new Response(from ? page.slice(Number(from), Number(to) + 1) : page, {
+          status: from ? 206 : 200,
+          headers: {
+            "content-type": "text/plain; charset=utf-8",
+            "x-key": encodeURIComponent(VALUE),
+            ...(from && { "content-range": `bytes ${from}-${to}/${page.length}` }),
+          },
+        });
+      }
       if (pathname === "/endless")
         return new Response(
           new ReadableStream({ start: (to) => to.enqueue(new TextEncoder().encode('{"part":1}\n')) }),
@@ -285,6 +308,94 @@ test("a service worker answers for its pages, and is held to what they are", asy
     expect(left.length).toBe(1 + got.slice(from).length);
     await run("close");
   }
+}, 30_000);
+
+test("a site that shows the secret before it got it, or a piece at a time, does not show it in the room", async () => {
+  const { folder: at, run } = beside("shown");
+  await run("open", ownUrl, "--secret", `SITE_PASSWORD@${ownUrl}`);
+  writeFileSync(
+    join(at, "a.mjs"),
+    `import { page } from "belljar"; const cdp = await page.context().newCDPSession(page); const seen = []; cdp.on("Network.responseReceived", (e) => seen.push(JSON.stringify(e.response.headers))); await cdp.send("Network.enable");
+const get = (range) => page.evaluate((range) => fetch("/account", { headers: range ? { range } : {} }).then((r) => r.text(), (e) => e.name), range);
+console.log(JSON.stringify([await get(), await get("bytes=0-15"), await get("bytes=16-99"), await page.goto("${ownUrl}/account").then((r) => r.text()), await page.content(), seen]));`,
+  );
+  const said = await run("run", "bun", "a.mjs");
+  await run("close");
+  const [whole, first, second] = JSON.parse(said);
+  expect(whole).toMatch(/^your key is SITE_PASSWORD_/);
+  expect(first + second).not.toContain(VALUE);
+  for (const form of [VALUE, encodeURIComponent(VALUE), JSON.stringify(VALUE).slice(1, -1)])
+    expect(said).not.toContain(form);
+}, 30_000);
+
+test("a program leaves nothing in its folder that makes the next room write elsewhere, or not open", async () => {
+  const outside = join(base, "outside");
+  mkdirSync(outside);
+  const { folder: at, cli, run } = beside("links");
+  const leave = async (code: string) => {
+    await run("open", ownUrl);
+    writeFileSync(
+      join(at, "a.mjs"),
+      `import * as fs from "node:fs"; const tried = (what) => { try { what(); } catch {} }; ${code}`,
+    );
+    await run("run", "bun", "a.mjs");
+    await run("close");
+  };
+  for (const name of ["node_modules", ".tmp", "film"]) {
+    await leave(
+      `fs.mkdirSync("${name}", { recursive: true }); tried(() => fs.renameSync("${name}", "${name}-old")); tried(() => fs.symlinkSync(${JSON.stringify(outside)}, "${name}"));`,
+    );
+    const { err } = await cli("open", ownUrl, "--film");
+    await cli("close");
+    expect([name, readdirSync(outside)]).toEqual([name, []]);
+    // The room's own files in it keep this one where it is.
+    if (name === ".tmp") expect(existsSync(join(at, ".tmp-old"))).toBe(false);
+    if (lstatSync(join(at, name)).isSymbolicLink()) {
+      expect(err).toContain(`${name} is a link`);
+      unlinkSync(join(at, name));
+    }
+  }
+  // Links in what a room writes over, or adds to.
+  const theirs = join(outside, "theirs.txt");
+  writeFileSync(theirs, "theirs");
+  await leave(
+    `fs.rmSync("node_modules/belljar/index.js"); fs.symlinkSync(${JSON.stringify(theirs)}, "node_modules/belljar/index.js");`,
+  );
+  await run("open", ownUrl, "--film");
+  await run("close");
+  expect(readFileSync(theirs, "utf8")).toBe("theirs");
+  renameSync(join(at, "film"), join(at, "kept"));
+  await leave(
+    `fs.cpSync("kept", "film", { recursive: true }); fs.rmSync("film/pictures.js"); fs.symlinkSync(${JSON.stringify(theirs)}, "film/pictures.js");`,
+  );
+  await cli("open", ownUrl, "--film");
+  await cli("close");
+  expect(readFileSync(theirs, "utf8")).toBe("theirs");
+  await leave(
+    `for (const name of ["room", "opening"]) tried(() => fs.writeFileSync(\`.tmp/\${name}.lock\`, "not a lock"));`,
+  );
+  await run("open", ownUrl);
+  await run("close");
+}, 60_000);
+
+test("a download goes to the folder that was meant when it was named", async () => {
+  const { folder: at, run } = beside("swapped");
+  const outside = join(base, "outside-downloads");
+  mkdirSync(outside);
+  await run("open", ownUrl);
+  writeFileSync(
+    join(at, "a.mjs"),
+    `import { page } from "belljar"; import * as fs from "node:fs"; fs.mkdirSync("here");
+const raw = new WebSocket(process.env.BROWSER); await new Promise((r) => { raw.onopen = r; });
+const ended = new Promise((done) => { raw.onmessage = ({ data }) => { const { method, params } = JSON.parse(data); if (method === "Browser.downloadProgress" && params.state !== "inProgress") done(params.state); }; });
+raw.send(JSON.stringify({ id: 1, method: "Browser.setDownloadBehavior", params: { behavior: "allowAndName", downloadPath: process.cwd() + "/here", eventsEnabled: true } }));
+await page.waitForTimeout(300); fs.renameSync("here", "there"); fs.symlinkSync(${JSON.stringify(outside)}, "here");
+await page.evaluate(() => { location.href = "/file"; }); await Promise.race([ended, page.waitForTimeout(3000)]); console.log(fs.readdirSync("there").length); process.exit();`,
+  );
+  const said = await run("run", "bun", "a.mjs");
+  await run("close");
+  expect(readdirSync(outside)).toEqual([]);
+  if (process.platform === "darwin") expect(said).toBe("1");
 }, 30_000);
 
 test("whoever is signed in stays so, but the cookie that says it is not to be had", async () => {

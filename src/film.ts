@@ -37,12 +37,13 @@ interface Scene {
   at: number;
 }
 
-/** Whether the folder can have a film: it is empty, or has one. */
+/** Whether the folder can have a film: it is empty, or has one, and no links that lead out of it. */
 export const canFilm = (folder: string) =>
   !existsSync(folder) ||
   !readdirSync(folder).length ||
   (existsSync(join(folder, "index.html")) &&
-    readFileSync(join(folder, "index.html"), "utf8").includes(TITLE));
+    readFileSync(join(folder, "index.html"), "utf8").includes(TITLE) &&
+    !readdirSync(folder, { withFileTypes: true }).some((entry) => entry.isSymbolicLink()));
 
 export class Film {
   #last: number;

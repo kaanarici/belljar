@@ -360,12 +360,14 @@ const tryAll = async () => {
   return said;
 };
 
-for (const [name, options, before] of [
-  ["a page", [], ""],
+for (const [name, options, before, but] of [
+  ["a page", [], "", {}],
   [
     "a page whose answers are looked through for secrets",
     ["--secret", `WORD@${start}`],
     `await page.evaluate((word) => fetch("/echo", { method: "POST", body: word }), process.env.WORD);`,
+    // A secret could be in two of them, half in each.
+    { piece: "failed: TypeError: Failed to fetch" },
   ],
 ] as const)
   test(`${name} can do in a room what it can in plain Chrome`, async () => {
@@ -394,7 +396,7 @@ await page.goto("${start}/?isolated"); said.isolated = await page.evaluate(() =>
       return said;
     };
     const [plain, room] = await Promise.all([inPlain(), inRoom()]);
-    expect(room).toEqual(plain);
+    expect(room).toEqual({ ...plain, ...but });
     expect(failures(plain)).toEqual([]);
   }, 60_000);
 

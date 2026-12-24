@@ -19,8 +19,11 @@ const isOurs = (place: string) => {
   return !existsSync(place) || (existsSync(about) && readFileSync(about, "utf8").includes(MARK));
 };
 
-/** Before anything is written: what is there under the room's names has to be a room's. */
+/** Before anything is written: what is there under the room's names has to be a room's, and in this folder. */
 export function checkNames(folder: string, film?: string): void {
+  for (const name of [".tmp", "node_modules", "node_modules/belljar", "downloads", RECORD, FILM])
+    if (lstatSync(join(folder, name), { throwIfNoEntry: false })?.isSymbolicLink())
+      throw new Error(`${join(folder, name)} is a link, and a room writes there: open it in another folder`);
   const places = [join(folder, "node_modules/belljar")].filter((place) => !isOurs(place));
   if (!isRecord(join(folder, RECORD))) places.push(join(folder, RECORD));
   if (film && !canFilm(film)) places.push(film);
@@ -35,6 +38,12 @@ function ownFile(folder: string, name: string): string {
 }
 export const lockFile = (folder: string) => ownFile(folder, "room.lock");
 const openingFile = (folder: string) => ownFile(folder, "opening.lock");
+/** What only the room writes, as far as it is there. */
+export const ownPlaces = (folder: string) =>
+  [
+    ...[join(folder, RECORD), join(folder, "downloads"), join(folder, FILM)],
+    ...[lockFile(folder), openingFile(folder)],
+  ].filter((place) => existsSync(place));
 
 /** Takes the folder for the room of this process, whatever BELLJAR_HOME it goes by. */
 export function lockFolder(folder: string): void {

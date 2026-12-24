@@ -5,7 +5,7 @@ A room for an AI agent: a real Chrome and a folder, with a wall around both.
 The agent gets a shell in the room and works as it likes, in Playwright, plain CDP or anything else that runs there. Belljar keeps the boundary:
 
 - **Sites.** The browser reaches the sites you list and nothing else. The agent's own programs reach only the browser.
-- **Secrets.** A password never enters the room. The agent sees a stand-in; the real value is put in as the request leaves, for its own site only, and taken out of whatever comes back.
+- **Secrets.** A password never enters the room. The agent sees a stand-in; the real value is put in as the request leaves, for its own site only, and taken out of whatever that site sends back.
 - **Files.** Programs see the room's folder and the computer's tools, not your files.
 - **A record.** Every request is written down before it leaves, with the site's answer to each write: its status, and the beginning of its text as far as Chrome still has it, which it may not after very long answers. The record says where it is missing. What goes over a WebSocket is written down as it leaves. After a crash, the next run knows what was already sent.
 - **A budget.** Minutes, and requests if you like. When it is used up, nothing more leaves. With `--read-only`, nothing leaves that is meant to change something.
@@ -132,7 +132,8 @@ The three options let it make the boxes its rooms run in. An Ubuntu host also ha
 - **A page that checks or hashes the password itself**, before it sends it, gets the stand-in and fails. There a person signs in once with `belljar show`, and `--login` keeps it.
 - **It solves no CAPTCHAs** and does not pretend to be a person: `navigator.webdriver` is `true`. A site that turns away automated browsers turns this one away.
 - **A download** larger than 64 MB, or of a size the site does not say, is not looked through for secrets that the site might send back.
-- **An answer that comes as a stream** (`text/event-stream` and lines of JSON) goes on as it comes, and is not looked through either. Any other answer of a site that got a secret reaches the page in one piece, once it is complete.
+- **An answer that comes as a stream** (`text/event-stream` and lines of JSON) goes on as it comes, and is not looked through either. Nor is what comes over a WebSocket. Any other answer of a site that has a secret reaches the page in one piece, once it is complete, and one that is itself a piece (status 206) does not, unless it is a film or a picture.
+- **Another site** that shows a secret is not looked through: only the one the secret is for.
 - **What a person types** while they have the browser goes into the page like anything else: a program that was already listening there could read it.
 - **`--read-only`** goes by the method of a request, so a site that changes something on a GET still does. Pages in such a room have no WebSockets. A program that goes out of its way can still open one on a site that takes them over HTTP/2; the record shows it.
 - **Rooms of one server** run as one user. The walls between them are Chrome's sandbox and Linux namespaces, not virtual machines: give customers who must not trust each other a server each.

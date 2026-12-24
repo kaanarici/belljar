@@ -2,7 +2,7 @@
 // The browser as programs in the room get it: each its own line to Chrome, so they do not disturb each other. All of
 // a page is theirs. Kept from them is what reaches past the page: this computer's files, other proxies, the door.
 import { randomBytes } from "node:crypto";
-import { realpathSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { sep } from "node:path";
 import { keepCookies } from "./cookies.ts";
 import type { Params } from "./line.ts";
@@ -52,6 +52,14 @@ function isInside(folder: string, path: unknown): boolean {
   }
 }
 
+/** A folder in the room's, by what it is and not by its name, which could lead elsewhere a moment later. */
+function pinned(folder: string, path: unknown): string | undefined {
+  const { dev, ino } = statSync(String(path), { throwIfNoEntry: false }) ?? {};
+  // On Linux Chrome's box has nothing else to write to.
+  const itself = process.platform === "darwin" ? `/.vol/${dev}/${ino}` : String(path);
+  return isInside(folder, itself) ? itself : undefined;
+}
+
 /** The command as Chrome gets it; undefined if there is nothing to do. */
 async function vet(
   method: string,
@@ -71,7 +79,7 @@ async function vet(
       return {
         ...params,
         behavior: "allowAndName",
-        downloadPath: isInside(options.folder, params.downloadPath) ? params.downloadPath : options.downloads,
+        downloadPath: pinned(options.folder, params.downloadPath) ?? options.downloads,
       };
     case "Target.createBrowserContext":
       // It ends with the program that opened it: the next one is to find the room's own page.

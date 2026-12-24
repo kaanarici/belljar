@@ -14,7 +14,7 @@ import {
 import { basename, dirname, join } from "node:path";
 import { endChromeOf } from "./chrome.ts";
 import type { FirstPage } from "./first-page.ts";
-import { isBeingOpened, lockFile, lockOpening, RECORD } from "./folder.ts";
+import { checkNames, isBeingOpened, lockFile, lockOpening, RECORD } from "./folder.ts";
 import { HOME } from "./home.ts";
 import { isLocked, takeLock } from "./lock.ts";
 import { isAlive, stop, stopPrograms } from "./programs.ts";
@@ -133,6 +133,7 @@ export function listRooms(): [id: string, state: RoomState][] {
 /** Opens a room in a new process and returns once it can be used. */
 export async function startRoom(options: RoomOptions): Promise<RoomState> {
   const { home, folder, secrets = [] } = options;
+  checkNames(folder, options.film);
   const release = lockOpening(folder);
   try {
     if (findRoom(home)) throw new Error("This folder has a room already. `belljar close` ends it");

@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // A room: one browser and one folder, with a wall around both.
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, rmSync } from "node:fs";
 import { basename, join } from "node:path";
 import { startChrome } from "./chrome.ts";
 import { Door } from "./door.ts";
 import { Film } from "./film.ts";
 import { goToFirst } from "./first-page.ts";
-import { checkNames, FILM, lockFile, lockFolder, putPackages, RECORD } from "./folder.ts";
+import { lockFolder, ownPlaces, putPackages, RECORD } from "./folder.ts";
 import { Line } from "./line.ts";
 import { Login } from "./login.ts";
 import { lastRun, makePlace, stopPrograms } from "./programs.ts";
@@ -60,7 +60,6 @@ export async function openRoom(options: RoomOptions) {
   if (!(minutes > 0 && minutes <= MAX_MINUTES)) throw new Error(`minutes: from 1 to ${MAX_MINUTES}`);
   /** They count from when the room can be used. */
   let until = Number.POSITIVE_INFINITY;
-  checkNames(folder, options.film);
   const sites = new Sites([...new Set([new URL(options.start).origin, ...options.allow])], mayBePrivate);
   // A site that cannot be reached is better known now than from an empty page.
   await sites.addressOfUrl(new URL(options.start));
@@ -118,9 +117,7 @@ export async function openRoom(options: RoomOptions) {
 
   const shell: ShellOptions = {
     folder,
-    readOnly: [record.path, downloads, lockFile(folder), join(folder, FILM)].filter((path) =>
-      existsSync(path),
-    ),
+    readOnly: ownPlaces(folder),
     env: secrets.env,
   };
   let copies = 0;

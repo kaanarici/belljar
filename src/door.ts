@@ -152,9 +152,15 @@ export class Door {
     const isFile =
       resourceType === "Document" && (!isVisit || /^\s*attachment/i.test(header("content-disposition")));
     // A file may be of any size, and one of unknown size is not held in memory either.
-    if (Number(header("content-length") || (isFile ? Number.POSITIVE_INFINITY : 0)) > MAX_LOOK) {
-      if (isFile) return void (await this.line.send("Fetch.continueRequest", { requestId }));
-      const why = "too large to be looked through for secrets: save it as a file";
+    const isLarge = Number(header("content-length") || (isFile ? Number.POSITIVE_INFINITY : 0)) > MAX_LOOK;
+    // Half a secret would not be found. Films are asked for in pieces, and have none to read.
+    const isPiece = status === 206 && !/^(?:audio|video|image|font)\//i.test(type);
+    if (isLarge && isFile && !isPiece)
+      return void (await this.line.send("Fetch.continueRequest", { requestId }));
+    if (isLarge || isPiece) {
+      const why = isPiece
+        ? "a piece of an answer cannot be looked through for secrets: ask for all of it"
+        : "too large to be looked through for secrets: save it as a file";
       this.record.held(request.method, this.secrets.hide(request.url), why);
       return void (await this.#stop(requestId, "BlockedByResponse"));
     }

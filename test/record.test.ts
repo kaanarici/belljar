@@ -38,6 +38,11 @@ const site = Bun.serve({
         status: 303,
         headers: { location: "/form", "content-type": "text/plain" },
       });
+    if (pathname === "/created")
+      return new Response("order 9", {
+        status: 201,
+        headers: { location: "/orders/9", "content-type": "text/plain" },
+      });
     if (pathname === "/receipt")
       return new Response("order=9&paid=yes", {
         headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -89,6 +94,7 @@ test("every answer to a write has its text, or why not, once: looked through for
   const all = [
     ["order", '{"order":7}'],
     ["receipt", "order=9&paid=yes"],
+    ["created", "order 9"],
     ["choices", "this or that"],
     ["nothing", ""],
     ["label", "(not kept: application/pdf)"],
@@ -104,7 +110,7 @@ test("every answer to a write has its text, or why not, once: looked through for
       "bun",
       "-e",
       page(`const post = (page, path, ms) => page.evaluate(([path, body, ms]) => fetch(path, { method: "POST", body, signal: AbortSignal.timeout(ms) }).then((r) => r.text()).catch(() => {}), [path, process.env.PIN ?? "", ms]);
-for (const path of ["order", "receipt", "choices", "nothing", "label"]) await post(page, path, 9_000);
+for (const path of ["order", "receipt", "created", "choices", "nothing", "label"]) await post(page, path, 9_000);
 await post(page, "slow", 300);
 const other = await page.context().newPage(); await other.goto("${start}"); void post(other, "slow?closed", 9_000).catch(() => {}); await other.waitForTimeout(300); await other.close();
 void post(page, "slow?end", 9_000).catch(() => {});
@@ -154,7 +160,10 @@ test("what the site said to a write is in the record too, by script and by form"
   await until(() => Boolean(textOf("faces")), 2_000);
   expect(textOf("faces")).toBe(`${"🙂".repeat(2_000)}… (2500 characters)`);
   await Bun.sleep(300);
-  expect(textOf("moved")).toBe("/form");
+  const { n } = record().find(({ url }) => url === `${start}moved`);
+  expect(record().filter((one) => one.n === n && !one.method)).toEqual([
+    { at: expect.any(String), n, answer: 303, to: "/form" },
+  ]);
   await run("close");
 }, 30_000);
 

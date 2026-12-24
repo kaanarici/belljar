@@ -33,8 +33,6 @@ export class StandIns {
     readonly forms: readonly string[];
     readonly codes?: Codes;
   })[];
-  /** Sites that got a real value: from then on what they answer is looked through. */
-  readonly #told = new Set<string>();
 
   constructor(secrets: readonly Secret[]) {
     this.#all = secrets.map((secret) => {
@@ -62,9 +60,9 @@ export class StandIns {
   get env(): Record<string, string> {
     return Object.fromEntries(this.#all.map(({ name, standIn }) => [name, standIn]));
   }
-  /** Whether answers of this site have to be looked through. */
+  /** Whether answers of this site have to be looked through: it may show a secret that it knows from before. */
   isNeeded(origin: string): boolean {
-    return this.#told.has(origin);
+    return this.#all.some((secret) => secret.origin === origin);
   }
 
   /** The same bytes, one character each, with the real values in them; nothing if there is none for this site. */
@@ -76,9 +74,7 @@ export class StandIns {
     let filled = text;
     for (const { site, standIn, value, codes } of this.#all)
       if (url.href.startsWith(site)) filled = filled.replaceAll(standIn, () => write(codes?.now() ?? value));
-    if (filled === text) return undefined;
-    this.#told.add(url.origin);
-    return filled;
+    return filled === text ? undefined : filled;
   }
   /** The address itself, for keys that sites take there. The page does not see it change. */
   fillAddress(url: URL): string | undefined {
@@ -112,9 +108,9 @@ export class StandIns {
       for (const form of forms) if (hidden.includes(form)) hidden = hidden.replaceAll(form, standIn);
     return hidden;
   }
-  /** A message of Chrome's as it may be seen in the room. No real value is anywhere before a site got it. */
+  /** A message of Chrome's as it may be seen in the room. */
   hideInJson(text: string): string {
-    if (!this.#told.size) return text;
+    if (!this.#all.length) return text;
     return JSON.stringify(
       JSON.parse(text, (_, value) => (typeof value === "string" ? this.hide(value) : value)),
     );
