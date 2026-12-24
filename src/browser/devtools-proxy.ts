@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// The browser as programs get it: the DevTools protocol, checked command by command. Each program has a connection of
-// its own to Chrome, so they do not disturb each other. While a person has taken over the browser, programs wait.
+// The browser as programs see it: the DevTools protocol, with every command checked. Each program has its own
+// connection to Chrome, so that they do not interfere with each other. While a person has taken over the browser,
+// programs wait.
 import { randomBytes } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { sep } from "node:path";
@@ -9,31 +10,32 @@ import { hideHttpOnlyCookies } from "../policy/cookies.ts";
 import { whyRefused } from "../policy/devtools-commands.ts";
 import type { Secrets } from "../policy/secrets.ts";
 import type { Params } from "./devtools.ts";
-import type { Downloads } from "./downloads.ts";
+import type { DownloadStart, Downloads } from "./downloads.ts";
 
 const MAX_MESSAGE = 512 * 1024 * 1024;
+const MAY_BE_DOWNLOAD = /"(?:Browser|Page)\.download/;
 
 interface DevToolsProxyOptions {
-  /** Chrome's own address. */
+  /** The address of Chrome's own DevTools server. */
   readonly chrome: string;
-  /** The folder of the room, and where in it downloads go. */
+  /** The folder of the room, and the one in it for downloads. */
   readonly folder: string;
   readonly downloadFolder: string;
   readonly downloads: Downloads;
   readonly secrets: Secrets;
   readonly hasExtension: boolean;
-  /** Where to listen; at any free port if left out. */
+  /** The socket file to listen on; any free port if left out. */
   readonly socketFile?: string;
-  /** Copies a file as a program in the room would read it, to where such programs cannot change it. */
+  /** Copies a file with the permissions of a program in the room, to a place where no such program can change it. */
   readonly stage: (path: string) => Promise<string>;
-  /** A program has downloads go somewhere: the room has to say so too, to go on hearing of them. */
+  /** Called when a program sets the download folder: the room has to set it too, to keep receiving download events. */
   readonly onDownloadBehavior: (params: Params) => Promise<unknown>;
   readonly onPerson: (what: "took over" | "handed back") => void;
-  /** Whenever somebody has left. */
+  /** Called whenever a client has disconnected. */
   readonly onLeft: () => void;
 }
 
-/** A program in the room, one of whoever opened it, or a person at the live view. */
+/** A program in the room, a program of the client that opened it, or a person in the live view. */
 type Role = "program" | "owner" | "person";
 
 export interface DevToolsProxy {
@@ -41,12 +43,12 @@ export interface DevToolsProxy {
   readonly address: string;
   readonly port: number;
   readonly endpoint: Endpoint;
-  /** For the others, as this computer reaches them. */
+  /** For the other two roles: addresses that work from this computer. */
   readonly owner: string;
   readonly person: string;
-  /** Whether somebody could answer a dialog: a program, or a person who has taken over. */
+  /** Whether anyone could answer a dialog: a connected program, or a person who has taken over. */
   isInUse(): boolean;
-  /** When somebody was last connected; now, if one is. */
+  /** When a client was last connected; the current time if one is. */
   lastUse(): number;
   close(): void;
 }
@@ -58,15 +60,15 @@ function isInside(folder: string, path: string): boolean {
     return false;
   }
 }
-/** A folder in the room's, by what it is and not by its name, which could lead elsewhere a moment later. */
+/** A folder inside the room's, by its inode and not by its name, which could lead elsewhere a moment later. */
 function pinned(folder: string, path: string): string | undefined {
   const { dev, ino } = statSync(path, { throwIfNoEntry: false }) ?? {};
-  // On Linux Chrome's sandbox has nothing else to write to.
+  // On Linux the name is safe, because Chrome's sandbox has no other folder to write to.
   const itself = process.platform === "darwin" ? `/.vol/${dev}/${ino}` : path;
   return isInside(folder, itself) ? itself : undefined;
 }
 
-/** People who have taken over the browser. */
+/** The people who have taken over the browser. */
 class Holders {
   readonly #all = new Set<object>();
   #free = Promise.withResolvers<void>();
@@ -92,16 +94,16 @@ class Holders {
   }
 }
 
-/** One connection, from a program to Chrome and back. */
+/** The connection of one client to Chrome. */
 class Connection {
   readonly #chrome: WebSocket;
-  /** What came before Chrome was there. */
+  /** Messages that arrived before the connection to Chrome was open. */
   readonly #early: string[] = [];
-  /** Sessions with the whole browser: the connection itself, which has no name, and those attached to it. */
+  /** Sessions with the whole browser: the connection itself, which has no session ID, and those attached to it. */
   readonly #browserSessions = new Set<string | undefined>([undefined]);
-  /** Commands that attach such a session, until they are answered. */
+  /** The IDs of commands that attach such a session and have no response yet. */
   readonly #attaching = new Set<unknown>();
-  /** Messages keep their order in each direction, though some take a moment. */
+  /** These keep messages in order in each direction, although some are handled asynchronously. */
   #toChrome = Promise.resolve();
   #fromChrome?: Promise<void>;
 
@@ -127,7 +129,7 @@ class Connection {
     this.#toChrome = this.#toChrome.then(async () => {
       let id: unknown;
       let sessionId: string | undefined;
-      // Whatever a program sends, sense or not, the room goes on.
+      // No message from a program, however malformed, may end the room.
       try {
         const message = JSON.parse(text);
         ({ id, sessionId } = message);
@@ -155,54 +157,62 @@ class Connection {
     else this.#chrome.send(text);
   }
 
-  /** The parameters of a command as Chrome gets them. */
+  /** Returns the parameters of a command as they are sent to Chrome. */
   async #adjust(method: string, params: Params): Promise<Params> {
     const { folder, downloadFolder, stage, onDownloadBehavior } = this.options;
     if (method === "Browser.setDownloadBehavior" && String(params.behavior).startsWith("allow")) {
-      // Under names of Chrome's own making, so that no site chooses one.
+      // Chrome generates the file names, so that no site can choose one.
       const downloadPath = pinned(folder, String(params.downloadPath)) ?? downloadFolder;
       const adjusted = { ...params, behavior: "allowAndName", downloadPath };
       await onDownloadBehavior(adjusted);
       return adjusted;
     }
-    // It ends with the program that opened it: the next one is to find the room's own page.
+    // The context ends with the program that opened it, so that the next program finds the room's own page.
     if (method === "Target.createBrowserContext") return { disposeOnDetach: true };
     if (method === "DOM.setFileInputFiles")
       return { ...params, files: await Promise.all((params.files as string[]).map(stage)) };
     return params;
   }
 
+  /** Most messages are large and need no change here. Only those that may concern the proxy are parsed. */
   #onChromeMessage(raw: string): void {
-    const { downloads, secrets, hasExtension } = this.options;
-    let text = raw;
-    let isDownloaded: Promise<unknown> | undefined;
-    if (
-      raw.startsWith('{"method":"Browser.download') ||
-      raw.startsWith('{"method":"Page.downloadWillBegin')
-    ) {
-      const event = JSON.parse(raw);
-      const { guid, state } = event.params;
-      // The name it has in the room, which is another one for a second file of the same name.
-      if (event.method.endsWith("WillBegin")) event.params.suggestedFilename = downloads.nameOf(event.params);
-      else if (state !== "inProgress") isDownloaded = downloads.whenFiled(guid);
-      text = JSON.stringify(event);
+    if (this.#attaching.size) this.#noteAttached(raw);
+    if (MAY_BE_DOWNLOAD.test(raw)) this.#onDownloadEvent(JSON.parse(raw), raw);
+    else this.#passOn(raw);
+  }
+  #noteAttached(raw: string): void {
+    const { id, result } = JSON.parse(raw);
+    if (this.#attaching.delete(id) && result) this.#browserSessions.add(result.sessionId);
+  }
+  #onDownloadEvent(event: { method?: string; params?: Params }, raw: string): void {
+    const { method, params = {} } = event;
+    const { downloads } = this.options;
+    if (method === "Browser.downloadWillBegin" || method === "Page.downloadWillBegin") {
+      // The file's name in the room, which differs if there already is a file with the suggested name.
+      const suggestedFilename = downloads.nameOf(params as unknown as DownloadStart);
+      this.#passOn(JSON.stringify({ ...event, params: { ...params, suggestedFilename } }));
+    } else if (method === "Browser.downloadProgress" && params.state !== "inProgress")
+      this.#passOn(raw, downloads.whenFiled(String(params.guid)));
+    else this.#passOn(raw);
+  }
+  /** Sends a message after all those before it, and after `ready`. */
+  #passOn(text: string, ready?: Promise<unknown>): void {
+    if (!ready && !this.#fromChrome) {
+      this.#toClient(text);
+      return;
     }
-    if (this.#attaching.size && raw.startsWith('{"id":')) {
-      const { id, result } = JSON.parse(raw);
-      if (this.#attaching.delete(id) && result) this.#browserSessions.add(result.sessionId);
-    }
-    const pass = () => {
-      const redacted = secrets.redactJson(text);
-      // Whoever opened the room may save the state of its browser. An extension's room has no programs in it.
-      const isTrusted = this.role !== "program" || hasExtension;
-      void this.client.send(isTrusted ? redacted : hideHttpOnlyCookies(redacted));
-    };
-    if (!isDownloaded && !this.#fromChrome) return void pass();
-    const turn = Promise.all([this.#fromChrome, isDownloaded]).then(() => {
-      pass();
+    const turn = Promise.all([this.#fromChrome, ready]).then(() => {
+      this.#toClient(text);
       if (this.#fromChrome === turn) this.#fromChrome = undefined;
     });
     this.#fromChrome = turn;
+  }
+  #toClient(text: string): void {
+    const { secrets, hasExtension } = this.options;
+    const redacted = secrets.redactJson(text);
+    // The client that opened the room may save the state of its browser. A room with an extension runs no programs.
+    const isTrusted = this.role !== "program" || hasExtension;
+    this.client.send(isTrusted ? redacted : hideHttpOnlyCookies(redacted));
   }
 }
 
@@ -246,7 +256,7 @@ export function startDevToolsProxy(options: DevToolsProxyOptions): DevToolsProxy
       },
     },
   });
-  // Behind a socket file any port will do: the sandbox has them all to itself.
+  // Behind a socket file any port will do, because the sandbox has all ports to itself.
   const port = server.port ?? 9222;
   const inside = `ws://127.0.0.1:${port}`;
   const outside = options.socketFile ? `ws+unix://${options.socketFile}:` : inside;

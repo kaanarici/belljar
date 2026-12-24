@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// Every HTTP request of the browser stops here last before the network, whoever made it: page, worker, frame or beacon.
-// It is refused, or logged and sent on with its secrets.
+// The last checkpoint before the network for every HTTP request of the browser, whether from a page, worker, frame or
+// beacon. A request is either refused, or logged and sent on with its secrets.
 import { type Allowlist, NOT_ALLOWED } from "../policy/allowlist.ts";
 import type { Secrets } from "../policy/secrets.ts";
 import { isWrite, type RequestLog } from "../storage/request-log.ts";
@@ -8,7 +8,7 @@ import type { DevTools, Params } from "./devtools.ts";
 
 interface PausedRequest {
   readonly requestId: string;
-  /** The same request as Chrome's Network events name it. */
+  /** The ID of the same request in Chrome's Network events. */
   readonly networkId?: string;
   readonly redirectedRequestId?: string;
   readonly request: {
@@ -16,7 +16,7 @@ interface PausedRequest {
     readonly method: string;
     readonly headers: Record<string, string>;
     readonly hasPostData?: boolean;
-    /** Parts without bytes are files. */
+    /** Entries without bytes are files. */
     readonly postDataEntries?: readonly { readonly bytes?: string }[];
   };
 }
@@ -24,7 +24,7 @@ interface Response {
   readonly status: number;
 }
 
-/** What never comes to a network. */
+/** URL schemes that never reach a network. */
 const LOCAL = /^(?:about|data|blob|chrome-extension):/;
 
 interface RequestGateOptions {
@@ -32,25 +32,25 @@ interface RequestGateOptions {
   readonly allowlist: Allowlist;
   readonly secrets: Secrets;
   readonly log: RequestLog;
-  /** How many requests may leave in all. */
+  /** How many requests the room may send in all. */
   readonly maxRequests: number;
 }
-interface Sent {
+interface UnansweredRequest {
   readonly n: number;
   readonly isWrite: boolean;
 }
 
 export class RequestGate {
-  /** Requests without an answer yet, by Chrome's name for them. One that is redirected keeps its name. */
-  readonly #unanswered = new Map<string, Sent[]>();
-  /** Writes whose answer is still coming in: their numbers in the log. */
+  /** Requests without a response yet, by Chrome's request ID. A redirected request keeps its ID, hence the list. */
+  readonly #unanswered = new Map<string, UnansweredRequest[]>();
+  /** Writes whose response body is still arriving, with their numbers in the log. */
   readonly #answering = new Map<string, number>();
 
   constructor(private readonly options: RequestGateOptions) {
     options.devtools.listen((method, params, sessionId) => this.#onEvent(method, params, sessionId));
   }
 
-  /** From here on nothing leaves without it. */
+  /** From here on, no request leaves without passing the gate. */
   open(): Promise<unknown> {
     return this.options.devtools.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
   }
@@ -59,7 +59,7 @@ export class RequestGate {
     const id = String(params.requestId);
     if (method === "Fetch.requestPaused") {
       const paused = params as unknown as PausedRequest;
-      // The page was closed meanwhile, or Chrome does not take the change: then nothing goes.
+      // The page was closed in the meantime, or Chrome rejected the change. In both cases the request must not be sent.
       this.#check(paused).catch(() => this.#refuse(paused.requestId).catch(() => {}));
     } else if (method === "Network.requestWillBeSent" && params.redirectResponse)
       this.#onStatus(id, (params.redirectResponse as Response).status);
@@ -95,7 +95,7 @@ export class RequestGate {
       log.refused(method, secrets.redact(url.href), why);
       return void (await this.#refuse(requestId));
     }
-    // A redirect has what was put in the first time, and Chrome lets nobody change it.
+    // A redirected request already contains the secrets that were inserted, and Chrome does not allow changes to it.
     const { changes, injected, withheld } = redirectedRequestId
       ? { changes: {}, injected: [], withheld: [] }
       : await secrets.inject({ url, headers, body, isWhole });
@@ -117,8 +117,8 @@ export class RequestGate {
     });
   }
 
-  /** The log has the answers of reads only if they failed: the others say nothing that the page does not. */
-  #onStatus(id: string, status: number | string): Sent | undefined {
+  /** Responses to reads are logged only if they failed. A successful one adds nothing that the page does not show. */
+  #onStatus(id: string, status: number | string): UnansweredRequest | undefined {
     const [request, ...later] = this.#unanswered.get(id) ?? [];
     if (later.length) this.#unanswered.set(id, later);
     else this.#unanswered.delete(id);
@@ -135,7 +135,7 @@ export class RequestGate {
     const { body, base64Encoded } = await devtools
       .send<{ body: string; base64Encoded: boolean }>("Network.getResponseBody", { requestId: id }, sessionId)
       .catch(() => ({ body: "", base64Encoded: false }));
-    // What is not a text says nothing here, and of a page that is gone already Chrome has none.
+    // A binary body is of no use in the log, and Chrome has no body for a page that is already closed.
     if (!base64Encoded) log.answerText(n, secrets.redact(body));
   }
 }

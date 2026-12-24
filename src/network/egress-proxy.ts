@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// The only way from Chrome to a network: an HTTP proxy that connects to the sites of the room and to nothing else. It
-// knows hosts, not contents. A connection for each plain-HTTP request keeps it from having to understand more of HTTP.
+// The only way from Chrome to a network: an HTTP proxy that connects to the room's sites and to nothing else. It sees
+// hosts, not contents. It takes one plain-HTTP request per connection, so that it does not have to parse more of HTTP.
 import net from "node:net";
 import { isLoopbackIp, isPrivateOrReservedIp } from "../policy/ip.ts";
 import { type Reach, resolve } from "./resolve.ts";
@@ -9,18 +9,18 @@ const MAX_HEAD = 64 * 1024;
 const CONNECT_MS = 8_000;
 const FORBIDDEN = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
-/** A place to listen or to connect to: a port of this computer, or a socket file. */
+/** An address to listen on or to connect to: a port of this computer, or a socket file. */
 export type Endpoint = number | string;
 const toSocket = (place: Endpoint) =>
   typeof place === "number" ? { host: "127.0.0.1", port: place } : { path: place };
 
 interface EgressProxyOptions extends Reach {
-  /** Where to listen; at any free port if left out. */
+  /** The socket file to listen on; any free port if left out. */
   readonly socketFile?: string;
-  /** A proxy between this one and the sites: http://user:password@host:port. */
+  /** An upstream proxy between this one and the sites: http://user:password@host:port. */
   readonly upstream?: string;
   readonly onRefused: (host: string, why: string) => void;
-  /** For an extension that drives the browser it is in: the port that it asks for, and where that leads. */
+  /** For an extension that controls the browser it runs in: the port it connects to, and the endpoint behind that. */
   readonly ownBrowser?: () => { readonly port: number; readonly endpoint: Endpoint };
 }
 export interface EgressProxy {
@@ -28,7 +28,7 @@ export interface EgressProxy {
   close(): void;
 }
 
-/** What comes before the first empty line. What came with it after is read next. */
+/** Reads up to the first empty line. Any bytes after it go back into the socket for the next reader. */
 function readHead(socket: net.Socket): Promise<string> {
   const { promise, resolve, reject } = Promise.withResolvers<string>();
   let seen = Buffer.alloc(0);
@@ -53,7 +53,7 @@ function connect(host: string, port: number): Promise<net.Socket> {
   });
   return promise;
 }
-/** To the first address that answers: a server of this computer often listens at one of its two only. */
+/** Connects to the first address that answers: a local server often listens on only one of 127.0.0.1 and ::1. */
 async function connectToAny(addresses: readonly string[], port: number): Promise<net.Socket> {
   let trouble: unknown;
   for (const address of addresses)
@@ -67,7 +67,7 @@ async function connectToAny(addresses: readonly string[], port: number): Promise
 
 type Dial = (host: string, addresses: readonly string[], port: number) => Promise<net.Socket>;
 
-/** Connects to a site: directly, or through another proxy, which looks the name up itself. */
+/** Connects to a site directly, or through an upstream proxy, which resolves the name itself. */
 export function dialer(upstream?: string): Dial {
   if (upstream === undefined) return (_, addresses, port) => connectToAny(addresses, port);
   const url = URL.parse(upstream);
@@ -75,7 +75,7 @@ export function dialer(upstream?: string): Dial {
   const [user, password] = [url.username, url.password].map(decodeURIComponent);
   const login = Buffer.from(`${user}:${password}`).toString("base64");
   return async (host, addresses, port) => {
-    // The other proxy cannot reach what is in here.
+    // An upstream proxy cannot reach this computer or its network.
     if (addresses.some((one) => isLoopbackIp(one) || isPrivateOrReservedIp(one)))
       return connectToAny(addresses, port);
     const socket = await connect(url.hostname, Number(url.port) || 80);
@@ -90,7 +90,7 @@ export function dialer(upstream?: string): Dial {
   };
 }
 
-/** When the site is done, what it sent may still be on its way to Chrome: only a failure ends both at once. */
+/** When the site has finished, its last bytes may still be on the way to Chrome. Only an error closes both at once. */
 function join(client: net.Socket, site: net.Socket): void {
   client.pipe(site).pipe(client);
   site.on("error", () => client.destroy());

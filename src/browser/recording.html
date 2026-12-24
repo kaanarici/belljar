@@ -139,7 +139,7 @@
     const [picture, address, at, list, play, time, all] = ["picture", "address", "at", "list", "play", "time", "all"].map((id) =>
       document.getElementById(id),
     );
-    // Time in which nothing changes is cut to two seconds.
+    // Periods without changes are shortened to two seconds.
     const LONGEST = 2_000;
     let sum = 0;
     const clock = pictures.map(([, at], i) => (sum += i ? Math.min(LONGEST, at - pictures[i - 1][1]) : 0));

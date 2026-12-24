@@ -1,20 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
-// The request log as the player of a recording shows it: a row for each thing that happened. The player only draws them.
+// The rows that the player of a recording shows next to the pictures, one for each event in the request log.
 import { type Entry, isWrite, readLog } from "../storage/request-log.ts";
 
 interface Row {
-  /** Milliseconds, as those of the pictures. */
+  /** Milliseconds since 1970, like the times of the pictures. */
   readonly at: number;
   readonly kind: "write" | "read" | "refused" | "note";
   readonly what: string;
   readonly about: string;
-  /** What the site answered. */
+  /** The status of the response. */
   readonly status: number | string;
-  /** All there is to say, for whoever points at it. */
+  /** Everything known about the event, for the tooltip. */
   readonly details: string;
 }
 
-/** What follows a ? is often longer than all the rest. */
+/** Removes the scheme and the query, which is often longer than all the rest. */
 const short = (url = "") => url.replace(/^\w+:\/\//, "").replace(/\?.*$/, "?…");
 
 export function timeline(entries: readonly Entry[]): Row[] {
@@ -40,7 +40,7 @@ export function timeline(entries: readonly Entry[]): Row[] {
   });
 }
 
-/** For the player: a page that is opened from a folder may read no file but scripts. */
+/** A script, because a page that is opened from a folder cannot read any other kind of file. */
 export const TIMELINE_FILE = "timeline.js";
 export const timelineScript = (logFile: string) =>
   `const timeline = ${JSON.stringify(timeline(readLog(logFile))).replaceAll("<", "\\u003c")};\n`;

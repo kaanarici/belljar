@@ -1,28 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
-// The sandbox of a room's programs. They may write to their folder, read the tools of this computer but nobody's files,
-// and reach the room's browser and nothing else. What they start is held to the same.
+// The sandbox for a room's programs. They may write to their folder, read this computer's tools but no user's files,
+// and connect to the room's browser and nothing else. The same limits apply to every process they start.
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import type { Endpoint } from "../network/egress-proxy.ts";
 import { linuxSandbox } from "./linux.ts";
 
-/** On macOS: where programs and their libraries are. */
+/** On macOS: where programs and their libraries are installed. */
 const TOOLS = `/System /Library /usr /bin /sbin /opt/homebrew /private/etc /private/var/select
   /private/var/db/timezone /private/var/db/dyld /dev`.split(/\s+/);
 
 export interface SandboxOptions {
   readonly folder: string;
-  /** What is in the folder that only the room writes. */
+  /** Paths in the folder that only the room may write. */
   readonly readOnly: readonly string[];
-  /** The port at which the browser is, and where that leads; none before there is a browser. */
+  /** The port at which programs find the browser, and the endpoint behind it; undefined until the browser starts. */
   readonly browser?: { readonly port: number; readonly endpoint: Endpoint };
   readonly env: Readonly<Record<string, string>>;
-  /** One more place it may write to, for copies. */
+  /** One more path that is writable, for copies. */
   readonly alsoWrites?: string;
 }
 
-/** The Python that `python3` is, with its packages: one that is active, and the one it was made from. */
+/** The installation behind `python3`, with its packages. For a virtual environment, also its base installation. */
 function pythons(): string[] {
   const found = Bun.which("python3");
   if (!found) return [];
@@ -38,11 +38,11 @@ function pythons(): string[] {
     [...(home ? [active, dirname(home)] : []), resolve(realpathSync(found), "../..")]
       .filter(isPython)
       .flatMap((place) => [place, realpathSync(place)])
-      // A python3 in ~/bin does not open your home.
+      // A python3 in ~/bin must not make the whole home folder readable.
       .filter((place) => !`${realpathSync(homedir())}/`.startsWith(`${place}/`))
   );
 }
-/** Bun and Node wherever they are installed, and nothing beside them; with Node, its npm. */
+/** The Bun and Node programs wherever they are installed, but no other files next to them. With Node, also its npm. */
 function runtimes(): string[] {
   const programs = ["bun", "node"].flatMap((name) => {
     const found = Bun.which(name);
@@ -54,7 +54,7 @@ function runtimes(): string[] {
   });
   return [...programs, ...pythons()];
 }
-/** Beside Belljar or below it, by how Belljar was installed. Bun may keep it in a store and only link to it. */
+/** Next to Belljar or below it, depending on how it was installed. Bun may keep it in a store and only link to it. */
 export const PLAYWRIGHT = realpathSync(
   dirname(Bun.resolveSync("playwright-core/package.json", import.meta.dir)),
 );
@@ -82,7 +82,7 @@ ${browser ? `(allow network-outbound (remote ip "localhost:${browser.port}"))` :
   return ["/usr/bin/sandbox-exec", "-p", profile];
 }
 
-/** What is of no use after the room goes where it is emptied. */
+/** Puts temporary files and caches into the folder that is emptied when the room ends. */
 const temporary = (folder: string) => ({
   TMPDIR: `${folder}/.tmp`,
   XDG_CACHE_HOME: `${folder}/.tmp/cache`,
@@ -90,7 +90,7 @@ const temporary = (folder: string) => ({
   BUN_RUNTIME_TRANSPILER_CACHE_PATH: `${folder}/.tmp/bun/read`,
 });
 
-/** A command as it runs in the sandbox, and its environment. */
+/** Returns a command as it runs in the sandbox, with its environment. */
 export function sandboxed(
   options: SandboxOptions,
   command: readonly string[],
@@ -104,7 +104,7 @@ export function sandboxed(
       ? macosSandbox(options)
       : linuxSandbox({
           reads: [...runtimes(), PLAYWRIGHT, ...(socketFile ? [socketFile] : [])],
-          // What is mounted cannot be moved away, with the room's own files in it.
+          // A mount point cannot be renamed, so programs cannot move .tmp away with the room's own files in it.
           writes: [folder, `${folder}/.tmp`, ...(alsoWrites ? [alsoWrites] : [])].filter((path) =>
             existsSync(path),
           ),

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-// A recording of the browser: a picture whenever a page looks different, twice a second at most, and a page that plays
-// them beside the request log. The room makes it, so nothing in the room can change it.
+// A recording of the browser: a picture whenever a page changes, at most two per second, and a page that plays them
+// next to the request log. The room writes it, so that no program in the room can change it.
 import {
   appendFileSync,
   copyFileSync,
@@ -23,17 +23,17 @@ const TITLE = "<title>Recording of a room</title>";
 interface Page {
   readonly sessionId: string;
   url: string;
-  /** When its last picture was kept. */
+  /** When its last picture was saved. */
   at: number;
-  /** Until the next one may be kept. */
+  /** The timer until the next picture may be saved. */
   pause?: NodeJS.Timeout;
-  /** The last picture that came meanwhile: it may be the last for long. */
+  /** The latest picture from the pause. It is saved afterwards, as there may be no other for a long time. */
   held?: string;
-  /** Pictures that Chrome waits to hear of, before it sends more. */
+  /** Pictures that have not been acknowledged yet. Chrome sends no more until they are. */
   readonly unconfirmed: unknown[];
 }
 
-/** Whether a folder can have a recording: it is empty, or has one, and no links that lead out of it. */
+/** Whether a folder can hold a recording: it is empty, or has a recording already and no symbolic links. */
 export function canRecordIn(folder: string): boolean {
   if (!existsSync(folder)) return true;
   const entries = readdirSync(folder, { withFileTypes: true });
@@ -44,7 +44,7 @@ export function canRecordIn(folder: string): boolean {
 
 export class Recorder {
   readonly #pages = new Map<string, Page>();
-  /** While a person has the browser, what they do is theirs. */
+  /** True while a person has taken over the browser, because what they do is private. */
   isPaused = false;
   #count: number;
 
@@ -54,7 +54,7 @@ export class Recorder {
   ) {
     mkdirSync(folder, { recursive: true });
     copyFileSync(PLAYER, join(folder, "index.html"));
-    // A folder has one recording, as it has one log.
+    // A folder has one recording, as it has one log, so continue its numbering.
     this.#count = Math.max(
       0,
       ...readdirSync(folder).map((name) => Number(/^(\d{6})\.jpg$/.exec(name)?.[1] ?? 0)),
@@ -66,9 +66,9 @@ export class Recorder {
       if (!page) return;
       if (method === "Page.frameNavigated") {
         const { url, parentId } = params.frame as { url: string; parentId?: string };
-        // One that only loads again is no other page.
+        // A page that only reloads is not a new page.
         if (parentId || url === page.url) return;
-        // As it was when it was left, and the next one without a pause.
+        // Save the last picture of the old page, and then the first of the new one without a pause.
         clearTimeout(page.pause);
         this.#endPause(page);
         clearTimeout(page.pause);
@@ -109,7 +109,7 @@ export class Recorder {
     for (const picture of page.unconfirmed.splice(0))
       this.devtools.send("Page.screencastFrameAck", { sessionId: picture }, sessionId).catch(() => {});
   }
-  /** Chrome does not always send a picture of a page that is through. */
+  /** Chrome does not always send a picture of a page that has finished loading. */
   #afterLoad(page: Page): void {
     const loaded = Date.now();
     setTimeout(() => {
@@ -134,7 +134,7 @@ export class Recorder {
     appendFileSync(join(this.folder, "pictures.js"), `pictures.push(${entry});\n`);
   }
 
-  /** Every page once more, as it is at the end. */
+  /** Takes a last picture of every page. */
   async takeLast(): Promise<void> {
     const all = [...this.#pages.values()].map((page) => this.#take(page));
     await Promise.race([Promise.all(all), Bun.sleep(PAUSE_MS * 2)]);

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// A room with an extension that drives its browser from within, as Stagehand 4 does it.
+// A room with an extension that controls the browser from inside, as Stagehand 4 does.
 import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -31,7 +31,7 @@ writeFileSync(
     ...{ permissions: ["declarativeNetRequest", "webRequest", "tabs"], host_permissions: ["<all_urls>"] },
   }),
 );
-/** A line to a browser: what it answers, by command. */
+/** Connects to a browser and returns a function that sends a command and resolves with its result. */
 const LINE = `(address) => new Promise((ready, fail) => {
   const socket = new WebSocket(address); const waiting = new Map(); let last = 0;
   const send = (method, params = {}, sessionId) => new Promise((done) => { waiting.set(++last, done); socket.send(JSON.stringify({ id: last, method, params, sessionId })); });
@@ -55,7 +55,7 @@ chrome.webRequest.onBeforeRequest.addListener(note, { urls: ["<all_urls>"] }, ["
 chrome.webRequest.onSendHeaders.addListener(note, { urls: ["<all_urls>"] }, ["requestHeaders", "extraHeaders"]);
 self.lead = (from, to) => chrome.declarativeNetRequest.updateSessionRules({ addRules: [{ id: 1, action: { type: "redirect", redirect: { url: to } }, condition: { urlFilter: from } }] });`,
 );
-// biome-ignore lint/suspicious/noExplicitAny: answers of many shapes
+// biome-ignore lint/suspicious/noExplicitAny: the type depends on the method
 type Send = (method: string, params?: object, sessionId?: string) => Promise<any>;
 const line = new Function(`return ${LINE}`)() as (address: string) => Promise<Send>;
 
@@ -75,7 +75,7 @@ const open = async (body: object) => {
   return [answer.status, await answer.json()];
 };
 
-test("an extension drives its room, and what it asks for passes the request gate", async () => {
+test("an extension controls the browser of its room, and its requests pass the request gate", async () => {
   const [status, room] = await open({ extension: "helper" });
   expect([status, room.instructions]).toEqual([201, undefined]);
   const send = await line(room.browser);
@@ -88,7 +88,7 @@ test("an extension drives its room, and what it asks for passes the request gate
     const { result } = await send("Runtime.evaluate", asked, sessionId);
     return result.value ?? result.description;
   };
-  // Its worker is there before its script has run.
+  // The service worker is listed before its script has run.
   for (let i = 0; i < 100 && (await helper("typeof titleBy")) !== "function"; i++) await Bun.sleep(20);
   expect(await helper(`titleBy("${room.inside}")`)).toBe("Shop");
   got.length = 0;
@@ -98,9 +98,9 @@ test("an extension drives its room, and what it asks for passes the request gate
   const record = await (await fetch(`${room.link}/files/requests.jsonl`)).text();
   expect(record).toContain(`"method":"POST","url":"${start}order"`);
   expect(record).toContain(`"refused":"GET http://localhost:${site.port}/elsewhere"`);
-  // Its line to the browser is not one that leaves.
+  // Its connection to the room's own browser does not leave the room, so it is not logged.
   expect(record).not.toContain("SOCKET");
-  // A program could do through it all that it may.
+  // No programs run in this room, because they could use all of the extension's permissions.
   const run = await fetch(`${room.link}/run?command=true`, { method: "POST" });
   expect([run.status, await run.text()]).toEqual([
     409,
@@ -109,7 +109,7 @@ test("an extension drives its room, and what it asks for passes the request gate
   await fetch(room.link, { method: "DELETE" });
 }, 30_000);
 
-test("an extension comes before the request gate: it sees no secret, and where it leads a request is looked at anew", async () => {
+test("an extension sees placeholders but no secrets, and a request that it redirects is checked again", async () => {
   const value = "correct-horse-7";
   const secrets = [{ name: "PW", site: `${start}login`, value }];
   const [, room] = await open({ extension: "helper", secrets });
@@ -138,7 +138,7 @@ test("an extension comes before the request gate: it sees no secret, and where i
   await fetch(room.link, { method: "DELETE" });
 }, 30_000);
 
-test("a room has no extension that its server's owner did not put there, and none by itself", async () => {
+test("a room gets only extensions that the server's owner installed, and none by default", async () => {
   for (const extension of ["other", "../extensions/helper"])
     expect(await open({ extension })).toEqual([
       400,

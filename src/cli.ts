@@ -36,21 +36,21 @@ belljar serve [--port 8790] [--host 127.0.0.1] [--address <url>] [--rooms <n>] [
   With --private rooms may name this computer and addresses of its network as sites.
   With BELLJAR_ROOM=<link>, run, show and close are about that room.`;
 
-/** Something to tell whoever typed the command, and not a fault. */
+/** A message for the user, and not a fault in the program. */
 class UsageError extends Error {}
 const DEFAULTS = { port: 8790, host: "127.0.0.1", keep: 7 };
 const MIN_KEY = 16;
-/** Rooms on six well-known pages took 320 to 680 MB. */
+/** Memory for one room: with six well-known pages, rooms used 320 to 680 MB. */
 const ROOM_BYTES = 700e6;
 
 const note = (text: string) => console.error(`[room] ${text}`);
-/** The room of a server, if this is about one. */
+/** The link to a room on a server, if the command is about one. */
 const remote = process.env.BELLJAR_ROOM?.replace(/\/$/, "");
 const here = realpathSync(process.cwd());
 const homeFor = (folder: string) =>
   homeOf(createHash("sha256").update(folder).digest("base64url").slice(0, 16));
 
-/** The open room of this folder. */
+/** Returns the open room of this folder. Throws an error with the reason if there is none. */
 function localRoom() {
   const state = findRoom(homeFor(here));
   if (state) return state;
@@ -60,19 +60,21 @@ function localRoom() {
   );
 }
 
-/** All of a folder is in its room, so it must not be one that has all that is yours in it. */
+/** Programs in a room can read all of its folder, so it must not contain the home folder or Belljar's own data. */
 function checkFolder(folder: string): void {
   for (const kept of [realpathSync(homedir()), HOME])
     if (`${kept}/`.startsWith(folder === "/" ? folder : `${folder}/`))
       throw new UsageError(
-        `A room in ${folder} would have all that is yours in it. Make a folder for it and open it there.`,
+        `A room in ${folder} would give its programs your whole home folder. Create a folder for it and open it there.`,
       );
 }
 function localOptions({ recording, extension, ...request }: RoomRequest, folder: string): RoomOptions {
   checkFolder(folder);
   return {
     ...request,
-    ...{ folder, home: homeFor(folder), mayBePrivate: true },
+    folder,
+    home: homeFor(folder),
+    allowsPrivate: true,
     ...(recording && { recordingFolder: join(folder, RECORDING) }),
   };
 }
@@ -137,7 +139,7 @@ async function run([first = "", ...more]: string[]): Promise<void> {
   const summary = summaryFrom(join(here, REQUEST_LOG));
   const command = more.length ? [first, ...more] : ["/bin/sh", "-c", first];
   const child = startProgram(state, command, "inherit", "inherit");
-  // It has a group of its own, so what is meant for it has to be passed on.
+  // The program has its own process group, so signals have to be passed on to it.
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
     process.on(signal, () => stop(child.pid, signal));
   const code = await child.exited;
@@ -150,7 +152,7 @@ async function show(): Promise<void> {
   const { personAddress, pid } = localRoom();
   const { url, done } = serveLiveView(personAddress);
   console.log(url);
-  // Without its room there is nothing to see any more, and nobody to wait for.
+  // Once the room is gone there is nothing left to see, so do not wait for the person any longer.
   const closed = async () => {
     while (isAlive(pid)) await Bun.sleep(250);
     throw new UsageError(
@@ -206,7 +208,7 @@ async function serve(args: string[]): Promise<void> {
     port: positive("port", values.port, true) ?? DEFAULTS.port,
     address: values.address?.replace(/\/$/, ""),
     rooms,
-    mayBePrivate: values.private ?? false,
+    allowsPrivate: values.private ?? false,
     keep: positive("keep", values.keep) ?? DEFAULTS.keep,
   });
   console.log(`Rooms at ${server.url}, ${rooms} at once at most.`);
@@ -214,7 +216,7 @@ async function serve(args: string[]): Promise<void> {
 
 const COMMANDS: Record<string, (args: string[]) => Promise<void>> = { open, run, show, close, mcp, serve };
 const [verb = "", ...args] = process.argv.slice(2);
-// Not one that is meant for a command in the room.
+// After `run`, --help belongs to the command in the room.
 if (/^(?:-h|--help|help)$/.test(verb) || (verb !== "run" && args.includes("--help"))) {
   console.log(HELP);
   process.exit(0);

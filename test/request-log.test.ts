@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// The request log, and the limit that goes by it: what a crash, a slow site or a careless reader could make of them.
+// The request log and the limit on requests, also with a damaged log or a slow site.
 import { afterAll, expect, test } from "bun:test";
 import {
   appendFileSync,
@@ -52,7 +52,7 @@ const start = `http://127.0.0.1:${site.port}/`;
 afterAll(() => site.stop(true));
 const page = (script: string) => `import { page } from "belljar"; ${script}`;
 
-test("an answer is written down when it begins, and the page has it as it comes", async () => {
+test("a response is logged when it begins, and the page receives it as it arrives", async () => {
   const { run, record } = person(join(base, "slow"));
   await run("open", start);
   const seen = await run(
@@ -69,7 +69,7 @@ return new TextDecoder().decode(value) + (performance.now() - t < 1500); }));`),
   await run("close");
 }, 30_000);
 
-test("a read that failed says so, and one that did not is one line", async () => {
+test("a read that failed is logged with its status, and a successful one has a single line", async () => {
   const { cli, run, record } = person(join(base, "failed"));
   const nobody = "http://127.0.0.1:9";
   await run("open", start, "--allow", nobody);
@@ -81,7 +81,7 @@ test("a read that failed says so, and one that did not is one line", async () =>
 const worker = (url) => page.evaluate((url) => new Promise((done) => { new Worker(URL.createObjectURL(new Blob(["fetch('" + url + "').then(() => postMessage(1))"]))).onmessage = done; }).then(() => {}), url);
 await worker("${start}broken?worker"); await page.goto("${start}broken?page"); await page.waitForTimeout(200);`),
   );
-  // Whoever ran it hears of it at once, though it was no write.
+  // The summary after the command reports it too, although it was not a write.
   const { err } = await cli(
     "run",
     "bun",
@@ -101,7 +101,7 @@ await worker("${start}broken?worker"); await page.goto("${start}broken?page"); a
   expect(answers(`${nobody}/`)).toEqual([expect.stringMatching(/^none: net::ERR_/)]);
 }, 30_000);
 
-test("what the site said to a write is in the log too, by script and by form", async () => {
+test("the log has the text of the response to a write, whether a script or a form sent it", async () => {
   const { run, record } = person(join(base, "said"));
   await run("open", start);
   await run(
@@ -118,7 +118,7 @@ test("what the site said to a write is in the log too, by script and by form", a
   };
   await until(() => Boolean(textOf("order") && textOf("form")), 2_000);
   expect([textOf("order"), textOf("form")]).toEqual(['{"order":7}', "<title>Thanks</title>order 8"]);
-  // A long one is cut, and one that leads elsewhere does not get the words of the page it leads to.
+  // A long response is truncated, and a redirect is not logged with the text of the page that it leads to.
   await run(
     "run",
     "bun",
@@ -136,10 +136,10 @@ test("what the site said to a write is in the log too, by script and by form", a
   await run("close");
 }, 30_000);
 
-test("the last request of a budget still goes, and the one after it does not", async () => {
+test("the last request within the limit is sent, and the next one is refused", async () => {
   const { run, cli } = person(join(base, "budget"));
   await run("open", start, "--requests", "3");
-  // The page and its icon are the first two.
+  // The page and its icon use up the first two.
   await until(() => got.length > 0);
   got.length = 0;
   const { out, err } = await cli(
@@ -155,7 +155,7 @@ for (const path of ["/order", "/order"]) console.log(await page.evaluate((path) 
   await run("close");
 }, 30_000);
 
-test("a log goes on after a line that was cut off, or has no end", async () => {
+test("a log continues after a line that was cut off or has no line break", async () => {
   const { folder, run, record } = person(join(base, "torn"));
   await run("open", start);
   await run("close");
@@ -174,7 +174,7 @@ test("a log goes on after a line that was cut off, or has no end", async () => {
   expect(numbers.at(-1)).toBeGreaterThan(last);
 }, 60_000);
 
-test("a package of yours stays, also one that is a link, and one that leads nowhere is made new", async () => {
+test("the user's own packages stay, even if they are links, and a broken link is replaced", async () => {
   const { folder, run } = person(join(base, "packages"));
   const packages = join(folder, "node_modules");
   mkdirSync(join(folder, "store/playwright"), { recursive: true });
@@ -189,7 +189,7 @@ test("a package of yours stays, also one that is a link, and one that leads nowh
   await run("close");
 }, 30_000);
 
-test("a room writes over nothing of yours", async () => {
+test("a room does not open if it would overwrite files of the user's", async () => {
   const { folder, cli, rooms } = person(join(base, "yours"));
   const yours = {
     "requests.jsonl": "notes",
@@ -201,7 +201,7 @@ test("a room writes over nothing of yours", async () => {
     mkdirSync(join(file, ".."), { recursive: true });
     writeFileSync(file, text);
     const { code, err } = await cli("open", start, "--recording");
-    expect([code, err]).toEqual([2, expect.stringContaining("is yours. A room writes")]);
+    expect([code, err]).toEqual([2, expect.stringContaining("is not a room's, and a room writes")]);
     expect(readFileSync(file, "utf8")).toBe(text);
     await Bun.$`mv ${file} ${`${folder}-${name.replaceAll("/", "-")}`} && rm -rf ${join(folder, name.split("/")[0] ?? "x")}`.quiet();
   }

@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-// What scripts do with Playwright, for same.test.ts: it runs this in a room and against plain Chrome.
+// What scripts do with Playwright, for same.test.ts, which runs this in a room and in plain Chrome.
 import { readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { BrowserContextOptions, Page } from "playwright-core";
 
-/** Runs all of it against the site at `start`, with files in `folder`, and returns what each came to. */
+/** Runs every case against the site at `start`, with files in `folder`, and returns the result of each. */
 export async function tryScripts(page: Page, start: string, folder: string): Promise<Record<string, string>> {
   const browser = page.context().browser();
   if (!browser) throw new Error("No browser");
   const file = (name: string) => join(folder, name);
   const echo = () => page.evaluate(() => fetch("/echo").then((answer) => answer.text()));
-  /** In a context of its own, at the site. */
+  /** Runs `what` in a separate browser context. */
   const apart = async <T>(options: BrowserContextOptions, what: (page: Page) => Promise<T>): Promise<T> => {
     const context = await browser.newContext(options);
     try {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// The browser of a room: Chrome, and all that watches it, stands between it and programs, or keeps what it leaves.
+// The browser of a room: Chrome, and the parts that monitor it, control access to it or store what it produces.
 import { join } from "node:path";
 import type { Endpoint } from "../network/egress-proxy.ts";
 import type { Allowlist } from "../policy/allowlist.ts";
@@ -24,21 +24,21 @@ interface RoomBrowserOptions {
   /** The folder of the room, and the one in it for downloads. */
   readonly folder: string;
   readonly downloadFolder: string;
-  /** Where Chrome keeps its own things. */
+  /** Chrome's profile folder. */
   readonly profile: string;
-  /** Where files for its uploads are copied to, and what copies them. */
+  /** Where files are copied before they are uploaded, and the function that copies them. */
   readonly stagedFolder: string;
   readonly stage: (path: string) => Promise<string>;
-  /** The only way out. */
+  /** The egress proxy, the only way to a network. */
   readonly egress: Endpoint;
-  /** Where programs find it; at any free port if left out. */
+  /** The socket file for connections of programs; any free port if left out. */
   readonly socketFile?: string;
   readonly login?: string;
   readonly recordingFolder?: string;
   readonly extensionFolder?: string;
 }
 
-/** A new page, and no other: Chrome's own first one was there before anything could watch it. */
+/** Opens a new page and closes all others: Chrome's own first page existed before the room could monitor it. */
 async function openOnlyPage(devtools: DevTools): Promise<string> {
   const pages = async () => {
     const { targetInfos } = await devtools.send<{ targetInfos: { type: string; targetId: string }[] }>(
@@ -51,14 +51,14 @@ async function openOnlyPage(devtools: DevTools): Promise<string> {
     url: "about:blank",
   });
   for (const one of old) await devtools.send("Target.closeTarget", { targetId: one });
-  // It is gone a moment after Chrome says so, and no program is to find it.
+  // A page is gone only a moment after Chrome says so, and no program should find it.
   for (let i = 0; i < 200 && (await pages()).some((one) => old.includes(one)); i++) await Bun.sleep(5);
   return targetId;
 }
 
 export class RoomBrowser {
   readonly pid: number;
-  /** The way to it for programs, for whoever opened the room and for people. */
+  /** The access for programs, for the client that opened the room, and for people. */
   readonly proxy: DevToolsProxy;
   readonly login?: SavedLogin;
   readonly #chrome: Chrome;
@@ -66,13 +66,16 @@ export class RoomBrowser {
   readonly #recorder?: Recorder;
   readonly #targets: Targets;
 
-  /** Starts it, without a page yet. */
+  /** Starts Chrome, without a page yet. */
   static async start(options: RoomBrowserOptions): Promise<RoomBrowser> {
     const { profile, folder, stagedFolder, extensionFolder, egress } = options;
     const login = options.login === undefined ? undefined : new SavedLogin(options.login);
     login?.restoreStorage(profile);
     const chrome = await startChrome({
-      ...{ profile, proxy: egress, writes: [folder], hasExtension: extensionFolder !== undefined },
+      profile,
+      proxy: egress,
+      writes: [folder],
+      hasExtension: extensionFolder !== undefined,
       reads: [stagedFolder, ...(extensionFolder ? [extensionFolder] : [])],
     });
     const browser = new RoomBrowser(options, chrome, login);
@@ -80,7 +83,7 @@ export class RoomBrowser {
     return browser;
   }
 
-  /** Each part listens to Chrome from here on. Nothing happens in it before the gate is open. */
+  /** From here on, each part listens to Chrome. No page is opened before the request gate is active. */
   private constructor(
     private readonly options: RoomBrowserOptions,
     chrome: Chrome,
@@ -94,16 +97,25 @@ export class RoomBrowser {
     this.#devtools = devtools;
     this.#recorder = recordingFolder ? new Recorder(recordingFolder, devtools) : undefined;
     this.#targets = new Targets({
-      ...{ devtools, secrets, log },
+      devtools,
+      secrets,
+      log,
       ownAddress: () => this.proxy.address,
       onPage: (sessionId) => void this.#recorder?.addPage(sessionId).catch(() => {}),
     });
     const downloads = new Downloads({
-      ...{ devtools, folder: downloadFolder, stage },
+      devtools,
+      folder: downloadFolder,
+      stage,
       onFiled: (path, url, lost) => log.downloaded(path, secrets.redact(url), lost),
     });
     this.proxy = startDevToolsProxy({
-      ...{ chrome: chrome.address, folder, downloadFolder, downloads, secrets, stage },
+      chrome: chrome.address,
+      folder,
+      downloadFolder,
+      downloads,
+      secrets,
+      stage,
       hasExtension: options.extensionFolder !== undefined,
       socketFile: options.socketFile,
       onDownloadBehavior: (params) => this.#setDownloadBehavior(params),
@@ -132,7 +144,7 @@ export class RoomBrowser {
     const all = { ...params, eventsEnabled: true };
     return this.#devtools.send("Browser.setDownloadBehavior", all).catch(() => {});
   }
-  /** A program may have had them elsewhere. */
+  /** Sets the download folder back, as a program may have changed it. */
   #keepDownloads(): Promise<unknown> {
     return this.#setDownloadBehavior({
       behavior: "allowAndName",
@@ -140,36 +152,36 @@ export class RoomBrowser {
     });
   }
 
-  /** Returns once the page can be read; nothing if that takes too long, and an error if it cannot be had. */
+  /** Returns once the page can be read, or undefined if that takes too long. Throws an error if it cannot be loaded. */
   async open(start: string): Promise<FirstPage | undefined> {
     const targetId = await openOnlyPage(this.#devtools);
     return goToFirst(this.#devtools, this.#targets.pages.get(targetId), start, this.options.log);
   }
 
-  /** Once nobody watches it any more. Chrome then lets every request pass, so nothing may reach a network. */
+  /** Resolves when the room no longer monitors Chrome. Chrome then lets every request pass: cut off its network. */
   get unwatched(): Promise<unknown> {
     return this.#devtools.ended;
   }
-  /** Why, if it ends by itself. */
+  /** Resolves with the reason if the browser ends without having been closed. */
   get ended(): Promise<string> {
     return Promise.race([
       this.#chrome.ended.then(() => "its browser ended"),
       this.#devtools.ended.then(async (why) => {
         if (why) return why;
-        // It is the browser that ended, most of the time.
+        // Usually Chrome itself has ended, so give that reason time to arrive first.
         await Bun.sleep(200);
-        return "it could not hear its browser any more";
+        return "the connection to its browser was lost";
       }),
     ]);
   }
 
-  /** In good order: takes the last pictures and saves the login. */
+  /** Closes the browser properly: takes the last pictures and saves the login. */
   async close(): Promise<LoginOutcome | undefined> {
     this.proxy.close();
     await this.#recorder?.takeLast();
     return this.login?.save(this.#devtools, this.options.profile, this.#chrome.ended);
   }
-  /** At once. `logFile` goes into the recording. */
+  /** Ends the browser at once. `logFile` is included in the recording. */
   kill(logFile: string): void {
     this.proxy.close();
     this.#chrome.kill();

@@ -6,6 +6,6 @@ import { join } from "node:path";
 const place = process.env.BELLJAR_HOME ?? join(homedir(), ".belljar");
 mkdirSync(place, { recursive: true, mode: 0o700 });
 
-/** Where Belljar keeps things on this computer: rooms that are open, folders of a server's rooms, saved logins.
- * Without links on the way: the sandbox around a room goes by real paths. */
+/** Where Belljar keeps its data on this computer: open rooms, the folders of a server's rooms, saved logins. Symbolic
+ * links are resolved, because the sandbox works with real paths. */
 export const HOME = realpathSync(place);

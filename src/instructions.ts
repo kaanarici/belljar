@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// What whoever works in a room has to know, and nothing on how to work.
+// What an agent or a person has to know to work in a room, without advice on how to work.
 import type { RoomRequest } from "./options.ts";
 import { REQUEST_LOG } from "./storage/request-log.ts";
 import type { RoomState } from "./supervision/rooms.ts";
 
-/** `runner` is how a command is run in the room. Without a room yet, it says what one will be. */
+/** `runner` says how to run a command in the room. Without a `room`, the text describes one that is not open yet. */
 export function instructions(
   { start, allow = [], secrets = [], requests, login }: RoomRequest,
   runner: string,
@@ -34,7 +34,7 @@ page.request goes nowhere, a fetch inside the page does. Files outside the folde
       (room?.login?.isNew
         ? `There is no saved login "${login}" yet: what you sign in to is saved under that name when the room ends.`
         : `It starts from the saved login "${login}"${room ? "" : ", if there is one"}, so you may be signed in already.`),
-    room?.login?.isMine === false &&
+    room?.login?.isSavedHere === false &&
       `Another open room has the login "${login}" too and will save it. What changes in it here is not saved.`,
     names &&
       `Secrets: ${names}. The variable holds a placeholder: use it like the real value, which takes

@@ -1,50 +1,51 @@
 // SPDX-License-Identifier: Apache-2.0
-// A cookie marked HttpOnly is one that a site keeps from its scripts: mostly, whoever has it is signed in. A program in
-// the room cannot read it through Chrome's own commands either. It still sends it, by using the browser.
-const KEPT = "(HttpOnly: stays in the browser)";
-/** Where Chrome tells of cookies: lists of them, and headers as they were sent. */
-const TELLS = /"httpOnly":true|[Ss]et-[Cc]ookie|[Cc]ookie":"/;
+// Hides the values of HttpOnly cookies from programs in the room. A site marks a cookie HttpOnly to keep it from
+// scripts, usually because whoever has it is signed in. The browser still sends these cookies with its requests.
+const HIDDEN = "(HttpOnly: stays in the browser)";
+/** Matches messages in which Chrome reports cookies: lists of cookies, and request or response headers. */
+const REPORTS_COOKIES = /"httpOnly":true|[Ss]et-[Cc]ookie|[Cc]ookie":"/;
 
 type Json = Record<string, unknown>;
 
 const isSet = (name: string) => name.toLowerCase() === "set-cookie";
-const keepLine = (line: string) => (/;\s*httponly/i.test(line) ? line.replace(/=[^;]*/, `=${KEPT}`) : line);
-const keepLines = (text: string) => text.split("\n").map(keepLine).join("\n");
+const hideInLine = (line: string) =>
+  /;\s*httponly/i.test(line) ? line.replace(/=[^;]*/, `=${HIDDEN}`) : line;
+const hideInLines = (text: string) => text.split("\n").map(hideInLine).join("\n");
 
-/** All in one line, without saying which is which: without a list beside it none is shown. */
-const keepHeader = (line: string, isKept: (name: string) => boolean) =>
-  line.replace(/([^=;\s]+)=[^;]*/g, (pair, name) => (isKept(name) ? `${name}=${KEPT}` : pair));
+/** A Cookie header has all cookies on one line, without their flags. If no list says which are HttpOnly, hide all. */
+const hideInCookieHeader = (line: string, isHidden: (name: string) => boolean) =>
+  line.replace(/([^=;\s]+)=[^;]*/g, (pair, name) => (isHidden(name) ? `${name}=${HIDDEN}` : pair));
 
-/** Lists of cookies, wherever they are: takes the values, changing them in place, and gives the names. */
-function keepLists(value: Json): string[] {
+/** Replaces the values in lists of cookies at any depth, in place, and returns the names of those cookies. */
+function hideInLists(value: Json): string[] {
   const inner = Object.values(value).flatMap((one) =>
-    one && typeof one === "object" ? keepLists(one as Json) : [],
+    one && typeof one === "object" ? hideInLists(one as Json) : [],
   );
   if (value.httpOnly !== true || !("value" in value)) return inner;
-  value.value = KEPT;
+  value.value = HIDDEN;
   return [...inner, String(value.name)];
 }
 
-function keepHeaders(value: Json, isKept: (name: string) => boolean): void {
-  // {"name": "set-cookie", "value": "…"} in lists of headers, {"set-cookie": "…"} in objects of them.
-  if (typeof value.name === "string" && isSet(value.name)) value.value = keepLines(String(value.value));
+function hideInHeaders(value: Json, isHidden: (name: string) => boolean): void {
+  // Headers come as a list of {"name": "set-cookie", "value": "…"} or as an object {"set-cookie": "…"}.
+  if (typeof value.name === "string" && isSet(value.name)) value.value = hideInLines(String(value.value));
   for (const [name, inner] of Object.entries(value)) {
-    if (inner && typeof inner === "object") keepHeaders(inner as Json, isKept);
+    if (inner && typeof inner === "object") hideInHeaders(inner as Json, isHidden);
     if (typeof inner !== "string") continue;
-    if (name.toLowerCase() === "cookie") value[name] = keepHeader(inner, isKept);
-    if (isSet(name) || name === "cookieLine") value[name] = keepLines(inner);
-    if (name === "headersText") value[name] = inner.replace(/^set-cookie:.*$/gim, keepLine);
+    if (name.toLowerCase() === "cookie") value[name] = hideInCookieHeader(inner, isHidden);
+    if (isSet(name) || name === "cookieLine") value[name] = hideInLines(inner);
+    if (name === "headersText") value[name] = inner.replace(/^set-cookie:.*$/gim, hideInLine);
   }
 }
 
-/** A message of Chrome's without the values of HttpOnly cookies. */
+/** Returns a message from Chrome with the values of HttpOnly cookies replaced. */
 export function hideHttpOnlyCookies(text: string): string {
-  if (!TELLS.test(text)) return text;
+  if (!REPORTS_COOKIES.test(text)) return text;
   const message = JSON.parse(text);
-  const names = new Set(keepLists(message));
+  const names = new Set(hideInLists(message));
   const isListed = Boolean(message.params?.associatedCookies);
-  // Only these tell of headers: anywhere else the same words are a page's own.
+  // Only these domains report headers. Anywhere else, the same words are a page's own content.
   if (/^(?:Network|Fetch)\./.test(message.method))
-    keepHeaders(message, (name) => !isListed || names.has(name));
+    hideInHeaders(message, (name) => !isListed || names.has(name));
   return JSON.stringify(message);
 }

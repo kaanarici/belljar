@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// A saved login: what sites keep in a browser to know who is there. A room starts from it, and saves it when it ends in
-// good order. One room at a time saves a login: the first that has it. Others start from it as well and save nothing.
+// A saved login: the cookies and page storage that keep a browser signed in. A room starts from it, and saves it when
+// it is closed properly. Only one room at a time saves a login: the first to use it. Others start from it but save
+// nothing.
 import {
   cpSync,
   existsSync,
@@ -18,14 +19,14 @@ import type { LoginOutcome } from "../storage/request-log.ts";
 import type { DevTools, Params } from "./devtools.ts";
 
 const LOGINS = join(HOME, "logins");
-/** Chrome's folders of page storage. Cookies come from Chrome itself, as some are in no file. */
+/** Chrome's folders for page storage. Cookies are read from Chrome itself, because session cookies are in no file. */
 const STORAGE = ["Local Storage", "IndexedDB", "WebStorage"];
 const COOKIES = "cookies.json";
 const CLOSING_MS = 5_000;
 const SWAPPING_MS = 10_000;
 
 export const isLoginName = (name: string) => /^\w[\w@-]*(?:\.[\w@-]+)*$/.test(name) && name.length <= 80;
-// No login has such a name.
+// A login's name can neither contain "~" nor start with a dot, so the other names here never clash with one.
 const folderOf = (name: string) => join(LOGINS, name);
 const oldFolderOf = (name: string) => `${folderOf(name)}.old~`;
 const newFolderOf = (name: string) => `${folderOf(name)}.new~`;
@@ -33,7 +34,7 @@ const writerLock = (name: string) => join(LOGINS, `.${name}.writer`);
 
 export const listLogins = () => (existsSync(LOGINS) ? readdirSync(LOGINS).filter(isLoginName) : []);
 
-/** While nobody else reads or replaces a login. */
+/** Runs `work` while no other process reads or replaces a login. */
 function whileUnchanged<T>(work: () => T): T {
   mkdirSync(LOGINS, { recursive: true, mode: 0o700 });
   const release = takeLock(join(LOGINS, ".lock"), SWAPPING_MS);
@@ -44,13 +45,13 @@ function whileUnchanged<T>(work: () => T): T {
     release();
   }
 }
-/** Whoever replaced it last may have been killed before the new one was in its place. */
+/** Restores the old version if the process that was replacing it was killed before the new one was in place. */
 function recover(name: string): void {
   if (existsSync(oldFolderOf(name)) && !existsSync(folderOf(name)))
     renameSync(oldFolderOf(name), folderOf(name));
   rmSync(oldFolderOf(name), { recursive: true, force: true });
 }
-/** Whether it is gone; not while an open room is going to save it again. */
+/** Deletes a login. Returns false if an open room is going to save it again. */
 export function forgetLogin(name: string): boolean {
   if (isLocked(writerLock(name))) return false;
   whileUnchanged(() => rmSync(folderOf(name), { recursive: true, force: true }));
@@ -63,7 +64,7 @@ interface Cookie extends Params {
   readonly secure: boolean;
   readonly session: boolean;
 }
-/** Without a dot before it the domain is that host only, which Chrome takes as an address. */
+/** A domain without a leading dot means that host only. To set such a cookie, Chrome needs a URL and not a domain. */
 function toSet({ domain, session, size, expires, ...cookie }: Cookie): Params {
   const place = domain.startsWith(".")
     ? { domain }
@@ -76,37 +77,37 @@ function copyStorage(from: string, to: string): void {
 }
 
 export class SavedLogin {
-  /** Whether nobody has saved it yet. */
+  /** Whether no login has been saved under this name yet. */
   readonly isNew: boolean;
-  /** Ends its right to save; undefined if another room has that. */
+  /** Gives up the right to save; undefined if another room has it. */
   readonly #release?: () => void;
 
   constructor(private readonly name: string) {
-    if (!isLoginName(name)) throw new Error(`Not a name for a login: ${name}`);
+    if (!isLoginName(name)) throw new Error(`Not a valid name for a login: ${name}`);
     mkdirSync(LOGINS, { recursive: true, mode: 0o700 });
     this.#release = takeLock(writerLock(name));
     this.isNew = !existsSync(join(folderOf(name), COOKIES));
   }
-  /** Whether this room saves it when it ends. */
-  get isMine(): boolean {
+  /** Whether this room saves the login when it ends. */
+  get isSavedHere(): boolean {
     return this.#release !== undefined;
   }
 
-  /** Before Chrome starts. */
+  /** To be called before Chrome starts. */
   restoreStorage(profile: string): void {
     whileUnchanged(() => {
       recover(this.name);
       copyStorage(folderOf(this.name), join(profile, "Default"));
     });
   }
-  /** Before the first page. */
+  /** To be called before the first page opens. */
   async restoreCookies(devtools: DevTools): Promise<void> {
     const file = join(folderOf(this.name), COOKIES);
     const cookies: Cookie[] = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : [];
     await devtools.send("Storage.setCookies", { cookies: cookies.map(toSet) });
   }
 
-  /** Closes Chrome, which then has written everything down. */
+  /** Closes Chrome, so that all page storage is on disk before it is copied. */
   async save(devtools: DevTools, profile: string, chromeEnded: Promise<unknown>): Promise<LoginOutcome> {
     const { name } = this;
     if (!this.#release) return { name, isSaved: false, why: "another room was opened with it before" };
@@ -122,7 +123,7 @@ export class SavedLogin {
       this.#release();
     }
   }
-  /** The old one goes only when the new one is in its place. */
+  /** Deletes the old version only after the new one is in place. */
   #replace(cookies: readonly Cookie[], storage: string): void {
     recover(this.name);
     const next = newFolderOf(this.name);

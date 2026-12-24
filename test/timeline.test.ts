@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// What the player of a recording is given to show.
+// The rows that the player of a recording shows.
 import { expect, test } from "bun:test";
 import { timeline } from "../src/browser/timeline.ts";
 import { parseLog } from "../src/storage/request-log.ts";
@@ -17,7 +17,7 @@ const LOG = `
 {"at":"2026-12-24T10:00:07.000Z","room":"closed","why":"its minutes are over"}
 {"at":"2026-12-24T10:00:0`;
 
-test("a row for each thing that happened, with what came of it", () => {
+test("each event in the log becomes one row, with its result", () => {
   const rows = timeline(parseLog(LOG)).map(({ kind, what, about, status }) =>
     [kind, what, about, status].join(" | "),
   );
@@ -32,7 +32,7 @@ test("a row for each thing that happened, with what came of it", () => {
   ]);
 });
 
-test("a site that said no with a 200 is told by its words", () => {
+test("a row has the text of the response, because a site can report an error with a status of 200", () => {
   const order = timeline(parseLog(LOG)).find(({ kind }) => kind === "write");
   expect(order?.details).toBe("https://shop.example/order\n\n2 lamps\n\nout of stock");
 });

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// The command line where it says no, and the room as an assistant without a shell gets it.
+// The errors of the command line, and the room as an assistant without a shell uses it.
 import { afterAll, expect, test } from "bun:test";
 import {
   existsSync,
@@ -35,20 +35,22 @@ async function said(cwd: string, ...args: string[]): Promise<string> {
   return `${await child.exited} ${err}`;
 }
 
-test("a room is never opened over everything that is yours", async () => {
+test("a room does not open in a folder that contains the home folder or Belljar's own data", async () => {
   mkdirSync(join(base, "home"));
-  // A home may be reached by a link, as /tmp is on macOS.
+  // The home folder may be reached through a symbolic link, as /tmp is on macOS.
   const link = `${base}-link`;
   symlinkSync(base, link);
   const linked = { ...env, HOME: link, BELLJAR_HOME: join(tmpdir(), "belljar-elsewhere") };
   const child = Bun.spawn(["bun", CLI, "open", start], { cwd: base, env: linked, stderr: "pipe" });
-  expect(await new Response(child.stderr).text()).toContain("would have all that is yours in it");
+  expect(await new Response(child.stderr).text()).toContain("would give its programs your whole home folder");
   unlinkSync(link);
   for (const folder of ["/", homedir(), join(homedir(), ".."), base])
-    expect(await said(folder, "open", start)).toMatch(/^2 A room in .* would have all that is yours in it/);
+    expect(await said(folder, "open", start)).toMatch(
+      /^2 A room in .* would give its programs your whole home folder/,
+    );
 }, 30_000);
 
-test("a room says what it can see, what it used and how it ended, and leaves no caches", async () => {
+test("a room reports what it can read, its limits and why it ended, and leaves no caches behind", async () => {
   const at = join(base, "told");
   const outside = join(base, "outside");
   for (const folder of [at, outside]) mkdirSync(folder);
@@ -72,13 +74,13 @@ test("a room says what it can see, what it used and how it ended, and leaves no 
   expect(readdirSync(at).sort()).toEqual([".env", ".tmp", "downloads", "node_modules", "requests.jsonl"]);
   expect(readdirSync(outside)).toEqual(["theirs"]);
   expect(await all("run", "true")).toBe(
-    "The room of this folder is closed: it was told to. `belljar open <url>` opens one.\n",
+    "The room of this folder is closed: it was asked to close. `belljar open <url>` opens one.\n",
   );
   expect(await all("open", start)).not.toContain("[room]");
   await all("close");
 }, 30_000);
 
-test("a room writes over no file of yours, and goes on with the record there is", async () => {
+test("a room does not overwrite the user's files, and continues a log that is already there", async () => {
   const at = join(base, "yours");
   mkdirSync(at);
   for (const [name, text] of [
@@ -87,7 +89,7 @@ test("a room writes over no file of yours, and goes on with the record there is"
   ] as const) {
     writeFileSync(join(at, name), text);
     expect(await said(at, "open", start)).toMatch(
-      /^2 .* is yours\. A room writes there: open it in another folder$/,
+      /^2 .* is not a room's, and a room writes there\. Open it in another folder$/,
     );
     expect(readFileSync(join(at, name), "utf8")).toBe(text);
     unlinkSync(join(at, name));
@@ -109,7 +111,7 @@ test("a room writes over no file of yours, and goes on with the record there is"
   expect(numbers().length).toBeGreaterThan(before.length);
 }, 30_000);
 
-test("what is wrong with a command is said in a sentence", async () => {
+test("an invalid command gets an error that says what is wrong", async () => {
   const at = join(base, "wrong");
   mkdirSync(at);
   expect(await said(at, "open", "news.ycombinator.com")).toBe(
@@ -132,8 +134,8 @@ test("what is wrong with a command is said in a sentence", async () => {
   );
 }, 30_000);
 
-test("the Python that is active works in a room with its packages, and opens nothing else", async () => {
-  // Someone's home that is laid out like a Python's place, with one in its bin.
+test("the active Python works in a room with its packages, and makes no other files readable", async () => {
+  // A home folder that is laid out like a Python installation, with a python3 in its bin.
   const theirs = join(base, "theirs");
   const active = join(base, "active");
   for (const place of ["bin", "lib/python3.99"]) mkdirSync(join(theirs, place), { recursive: true });
@@ -156,7 +158,7 @@ test("the Python that is active works in a room with its packages, and opens not
   expect(await tried("with-theirs", join(theirs, "bin"))).toBe("");
 }, 30_000);
 
-test("an assistant without a shell has the same room, sees pictures, and leaves nothing behind", async () => {
+test("an assistant without a shell can use a room, sees pictures, and leaves nothing behind", async () => {
   const at = join(base, "mcp");
   const child = Bun.spawn(["bun", CLI, "mcp", `${start}parts`, "--folder", at], {
     cwd: "/",
@@ -167,7 +169,7 @@ test("an assistant without a shell has the same room, sees pictures, and leaves 
   const lines = child.stdout.pipeThrough(new TextDecoderStream()).getReader();
   let rest = "";
   let last = 0;
-  // biome-ignore lint/suspicious/noExplicitAny: answers of many shapes
+  // biome-ignore lint/suspicious/noExplicitAny: the type depends on the method
   const ask = async (method: string, params: object = {}): Promise<any> => {
     last += 1;
     child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: last, method, params })}\n`);
@@ -196,24 +198,24 @@ test("an assistant without a shell has the same room, sees pictures, and leaves 
   const first = await run("bun a.ts");
   expect(first.isError).toBe(false);
   expect(first.content[0].text).toStartWith("Site\n");
-  // The room was opened for it, and its page asked for more than it got.
+  // The summary covers the opening of the room too, and one request of the first page was refused.
   expect(first.content[0].text).toContain(`refused: ${elsewhere} (not a site of this room)`);
   const [image] = (await run("cat a.png")).content;
   expect(image).toMatchObject({ type: "image", mimeType: "image/png" });
-  // However much a command prints, its beginning and its end.
+  // However much a command prints, the assistant gets the beginning and the end.
   const [{ text }] = (await run("echo first; head -c 2000000 /dev/zero | tr '\\0' x; echo; echo last"))
     .content;
   expect(text).toStartWith("first\nxxx");
   expect(text).toContain("xxx\n… (1970012 characters left out");
   expect(text).toContain("xxx\nlast\n");
-  // The names people know it by, in every runtime there is.
+  // Playwright under both of its package names, in every runtime that is installed.
   for (const runtime of ["bun", "node"].filter((name) => Bun.which(name)))
     for (const from of ["playwright", "playwright-core"]) {
       const script = `import { chromium } from "${from}"; import { page } from "belljar"; console.log(chromium.name(), await page.title())`;
       writeFileSync(join(at, "b.mjs"), script);
       expect((await run(`${runtime} b.mjs`)).content[0].text).toStartWith("chromium Site\n");
     }
-  // A script ends when it has nothing more to do, also one that waits for nobody to wait for it, and fails as others do.
+  // A script exits when it has nothing more to do, even without awaiting its main function. Errors are reported.
   const late =
     'import { page } from "belljar"; const main = async () => { await new Promise((r) => setTimeout(r, 300)); await page.waitForTimeout(300); console.log(await page.title()); }; main();';
   const wrong = 'import { page } from "belljar"; await page.click("#nope", { timeout: 200 });';
@@ -230,14 +232,14 @@ test("an assistant without a shell has the same room, sees pictures, and leaves 
   expect((await run("sleep 30", 1)).content[0].text).toStartWith("Stopped after 1 s.");
   expect((await run("yes | head -c 100000")).content[0].text.length).toBeLessThan(31_000);
   expect((await ask("prompts/list")).message).toBe("No method prompts/list");
-  // Assistants end their helpers without a word.
+  // Assistants may kill their MCP servers without warning.
   child.kill("SIGKILL");
   for (let i = 0; i < 150 && readdirSync(join(base, "home", "rooms")).length; i++) await Bun.sleep(20);
   expect(readdirSync(join(base, "home", "rooms"))).toEqual([]);
   expect(existsSync(join(at, "requests.jsonl"))).toBe(true);
 }, 30_000);
 
-test("an assistant neither takes nor closes a room that is not its own, and has none once its time is over", async () => {
+test("an assistant can neither use nor close a room that is not its own, and has none once its time is over", async () => {
   const at = join(base, "not-its-own");
   mkdirSync(at);
   const ask = async (more: string[], ...commands: (string | number)[]) => {
@@ -262,7 +264,7 @@ test("an assistant neither takes nor closes a room that is not its own, and has 
   expect(await ask([], "echo mine")).toEqual(["This folder has a room already. `belljar close` ends it"]);
   expect(await said(at, "run", "true")).toStartWith("0 ");
   await said(at, "close");
-  // What is no call gets an answer that says so, and the next line is read all the same.
+  // An invalid line gets an error response, and the next line is still read.
   const typo = Bun.spawn(["bun", CLI, "mcp", start, "--folder", at], { env, stdin: "pipe", stdout: "pipe" });
   typo.stdin.write('{\nnull\n{"id":7}\n{"id":8,"method":"no/such"}\n{"id":9,"method":"ping"}\n');
   typo.stdin.end();
@@ -277,7 +279,7 @@ test("an assistant neither takes nor closes a room that is not its own, and has 
     [8, -32601],
     [9, undefined],
   ]);
-  // Cancelled while the room was still opening: it is not run.
+  // A command that is cancelled while the room is still opening does not run.
   const hasty = Bun.spawn(["bun", CLI, "mcp", start, "--folder", at], { env, stdin: "pipe", stdout: "pipe" });
   const send = (message: object) => hasty.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
   send({ id: 1, method: "tools/call", params: { name: "run", arguments: { command: "touch hasty" } } });
@@ -286,8 +288,9 @@ test("an assistant neither takes nor closes a room that is not its own, and has 
   hasty.stdin.end();
   expect(await new Response(hasty.stdout).text()).toContain("Cancelled before it began");
   expect(existsSync(join(at, "hasty"))).toBe(false);
-  expect(await ask(["--minutes", "0.03"], "echo one", 4_500, "echo two")).toEqual([
+  expect(answers.at(-1)).toMatchObject({ result: {} });
+  expect(await ask(["--minutes", "0.1"], "echo one", 9_000, "echo two")).toEqual([
     "one",
     "The room is closed: its minutes are over. --minutes in the settings gives it more",
   ]);
-}, 40_000);
+}, 60_000);

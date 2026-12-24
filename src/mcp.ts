@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// A room for assistants without a shell of their own: a Model Context Protocol server on stdin and stdout with one
-// tool, which runs a command in the room. Whoever writes the assistant's settings decides what the room is.
+// A room for assistants without a shell: a Model Context Protocol server on stdin and stdout with one tool, which runs
+// a command in the room. The options of the room come from the assistant's settings, not from the assistant.
 import { join } from "node:path";
+import { name, version } from "../package.json";
 import { type Call, serveCalls } from "./json-rpc.ts";
 import { startProgram, stop } from "./sandbox/programs.ts";
 import { REQUEST_LOG, summaryFrom } from "./storage/request-log.ts";
@@ -9,14 +10,14 @@ import { endRoom, findRoom, type RoomState } from "./supervision/rooms.ts";
 
 const VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_SECONDS = 120;
-/** More than this fills an assistant's head and helps nobody. */
+/** More output than this only fills up an assistant's context. */
 const MAX_TEXT = 30_000;
 const PICTURES = [
   { mimeType: "image/png", starts: Buffer.from("89504e47", "hex") },
   { mimeType: "image/jpeg", starts: Buffer.from("ffd8ff", "hex") },
 ];
 
-/** What a command prints: a picture whole, a text's beginning and end, however long it goes on. */
+/** Reads the output of a command: a picture in full, or the beginning and the end of a text, however long it is. */
 async function readOutput(from: ReadableStream<Uint8Array>): Promise<{ text: string; picture?: object }> {
   const decoder = new TextDecoder();
   const half = MAX_TEXT / 2;
@@ -56,7 +57,7 @@ class AssistantsRoom {
     if (this.#last && this.#isOpen) return this.#last;
     if (this.#last && Date.now() >= this.#last.until)
       throw new Error("The room is closed: its minutes are over. --minutes in the settings gives it more");
-    // Several commands may come at once, before there is one.
+    // Several commands may arrive before the room is open.
     this.#opening ??= this.open().finally(() => {
       this.#opening = undefined;
     });
@@ -82,16 +83,16 @@ const toolFor = (about: string) => ({
   },
 });
 
-/** Runs a command in the room, which is opened for it if there is none, and says all that an assistant should hear. */
+/** Runs a command in the room, opening the room first if needed. Returns all that the assistant has to know. */
 async function runTool(
   { room, folder }: { readonly room: AssistantsRoom; readonly folder: string },
   { command, seconds }: { readonly command: string; readonly seconds: number },
   cancelled: AbortSignal,
 ): Promise<object> {
-  // Before the room is opened, if it is for this command: what its first page asked for in vain counts too.
+  // Before the room opens, so that the summary includes the requests of its first page that were refused.
   const summary = summaryFrom(join(folder, REQUEST_LOG));
   const state = await room.enter();
-  // Opening takes a moment, in which they may have thought better of it.
+  // The command may have been cancelled while the room was opening.
   if (cancelled.aborted) throw new Error("Cancelled before it began");
   const limit = AbortSignal.timeout(seconds * 1000);
   const child = startProgram(state, ["/bin/sh", "-c", command], "ignore", "pipe");
@@ -108,7 +109,7 @@ async function runTool(
   return { content: [...(out.picture ? [out.picture] : []), said], isError: code !== 0 };
 }
 
-/** Answers until its input ends. `about` is what the assistant is told. */
+/** Serves calls until stdin ends. `about` is the description of the room for the assistant. */
 export async function serveMcp(folder: string, open: () => Promise<RoomState>, about: string): Promise<void> {
   const room = new AssistantsRoom(open);
   const tool = toolFor(about);
@@ -136,7 +137,7 @@ export async function serveMcp(folder: string, open: () => Promise<RoomState>, a
         return {
           protocolVersion: VERSIONS.includes(asked) ? asked : VERSIONS[0],
           capabilities: { tools: {} },
-          serverInfo: { name: "belljar", version: "0.2.0" },
+          serverInfo: { name, version },
         };
       }
       case "ping":
@@ -152,6 +153,6 @@ export async function serveMcp(folder: string, open: () => Promise<RoomState>, a
         return undefined;
     }
   });
-  // When the assistant ends without a word instead, the room notices by itself.
+  // If this process is killed instead, the room notices that its owner is gone and ends.
   await room.end();
 }

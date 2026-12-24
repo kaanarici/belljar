@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// Rooms for others, over HTTP. Whoever has a key opens rooms; each room is one link, and whoever has the link has that
-// room and nothing else. The server itself remembers nothing: rooms are processes of their own and outlast it.
+// Rooms over HTTP. Whoever has a key can open rooms. Each room has a link, which gives access to that room and to
+// nothing else. The server itself has no state: rooms are separate processes and outlive it.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { liveViewPage, type Pipe, websocketPipes } from "./browser/live-view.ts";
+import { type ForwardedConnection, forwardWebSockets, liveViewPage } from "./browser/live-view.ts";
 import { forgetLogin, isLoginName, listLogins } from "./browser/saved-login.ts";
 import { TIMELINE_FILE, timelineScript } from "./browser/timeline.ts";
 import { instructions } from "./instructions.ts";
@@ -15,16 +15,16 @@ import { lastRoomIn, REQUEST_LOG, summaryFrom } from "./storage/request-log.ts";
 import { endRoom, findRoom, homeOf, listRooms, type RoomState, startRoom } from "./supervision/rooms.ts";
 
 interface ServerOptions {
-  /** Each opens rooms: with two, one can be replaced while the other still works. */
+  /** Each of them can open rooms: with two, one can be replaced while the other still works. */
   readonly keys: readonly string[];
   readonly host: string;
   readonly port: number;
-  /** Where others reach this server, for its links. Without it they name the address they were asked at. */
+  /** The public address of this server, for its links. Without it, they use the address the request was sent to. */
   readonly address?: string;
   /** How many rooms may be open at once. */
   readonly rooms: number;
-  readonly mayBePrivate: boolean;
-  /** For how many days the files of a room stay after it. */
+  readonly allowsPrivate: boolean;
+  /** For how many days the files of a room are kept after it has ended. */
   readonly keep: number;
 }
 
@@ -32,17 +32,16 @@ const HOUR_MS = 3_600_000;
 const MAX_UPLOAD = 4 * 1024 ** 3;
 
 const digest = (text: string) => createHash("sha256").update(text).digest("base64url");
-/** A room's name on this computer. The link cannot be told from it. */
+/** The id of a room on this computer. It does not reveal the link. */
 const idOf = (token: string) => digest(token).slice(0, 16);
 const folderOf = (id: string) => join(HOME, "folders", id);
-/** Not in the room's folder: whoever watches is to see what the room made, not a program in it. */
+/** Not in the room's folder: viewers have to see what the room recorded, and not what a program in it wrote. */
 const recordingOf = (id: string) => join(HOME, "recordings", id);
-/** Removes what a closed room left. */
 const forgetRoom = (id: string) => {
   for (const place of [folderOf(id), recordingOf(id)]) rmSync(place, { recursive: true, force: true });
 };
 
-/** An extension that the owner of this server put there. */
+/** The folder of an extension that the owner of this server installed. */
 function extensionFolder(name: string): string {
   const place = join(HOME, "extensions", name);
   if (!isLoginName(name) || !existsSync(join(place, "manifest.json")))
@@ -57,17 +56,17 @@ const problem = (status: number, error: string, headers?: Record<string, string>
 const done = () => new Response(null, { status: 204 });
 const notFound = () => problem(404, "Not found");
 const inputOf = ({ body }: Request) => (body ? new Response(body) : "ignore");
-/** Ends a program with the request it is for. */
+/** Ends a program when the request it serves is cancelled. */
 const endWith = ({ signal }: Request, { pid }: { pid: number }) =>
   signal.addEventListener("abort", () => stop(pid));
 
-/** Output as text while it is one, and from the first byte that is none in base64: {"out"} or {"out", "base64"}. */
+/** Yields {"out"} while the output is valid UTF-8, and {"out", "base64"} from the first invalid chunk on. */
 async function* encodeOutput(name: "out" | "err", from: ReadableStream<Uint8Array>): AsyncGenerator<object> {
   let isText = true;
   let rest: Buffer = Buffer.alloc(0);
   for await (const chunk of from) {
     const bytes: Buffer = Buffer.concat([rest, chunk]);
-    // A character may come in two pieces: up to three bytes wait for the next.
+    // A character may be split between two chunks, so up to three bytes wait for the next one.
     const lead = bytes.subarray(-3).findLastIndex((byte) => byte >= 0xc0);
     const end: number = isText && lead >= 0 ? bytes.length - Math.min(3, bytes.length) + lead : bytes.length;
     const whole: string = bytes.subarray(0, end).toString();
@@ -79,7 +78,7 @@ async function* encodeOutput(name: "out" | "err", from: ReadableStream<Uint8Arra
   if (rest.length) yield { [name]: rest.toString("base64"), base64: true };
 }
 
-/** Lines of JSON: what the command prints as it comes, and {"exit", "room"} last. */
+/** Responds with lines of JSON: the output of the command as it arrives, and {"exit", "room"} last. */
 function run(state: RoomState, command: string, request: Request): Response {
   const summary = summaryFrom(join(state.sandbox.folder, REQUEST_LOG));
   const child = startProgram(state, ["/bin/sh", "-c", command], inputOf(request), "pipe");
@@ -103,7 +102,7 @@ function run(state: RoomState, command: string, request: Request): Response {
 }
 
 type FileAccess = Pick<RoomState, "sandbox" | "home">;
-// Files are read and written as a program in the room would: what it cannot reach, these cannot either.
+// Files are read and written by a program in the sandbox, so these requests cannot reach more than such programs can.
 async function writeFile(room: FileAccess, path: string, request: Request): Promise<Response> {
   const write = 'mkdir -p "$(dirname "$1")" && cat > "$1"';
   const child = startProgram(room, ["/bin/sh", "-c", write, "sh", path], inputOf(request), "pipe");
@@ -111,14 +110,14 @@ async function writeFile(room: FileAccess, path: string, request: Request): Prom
   return (await child.exited) ? problem(409, (await new Response(child.stderr).text()).trim()) : done();
 }
 async function readFile(room: FileAccess, path: string, request: Request): Promise<Response> {
-  // Another kind of file, such as a pipe, may never end.
+  // Reading another kind of file, such as a named pipe, might never end.
   const read =
     'if [ -d "$1" ]; then ls -1p "$1"; elif [ -e "$1" ] && [ ! -f "$1" ]; then echo "$1: not a file" >&2; exit 1; else cat "$1"; fi';
   const child = startProgram(room, ["/bin/sh", "-c", read, "sh", path], "ignore", "pipe");
   endWith(request, child);
   const reader = child.stdout.getReader();
   const first = await reader.read();
-  // Nothing at all: an empty file, or none.
+  // No output at all: the file is empty or does not exist.
   if (first.done && (await child.exited)) {
     const why = (await new Response(child.stderr).text()).trim();
     const hint = "A download is there once it is complete: in Playwright, after `await download.failure()`";
@@ -136,11 +135,11 @@ async function readFile(room: FileAccess, path: string, request: Request): Promi
   return new Response(stream, { headers: { "content-type": "application/octet-stream" } });
 }
 
-/** The recording, at …/recording/ so that its pictures are beside it. */
+/** Serves the recording. Its URL ends in a slash, so that the relative paths of its pictures work. */
 function recording(id: string, name: string, url: URL): Response {
   if (!existsSync(recordingOf(id))) return problem(404, "This room has no recording");
   if (!name && !url.pathname.endsWith("/")) return Response.redirect(`${url.pathname}/`, 302);
-  // As it is now: the room may still be open.
+  // Generated for each request, because the room may still be open.
   if (name === TIMELINE_FILE)
     return new Response(timelineScript(join(folderOf(id), REQUEST_LOG)), {
       headers: { "content-type": "text/javascript" },
@@ -155,9 +154,9 @@ async function end(state: RoomState): Promise<Response> {
   return trouble ? Response.json({ trouble }) : done();
 }
 
-/** The folders of closed rooms, for as long as they are kept. */
+/** The folders of closed rooms, until their time to be kept is over. */
 class ClosedRooms {
-  /** Where programs are written down that read what a closed room left. */
+  /** The home folder for the programs that read the files of closed rooms. */
   readonly #home = join(HOME, "reading");
 
   constructor(private readonly keepDays: number) {
@@ -165,7 +164,7 @@ class ClosedRooms {
     this.#tidy();
     setInterval(() => this.#tidy(), HOUR_MS).unref();
   }
-  /** A folder's time is that of its log, which its room wrote last. */
+  /** Deletes old folders. The age is that of the log, because the room writes to it last. */
   #tidy(): void {
     const place = join(HOME, "folders");
     mkdirSync(place, { recursive: true, mode: 0o700 });
@@ -175,7 +174,7 @@ class ClosedRooms {
       if (Date.now() - mtimeMs > this.keepDays * 24 * HOUR_MS && !findRoom(homeOf(id))) forgetRoom(id);
     }
   }
-  /** To read only, whether its room is open, ending or closed. */
+  /** Read-only access, whether the room is open, ending or closed. */
   read(id: string, path: string, request: Request): Promise<Response> | Response {
     const folder = folderOf(id);
     if (!existsSync(folder)) return problem(404, "There is no such room");
@@ -184,7 +183,7 @@ class ClosedRooms {
   answer(id: string, action: string | undefined, path: string, { method }: Request): Response {
     const folder = folderOf(id);
     if (!existsSync(folder)) return problem(404, "There is no such room");
-    // Ending it again changes nothing. Only asking for its files does away with them, all of them.
+    // Ending a room again changes nothing. Its files are deleted only on request, and only all at once.
     if (method === "DELETE" && !action) return done();
     if (method === "DELETE" && action === "files" && path === "./") {
       forgetRoom(id);
@@ -195,15 +194,15 @@ class ClosedRooms {
   }
 }
 
-export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, keep }: ServerOptions) {
+export function serveRooms({ keys, host, port, address, rooms, allowsPrivate, keep }: ServerOptions) {
   const closedRooms = new ClosedRooms(keep);
-  /** Rooms on their way: they are not in the list yet. */
+  /** Rooms that are still opening, which are not in the list yet. */
   const opening = new Set<string>();
   const isKey = (request: Request) => {
     const given = digest(request.headers.get("authorization")?.replace(/^Bearer /i, "") ?? "");
     return keys.some((key) => timingSafeEqual(Buffer.from(given), Buffer.from(digest(key))));
   };
-  /** A proxy in front of this server may have taken the TLS off. */
+  /** A reverse proxy in front of this server may have terminated TLS. */
   const publicOrigin = ({ headers }: Request) =>
     `${headers.get("x-forwarded-proto") ?? "http"}://${headers.get("host")}`;
 
@@ -229,7 +228,9 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
         ...rest,
         ...extensionOptions,
         ...(recording && { recordingFolder: recordingOf(id) }),
-        ...{ folder, home: homeOf(id), mayBePrivate },
+        folder,
+        home: homeOf(id),
+        allowsPrivate,
       });
       const { page, refused, sandbox } = room;
       const link = `${address ?? publicOrigin(request)}/r/${token}`;
@@ -238,12 +239,12 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
         {
           link,
           browser: `${link.replace(/^http/, "ws")}/browser`,
-          // None yet if it takes long.
+          // Null if the page takes too long to load.
           page: page ?? null,
           refused,
-          // What to type for each: the variables of the room.
+          // The placeholder for each secret, from the environment variables of the room.
           secrets: Object.fromEntries(placeholders),
-          // Either somebody works in the room, or an extension does.
+          // No programs run in a room with an extension, so it needs the browser's address and no instructions.
           ...(extension
             ? { inside: sandbox.env.BROWSER }
             : { instructions: instructions(asked, "The run command", room) }),
@@ -252,14 +253,14 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
         { status: 201 },
       );
     } catch (error) {
-      // What was asked for is right, but its site or this computer does not give it.
+      // The request was valid, but the site or this computer could not fulfill it.
       return problem(502, (error as Error).message);
     } finally {
       opening.delete(id);
     }
   };
 
-  /** /rooms and /logins, for whoever has a key. */
+  /** Handles /rooms and /logins, for clients with a key. */
   const manage = async (request: Request, area: string, name?: string): Promise<Response> => {
     if (!isKey(request)) return problem(401, "Send the server's key: Authorization: Bearer …");
     const { method } = request;
@@ -281,7 +282,7 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
       : problem(409, "An open room has this login and will save it: end that first");
   };
 
-  /** What can be done with an open room, for whoever has its link. */
+  /** Handles requests to an open room, for clients with its link. */
   const use = (request: Request, state: RoomState, action: string | undefined, path: string, url: URL) => {
     const { method } = request;
     switch (`${method} ${action ?? ""}`) {
@@ -292,7 +293,7 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
       case "GET show":
         return liveViewPage();
       case "PUT files":
-        // Without the browser, which writing a file has no use for.
+        // Without the browser, because writing a file does not need it.
         return writeFile({ ...state, sandbox: { ...state.sandbox, browser: undefined } }, path, request);
       case "DELETE files":
         return problem(409, "The room is still open: end it first");
@@ -311,7 +312,7 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
     }
   };
 
-  return Bun.serve<Pipe>({
+  return Bun.serve<ForwardedConnection>({
     hostname: host,
     port,
     idleTimeout: 0,
@@ -330,7 +331,7 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
       if (!state) return closedRooms.answer(id, action, path, request);
       if (rest.length && action !== "files") return notFound();
       if (action === "browser" || action === "person") {
-        const data: Pipe = {
+        const data: ForwardedConnection = {
           address: action === "browser" ? state.ownerAddress : state.personAddress,
           early: [],
         };
@@ -339,8 +340,8 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
       }
       return use(request, state, action, path, url);
     },
-    websocket: websocketPipes(),
-    // An address with a wrong % in it, for one.
+    websocket: forwardWebSockets(),
+    // For example, a URL with an invalid percent encoding.
     error: (error) => problem(400, error.message),
   });
 }

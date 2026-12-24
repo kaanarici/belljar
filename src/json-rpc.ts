@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// JSON-RPC 2.0 on stdin and stdout, a message a line. A line that is wrong gets an answer that says so, and the next one
-// is read all the same.
+// JSON-RPC 2.0 on stdin and stdout, one message per line. An invalid line gets an error response, and the next line is
+// still read.
 
 type Id = number | string;
 export interface Call {
-  /** None for a notification, which gets no answer. */
+  /** Undefined for a notification, which gets no response. */
   readonly id?: Id;
   readonly method: string;
   readonly params: Readonly<Record<string, unknown>>;
@@ -19,7 +19,7 @@ const say = (id: Id | null, message: object) =>
   void process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, ...message })}\n`);
 const sayError = (id: Id | null, code: number, message: string) => say(id, { error: { code, message } });
 
-/** Undefined, and an answer that says why, if a line is no call. */
+/** Returns undefined if the line is not a valid call, and sends an error response that says why. */
 function parseCall(line: string): Call | undefined {
   let message: Partial<Call> | null;
   try {
@@ -36,7 +36,7 @@ function parseCall(line: string): Call | undefined {
   return { id, method, params: params && typeof params === "object" ? params : {} };
 }
 
-/** Answers calls until the input ends, several at once. `answer` gives undefined for a method that it does not know. */
+/** Answers calls until stdin ends, several at once. `answer` returns undefined for a method that it does not know. */
 export async function serveCalls(answer: (call: Call) => Promise<object | undefined>): Promise<void> {
   for await (const line of console) {
     if (!line.trim()) continue;

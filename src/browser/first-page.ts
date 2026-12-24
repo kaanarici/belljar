@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// The first page of a room, or why it cannot be had.
+// Loads the first page of a room, or reports why that failed.
 import { NOT_ALLOWED } from "../policy/allowlist.ts";
 import type { RequestLog } from "../storage/request-log.ts";
 import type { DevTools } from "./devtools.ts";
@@ -12,15 +12,15 @@ const WHERE = `document.readyState !== "loading" && location.href !== "about:bla
 export interface FirstPage {
   readonly url: string;
   readonly title: string;
-  /** What the site answered: 200, 404. */
+  /** The HTTP status of the response, such as 200 or 404. */
   readonly status?: number;
 }
 
-/** Goes to the first page and returns once it can be read, so that nobody comes into a room before it. Nothing if it
- * takes too long; an error if it cannot be had, as nobody can do anything with a page of Chrome's that says so. */
+/** Opens the first page and returns once it can be read, so that nobody uses the room before that. Returns undefined if
+ * it takes too long. Throws an error if the page cannot be loaded, because Chrome's own error page is of no use. */
 export async function goToFirst(
   devtools: DevTools,
-  /** The room's own with the page. */
+  /** The room's own session with the page. */
   sessionId: string | undefined,
   start: string,
   log: RequestLog,
@@ -37,15 +37,15 @@ export async function goToFirst(
     const { url, why } = log.lastRefused ?? {};
     if (why === NOT_ALLOWED)
       throw new Error(`${start} leads to ${url}, which is not a site of this room: allow it too`);
-    throw new Error(`${start} cannot be had: ${why ?? result.errorText}`);
+    throw new Error(`${start} cannot be opened: ${why ?? result.errorText}`);
   }
   let found = "";
   for (; !found && !result?.isDownload && Date.now() < until; await Bun.sleep(10)) {
-    // It fails while one document makes way for the next.
+    // This fails while one document is being replaced by the next.
     const evaluation = devtools
       .send<{ result: { value?: string } }>("Runtime.evaluate", { expression: WHERE }, sessionId)
       .catch(() => undefined);
-    // A page that is busy does not answer.
+    // A busy page does not respond.
     const answer = await Promise.race([evaluation, late]);
     found = answer?.result.value ?? "";
   }

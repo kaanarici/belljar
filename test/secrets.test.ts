@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Where a secret goes: into the right field of a request to the right address, written as that request writes things.
+// Where a secret goes: into the right field of a request to the right address, encoded as that request needs it.
 import { expect, test } from "bun:test";
 import { isSecretField, Secrets } from "../src/policy/secrets.ts";
 
@@ -11,7 +11,7 @@ const { PW = "" } = secrets.placeholders;
 const send = (body: string, type: string, url = `${SITE}/in`, by = secrets) =>
   by.inject({ url: new URL(url), headers: { "Content-Type": type }, body: Buffer.from(body), isWhole: true });
 
-test("a field for secrets is known by its name", () => {
+test("a field for secrets is recognized by its name", () => {
   const theirs =
     "password Passwd pw user[password] a.b.password password_confirmation passwordRepeat password2 j_password ctl00$Main$txtPassword contraseña şifre x-api-key Authorization access_token api_key current-password wpPassword pin";
   const others =
@@ -20,8 +20,8 @@ test("a field for secrets is known by its name", () => {
   expect(["", ...others.split(" ")].filter(isSecretField)).toEqual([]);
 });
 
-test("it is written as its form or its JSON writes things, and the rest of the request stays as it was", async () => {
-  // A number that JSON.parse would round, and a name that is there twice.
+test("a secret is encoded for its form or JSON body, and the rest of the request does not change", async () => {
+  // A number that JSON.parse would round, and a duplicate name.
   const json = `{"id": 9007199254740993, "a": 1, "a": 2, "password": "${PW}"}`;
   const inJson = await send(json, "application/json");
   expect(inJson.changes.body?.toString()).toBe(json.replace(PW, JSON.stringify(VALUE).slice(1, -1)));
@@ -41,7 +41,7 @@ test("it is written as its form or its JSON writes things, and the rest of the r
   const { changes } = await secrets.inject({ ...signIn, headers: { Authorization: basic(`ada:${PW}`) } });
   const sent = basic(`ada:${VALUE}`);
   expect(changes.headers).toEqual([{ name: "Authorization", value: sent }]);
-  // The value is packed in there: Chrome tells of it as it was sent, and a redirect would take it along.
+  // The value is base64-encoded here. Chrome reports the header as it was sent, and a redirect would repeat it.
   expect(secrets.redact(`authorization: ${sent}`)).toBe(`authorization: ${basic(`ada:${PW}`)}`);
   expect([secrets.leakIn("https://other.example", sent), secrets.leakIn(SITE, sent)]).toEqual([
     "PW",
@@ -49,15 +49,15 @@ test("it is written as its form or its JSON writes things, and the rest of the r
   ]);
 });
 
-test("in a comment, beside a comment or in no field at all the placeholder stays, and the reason names the field", async () => {
+test("the placeholder stays in a comment, next to a comment and outside any field, and the reason names the field", async () => {
   for (const body of [`{"comment":"${PW}"}`, `{"password":"${PW}","comment":"${PW}"}`]) {
     const { changes, withheld } = await send(body, "application/json");
     expect(changes).toEqual({});
     expect(withheld[0]).toContain(
-      "comment does not sound like one. If it is, --secret PW@https://shop.example/#comment",
+      "comment does not look like one. If it is, --secret PW@https://shop.example/#comment",
     );
   }
-  // Which of the two its site takes, nobody knows.
+  // It is unknown which of the two values the site uses.
   const twice = await send(`{"comment":"${PW}","comment":"x","password":"${PW}"}`, "application/json");
   expect(twice.changes).toEqual({});
   expect((await send(PW, "text/plain")).withheld[0]).toContain("this request has none");
@@ -71,13 +71,13 @@ test("in a comment, beside a comment or in no field at all the placeholder stays
   expect(changes.body).toBeDefined();
 });
 
-test("one that is too short to be told from other text is not taken, nor two of one name", () => {
+test("a secret that is too short to be told from other text is rejected, and so are two with the same name", () => {
   expect(() => new Secrets([{ name: "PIN", value: "12345", site: SITE }])).toThrow("PIN is shorter than 6");
   const twice = ["one-password", "another-one"].map((value) => ({ name: "PW", value, site: SITE }));
   expect(() => new Secrets(twice)).toThrow("There are two secrets with the name PW");
 });
 
-test("nothing leads up again out of the address that a secret is for", async () => {
+test("a path cannot use .. to get out of the address that a secret is for", async () => {
   const narrow = new Secrets([{ name: "PW", value: VALUE, site: `${SITE}/login/` }]);
   const isIn = async (path: string) => {
     const body = JSON.stringify({ password: narrow.placeholders.PW });
@@ -88,7 +88,7 @@ test("nothing leads up again out of the address that a secret is for", async () 
     expect([path, await isIn(path)]).toEqual([path, false]);
 });
 
-test("a real value on its way to another site is noticed, and is taken out of what Chrome says", () => {
+test("a real value on its way to another site is detected, and is removed from what Chrome reports", () => {
   const texts = [
     VALUE,
     JSON.stringify(VALUE),

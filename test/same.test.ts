@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// What a page or a script can do with plain Chrome it can do in a room: the same one tries it in both, and says the same.
+// Pages and scripts work in a room as they do in plain Chrome: the same code runs in both and has to report the same.
 import { afterAll, expect, test } from "bun:test";
 import { cpSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -133,12 +133,12 @@ const site = Bun.serve({
   websocket: { message: (socket, message) => void socket.send(message) },
 });
 const start = `http://127.0.0.1:${site.port}`;
-/** What does not work in plain Chrome either proves nothing. */
+/** The cases that failed. One that fails in plain Chrome too proves nothing. */
 const failures = (said: Record<string, string>) =>
   Object.entries(said).filter(([, word]) => /^(?:nothing in|failed)/.test(word));
 afterAll(() => site.stop(true));
 
-/** Runs in the page. Whatever does not answer in time says so, instead of holding up the others. */
+/** Runs in the page. A case that does not finish in time reports that, so that it does not block the others. */
 const tryAll = async () => {
   const post = (url: string, body: BodyInit) =>
     fetch(url, { method: "POST", body }).then((answer) => answer.text());
@@ -308,7 +308,7 @@ const tryAll = async () => {
     storage() {
       localStorage.setItem("a", "1");
       sessionStorage.setItem("b", "2");
-      // biome-ignore lint/suspicious/noDocumentCookie: that it works is what is tried
+      // biome-ignore lint/suspicious/noDocumentCookie: this tests that document.cookie works
       document.cookie = "c=3";
       return [localStorage.getItem("a"), sessionStorage.getItem("b"), /c=3/.test(document.cookie)].join();
     },
@@ -352,7 +352,7 @@ const tryAll = async () => {
     },
     about: () =>
       [navigator.webdriver, navigator.languages.length > 0, isSecureContext, devicePixelRatio].join(),
-    // Last, as it stands between the page and everything after it.
+    // Last, because it handles every later request of the page.
     async serviceWorker() {
       await navigator.serviceWorker.register("/service.js");
       await navigator.serviceWorker.ready;
@@ -361,7 +361,7 @@ const tryAll = async () => {
     },
   };
   const said: Record<string, string> = {};
-  // One after the other: some hear what others say.
+  // One after the other, because some cases would receive each other's messages.
   for (const [name, what] of Object.entries(cases))
     said[name] = await Promise.race([
       Promise.resolve()
@@ -376,7 +376,7 @@ for (const [name, options] of [
   ["a page", []],
   ["a page of a site that has a secret", ["--secret", `WORD@${start}`]],
 ] as const)
-  test(`${name} can do in a room what it can in plain Chrome`, async () => {
+  test(`${name} can do in a room what it can do in plain Chrome`, async () => {
     const { folder, run } = person(join(base, options.length ? "secret" : "plain"), {
       WORD: "a-word-for-this-site",
     });
@@ -406,7 +406,7 @@ await page.goto("${start}/?isolated"); said.isolated = await page.evaluate(() =>
     expect(failures(plain)).toEqual([]);
   }, 60_000);
 
-test("a script can do in a room what it can with plain Chrome", async () => {
+test("a script can do in a room what it can do with plain Chrome", async () => {
   const inPlain = async () => {
     const folder = join(base, "by-itself");
     mkdirSync(folder);
@@ -433,7 +433,7 @@ console.log(JSON.stringify(await tryScripts(page, "${start}", "."))); process.ex
   expect(failures(plain)).toEqual([]);
 }, 90_000);
 
-test("a page behind another goes on as fast, also while no program is there", async () => {
+test("a page in the background runs at full speed, even when no program is connected", async () => {
   const { folder, run } = person(join(base, "behind"));
   await run("open", start);
   writeFileSync(
@@ -446,7 +446,7 @@ await (await context.newPage()).bringToFront(); process.exit();`,
   await run("run", "bun", "a.mjs");
   const said = await pace.promise;
   expect(said.get("seen")).toBe("hidden");
-  // Chrome gives a page that it holds back one timer a second.
+  // Chrome limits a page that it throttles to one timer per second.
   expect(Number(said.get("ms"))).toBeLessThan(10_000);
   await run("close");
 }, 60_000);

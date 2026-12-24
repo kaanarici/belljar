@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// What the tests share: a place of their own, and the command line in it as people use it.
+// What the tests share: temporary folders, and the command line as people use it.
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +8,7 @@ import type { RoomState } from "../src/supervision/rooms.ts";
 export const CLI = join(import.meta.dir, "../src/cli.ts");
 
 export const bases: string[] = [];
-/** A new folder that goes when the tests have run. */
+/** Creates a folder that is deleted after the tests. */
 export function newBase(): string {
   const base = realpathSync(mkdtempSync(join(tmpdir(), "belljar-")));
   bases.push(base);
@@ -21,7 +21,7 @@ export interface Said {
   readonly err: string;
 }
 
-/** The command line in a folder, with a home for its rooms that is this folder's alone unless one is given. */
+/** The command line in a folder. Unless `env` sets BELLJAR_HOME, the folder gets its own. */
 export function person(folder: string, env: Record<string, string> = {}) {
   mkdirSync(folder, { recursive: true });
   const home = env.BELLJAR_HOME ?? `${folder}-home`;
@@ -46,11 +46,11 @@ export function person(folder: string, env: Record<string, string> = {}) {
   return {
     folder,
     home,
-    /** Starts a command and leaves it to the test. */
+    /** Starts a command and returns its process. */
     start,
-    /** What a command says, whether it succeeds or not. */
+    /** Runs a command and returns its output, whether it succeeds or not. */
     cli,
-    /** The output of a command that has to succeed. */
+    /** Runs a command that has to succeed, and returns its output. */
     async run(...args: string[]): Promise<string> {
       const { code, out, err } = await cli(...args);
       if (code) throw new Error(`belljar ${args.join(" ")}\n${out}\n${err}`);
@@ -59,7 +59,7 @@ export function person(folder: string, env: Record<string, string> = {}) {
     rooms,
     state: (): RoomState =>
       JSON.parse(readFileSync(join(home, "rooms", rooms()[0] ?? "", "room.json"), "utf8")),
-    // biome-ignore lint/suspicious/noExplicitAny: entries of many shapes
+    // biome-ignore lint/suspicious/noExplicitAny: entries have different fields
     record: (): any[] =>
       readFileSync(join(folder, "requests.jsonl"), "utf8")
         .split("\n")

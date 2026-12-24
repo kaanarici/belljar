@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// A site that cannot be had is said so when the room is opened, and never passes for a page.
+// A site that cannot be loaded is reported when the room is opened, and is never mistaken for a page.
 import { afterAll, expect, test } from "bun:test";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -52,19 +52,19 @@ const nobody = `http://127.0.0.1:${closed.port}/`;
 closed.stop(true);
 
 test.each([
-  ["nobody answers", nobody, `${nobody} cannot be had: connect ECONNREFUSED`],
+  ["nothing listens at the address", nobody, `${nobody} cannot be opened: connect ECONNREFUSED`],
   [
-    "its certificate is not trusted",
+    "the certificate is not trusted",
     `https://127.0.0.1:${untrusted.port}/`,
-    "cannot be had: net::ERR_CERT_AUTHORITY_INVALID",
+    "cannot be opened: net::ERR_CERT_AUTHORITY_INVALID",
   ],
   [
-    "it leads to a site that is not listed",
+    "it redirects to an unlisted site",
     `${at}/away`,
     `${at}/away leads to http://127.0.0.1:${other.port}/www, which is not a site of this room: allow it too`,
   ],
 ])(
-  "no room where %s, and the reason",
+  "a room does not open if %s, and the error says why",
   async (name, start, reason) => {
     expect(stdout.length).toBeGreaterThan(0);
     const { cli, rooms } = person(join(base, name.replaceAll(" ", "-")));
@@ -76,14 +76,14 @@ test.each([
   20_000,
 );
 
-test("a page that is an error of the site's is a page, and its status is said", async () => {
+test("an error page of the site's own opens like any page, and its status is reported", async () => {
   const { run, state } = person(join(base, "missing"));
   expect(await run("open", `${at}/missing`)).toContain(`${at}/missing, "Not here", which answered 404.`);
   expect(state().page).toEqual({ url: `${at}/missing`, title: "Not here", status: 404 });
   await run("close");
 }, 20_000);
 
-test("a page that is too busy to answer holds nobody up for long", async () => {
+test("a page that is too busy to respond does not delay the opening for long", async () => {
   const { run } = person(join(base, "busy"));
   const before = performance.now();
   expect(await run("open", `${at}/busy`)).toContain(
@@ -93,7 +93,7 @@ test("a page that is too busy to answer holds nobody up for long", async () => {
   await run("close");
 }, 30_000);
 
-test("an address that is a file opens a room all the same", async () => {
+test("a room opens even if its start address is a file", async () => {
   const { run } = person(join(base, "file"));
   expect(await run("open", `${at}/file`)).toContain(
     `The browser is on its way to ${at}/file: that takes long, or is a file.`,
@@ -101,7 +101,7 @@ test("an address that is a file opens a room all the same", async () => {
   await run("close");
 }, 20_000);
 
-test("a page that shows an alert or asks something keeps nobody out, and a program can still answer it", async () => {
+test("a page with an open dialog does not block programs, and a program can still answer the dialog", async () => {
   const { folder, run, state } = person(join(base, "asks"));
   const script = (code: string) => {
     writeFileSync(join(folder, "a.mjs"), `import { page } from "belljar"; ${code}`);
@@ -111,7 +111,7 @@ test("a page that shows an alert or asks something keeps nobody out, and a progr
   expect(state().page).toEqual({ url: `${at}/asks`, title: "said false", status: 200 });
   const answered = `page.on("dialog", (one) => one.accept()); await page.reload(); console.log(await page.title());`;
   expect(await script(answered)).toBe("said true");
-  // While nobody is there, and by a program that ends with the question still open.
+  // A dialog that opens while nobody is connected, and one that is still open when its program exits.
   expect(await script(`await page.evaluate(() => { setTimeout(ask, 1500); }); console.log("left");`)).toBe(
     "left",
   );
@@ -122,7 +122,7 @@ test("a page that shows an alert or asks something keeps nobody out, and a progr
   expect(await script("console.log(await page.title());")).toBe("said false");
 }, 40_000);
 
-test("whoever opens a room hears which sites its first page asked for in vain", async () => {
+test("opening a room reports which sites its first page requested but could not reach", async () => {
   const { cli, run, state } = person(join(base, "parts"));
   const menu = `http://localhost:${site.port}`;
   const { err } = await cli("open", `${at}/parts`);
