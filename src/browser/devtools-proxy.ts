@@ -113,7 +113,10 @@ class Connection {
     private readonly holders: Holders,
     private readonly client: Bun.ServerWebSocket<unknown>,
   ) {
-    this.#chrome = new WebSocket(options.chrome);
+    // Chrome would agree to compress every message, but within one computer that takes longer than it saves.
+    const plain = { perMessageDeflate: false } satisfies Bun.WebSocketOptions;
+    // The types of the DOM, which the tests need, do not know Bun's options.
+    this.#chrome = new WebSocket(options.chrome, plain as never);
     this.#chrome.onopen = () => {
       for (const message of this.#early.splice(0)) this.#chrome.send(message);
     };
@@ -142,6 +145,7 @@ class Connection {
         const why = whyRefused({ method, params, isForBrowser, hasExtension: this.options.hasExtension });
         if (why) throw new Error(why);
         if (method === "Target.attachToBrowserTarget") this.#attaching.add(id);
+        // Written anew, so that Chrome cannot read a malformed message differently from how it was checked.
         const command = { id, sessionId, method, params: await this.#adjust(method, params) };
         this.#send(JSON.stringify(command));
       } catch (error) {
