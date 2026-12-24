@@ -21,8 +21,12 @@ const site = Bun.serve({
     }),
 });
 
-async function hasStarted(at: string) {
-  for (let i = 0; i < 100 && !(await fetch(at).catch(() => undefined)); i++) await Bun.sleep(100);
+async function hasStarted(name: string, at: string) {
+  for (let i = 0; i < 100; i++) {
+    if (await fetch(at).catch(() => undefined)) return;
+    await Bun.sleep(100);
+  }
+  throw new Error(`The server did not start: ${await Bun.$`docker logs ${name} 2>&1`.text()}`);
 }
 /** Runs the command in the README under another name and port, and with `--private`, for a site of this computer. */
 async function container(name: string, port: number, data = ["-v", `${name}:/data`]) {
@@ -38,7 +42,7 @@ async function container(name: string, port: number, data = ["-v", `${name}:/dat
     .split(/[\s\\]+/);
   await docker(run, ...options, ...data, "--name", name, image as string, "--private");
   const at = `http://127.0.0.1:${port}`;
-  await hasStarted(at);
+  await hasStarted(name, at);
   const open = async (more: object = {}) => {
     const body = JSON.stringify({ start, ...more });
     const answer = await fetch(`${at}/rooms`, { method: "POST", headers, body });
@@ -64,7 +68,7 @@ test.skipIf(!image)(
 
     await docker("stop", "belljar-kept");
     await docker("start", "belljar-kept");
-    await hasStarted(at);
+    await hasStarted("belljar-kept", at);
     const get = async (path: string) => (await fetch(`${at}/${path}`, { headers })).json();
     expect(await get("logins")).toEqual({ logins: ["night"] });
     expect(await get("rooms/closed")).toMatchObject({
@@ -78,7 +82,7 @@ test.skipIf(!image)(
 test.skipIf(!image)(
   "a full disk is named as the reason why no room opens",
   async () => {
-    const { open } = await container("belljar-full", 28_791, ["--tmpfs", "/data:size=100m"]);
+    const { open } = await container("belljar-full", 28_791, ["--tmpfs", "/data:size=100m,mode=1777"]);
     expect((await open()).error).toMatch(/^The disk is full: \d+ MB are left/);
     expect(await docker("logs", "belljar-full")).toContain('"event":"not opened"');
   },
