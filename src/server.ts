@@ -7,9 +7,10 @@ import { join } from "node:path";
 import { aboutRoom } from "./about.ts";
 import { type Asked, readAsked } from "./asked.ts";
 import { HOME } from "./home.ts";
+import { makePlace, startProgram, stop } from "./programs.ts";
 import { sinceThen } from "./record.ts";
+import { RECORD } from "./room.ts";
 import { endRoom, findRoom, homeOf, type RoomState, startRoom } from "./rooms.ts";
-import { inRoom, type ShellOptions } from "./shell.ts";
 import { type Pipe, pipes, showPage } from "./show.ts";
 
 export interface ServerOptions {
@@ -42,25 +43,17 @@ const say = (status: number, error: string) => Response.json({ error }, { status
 const askedAt = ({ headers }: Request) =>
   `${headers.get("x-forwarded-proto") ?? "http"}://${headers.get("host")}`;
 
-/** Starts a program in the room with what is sent as its input. It ends with the request at the latest. */
-function start(shell: ShellOptions, command: readonly string[], request: Request, more?: AbortSignal) {
-  const { command: whole, env } = inRoom(shell, command);
-  return Bun.spawn(whole, {
-    cwd: shell.folder,
-    env,
-    stdin: request.body ? new Response(request.body) : "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-    signal: more ? AbortSignal.any([request.signal, more]) : request.signal,
-  });
-}
+const inputOf = ({ body }: Request) => (body ? new Response(body) : "ignore");
+/** Ends a program with the request it is for. */
+const endWith = ({ signal }: Request, { pid }: { pid: number }) =>
+  signal.addEventListener("abort", () => stop(pid));
 
 /** Lines of JSON: {"out"} and {"err"} as they come, {"exit", "room"} last. */
 function run(state: RoomState, command: string, request: Request): Response {
-  const recordFile = join(state.shell.folder, "record.jsonl");
+  const recordFile = join(state.shell.folder, RECORD);
   const size = statSync(recordFile).size;
-  const end = AbortSignal.timeout(Math.max(1, state.until - Date.now()));
-  const child = start(state.shell, ["/bin/sh", "-c", command], request, end);
+  const child = startProgram(state, ["/bin/sh", "-c", command], inputOf(request), "pipe");
+  endWith(request, child);
   const lines = new ReadableStream<string>({
     async start(to) {
       const pass = async (name: "out" | "err", from: ReadableStream<Uint8Array>) => {
@@ -73,7 +66,7 @@ function run(state: RoomState, command: string, request: Request): Response {
       to.enqueue(`${JSON.stringify({ exit, room: sinceThen(recordFile, size, state.until) })}\n`);
       to.close();
     },
-    cancel: () => child.kill("SIGKILL"),
+    cancel: () => stop(child.pid),
   });
   return new Response(lines.pipeThrough(new TextEncoderStream()), {
     headers: { "content-type": "application/x-ndjson" },
@@ -81,22 +74,18 @@ function run(state: RoomState, command: string, request: Request): Response {
 }
 
 /** Files are read and written as a program in the room would: what it cannot reach, this cannot either. */
-async function files(shell: ShellOptions, path: string, request: Request): Promise<Response> {
+async function files(room: Pick<RoomState, "shell" | "home">, path: string, request: Request) {
   if (request.method === "PUT") {
-    const child = start(
-      shell,
-      ["/bin/sh", "-c", 'mkdir -p "$(dirname "$1")" && cat > "$1"', "sh", path],
-      request,
-    );
+    const write = 'mkdir -p "$(dirname "$1")" && cat > "$1"';
+    const child = startProgram(room, ["/bin/sh", "-c", write, "sh", path], inputOf(request), "pipe");
+    endWith(request, child);
     return (await child.exited)
       ? say(409, (await new Response(child.stderr).text()).trim())
       : new Response(null, { status: 204 });
   }
-  const child = start(
-    shell,
-    ["/bin/sh", "-c", 'if [ -d "$1" ]; then ls -1p "$1"; else cat "$1"; fi', "sh", path],
-    request,
-  );
+  const read = 'if [ -d "$1" ]; then ls -1p "$1"; else cat "$1"; fi';
+  const child = startProgram(room, ["/bin/sh", "-c", read, "sh", path], "ignore", "pipe");
+  endWith(request, child);
   const reader = child.stdout.getReader();
   const first = await reader.read();
   // Nothing at all: an empty file, or none.
@@ -109,17 +98,22 @@ async function files(shell: ShellOptions, path: string, request: Request): Promi
         if (done) to.close();
         else to.enqueue(value);
       },
-      cancel: () => child.kill("SIGKILL"),
+      cancel: () => stop(child.pid),
     }),
     { headers: { "content-type": "application/octet-stream" } },
   );
+}
+
+async function end(state: RoomState): Promise<Response> {
+  const trouble = await endRoom(state);
+  return trouble ? Response.json({ trouble }) : new Response(null, { status: 204 });
 }
 
 /** The film, at …/film/ so that its pictures are beside it. */
 function film(id: string, name: string, url: URL): Response {
   if (!existsSync(filmOf(id))) return say(404, "This room has no film");
   if (!name && !url.pathname.endsWith("/")) return Response.redirect(`${url.pathname}/`, 302);
-  if (name === "record.jsonl") return new Response(Bun.file(join(folderOf(id), name)));
+  if (name === RECORD) return new Response(Bun.file(join(folderOf(id), name)));
   if (!/^(?:\d+\.jpg|\w+\.js)?$/.test(name)) return say(404, "Not found");
   return new Response(Bun.file(join(filmOf(id), name || "index.html")));
 }
@@ -142,12 +136,15 @@ export function serveRooms({ key, host, port, address, rooms, mayBePrivate, keep
     const place = join(HOME, "folders");
     mkdirSync(place, { recursive: true, mode: 0o700 });
     for (const id of readdirSync(place)) {
-      const record = statSync(join(place, id, "record.jsonl"), { throwIfNoEntry: false });
+      const record = statSync(join(place, id, RECORD), { throwIfNoEntry: false });
       const { mtimeMs } = record ?? statSync(join(place, id));
       if (Date.now() - mtimeMs > keep * DAY_MS && !findRoom(homeOf(id))) forget(id);
     }
   };
   tidy();
+  /** Where programs are written down that read what a closed room left. */
+  const reading = join(HOME, "reading");
+  makePlace(reading);
   setInterval(tidy, 3_600_000).unref();
   /** Rooms on their way: they are not in the list yet. */
   const opening = new Set<string>();
@@ -206,8 +203,7 @@ export function serveRooms({ key, host, port, address, rooms, mayBePrivate, keep
         if (method === "POST") return open(request);
         const state = method === "DELETE" && findRoom(homeOf(name));
         if (!state) return say(404, "No such room");
-        await endRoom(state);
-        return new Response(null, { status: 204 });
+        return end(state);
       }
       if (area !== "r") return say(404, "Not found");
       const id = idOf(name);
@@ -219,7 +215,7 @@ export function serveRooms({ key, host, port, address, rooms, mayBePrivate, keep
         if (!existsSync(folder)) return say(404, "There is no such room");
         // What it left can be read, and be done with.
         if (what === "files" && method === "GET")
-          return files({ folder, readOnly: [folder], env: {} }, path, request);
+          return files({ shell: { folder, readOnly: [folder], env: {} }, home: reading }, path, request);
         if (what || method !== "DELETE") return say(410, "This room is closed. Its files can still be read");
         forget(id);
         return new Response(null, { status: 204 });
@@ -233,11 +229,11 @@ export function serveRooms({ key, host, port, address, rooms, mayBePrivate, keep
       }
       if (what === "run" && method === "POST")
         return run(state, url.searchParams.get("command") ?? "", request);
-      if (what === "files") return files({ ...state.shell, browser: undefined }, path, request);
+      if (what === "files")
+        return files({ ...state, shell: { ...state.shell, browser: undefined } }, path, request);
       if (what || !/^(?:GET|DELETE)$/.test(method)) return say(404, "Not found");
       if (method === "GET") return Response.json({ until: new Date(state.until).toISOString() });
-      await endRoom(state);
-      return new Response(null, { status: 204 });
+      return end(state);
     },
     websocket: pipes(),
     // An address with a wrong % in it, for one.

@@ -71,6 +71,3 @@ export function isPrivateOrReservedIp(raw: string): boolean {
   const isNat64 = Buffer.from(bytes.subarray(0, 12)).toString("hex") === "0064ff9b0000000000000000";
   return reserved(isNat64 ? bytes.subarray(12).join(".") : bare(raw));
 }
-
-export const formatAuthorityHost = (host: string): string =>
-  host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;

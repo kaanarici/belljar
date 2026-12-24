@@ -3,9 +3,10 @@
 // tool, which runs a command in the room. Whoever writes the assistant's settings decides what the room is.
 import { statSync } from "node:fs";
 import { join } from "node:path";
+import { startProgram, stop } from "./programs.ts";
 import { sinceThen } from "./record.ts";
-import type { RoomState } from "./rooms.ts";
-import { inRoom } from "./shell.ts";
+import { RECORD } from "./room.ts";
+import { endRoom, findRoom, type RoomState } from "./rooms.ts";
 
 const VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_SECONDS = 120;
@@ -34,14 +35,11 @@ const shorten = (text: string) =>
 
 async function run(state: RoomState, line: string, seconds: number, signal: AbortSignal) {
   const { folder } = state.shell;
-  const recordFile = join(folder, "record.jsonl");
+  const recordFile = join(folder, RECORD);
   const { size } = statSync(recordFile);
-  const { command, env } = inRoom(state.shell, ["/bin/sh", "-c", line]);
   const limit = AbortSignal.timeout(seconds * 1000);
-  const child = Bun.spawn(command, {
-    ...{ cwd: folder, env, stdin: "ignore", stdout: "pipe", stderr: "pipe", killSignal: "SIGKILL" },
-    signal: AbortSignal.any([signal, limit]),
-  });
+  const child = startProgram(state, ["/bin/sh", "-c", line], "ignore", "pipe");
+  AbortSignal.any([signal, limit]).addEventListener("abort", () => stop(child.pid));
   const [out, err] = await Promise.all([
     new Response(child.stdout).arrayBuffer().then(Buffer.from),
     new Response(child.stderr).text(),
@@ -68,9 +66,23 @@ async function run(state: RoomState, line: string, seconds: number, signal: Abor
   };
 }
 
-/** Answers until its input ends. The room is opened when it is first needed. */
+/** Answers until its input ends. The room is opened when it is first needed, and is this one's alone. */
 export async function serveMcp(open: () => Promise<RoomState>, about: string): Promise<void> {
-  let room: Promise<RoomState> | undefined;
+  /** The last room there was. */
+  let last: RoomState | undefined;
+  let entering: Promise<RoomState> | undefined;
+  const isOpen = ({ home, pid }: RoomState) => findRoom(home)?.pid === pid;
+  /** The room there is, or a new one if it failed. One whose time was over stays over. */
+  const enter = async (): Promise<RoomState> => {
+    if (last && isOpen(last)) return last;
+    if (last && Date.now() >= last.until) throw new Error("The room is closed: its minutes are over");
+    // Several commands may come at once, before there is one.
+    entering ??= open().finally(() => {
+      entering = undefined;
+    });
+    last = await entering;
+    return last;
+  };
   const running = new Map<number | string, AbortController>();
   const tool = {
     name: "run",
@@ -102,14 +114,11 @@ export async function serveMcp(open: () => Promise<RoomState>, about: string): P
         const { command, seconds = DEFAULT_SECONDS } = params.arguments ?? {};
         if (params.name !== tool.name || !command)
           throw new Error('The one tool is "run", and it takes a "command"');
-        const stop = new AbortController();
-        running.set(id, stop);
+        const cancelled = new AbortController();
+        running.set(id, cancelled);
         try {
-          room ??= open();
-          return await run(await room, command, seconds, stop.signal);
+          return await run(await enter(), command, seconds, cancelled.signal);
         } catch (error) {
-          // It may open the next time: a site can come back.
-          room = undefined;
           return { content: [{ type: "text", text: (error as Error).message }], isError: true };
         } finally {
           running.delete(id);
@@ -132,4 +141,7 @@ export async function serveMcp(open: () => Promise<RoomState>, about: string): P
       (error) => say({ id, error: { code: -32602, message: error.message } }),
     );
   }
+  // When the assistant ends without a word instead, the room notices by itself.
+  await entering?.catch(() => {});
+  if (last && isOpen(last)) await endRoom(last);
 }

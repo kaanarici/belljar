@@ -4,7 +4,7 @@ import type { RoomOptions } from "./room.ts";
 import type { RoomState } from "./rooms.ts";
 
 export function aboutRoom(
-  { start, allow, secrets = [] }: Pick<RoomOptions, "start" | "allow" | "secrets">,
+  { start, allow, readOnly, secrets = [] }: Pick<RoomOptions, "start" | "allow" | "readOnly" | "secrets">,
   how: string,
   page?: RoomState["page"],
 ): string {
@@ -22,6 +22,8 @@ In a script, import { page } from "belljar" is the browser's Playwright page; $B
 else. The browser stays as you leave it between runs.`,
     `It reaches ${reach}, and only the browser does: a script's own fetch or
 page.request goes nowhere, a fetch inside the page does. Files outside the folder do not exist in there.`,
+    readOnly &&
+      "This room only reads: a POST, PUT, PATCH or DELETE does not leave it, nor does a WebSocket open.",
     names &&
       `Secrets: ${names}. The variable holds a stand-in: use it like the real value, which is put in on its way out.`,
     `record.jsonl has every request the browser sent and what the site said to each write, also from before you came.`,

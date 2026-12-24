@@ -2,12 +2,13 @@
 // The door: every request of the browser stops here last before the network, whoever made it: page, worker, frame,
 // beacon or a script's own interceptor. It is refused or written down, and gets its secrets.
 import type { Line, Params } from "./line.ts";
-import { NOT_A_SITE, type RoomRecord } from "./record.ts";
+import { NOT_A_SITE, READS, type RoomRecord } from "./record.ts";
 import type { StandIns } from "./secrets.ts";
 import type { Sites } from "./sites.ts";
 
 interface Paused {
   readonly requestId: string;
+  /** The same request as Chrome's Network events name it. */
   readonly networkId?: string;
   readonly redirectedRequestId?: string;
   readonly resourceType: string;
@@ -16,16 +17,19 @@ interface Paused {
     readonly method: string;
     readonly headers: Record<string, string>;
     readonly hasPostData?: boolean;
-    readonly postData?: string;
     readonly postDataEntries?: readonly { readonly bytes?: string }[];
   };
   readonly responseStatusCode?: number;
   readonly responseErrorReason?: string;
   readonly responseHeaders?: readonly { readonly name: string; readonly value: string }[];
 }
+interface Body {
+  readonly body: string;
+  readonly base64Encoded: boolean;
+}
 
+export const READ_ONLY = "this room only reads";
 const HARMLESS = /^(?:about|data|blob):/;
-const READS = /^(?:GET|HEAD|OPTIONS)$/;
 /** They may never end, so they cannot be looked through first. */
 const STREAM = /^(?:text\/event-stream|application\/(?:x-ndjson|jsonl|x-jsonlines|stream\+json|grpc))/i;
 const TEXT = /^(?:text\/|application\/(?:[\w.+-]*(?:json|xml|javascript)))/i;
@@ -34,10 +38,17 @@ const SHOWN =
   /^(?:text\/(?:html|plain|xml|css|javascript)|application\/(?:json|xml|xhtml\+xml|javascript))\b/i;
 /** More than this is not held in memory to be looked through. */
 const MAX_LOOK = 64 * 1024 * 1024;
-const bytes = (text: string) => Buffer.from(text, "latin1").toString("base64");
+const toBytes = (text: string) => Buffer.from(text, "latin1").toString("base64");
+/** One character per byte, so that nothing changes but the secret. */
+const fromBody = ({ body, base64Encoded }: Body) =>
+  Buffer.from(body, base64Encoded ? "base64" : "utf8").toString("latin1");
+const toText = (latin1: string) => Buffer.from(latin1, "latin1").toString();
 
 export class Door {
+  /** Requests whose answer stops here too, and their numbers in the record; 0 for one whose answer is not kept. */
   readonly #open = new Map<string, number>();
+  /** Answers on their way to a page, whose text is to be kept. */
+  readonly #texts = new Map<string, number>();
 
   constructor(
     private readonly line: Line,
@@ -46,6 +57,8 @@ export class Door {
     private readonly record: RoomRecord,
     /** Why nothing may leave any more, if so. */
     private readonly spent: () => string | undefined,
+    /** Whether it may look only. */
+    private readonly isReadOnly: boolean,
   ) {}
 
   onPaused(params: Params): void {
@@ -53,10 +66,11 @@ export class Door {
     const isAnswer = paused.responseStatusCode !== undefined || paused.responseErrorReason !== undefined;
     (isAnswer ? this.#comeIn(paused) : this.#goOut(paused)).catch(() =>
       // The page was closed meanwhile, or Chrome does not take the change: then nothing goes.
-      this.line
-        .send("Fetch.failRequest", { requestId: paused.requestId, errorReason: "Aborted" })
-        .catch(() => {}),
+      this.#stop(paused.requestId, "Aborted").catch(() => {}),
     );
+  }
+  #stop(requestId: string, errorReason: string): Promise<unknown> {
+    return this.line.send("Fetch.failRequest", { requestId, errorReason });
   }
 
   async #goOut({ requestId, request, redirectedRequestId }: Paused): Promise<void> {
@@ -66,26 +80,27 @@ export class Door {
     const url = new URL(request.url);
     const { origin } = url;
     const parts = (request.postDataEntries ?? []).map(({ bytes }) => bytes);
-    // Latin-1 keeps every byte as it is.
     const body = parts.map((part) => Buffer.from(part ?? "", "base64").toString("latin1")).join("");
-    const text = Buffer.from(body, "latin1").toString();
+    const text = toText(body);
     const all = `${url.href}\n${Object.values(headers).join("\n")}\n${text}`;
     const why =
       this.spent() ??
       (this.sites.allowsUrl(url) ? undefined : NOT_A_SITE) ??
+      (this.isReadOnly && !READS.test(method) ? READ_ONLY : undefined) ??
       // A redirect takes the filled body along.
       (this.secrets.leaks(origin, all) ? "a secret may not go there" : undefined);
     const shown = this.secrets.hide(url.href);
     if (why) {
       this.record.held(method, shown, why);
-      return void (await this.line.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }));
+      return void (await this.#stop(requestId, "BlockedByClient"));
     }
     const change: Params = {};
     if (!redirectedRequestId) {
       const type = Object.entries(headers).find(([name]) => name.toLowerCase() === "content-type")?.[1];
       const filled = this.secrets.fill(url, body, type);
       // Parts without bytes are files, which would be lost.
-      if (filled !== undefined && parts.every((part) => part !== undefined)) change.postData = bytes(filled);
+      if (filled !== undefined && parts.every((part) => part !== undefined))
+        change.postData = toBytes(filled);
       const address = this.secrets.fillAddress(url);
       if (address) change.url = address;
       const own = Object.entries(headers).map(([name, value]) => ({
@@ -107,60 +122,76 @@ export class Door {
     await this.line.send("Fetch.continueRequest", { requestId, interceptResponse, ...change });
   }
 
-  async #comeIn({
-    requestId,
-    request,
-    responseStatusCode,
-    responseErrorReason,
-    responseHeaders = [],
-    resourceType,
-  }: Paused): Promise<void> {
+  async #comeIn(paused: Paused): Promise<void> {
+    const { requestId, networkId, request, responseHeaders = [], resourceType } = paused;
+    const { responseStatusCode: status, responseErrorReason } = paused;
     const n = this.#open.get(requestId);
     this.#open.delete(requestId);
-    if (responseErrorReason !== undefined || responseStatusCode === undefined) {
+    if (responseErrorReason !== undefined || status === undefined) {
       if (n) this.record.answered(n, `none: ${responseErrorReason}`);
       return void (await this.line.send("Fetch.continueRequest", { requestId }));
     }
     const header = (wanted: string) =>
       responseHeaders.find(({ name }) => name.toLowerCase() === wanted)?.value ?? "";
     const type = header("content-type");
-    const isEmpty = /^(?:204|205|3..)$/.test(String(responseStatusCode));
-    const isNeeded = this.secrets.isNeeded(new URL(request.url).origin);
+    // Before its text, which may be long in coming, or never come.
+    if (n) this.record.answered(n, status, this.secrets.hide(header("location")));
+    const isEmpty = /^(?:204|205|3..)$/.test(String(status));
+    if (isEmpty || STREAM.test(type) || !this.secrets.isNeeded(new URL(request.url).origin)) {
+      if (n && networkId && TEXT.test(type)) this.#texts.set(networkId, n);
+      return void (await this.#pass(requestId, status, responseHeaders));
+    }
     // A link that saves its target asks without this header, which every visit to a page has.
     const isVisit = "Upgrade-Insecure-Requests" in request.headers && SHOWN.test(type);
     const isFile =
       resourceType === "Document" && (!isVisit || /^\s*attachment/i.test(header("content-disposition")));
     // A file may be of any size, and one of unknown size is not held in memory either.
-    const isLarge = Number(header("content-length") || (isFile ? Number.POSITIVE_INFINITY : 0)) > MAX_LOOK;
-    if (isLarge && isNeeded && !isFile) {
+    if (Number(header("content-length") || (isFile ? Number.POSITIVE_INFINITY : 0)) > MAX_LOOK) {
+      if (isFile) return void (await this.line.send("Fetch.continueRequest", { requestId }));
       const why = "too large to be looked through for secrets: save it as a file";
       this.record.held(request.method, this.secrets.hide(request.url), why);
-      return void (await this.line.send("Fetch.failRequest", {
-        requestId,
-        errorReason: "BlockedByResponse",
-      }));
+      return void (await this.#stop(requestId, "BlockedByResponse"));
     }
-    const isRead = !isEmpty && !isLarge && !STREAM.test(type) && (isNeeded || TEXT.test(type));
-    const reply = isRead
-      ? await this.line.send<{ body: string; base64Encoded: boolean }>("Fetch.getResponseBody", { requestId })
-      : undefined;
-    // One character per byte, so that nothing changes but the secret.
-    const body = reply && Buffer.from(reply.body, reply.base64Encoded ? "base64" : "utf8").toString("latin1");
-    const seen = body && this.secrets.hide(body);
-    if (n) {
-      const text = TEXT.test(type) && seen ? Buffer.from(seen, "latin1").toString() : "";
-      this.record.answered(n, responseStatusCode, text || header("location"));
-    }
-    const isHidden = responseHeaders.some(({ value }) => this.secrets.hide(value) !== value);
-    if (seen === body && !isHidden)
+    const body = fromBody(await this.line.send<Body>("Fetch.getResponseBody", { requestId }));
+    const seen = this.secrets.hide(body);
+    if (n && TEXT.test(type)) this.record.said(n, toText(seen));
+    await this.#pass(requestId, status, responseHeaders, seen === body ? undefined : seen, body);
+  }
+
+  /** On to the page: as it is, unless a real value is in it. */
+  async #pass(
+    requestId: string,
+    responseCode: number,
+    headers: NonNullable<Paused["responseHeaders"]>,
+    changed?: string,
+    body?: string,
+  ): Promise<void> {
+    const shown = headers.map(({ name, value }) => ({ name, value: this.secrets.hide(value) }));
+    const isSame = shown.every(({ value }, i) => value === headers[i]?.value);
+    if (changed === undefined && isSame)
       return void (await this.line.send("Fetch.continueRequest", { requestId }));
+    if (changed === undefined && body === undefined)
+      return void (await this.line.send("Fetch.continueResponse", {
+        requestId,
+        responseCode,
+        responseHeaders: shown,
+      }));
     await this.line.send("Fetch.fulfillRequest", {
       requestId,
-      responseCode: responseStatusCode,
-      responseHeaders: responseHeaders
-        .filter(({ name }) => !/^content-(?:length|encoding)$/i.test(name))
-        .map(({ name, value }) => ({ name, value: this.secrets.hide(value) })),
-      body: bytes(seen ?? ""),
+      responseCode,
+      responseHeaders: shown.filter(({ name }) => !/^content-(?:length|encoding)$/i.test(name)),
+      body: toBytes(changed ?? body ?? ""),
     });
+  }
+
+  /** An answer is through: Chrome still has its text, if it is not too long. */
+  async onThrough(networkId: string, sessionId?: string): Promise<void> {
+    const n = this.#texts.get(networkId);
+    this.#texts.delete(networkId);
+    if (!n) return;
+    const text = fromBody(
+      await this.line.send<Body>("Network.getResponseBody", { requestId: networkId }, sessionId),
+    );
+    this.record.said(n, this.secrets.hide(toText(text)));
   }
 }

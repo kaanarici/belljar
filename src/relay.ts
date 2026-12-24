@@ -43,7 +43,6 @@ export interface RelayOptions {
   /** Copies a file as a program in the room would, to where such programs cannot change it. */
   readonly stage: (path: string) => Promise<string>;
 }
-class Refused extends Error {}
 
 function isInside(folder: string, path: unknown): boolean {
   try {
@@ -62,7 +61,7 @@ async function vet(
 ): Promise<Params | undefined> {
   const [domain = ""] = method.split(".");
   if (NEVER.test(method) || !(WHOLE.has(method) || (PAGE.has(domain) && (domain !== "Fetch" || !isWhole))))
-    throw new Refused(`${method} reaches out of the room`);
+    throw new Error(`${method} reaches out of the room`);
   switch (method) {
     case "Browser.close":
       return undefined;
@@ -80,12 +79,12 @@ async function vet(
     case "Target.setAutoAttach":
     case "Target.attachToTarget":
       if (params.flatten !== true && params.autoAttach !== false)
-        throw new Refused(`${method} needs flatten: true`);
+        throw new Error(`${method} needs flatten: true`);
       return params;
     case "Page.navigate":
     case "Target.createTarget":
       if (params.url && !PAGES.test(String(params.url)))
-        throw new Refused(`${params.url} is not a page of the web`);
+        throw new Error(`${params.url} is not a page of the web`);
       return params;
     case "DOM.setFileInputFiles":
       return { ...params, files: await Promise.all((params.files as string[]).map(options.stage)) };
@@ -95,7 +94,7 @@ async function vet(
         items?: { data?: string }[];
       };
       if (files.length || items.some(({ data }) => /file:/i.test(String(data))))
-        throw new Refused("A drag cannot carry files: set them on the page's file input");
+        throw new Error("A drag cannot carry files: set them on the page's file input");
     }
   }
   return params;

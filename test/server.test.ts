@@ -185,7 +185,7 @@ test("what is wrong with a request for a room is said in a sentence", async () =
     '"start" has to be an address that begins with https:// or http://',
   );
   expect(await said({ sites: ["https://x.example"] })).toBe(
-    'A room has no "sites". It has: start, allow, secrets, login, proxy, film, minutes, requests',
+    'A room has no "sites". It has: start, allow, secrets, login, proxy, readOnly, film, minutes, requests',
   );
   expect(await said({ allow: "https://x.example" })).toBe(
     '"allow" has to be a list such as ["https://cdn.example"]',
@@ -241,6 +241,8 @@ test("the command line works in a room of a server as in one here", async () => 
   });
   expect((await new Response(child.stdout).text()).trim()).toBe("4");
   expect(await child.exited).toBe(4);
-  expect(await new Response(child.stderr).text()).toMatch(/^\[room\] This run sent \d requests/);
+  expect(await new Response(child.stderr).text()).toMatch(
+    /^\[room\] While this ran, the browser sent \d requests/,
+  );
   await end(link);
 }, 30_000);

@@ -68,7 +68,11 @@ test("a film from a folder shows each page, and what was sent when", async () =>
   await cli("close");
   const seen = await watch(`file://${folder}/film/index.html`);
   expect(seen).toEqual({
-    listed: [`Room opened at ${start}/`, `POST 127.0.0.1:${site.port}/order 200`],
+    listed: [
+      `Room opened at ${start}/`,
+      `POST 127.0.0.1:${site.port}/order 200`,
+      "Room closed: it was told to",
+    ],
     last: `${start}/three`,
     atOrder: expect.stringMatching(/two|three/),
     isShown: true,

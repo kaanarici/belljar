@@ -152,7 +152,7 @@
         at: Date.parse(at),
         kind: refused ? "held" : method && !isRead(method) ? "write" : method ? "read" : "note",
         what: method ?? (refused ? "Refused" : person ? "Person" : "Room"),
-        about: short(url ?? refused?.split(" ")[1]) ?? person ?? `${room} at ${start}`,
+        about: short(url ?? refused?.split(" ")[1]) ?? person ?? (start ? `${room} at ${start}` : `${room}: ${why}`),
         more: [url ?? refused, why, body].filter(Boolean).join("\n\n"),
         end: method ? (answers.get(n) ?? "") : "",
       }));

@@ -12,19 +12,36 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import type { Line, Params } from "./line.ts";
+import { readEntries } from "./record.ts";
 
 const PAUSE_MS = 500;
 const PICTURES = { format: "jpeg", quality: 55, maxWidth: 1280, maxHeight: 1280 };
+const PLAYER = resolve(import.meta.dir, "film.html");
+const TITLE = "<title>Film of a room</title>";
 
 interface Frame {
   readonly url: string;
   readonly parentId?: string;
 }
+/** A page as it is filmed. */
+interface Scene {
+  url: string;
+  /** The last picture that came during the pause: it may be the last for long. */
+  next?: { readonly url: string; readonly data: string };
+  isPausing: boolean;
+}
+
+/** Whether the folder can have a film: it is empty, or has one. */
+export const canFilm = (folder: string) =>
+  !existsSync(folder) ||
+  !readdirSync(folder).length ||
+  (existsSync(join(folder, "index.html")) &&
+    readFileSync(join(folder, "index.html"), "utf8").includes(TITLE));
 
 export class Film {
   #last: number;
-  /** Where each page is, by the line to it. */
-  readonly #at = new Map<string, string>();
+  /** By the line to each page. */
+  readonly #scenes = new Map<string, Scene>();
   /** While a person has the browser: what they do is theirs. */
   isPaused = false;
 
@@ -32,11 +49,11 @@ export class Film {
     private readonly folder: string,
     private readonly line: Line,
   ) {
-    mkdirSync(this.folder, { recursive: true });
-    copyFileSync(resolve(import.meta.dir, "film.html"), join(this.folder, "index.html"));
+    mkdirSync(folder, { recursive: true });
+    copyFileSync(PLAYER, join(folder, "index.html"));
     // A folder has one film, as it has one record.
-    this.#last = readdirSync(this.folder).filter((name) => name.endsWith(".jpg")).length;
-    const list = join(this.folder, "pictures.js");
+    this.#last = readdirSync(folder).filter((name) => name.endsWith(".jpg")).length;
+    const list = join(folder, "pictures.js");
     if (!existsSync(list)) writeFileSync(list, "const pictures = [];\n");
   }
 
@@ -47,35 +64,58 @@ export class Film {
       {},
       sessionId,
     );
-    this.#at.set(sessionId, frameTree.frame.url);
+    this.#scenes.set(sessionId, { url: frameTree.frame.url, isPausing: false });
     await this.line.send("Page.startScreencast", PICTURES, sessionId);
   }
 
   onEvent(method: string, params: Params, sessionId = ""): void {
+    const scene = this.#scenes.get(sessionId);
+    if (!scene) return;
     if (method === "Page.frameNavigated") {
       const { url, parentId } = params.frame as Frame;
-      if (!parentId) this.#at.set(sessionId, url);
-    } else if (method === "Page.navigatedWithinDocument") this.#at.set(sessionId, String(params.url));
-    // A page that closes meanwhile has no next picture.
-    else if (method === "Page.screencastFrame") this.#onPicture(params, sessionId).catch(() => {});
+      if (!parentId) scene.url = url;
+    } else if (method === "Page.navigatedWithinDocument") scene.url = String(params.url);
+    else if (method === "Page.screencastFrame") {
+      this.#onPicture(scene, { url: scene.url, data: String(params.data) });
+      // Chrome waits for this before it sends more. A page that closes meanwhile has no more.
+      setTimeout(
+        () =>
+          this.line
+            .send("Page.screencastFrameAck", { sessionId: params.sessionId }, sessionId)
+            .catch(() => {}),
+        PAUSE_MS,
+      );
+    }
   }
 
-  async #onPicture({ data, sessionId: number }: Params, sessionId: string): Promise<void> {
-    if (!this.isPaused) {
-      this.#last += 1;
-      const name = `${String(this.#last).padStart(6, "0")}.jpg`;
-      writeFileSync(join(this.folder, name), Buffer.from(String(data), "base64"));
-      const line = JSON.stringify([name, Date.now(), this.#at.get(sessionId) ?? ""]);
-      appendFileSync(join(this.folder, "pictures.js"), `pictures.push(${line});\n`);
+  #onPicture(scene: Scene, picture: NonNullable<Scene["next"]>): void {
+    if (this.isPaused) return;
+    if (scene.isPausing) {
+      scene.next = picture;
+      return;
     }
-    // Chrome waits for this before it sends the next one.
-    await Bun.sleep(PAUSE_MS);
-    await this.line.send("Page.screencastFrameAck", { sessionId: number }, sessionId);
+    this.#keep(picture);
+    scene.isPausing = true;
+    setTimeout(() => {
+      const { next } = scene;
+      scene.isPausing = false;
+      scene.next = undefined;
+      if (next) this.#onPicture(scene, next);
+    }, PAUSE_MS);
+  }
+  #keep({ url, data }: NonNullable<Scene["next"]>): void {
+    this.#last += 1;
+    const name = `${String(this.#last).padStart(6, "0")}.jpg`;
+    writeFileSync(join(this.folder, name), Buffer.from(data, "base64"));
+    const line = JSON.stringify([name, Date.now(), url]);
+    appendFileSync(join(this.folder, "pictures.js"), `pictures.push(${line});\n`);
   }
 
   /** A page opened from a folder may read no file but scripts, so the record becomes one. */
   end(recordFile: string): void {
-    const lines = readFileSync(recordFile, "utf8").split("\n").filter(Boolean);
-    writeFileSync(join(this.folder, "record.js"), `var record = [${lines.join(",\n")}];\n`);
+    for (const scene of this.#scenes.values()) if (scene.next && !this.isPaused) this.#keep(scene.next);
+    this.isPaused = true;
+    const entries = readEntries(readFileSync(recordFile, "utf8"));
+    writeFileSync(join(this.folder, "record.js"), `var record = ${JSON.stringify(entries)};\n`);
   }
 }

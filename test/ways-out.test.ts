@@ -364,6 +364,51 @@ raw.send('{"hold":true}'); console.log((await whole.send("Browser.getVersion")).
   expect(await script("console.log(await page.title());")).toBe("Site");
 }, 30_000);
 
+test("a room that only reads sends nothing that changes something, by any request a page can make", async () => {
+  const at = join(base, "reads");
+  await Bun.write(join(at, "x"), "");
+  const run = (...args: string[]) =>
+    Bun.$`bun ${join(import.meta.dir, "../src/cli.ts")} ${args}`
+      .cwd(at)
+      .env({ ...process.env, BELLJAR_HOME: join(base, "home") })
+      .quiet()
+      .nothrow();
+  expect((await run("open", ownUrl, "--read-only")).stdout.toString()).toContain("This room only reads");
+  const from = got.length;
+  const change = async () => {
+    const socket = `const w = new WebSocket(${JSON.stringify(`${location.origin.replace("http", "ws")}/ws`)}); w.onopen = () => w.send("x");`;
+    await Promise.allSettled(
+      ["POST", "PUT", "PATCH", "DELETE"].map((method) => fetch("/change", { method })),
+    );
+    navigator.sendBeacon("/change", "x");
+    // biome-ignore lint/security/noGlobalEval: the same words run in the page and in a worker
+    eval(`{${socket}}`);
+    new Worker(
+      URL.createObjectURL(
+        new Blob([`fetch("${location.origin}/change", { method: "POST" }).catch(() => {}); ${socket}`]),
+      ),
+    );
+    await fetch("/look");
+    const form = Object.assign(document.createElement("form"), { method: "post", action: "/change" });
+    document.body.append(form);
+    form.submit();
+    await new Promise((done) => setTimeout(done, 700));
+  };
+  writeFileSync(
+    join(at, "a.mjs"),
+    `import { page } from "belljar"; await page.evaluate(${change}).catch(() => {}); await page.waitForTimeout(500);`,
+  );
+  const { stderr } = await run("run", "bun", "a.mjs");
+  await run("close");
+  expect(
+    got
+      .slice(from)
+      .filter(({ path }) => path !== "/")
+      .map(({ path }) => path),
+  ).toEqual(["/look"]);
+  expect(stderr.toString()).toContain(`refused: ${ownUrl} (this room only reads)`);
+}, 30_000);
+
 test("ten scripts in a row each get the page, and closing the browser does not end the room", async () => {
   for (let i = 0; i < 10; i++)
     expect(

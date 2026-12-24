@@ -1,12 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 // A room: one browser and one folder, with a wall around both.
-import { cpSync, existsSync, lstatSync, mkdirSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+} from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { startChrome } from "./chrome.ts";
 import { Door } from "./door.ts";
-import { Film } from "./film.ts";
+import { canFilm, Film } from "./film.ts";
 import { Line } from "./line.ts";
 import { Login } from "./login.ts";
+import { makePlace, stopPrograms } from "./programs.ts";
 import { RoomRecord } from "./record.ts";
 import { openRelay } from "./relay.ts";
 import { type Secret, StandIns } from "./secrets.ts";
@@ -26,6 +36,8 @@ export interface RoomOptions {
   readonly secrets?: readonly Secret[];
   /** The name of a saved login to start from and to save at the end. */
   readonly login?: string;
+  /** Whether it may look only: no request that is meant to change something leaves. */
+  readonly readOnly?: boolean;
   /** The folder for a film of the browser, if there shall be one. */
   readonly film?: string;
   readonly minutes?: number;
@@ -38,7 +50,25 @@ export interface RoomOptions {
   readonly mayBePrivate?: boolean;
 }
 
+/** The record of a room, in its folder. */
+export const RECORD = "record.jsonl";
+/** Where a film is in the folder of a room of this computer. */
+export const FILM = "film";
 const OURS = resolve(import.meta.dir, "../page");
+const MARK = "The browser of a Belljar room";
+
+const isOurs = (place: string) => {
+  const about = join(place, "package.json");
+  return !existsSync(place) || (existsSync(about) && readFileSync(about, "utf8").includes(MARK));
+};
+
+/** Before anything is written: what is there under the room's names has to be a room's. */
+function checkNames(folder: string, film?: string): void {
+  const places = [join(folder, "node_modules/belljar")].filter((place) => !isOurs(place));
+  if (film && !canFilm(film)) places.push(film);
+  const [first] = places;
+  if (first) throw new Error(`${first} is yours. A room writes there: open it in another folder`);
+}
 
 /** What scripts can import, whichever runtime they are for: "belljar", and Playwright by both of its names. */
 function putPackages(folder: string): void {
@@ -52,8 +82,6 @@ function putPackages(folder: string): void {
   }
 }
 
-/** Where a film is in the folder of a room of this computer. */
-export const FILM = "film";
 const MAX_MINUTES = 30_000;
 /** Linux takes 107 characters for a socket file, and the longest name here is profile/control.sock. */
 const MAX_HOME = 107 - 21;
@@ -88,25 +116,28 @@ export async function openRoom(options: RoomOptions) {
   if (!(minutes > 0 && minutes <= MAX_MINUTES)) throw new Error(`minutes: from 1 to ${MAX_MINUTES}`);
   /** They count from when the room can be used. */
   let until = Number.POSITIVE_INFINITY;
-  const downloads = join(folder, "downloads");
-  for (const path of [home, join(home, "staged"), downloads, join(folder, ".tmp")])
-    mkdirSync(path, { recursive: true, mode: 0o700 });
+  checkNames(folder, options.film);
   const sites = new Sites([...new Set([new URL(options.start).origin, ...options.allow])], mayBePrivate);
   // A site that cannot be reached is better known now than from an empty page.
   await sites.addressOfUrl(new URL(options.start));
+  const record = new RoomRecord(join(folder, RECORD), options.start);
+  const downloads = join(folder, "downloads");
+  makePlace(home);
+  for (const path of [home, join(home, "staged"), downloads, join(folder, ".tmp")])
+    mkdirSync(path, { recursive: true, mode: 0o700 });
   const secrets = new StandIns(options.secrets ?? []);
-  const record = new RoomRecord(join(folder, "record.jsonl"), options.start);
-  const spent = () => {
-    if (Date.now() > until) return `the room's ${minutes} minutes are over`;
-    return record.sent >= requests ? `all ${requests} requests are used` : undefined;
-  };
+  const isLate = () => (Date.now() > until ? `the room's ${minutes} minutes are over` : undefined);
+  const used = `all ${requests} requests are used`;
+  /** Before a request is counted, and after. */
+  const spent = () => isLate() ?? (record.sent >= requests ? used : undefined);
+  const overspent = () => isLate() ?? (record.sent > requests ? used : undefined);
   if (process.platform === "linux" && home.length > MAX_HOME)
     throw new Error(`${home} is too long a path for Linux: set BELLJAR_HOME to a shorter one`);
   /** Linux has no ports between room and computer, only files. */
   const socketFile = (name: string) =>
     process.platform === "linux" ? join(home, `${name}.sock`) : undefined;
   const wall = await buildWall({
-    ...{ sites, spent, proxy: options.proxy, socketFile: socketFile("wall") },
+    ...{ sites, spent: overspent, proxy: options.proxy, socketFile: socketFile("wall") },
     onRefused: (what, why) => void (CHROMES_OWN.test(what) || record.held("CONNECT", what, why)),
   });
   const profile = join(home, "profile");
@@ -118,23 +149,24 @@ export async function openRoom(options: RoomOptions) {
     reads: [join(home, "staged")],
     writes: [folder],
   });
+  const { readOnly: isReadOnly = false } = options;
   let door: Door | undefined;
   let sockets: Sockets | undefined;
   let film: Film | undefined;
   const line = await Line.open(chrome.address, (method, params, sessionId) => {
     if (method === "Fetch.requestPaused") door?.onPaused(params);
+    else if (method === "Network.loadingFinished")
+      door?.onThrough(String(params.requestId), sessionId).catch(() => {});
     else if (method.startsWith("Page.")) film?.onEvent(method, params, sessionId);
     else sockets?.onEvent(method, params, sessionId);
   });
-  door = new Door(line, sites, secrets, record, spent);
+  door = new Door(line, sites, secrets, record, spent, isReadOnly);
   if (options.film) film = new Film(options.film, line);
-  sockets = new Sockets(
-    line,
-    secrets,
-    record,
-    () => void (spent() && wall.cut()),
-    (sessionId) => void film?.follow(sessionId).catch(() => {}),
-  );
+  sockets = new Sockets({
+    ...{ line, secrets, record, isReadOnly, cut: wall.cut },
+    onSent: () => void (overspent() && wall.cut()),
+    onPage: (sessionId) => void film?.follow(sessionId).catch(() => {}),
+  });
   await line.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
   await sockets.watch();
   await login?.putCookies(line);
@@ -186,10 +218,12 @@ export async function openRoom(options: RoomOptions) {
   until = Date.now() + minutes * 60_000;
 
   /** At once, and nothing is saved. */
-  const drop = () => {
+  const drop = (why: string) => {
     relay.close();
+    stopPrograms(home);
     chrome.kill();
     wall.close();
+    record.closed(why);
     film?.end(record.path);
     rmSync(home, { recursive: true, force: true });
   };
@@ -205,13 +239,16 @@ export async function openRoom(options: RoomOptions) {
       env: { ...shell.env, BROWSER: relay.address },
     } satisfies ShellOptions,
     drop,
-    async close() {
+    async close(why: string) {
       // From here on nobody but this room has the browser.
       relay.close();
-      await login
-        ?.save(line, profile, chrome.ended)
-        .catch((error) => console.error(`Login not saved: ${error.message}`));
-      drop();
+      stopPrograms(home);
+      const saved = login?.save(line, profile, chrome.ended).then(
+        () => `saved as ${options.login}`,
+        (error) => `The login was not saved: ${error.message}`,
+      );
+      record.closed(why, await saved);
+      drop(why);
     },
   };
 }

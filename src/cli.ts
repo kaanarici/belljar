@@ -9,20 +9,23 @@ import { parseArgs } from "node:util";
 import { aboutRoom } from "./about.ts";
 import { HOME } from "./home.ts";
 import { serveMcp } from "./mcp.ts";
+import { startProgram, stop } from "./programs.ts";
 import { sinceThen } from "./record.ts";
-import { FILM, type RoomOptions } from "./room.ts";
+import { FILM, RECORD, type RoomOptions } from "./room.ts";
 import { endRoom, findRoom, homeOf, startRoom } from "./rooms.ts";
 import { serveRooms } from "./server.ts";
-import { inRoom } from "./shell.ts";
 import { showHere } from "./show.ts";
 
-const USAGE = `belljar open <url> [--allow <site>]... [--secret NAME@<site>]... [--login <name>] [--film]
-    [--minutes 60] [--requests <n>]
+const USAGE = `belljar open <url> [--allow <site>]... [--secret NAME@<site>]... [--login <name>] [--read-only]
+    [--film] [--minutes 60] [--requests <n>]
   A browser at <url> and this folder, with a wall around both. It reaches the url's site and those of --allow, for
-  example https://cdn.example or "*.example.com"; "*" is every public site. The value of a secret is taken from the
-  variable NAME; it goes to addresses that begin with <site> only, so https://shop.example/login is safer than
-  https://shop.example. An otpauth:// address there gives one-time codes. --login starts from a saved login, if there
-  is one, and saves it when the room ends. --film keeps pictures of the browser: film/index.html plays them. BELLJAR_PROXY=http://user:password@host:port is a proxy to go through.
+  example https://cdn.example or "*.example.com"; "*" is every public site.
+  --secret     the value is taken from the variable NAME and goes to addresses that begin with <site> only. An
+               otpauth:// address there gives one-time codes
+  --login      starts from the saved login of that name, if there is one, and saves it when the room ends
+  --read-only  nothing that is meant to change something leaves: no POST, PUT, PATCH or DELETE, no WebSocket
+  --film       keeps pictures of the browser, which film/index.html plays
+  BELLJAR_PROXY=http://user:password@host:port is a proxy to go through.
 belljar run <command>
   Runs a command in the room: bun, node, python3, a shell line.
 belljar show
@@ -62,7 +65,7 @@ function readRoom(args: string[]): RoomOptions {
     allowPositionals: true,
     options: {
       ...{ allow: list, secret: list, login: text, minutes: text, requests: text, folder: text },
-      film: { type: "boolean" },
+      ...{ film: { type: "boolean" }, "read-only": { type: "boolean" } },
     },
   });
   const [start = "", ...more] = positionals;
@@ -90,6 +93,7 @@ function readRoom(args: string[]): RoomOptions {
     allow: values.allow,
     secrets,
     login: values.login,
+    readOnly: values["read-only"],
     film: values.film ? join(folder, FILM) : undefined,
     proxy: process.env.BELLJAR_PROXY,
     minutes: number(values.minutes),
@@ -100,20 +104,13 @@ function readRoom(args: string[]): RoomOptions {
 
 async function open(args: string[]): Promise<void> {
   const options = readRoom(args);
-  if (findRoom(options.home)) fail("This folder has a room already. `belljar close` ends it.");
   const { page } = await startRoom(options);
   console.log(aboutRoom(options, "`belljar run <command>`", page));
 }
 
 async function mcp(args: string[]): Promise<void> {
   const options = readRoom(args);
-  await serveMcp(
-    async () => findRoom(options.home) ?? startRoom({ ...options, owner: process.pid }),
-    aboutRoom(options, "This tool"),
-  );
-  // The assistant is done. When it ends without a word, the room notices by itself.
-  const state = findRoom(options.home);
-  if (state) await endRoom(state);
+  await serveMcp(() => startRoom({ ...options, owner: process.pid }), aboutRoom(options, "This tool"));
 }
 
 const quoted = (arg: string) => `'${arg.replaceAll("'", "'\\''")}'`;
@@ -146,10 +143,12 @@ async function run(args: string[]): Promise<void> {
   if (!first) fail(USAGE);
   if (link) return runThere(link, more.length ? args.map(quoted).join(" ") : first);
   const state = mine();
-  const recordFile = join(here, "record.jsonl");
+  const recordFile = join(here, RECORD);
   const { size } = statSync(recordFile);
-  const { command, env } = inRoom(state.shell, more.length ? args : ["/bin/sh", "-c", first]);
-  const child = Bun.spawn(command, { cwd: here, env, stdio: ["inherit", "inherit", "inherit"] });
+  const child = startProgram(state, more.length ? args : ["/bin/sh", "-c", first], "inherit", "inherit");
+  // It has a group of its own, so what is meant for it has to be passed on.
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
+    process.on(signal, () => stop(child.pid, signal));
   const code = await child.exited;
   console.error(sinceThen(recordFile, size, state.until));
   process.exit(code);
@@ -165,9 +164,14 @@ async function show(): Promise<void> {
 }
 
 async function close(): Promise<void> {
-  if (!link) return endRoom(mine());
-  const { ok, status } = await fetch(link, { method: "DELETE" });
-  if (!ok) fail(`The room did not close: ${status}`);
+  if (!link) {
+    const trouble = await endRoom(mine());
+    return trouble ? fail(trouble) : undefined;
+  }
+  const answer = await fetch(link, { method: "DELETE" });
+  if (!answer.ok) fail(`The room did not close: ${answer.status}`);
+  const { trouble } = answer.status === 200 ? ((await answer.json()) as { trouble: string }) : {};
+  if (trouble) fail(trouble);
 }
 
 async function serve(args: string[]): Promise<void> {

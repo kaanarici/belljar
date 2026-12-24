@@ -9,6 +9,7 @@ import type { Line, Params } from "./line.ts";
 /** Chrome's folders of page storage. Cookies come from Chrome itself: some are in no file. */
 const STORAGE = ["Local Storage", "IndexedDB", "WebStorage"];
 const COOKIES = "cookies.json";
+const CLOSING_MS = 5_000;
 
 interface Cookie extends Params {
   readonly domain: string;
@@ -25,6 +26,11 @@ function toSet({ domain, session, size, expires, ...cookie }: Cookie): Params {
   return { ...cookie, ...place, ...(session ? {} : { expires }) };
 }
 
+function copyStorage(from: string, to: string): void {
+  for (const name of STORAGE)
+    if (existsSync(join(from, name))) cpSync(join(from, name), join(to, name), { recursive: true });
+}
+
 export class Login {
   readonly #folder: string;
 
@@ -35,10 +41,7 @@ export class Login {
 
   /** Before Chrome starts. */
   putStorage(profile: string): void {
-    for (const name of STORAGE) {
-      const from = join(this.#folder, name);
-      if (existsSync(from)) cpSync(from, join(profile, "Default", name), { recursive: true });
-    }
+    copyStorage(this.#folder, join(profile, "Default"));
   }
   /** Before the first page. */
   async putCookies(line: Line): Promise<void> {
@@ -48,19 +51,23 @@ export class Login {
     await line.send("Storage.setCookies", { cookies: cookies.map(toSet) });
   }
 
-  /** Closes Chrome, which then has written everything down. The old one goes only when the new one is whole. */
+  /** Closes Chrome, which then has written everything down. The old one goes only when the new one is in its place. */
   async save(line: Line, profile: string, ended: Promise<unknown>): Promise<void> {
     const { cookies } = await line.send("Storage.getCookies");
     line.send("Browser.close").catch(() => {});
-    await Promise.race([ended, Bun.sleep(5_000)]);
-    const next = `${this.#folder}.${process.pid}`;
-    mkdirSync(next, { recursive: true, mode: 0o700 });
-    writeFileSync(join(next, COOKIES), JSON.stringify(cookies), { mode: 0o600 });
-    for (const name of STORAGE) {
-      const from = join(profile, "Default", name);
-      if (existsSync(from)) cpSync(from, join(next, name), { recursive: true });
+    await Promise.race([ended, Bun.sleep(CLOSING_MS)]);
+    const [next, before] = [`${this.#folder}.next-${process.pid}`, `${this.#folder}.before-${process.pid}`];
+    try {
+      mkdirSync(next, { recursive: true, mode: 0o700 });
+      writeFileSync(join(next, COOKIES), JSON.stringify(cookies), { mode: 0o600 });
+      copyStorage(join(profile, "Default"), next);
+      if (existsSync(this.#folder)) renameSync(this.#folder, before);
+      renameSync(next, this.#folder);
+    } catch (error) {
+      if (existsSync(before) && !existsSync(this.#folder)) renameSync(before, this.#folder);
+      throw error;
+    } finally {
+      for (const place of [next, before]) rmSync(place, { recursive: true, force: true });
     }
-    rmSync(this.#folder, { recursive: true, force: true });
-    renameSync(next, this.#folder);
   }
 }
