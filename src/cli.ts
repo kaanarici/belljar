@@ -10,7 +10,7 @@ import { aboutRoom } from "./about.ts";
 import { FILM, RECORD } from "./folder.ts";
 import { HOME } from "./home.ts";
 import { serveMcp } from "./mcp.ts";
-import { startProgram, stop } from "./programs.ts";
+import { isAlive, startProgram, stop } from "./programs.ts";
 import { readEntries, sinceThen } from "./record.ts";
 import type { RoomOptions } from "./room.ts";
 import { endRoom, findRoom, homeOf, startRoom } from "./rooms.ts";
@@ -184,9 +184,15 @@ async function run(args: string[]): Promise<void> {
 
 async function show(): Promise<void> {
   if (link) return console.log(`${link}/show`);
-  const { url, done } = showHere(mine().person);
+  const { person, pid } = mine();
+  const { url, done } = showHere(person);
   console.log(url);
-  await done;
+  // Without its room there is nothing to see any more, and nobody to wait for.
+  const closed = async () => {
+    while (isAlive(pid)) await Bun.sleep(250);
+    fail(`The room is closed: ${lastRoom(here)?.why ?? "it was killed"}`);
+  };
+  await Promise.race([done, closed()]);
   console.log("They have handed the browser back.");
   process.exit(0);
 }
