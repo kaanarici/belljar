@@ -2,6 +2,9 @@
   "name": "belljar",
   "description": "The browser of a Belljar room, for scripts in it",
   "type": "module",
-  "exports": "./index.js",
+  "exports": {
+    "types": "./index.d.ts",
+    "default": "./index.js"
+  },
   "private": true
 }

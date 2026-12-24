@@ -46,10 +46,13 @@ interface RelayOptions {
   readonly onCommand: (method: string, params: Params, message: string) => void;
   /** A program has downloads go somewhere: the room is to hear of them too. */
   readonly onDownloadsTo: (params: Params) => Promise<unknown>;
-  /** Until a download has its name. */
+  /** What a download is called in the room's folder. */
+  readonly nameOf: (guid: string, suggested: string) => string;
+  /** Until a download is there. */
   readonly filed: (guid: string) => Promise<unknown>;
 }
 
+const BEGINS = /^\{"method":"(?:Browser|Page)\.downloadWillBegin"/;
 /** The guid of a download that has come to its end. */
 const ENDED = /^\{"method":"Browser\.downloadProgress",.*?"guid":"([^"]+)".*"state":"(?:completed|canceled)"/;
 
@@ -189,7 +192,13 @@ export function openRelay(options: RelayOptions, onLeft: () => void): Relay {
         };
         // What a site was told may come back in headers and events.
         chrome.onmessage = ({ data }) => {
-          const text = String(data);
+          let text = String(data);
+          if (BEGINS.test(text)) {
+            const event = JSON.parse(text);
+            const { guid, suggestedFilename } = event.params;
+            event.params.suggestedFilename = options.nameOf(guid, suggestedFilename);
+            text = JSON.stringify(event);
+          }
           if (client.opening.size && text.startsWith('{"id":')) {
             const { id, result } = JSON.parse(text);
             if (client.opening.delete(id) && result) client.whole.add(result.sessionId);

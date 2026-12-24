@@ -184,7 +184,7 @@ async function run(args: string[]): Promise<void> {
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
     process.on(signal, () => stop(child.pid, signal));
   const code = await child.exited;
-  console.error(sinceThen(recordFile, size, state.until));
+  console.error(await sinceThen(recordFile, size, state.until));
   process.exit(code);
 }
 

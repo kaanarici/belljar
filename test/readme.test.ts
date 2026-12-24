@@ -63,6 +63,13 @@ test("the start", async () => {
     .filter((line) => line.startsWith("belljar"));
   expect(await shell("start", opened.join("\n"))).toContain(`The browser is at ${start}/, "News"`);
   expect(await shell("start", block("cat > top.ts"))).toBe("First story\n");
+  // An editor knows what `page` is.
+  const tsc = `${join(import.meta.dir, "../node_modules/.bin/tsc")} --noEmit --strict --skipLibCheck --module esnext --moduleResolution bundler --target esnext --lib esnext,dom`;
+  await shell("start", `${tsc} top.ts`);
+  await shell("start", `echo 'import { page } from "belljar"; page.noSuchThing();' > wrong.ts`);
+  await expect(shell("start", `${tsc} wrong.ts`)).rejects.toThrow(
+    "'noSuchThing' does not exist on type 'Page'",
+  );
   await shell("start", "belljar close");
 }, 30_000);
 

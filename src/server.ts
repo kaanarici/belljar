@@ -65,7 +65,8 @@ function run(state: RoomState, command: string, request: Request): Response {
       };
       await Promise.all([pass("out", child.stdout), pass("err", child.stderr)]);
       const exit = await child.exited;
-      to.enqueue(`${JSON.stringify({ exit, room: sinceThen(recordFile, size, state.until) })}\n`);
+      const room = await sinceThen(recordFile, size, state.until);
+      to.enqueue(`${JSON.stringify({ exit, room })}\n`);
       to.close();
     },
     cancel: () => stop(child.pid),
@@ -93,7 +94,11 @@ async function files(room: Pick<RoomState, "shell" | "home">, path: string, requ
   const reader = child.stdout.getReader();
   const first = await reader.read();
   // Nothing at all: an empty file, or none.
-  if (first.done && (await child.exited)) return say(404, (await new Response(child.stderr).text()).trim());
+  if (first.done && (await child.exited)) {
+    const why = (await new Response(child.stderr).text()).trim();
+    const hint = "A download is there once it is complete: in Playwright, after `await download.failure()`";
+    return say(404, path.startsWith("./downloads/") ? `${why}. ${hint}` : why);
+  }
   return new Response(
     new ReadableStream({
       start: (to) => (first.value ? to.enqueue(first.value) : to.close()),
@@ -265,7 +270,7 @@ export function serveRooms({ keys, host, port, address, rooms, mayBePrivate, kee
         return files({ ...state, shell: { ...state.shell, browser: undefined } }, path, request);
       if (what || !/^(?:GET|DELETE)$/.test(method)) return say(404, "Not found");
       if (method === "DELETE") return end(state);
-      return Response.json({ ...about(state), page: state.page ?? null });
+      return Response.json(about(state));
     },
     websocket: pipes(),
     // An address with a wrong % in it, for one.

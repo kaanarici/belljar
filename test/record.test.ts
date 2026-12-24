@@ -32,6 +32,7 @@ const site = Bun.serve({
         }),
         { headers: { "content-type": "text/plain" } },
       );
+    if (pathname === "/broken") return new Response("try later", { status: 503 });
     if (pathname === "/order") return Response.json({ order: 7 });
     if (pathname === "/moved")
       return new Response("moved", {
@@ -99,6 +100,30 @@ return new TextDecoder().decode(value) + (performance.now() - t < 1500); }));`),
   const { n } = record().find(({ url }) => url === `${start}slow`);
   expect(record().find((one) => one.n === n && one.answer)?.answer).toBe(200);
   await run("close");
+}, 30_000);
+
+test("a read that failed says so, and one that did not is one line", async () => {
+  const { run, record } = person(join(base, "failed"));
+  const nobody = "http://127.0.0.1:9";
+  await run("open", start, "--allow", nobody);
+  await run(
+    "run",
+    "bun",
+    "-e",
+    page(`await page.evaluate(async (nobody) => { for (const url of ["/order", "/broken", nobody]) await fetch(url).catch(() => {}); }, "${nobody}");
+const worker = (url) => page.evaluate((url) => new Promise((done) => { new Worker(URL.createObjectURL(new Blob(["fetch('" + url + "').then(() => postMessage(1))"]))).onmessage = done; }).then(() => {}), url);
+await worker("${start}broken?worker"); await page.goto("${start}broken?page"); await page.waitForTimeout(200);`),
+  );
+  await run("close");
+  const answers = (path: string) => {
+    const { n } = record().find(({ url }) => url === path);
+    return record().flatMap((one) => (one.n === n && one.answer !== undefined ? [one.answer] : []));
+  };
+  expect(answers(`${start}order`)).toEqual([]);
+  expect(answers(`${start}broken`)).toEqual([503]);
+  expect(answers(`${start}broken?worker`)).toEqual([503]);
+  expect(answers(`${start}broken?page`)).toEqual([503]);
+  expect(answers(`${nobody}/`)).toEqual([expect.stringMatching(/^none: net::ERR_/)]);
 }, 30_000);
 
 test("every answer to a write has its text, or why not, once: looked through for secrets or not", async () => {

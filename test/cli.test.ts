@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { CLI, newBase } from "./help.ts";
+import { CLI, newBase, person } from "./help.ts";
 
 const base = newBase();
 const env = { ...process.env, BELLJAR_HOME: join(base, "home") };
@@ -124,6 +124,30 @@ test("what is wrong with a command is said in a sentence", async () => {
   );
 }, 30_000);
 
+test("the Python that is active works in a room with its packages, and opens nothing else", async () => {
+  // Someone's home that is laid out like a Python's place, with one in its bin.
+  const theirs = join(base, "theirs");
+  const active = join(base, "active");
+  for (const place of ["bin", "lib/python3.99"]) mkdirSync(join(theirs, place), { recursive: true });
+  symlinkSync(Bun.which("python3") ?? "", join(theirs, "bin/python3"));
+  writeFileSync(join(theirs, "letter.txt"), "for nobody");
+  Bun.spawnSync(["python3", "-m", "venv", "--without-pip", active]);
+  const [packages = ""] = [
+    ...new Bun.Glob("lib/python3*/site-packages").scanSync({ cwd: active, onlyFiles: false }),
+  ];
+  writeFileSync(join(active, packages, "greeting.py"), 'text = "from a package"');
+  const read = `python3 -c 'import greeting; print(greeting.text)'; cat ${theirs}/letter.txt`;
+  const tried = async (name: string, bin: string) => {
+    const { cli, run } = person(join(base, name), { HOME: theirs, PATH: `${bin}:${process.env.PATH}` });
+    await run("open", start);
+    const { out } = await cli("run", read);
+    await run("close");
+    return out;
+  };
+  expect(await tried("with-active", join(active, "bin"))).toBe("from a package");
+  expect(await tried("with-theirs", join(theirs, "bin"))).toBe("");
+}, 30_000);
+
 test("an assistant without a shell has the same room, sees pictures, and leaves nothing behind", async () => {
   const at = join(base, "mcp");
   const child = Bun.spawn(["bun", CLI, "mcp", start, "--folder", at], {
@@ -166,6 +190,12 @@ test("an assistant without a shell has the same room, sees pictures, and leaves 
   expect(first.content[0].text).toStartWith("Site\n");
   const [image] = (await run("cat a.png")).content;
   expect(image).toMatchObject({ type: "image", mimeType: "image/png" });
+  // However much a command prints, its beginning and its end.
+  const [{ text }] = (await run("echo first; head -c 2000000 /dev/zero | tr '\\0' x; echo; echo last"))
+    .content;
+  expect(text).toStartWith("first\nxxx");
+  expect(text).toContain("xxx\n… (1970012 characters left out");
+  expect(text).toContain("xxx\nlast\n");
   // The names people know it by, in every runtime there is.
   for (const runtime of ["bun", "node"].filter((name) => Bun.which(name)))
     for (const from of ["playwright", "playwright-core"]) {

@@ -14,14 +14,16 @@ mkdirSync(join(base, "real"));
 symlinkSync(join(base, "real"), join(base, "home"));
 const env = { ...process.env, BELLJAR_HOME: join(base, "home"), BELLJAR_KEY: KEY };
 const got: string[] = [];
+let reports = 0;
 const site = Bun.serve({
   port: 0,
   hostname: "127.0.0.1",
   async fetch(request) {
     const { pathname } = new URL(request.url);
     if (request.method === "POST") got.push(await request.text());
+    // Another one each time, under one name.
     if (pathname === "/report")
-      return new Response("a,b\n1,2\n", {
+      return new Response(`report ${++reports}`, {
         headers: { "content-disposition": 'attachment; filename="report.csv"' },
       });
     return new Response(`<title>Site ${pathname}</title><p>hello</p>`, {
@@ -130,14 +132,25 @@ test("a script elsewhere uploads its files and gets what the browser downloaded"
   expect(await page.locator("input").evaluate((input: HTMLInputElement) => input.files?.[0]?.text())).toBe(
     "from here",
   );
-  const [download] = await Promise.all([page.waitForEvent("download"), page.click("a")]);
-  expect(download.suggestedFilename()).toBe("report.csv");
-  // As soon as the script hears that it is there, by the name its site gives it.
-  await download.path();
-  expect(await (await fetch(`${link}/files/downloads/report.csv`)).text()).toBe("a,b\n1,2\n");
-  const [again] = await Promise.all([page.waitForEvent("download"), page.click("a")]);
-  await again.path();
-  expect(await (await fetch(`${link}/files/downloads/`)).text()).toBe("report (1).csv\nreport.csv\n");
+  // As soon as the script hears that it is there, by the name it hears: each time the one it asked for.
+  const report = async () => {
+    const [download] = await Promise.all([page.waitForEvent("download"), page.click("a")]);
+    expect(await download.failure()).toBeNull();
+    const name = download.suggestedFilename();
+    return [name, await (await fetch(`${link}/files/downloads/${encodeURIComponent(name)}`)).text()];
+  };
+  expect(await report()).toEqual(["report.csv", "report 1"]);
+  expect(await report()).toEqual(["report (1).csv", "report 2"]);
+  expect(await report()).toEqual(["report (2).csv", "report 3"]);
+  // Two at once have two names from the start.
+  const both: string[] = [];
+  page.on("download", (download) => both.push(download.suggestedFilename()));
+  await page.evaluate((url) => {
+    for (const id of ["a", "b"])
+      document.body.append(Object.assign(document.createElement("iframe"), { id, src: url }));
+  }, `${start}report`);
+  for (let i = 0; i < 100 && both.length < 2; i++) await Bun.sleep(50);
+  expect(both.sort()).toEqual(["report (3).csv", "report (4).csv"]);
   await far.close();
   await end(link);
 }, 30_000);

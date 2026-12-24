@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// What left the room, one line each, written before it leaves. What the site said is a second line with the same
-// number, so a request without one may or may not have arrived. A folder has one record, whatever rooms it had.
+// What left the room, one line each, written before it leaves. What the site said to a write, or to a read that failed,
+// is a second line with the same number: a write without one may or may not have arrived. A folder has one record,
+// whatever rooms it had.
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 
 export const NOT_A_SITE = "not a site of this room";
@@ -138,8 +139,8 @@ const hostOf = (refused = "") => URL.parse(refused.split(" ")[1] ?? "")?.origin 
 const several = (texts: readonly string[], most: number) => [...new Set(texts)].slice(0, most);
 
 /** What left the room while something ran, in a line or two; `size` is how long the record was before. */
-export function sinceThen(recordFile: string, size: number, until: number): string {
-  const entries = readEntries(readFileSync(recordFile).subarray(size).toString());
+export async function sinceThen(recordFile: string, size: number, until: number): Promise<string> {
+  const entries = readEntries(await Bun.file(recordFile).slice(size).text());
   const left = entries.filter(({ method }) => method);
   const writes = left.filter(({ method = "" }) => !READS.test(method));
   const answers = new Map(entries.flatMap(({ n, answer }) => (answer === undefined ? [] : [[n, answer]])));

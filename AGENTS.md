@@ -34,3 +34,4 @@ A room is one Chrome and one folder with a wall around both. The room keeps the 
 | `src/rooms.ts`, `src/server.ts`, `src/cli.ts`           | rooms as processes, over HTTP, from a shell                                         |
 | `src/mcp.ts`, `src/about.ts`, `src/asked.ts`            | one tool for assistants, what an agent is told, what a server is asked              |
 | `page/`                                                 | what `import { page } from "belljar"` is in a room                                  |
+| `docs/`                                                 | where the wall ends exactly, and moving here from other browser services            |
