@@ -5,7 +5,7 @@ import { chmodSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
 import { codesOf } from "../src/codes.ts";
-import { newBase, person } from "./help.ts";
+import { newBase, person, until } from "./help.ts";
 
 const AUTHENTICATOR = "otpauth://totp/Shop:me?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
 const VALUE = 'Tr0ub4dor&3 "é"';
@@ -51,6 +51,19 @@ const serve = (at: "own" | "other") =>
         return new Response(
           new ReadableStream({ start: (to) => to.enqueue(new TextEncoder().encode('{"part":1}\n')) }),
           { headers: { ...headers, "content-type": "application/x-ndjson" } },
+        );
+      if (pathname === "/service.js")
+        return new Response(
+          `onactivate = (event) => event.waitUntil(clients.claim());
+onfetch = (event) => { if (event.request.url.endsWith("/made")) event.respondWith(new Response("made by the worker")); };
+onmessage = async ({ source, data }) => {
+  const said = [];
+  for (const [url, method] of [["/service", "POST"], ["/look", "GET"], [data + "/service", "POST"]])
+    said.push(await fetch(url, { method, mode: "no-cors", body: method === "POST" ? "x" : undefined }).then(() => "sent", () => "refused"));
+  said.push(await new Promise((done) => { const w = new WebSocket(location.origin.replace("http", "ws") + "/ws"); w.onopen = () => { w.send("SERVICE"); done("open"); }; w.onerror = () => done("no socket"); }));
+  source.postMessage(said.join());
+};`,
+          { headers: { "content-type": "text/javascript" } },
         );
       if (pathname === "/file")
         return new Response("a,b\n1,2\n", {
@@ -242,6 +255,33 @@ await Bun.sleep(700); console.log(await page.evaluate(() => { let n = 0; const w
   }
   expect(out).toBe("closed");
   expect(arrived("own", "/ws").filter(({ body }) => body.startsWith("many")).length).toBeLessThan(12);
+}, 30_000);
+
+test("a service worker answers for its pages, and is held to what they are", async () => {
+  for (const [name, options, said, sent] of [
+    ["service", [], "sent,sent,refused,open", ["/service", "/look", "/ws open", "/ws"]],
+    ["service-reads", ["--read-only"], "refused,sent,refused,no socket", ["/look"]],
+  ] as const) {
+    const { folder: at, run, record } = beside(name);
+    await run("open", ownUrl, ...options);
+    const from = got.length;
+    writeFileSync(
+      join(at, "a.mjs"),
+      `import { page } from "belljar"; console.log(await page.evaluate(async (other) => {
+  await navigator.serviceWorker.register("/service.js"); await navigator.serviceWorker.ready;
+  while (!navigator.serviceWorker.controller) await new Promise((r) => setTimeout(r, 20));
+  const answer = new Promise((done) => { navigator.serviceWorker.onmessage = ({ data }) => done(data); });
+  navigator.serviceWorker.controller.postMessage(other);
+  return [await fetch("/made").then((r) => r.text()), await answer].join();
+}, ${JSON.stringify(otherUrl)}));`,
+    );
+    expect(await run("run", "bun", "a.mjs")).toBe(`made by the worker,${said}`);
+    await until(() => got.length >= from + 1 + sent.length, 1_000);
+    expect(got.slice(from).map(({ path }) => path)).toEqual(["/service.js", ...sent]);
+    const left = record().filter(({ method, url }) => method && !url.endsWith("/favicon.ico"));
+    expect(left.length).toBe(1 + got.slice(from).length);
+    await run("close");
+  }
 }, 30_000);
 
 test("whoever is signed in stays so, but the cookie that says it is not to be had", async () => {

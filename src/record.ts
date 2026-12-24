@@ -85,7 +85,7 @@ export class RoomRecord {
   }
   /** What an answer said, once it was through. */
   said(n: number, text: string): void {
-    this.#write({ n, text: short(text) });
+    this.#write({ n, text: short(text) ?? "" });
   }
   person(what: string): void {
     this.#write({ person: what });

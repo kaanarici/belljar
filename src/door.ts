@@ -23,6 +23,8 @@ interface Paused {
   readonly responseErrorReason?: string;
   readonly responseHeaders?: readonly { readonly name: string; readonly value: string }[];
 }
+/** The same for all that is told of one request. */
+const nameOf = ({ networkId, requestId }: Paused) => networkId ?? requestId;
 interface Body {
   readonly body: string;
   readonly base64Encoded: boolean;
@@ -46,7 +48,7 @@ const toText = (latin1: string) => Buffer.from(latin1, "latin1").toString();
 export class Door {
   /** Requests whose answer stops here too, and their numbers in the record; 0 for one whose answer is not kept. */
   readonly #open = new Map<string, number>();
-  /** Answers on their way to a page, whose text is to be kept. */
+  /** Answers of which the record still owes the text, by name, and their numbers there. */
   readonly #texts = new Map<string, number>();
 
   constructor(
@@ -63,10 +65,11 @@ export class Door {
   onPaused(params: Params): void {
     const paused = params as unknown as Paused;
     const isAnswer = paused.responseStatusCode !== undefined || paused.responseErrorReason !== undefined;
-    (isAnswer ? this.#comeIn(paused) : this.#goOut(paused)).catch(() =>
+    (isAnswer ? this.#comeIn(paused) : this.#goOut(paused)).catch(() => {
       // The page was closed meanwhile, or Chrome does not take the change: then nothing goes.
-      this.#stop(paused.requestId, "Aborted").catch(() => {}),
-    );
+      this.#stop(paused.requestId, "Aborted").catch(() => {});
+      this.onCut(nameOf(paused));
+    });
   }
   #stop(requestId: string, errorReason: string): Promise<unknown> {
     return this.line.send("Fetch.failRequest", { requestId, errorReason });
@@ -122,7 +125,7 @@ export class Door {
   }
 
   async #comeIn(paused: Paused): Promise<void> {
-    const { requestId, networkId, request, responseHeaders = [], resourceType } = paused;
+    const { requestId, request, responseHeaders = [], resourceType } = paused;
     const { responseStatusCode: status, responseErrorReason } = paused;
     const n = this.#open.get(requestId);
     this.#open.delete(requestId);
@@ -139,11 +142,10 @@ export class Door {
     const isMoved = /^30[12378]$/.test(String(status)) && header("location") !== "";
     const isEmpty = isMoved || /^(?:204|205|304)$/.test(String(status));
     const isText = TEXT.test(type) && !STREAM.test(type);
-    if (n && !isEmpty && !isText) this.record.said(n, `(not kept: ${type || "of no known type"})`);
-    if (isEmpty || STREAM.test(type) || !this.secrets.isNeeded(new URL(request.url).origin)) {
-      if (n && networkId && !isEmpty && isText) this.#texts.set(networkId, n);
+    if (n && !isEmpty) this.#texts.set(nameOf(paused), n);
+    if (!isText) this.#said(nameOf(paused), `(not kept: ${type || "of no known type"})`);
+    if (isEmpty || STREAM.test(type) || !this.secrets.isNeeded(new URL(request.url).origin))
       return void (await this.#pass(requestId, status, responseHeaders));
-    }
     // A link that saves its target asks without this header, which every visit to a page has.
     const isVisit = "Upgrade-Insecure-Requests" in request.headers && SHOWN.test(type);
     const isFile =
@@ -157,7 +159,7 @@ export class Door {
     }
     const body = fromBody(await this.line.send<Body>("Fetch.getResponseBody", { requestId }));
     const seen = this.secrets.hide(body);
-    if (n && isText) this.record.said(n, toText(seen));
+    this.#said(nameOf(paused), toText(seen));
     await this.#pass(requestId, status, responseHeaders, seen === body ? undefined : seen, body);
   }
 
@@ -187,25 +189,27 @@ export class Door {
     });
   }
 
-  /** An answer was cut off on its way. */
-  onCut(networkId: string): void {
-    const n = this.#texts.get(networkId);
-    this.#texts.delete(networkId);
-    if (n) this.record.said(n, "(not kept: it was cut off)");
+  /** The text of an answer that is still waited for, or why there is none: one of them, once. */
+  #said(name: string, text: string): void {
+    const n = this.#texts.get(name);
+    this.#texts.delete(name);
+    if (n) this.record.said(n, text);
+  }
+  /** An answer did not come to its end in the page. */
+  onCut(name: string): void {
+    this.#said(name, "(not kept: it was cut off, or saved as a file)");
   }
   /** Of answers that are still on their way when the room ends. */
   end(): void {
-    for (const networkId of this.#texts.keys()) this.onCut(networkId);
+    for (const name of this.#texts.keys()) this.onCut(name);
   }
   /** An answer is through: Chrome still has its text, if it is not too long. */
   async onThrough(networkId: string, sessionId?: string): Promise<void> {
-    const n = this.#texts.get(networkId);
-    this.#texts.delete(networkId);
-    if (!n) return;
+    if (!this.#texts.has(networkId)) return;
     const text = await this.line
       .send<Body>("Network.getResponseBody", { requestId: networkId }, sessionId)
       .then((body) => toText(fromBody(body)))
       .catch(() => "(not kept: too long, or its page is gone)");
-    this.record.said(n, this.secrets.hide(text));
+    this.#said(networkId, this.secrets.hide(text));
   }
 }

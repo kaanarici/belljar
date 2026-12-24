@@ -62,7 +62,11 @@ export class Sockets {
     const id = `${sessionId}:${params.requestId ?? params.transportId}`;
     switch (method) {
       case "Target.attachedToTarget":
-        return void this.#attached(String(params.sessionId), params.targetInfo as unknown as Target);
+        return void this.#attached(
+          String(params.sessionId),
+          params.targetInfo as unknown as Target,
+          !sessionId,
+        );
       case "Network.webSocketCreated":
         this.#open.set(id, String(params.url));
         // In a room that only reads it does not get past the wall, which says so.
@@ -83,12 +87,15 @@ export class Sockets {
     onSent();
   }
 
-  async #attached(sessionId: string, { type, targetId }: Target): Promise<void> {
+  async #attached(sessionId: string, { type, targetId }: Target, isByBrowser: boolean): Promise<void> {
     if (type === "page") this.lines.set(targetId, sessionId);
     const { line, isReadOnly, onPage } = this.options;
     const send = (method: string, params: Params) => line.send(method, params, sessionId);
-    // Some kinds of target have no network, no children or no pages.
-    await Promise.allSettled([
+    // The browser told of it already, and each of its pages does so again.
+    if (type === "service_worker" && !isByBrowser)
+      return void (await send("Runtime.runIfWaitingForDebugger", {}).catch(() => {}));
+    // In this order, and without waiting for one before the next: a service worker answers none before it runs.
+    const orders = [
       send("Network.enable", KEPT),
       this.watch(sessionId),
       ...(isReadOnly
@@ -97,8 +104,10 @@ export class Sockets {
             type.includes("worker") ? send("Runtime.evaluate", { expression: NO_SOCKETS }) : undefined,
           ]
         : []),
-    ]);
-    await send("Runtime.runIfWaitingForDebugger", {}).catch(() => {});
+      send("Runtime.runIfWaitingForDebugger", {}),
+    ];
+    // Some kinds of target have no network, no children or no pages.
+    await Promise.allSettled(orders);
     if (type === "page") onPage(sessionId);
   }
 }

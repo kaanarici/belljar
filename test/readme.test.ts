@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // The commands of the README, run as they stand there, with a site of this test in the place of the ones it names.
 import { afterAll, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { PLAYWRIGHT } from "../src/shell.ts";
 import { newBase } from "./help.ts";
 
 const base = newBase();
@@ -33,10 +34,15 @@ const block = (words: string) => {
 
 const bin = join(base, "bin");
 mkdirSync(bin);
-writeFileSync(join(bin, "belljar"), `#!/bin/sh\nexec bun ${join(import.meta.dir, "../src/cli.ts")} "$@"\n`);
+// As Bun installs it: with Playwright beside it, not below it.
+const packages = join(base, "node_modules");
+for (const name of ["package.json", "src", "page"])
+  cpSync(join(import.meta.dir, "..", name), join(packages, "belljar", name), { recursive: true });
+symlinkSync(PLAYWRIGHT, join(packages, "playwright-core"));
+symlinkSync(join(packages, "belljar/src/cli.ts"), join(bin, "belljar"));
 // It would open a window here.
 writeFileSync(join(bin, "open"), '#!/bin/sh\ncurl -s "$1" | grep -o "<title>.*</title>"\n');
-for (const name of ["belljar", "open"]) chmodSync(join(bin, name), 0o755);
+chmodSync(join(bin, "open"), 0o755);
 const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, BELLJAR_HOME: join(base, "home") };
 
 async function shell(name: string, script: string): Promise<string> {
@@ -52,7 +58,7 @@ async function shell(name: string, script: string): Promise<string> {
 }
 
 test("the start", async () => {
-  const opened = block("git clone")
+  const opened = block("bun add -g")
     .split("\n")
     .filter((line) => line.startsWith("belljar"));
   expect(await shell("start", opened.join("\n"))).toContain(`The browser is at ${start}/, "News"`);

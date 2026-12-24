@@ -32,8 +32,10 @@ function runtimes(): string[] {
     );
   });
 }
-/** Bun may keep it in a store and only link to it. */
-export const PLAYWRIGHT = realpathSync(resolve(import.meta.dir, "../node_modules/playwright-core"));
+/** Beside Belljar or below it, by how Belljar was installed. Bun may keep it in a store and only link to it. */
+export const PLAYWRIGHT = realpathSync(
+  dirname(Bun.resolveSync("playwright-core/package.json", import.meta.dir)),
+);
 
 const subpaths = (paths: readonly string[]) =>
   paths.map((path) => `(subpath ${JSON.stringify(path)})`).join(" ");

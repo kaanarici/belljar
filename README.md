@@ -17,7 +17,7 @@ The agent gets a shell in the room and works as it likes, in Playwright, plain C
 You need [Bun](https://bun.sh) 1.4.4 or later and [Google Chrome](https://www.google.com/chrome/), on macOS or Linux. On Linux also bubblewrap (`apt install bubblewrap`).
 
 ```bash
-git clone --branch room https://github.com/kaanarici/belljar.git && cd belljar && bun install && bun link
+bun add -g github:kaanarici/belljar#room
 mkdir ~/try && cd ~/try
 belljar open https://news.ycombinator.com
 ```
@@ -130,9 +130,9 @@ The three options let it make the boxes its rooms run in. An Ubuntu host also ha
 ## What it does not do
 
 - **A page that checks or hashes the password itself**, before it sends it, gets the stand-in and fails. There a person signs in once with `belljar show`, and `--login` keeps it.
-- **It solves no CAPTCHAs** and does not pretend to be somebody. A site that turns away automated browsers turns this one away.
+- **It solves no CAPTCHAs** and does not pretend to be a person: `navigator.webdriver` is `true`. A site that turns away automated browsers turns this one away.
 - **A download** larger than 64 MB, or of a size the site does not say, is not looked through for secrets that the site might send back.
-- **An answer that comes as a stream** (`text/event-stream` and lines of JSON) goes on as it comes, and is not looked through either.
+- **An answer that comes as a stream** (`text/event-stream` and lines of JSON) goes on as it comes, and is not looked through either. Any other answer of a site that got a secret reaches the page in one piece, once it is complete.
 - **What a person types** while they have the browser goes into the page like anything else: a program that was already listening there could read it.
 - **`--read-only`** goes by the method of a request, so a site that changes something on a GET still does. Pages in such a room have no WebSockets. A program that goes out of its way can still open one on a site that takes them over HTTP/2; the record shows it.
 - **Rooms of one server** run as one user. The walls between them are Chrome's sandbox and Linux namespaces, not virtual machines: give customers who must not trust each other a server each.

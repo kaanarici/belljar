@@ -79,7 +79,8 @@ export async function startChrome({ profile, wall, reads, writes }: ChromeOption
     ...["--no-first-run", "--no-default-browser-check", "--no-pings", "--disable-sync"],
     ...["--use-mock-keychain", "--password-store=basic", "--disable-breakpad"],
     ...["--disable-background-networking", "--disable-component-update", "--disable-domain-reliability"],
-    ...["--disable-blink-features=AutomationControlled", "--window-size=1280,800"],
+    // WebGL for computers without a graphics card.
+    ...["--enable-unsafe-swiftshader", "--window-size=1280,800", "--enable-automation"],
     `--disable-features=${OFF.join(",")}`,
     // Without a window Chrome calls itself something else.
     `--user-agent=Mozilla/5.0 (${system}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`,
