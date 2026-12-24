@@ -28,7 +28,8 @@ export function instructions(
 In a script, import { page } from "belljar" is the browser's Playwright page; $BROWSER is its CDP address for anything
 else. The browser stays as you leave it between runs.`,
     `It reaches ${reach}, and only the browser does: a script's own fetch or
-page.request goes nowhere, a fetch inside the page does. Files outside the folder do not exist in there.`,
+page.request goes nowhere, a fetch inside the page does. Keep scripts and
+files in the folder, because nothing outside it exists in there.`,
     requests && `The browser may send ${requests} requests in all.`,
     login &&
       (room?.login?.isNew
