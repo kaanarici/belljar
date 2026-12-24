@@ -33,6 +33,8 @@ interface Scene {
   /** The last picture that came during the pause: it may be the last for long. */
   next?: Picture;
   isPausing: boolean;
+  /** Whether this page has a picture, or one that waits. */
+  isSeen?: boolean;
   pause?: NodeJS.Timeout;
   /** Has Chrome send the next one now. */
   askNext?: () => void;
@@ -120,8 +122,18 @@ export class Film {
     if (scene.next && !this.isPaused) this.#keep(scene.next);
     scene.url = url;
     scene.next = undefined;
+    scene.isSeen = false;
     this.#pause(scene);
     scene.askNext?.();
+  }
+  /** Before a page is left that nobody has a picture of: it may have been too short for Chrome to send one. */
+  async onLeaving(sessionId = ""): Promise<void> {
+    const scene = this.#scenes.get(sessionId);
+    if (!scene || scene.isSeen || this.isPaused) return;
+    const taken = this.#take(sessionId, scene).then((picture) => {
+      if (!scene.isSeen && picture.url === scene.url) this.#onPicture(scene, picture);
+    });
+    await Promise.race([taken.catch(() => {}), Bun.sleep(PAUSE_MS)]);
   }
   /** Then the last picture that came meanwhile is due. */
   #pause(scene: Scene): void {
@@ -152,6 +164,7 @@ export class Film {
   #onPicture(scene: Scene, picture: Picture): void {
     if (this.isPaused) return;
     scene.at = Date.now();
+    scene.isSeen = true;
     if (scene.isPausing) {
       scene.next = picture;
       return;

@@ -11,6 +11,7 @@ interface Paused {
   /** The same request as Chrome's Network events name it. */
   readonly networkId?: string;
   readonly redirectedRequestId?: string;
+  readonly frameId: string;
   readonly resourceType: string;
   readonly request: {
     readonly url: string;
@@ -69,6 +70,8 @@ export class Door {
     private readonly spent: () => string | undefined,
     /** Whether it may look only. */
     private readonly isReadOnly: boolean,
+    /** Before a frame goes to another page. */
+    private readonly onLeaving: (frameId: string) => Promise<void> | undefined,
   ) {}
 
   onPaused(params: Params): void {
@@ -84,7 +87,8 @@ export class Door {
     return this.line.send("Fetch.failRequest", { requestId, errorReason });
   }
 
-  async #goOut({ requestId, request, redirectedRequestId }: Paused): Promise<void> {
+  async #goOut(paused: Paused): Promise<void> {
+    const { requestId, request, redirectedRequestId } = paused;
     const { method, headers } = request;
     if (HARMLESS.test(request.url))
       return void (await this.line.send("Fetch.continueRequest", { requestId }));
@@ -133,6 +137,7 @@ export class Door {
       body.length > BEGINNING ? body.length : undefined,
     );
     if (interceptResponse) this.#open.set(requestId, READS.test(method) ? 0 : n);
+    if (paused.resourceType === "Document") await this.onLeaving(paused.frameId);
     await this.line.send("Fetch.continueRequest", { requestId, interceptResponse, ...change });
   }
 
