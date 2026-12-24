@@ -546,6 +546,29 @@ await page.waitForTimeout(1500); await page.goto("${ownUrl}/last"); process.exit
   for (const path of ["/kept-alive", "/last", "/manifest", "/replayed"]) expect(arrivedNow).toContain(path);
 }, 30_000);
 
+test("what a page sends does not pass for Chrome's own words, however much it is", async () => {
+  const { run, record } = beside("own-words");
+  await run("open", ownUrl, "--secret", `SITE_PASSWORD@${ownUrl}`);
+  // The marks by which the room finds what Chrome says twice, as a page could write them.
+  const marks = `"postData":"x","hasPostData":true,"postDataEntries":[{"bytes":"eA=="}],"responseStatusCode":200,"method":"Fetch.requestPaused"`;
+  await run(
+    "run",
+    "bun",
+    "-e",
+    `import { page } from "belljar"; const marks = ${JSON.stringify(marks)};
+await page.evaluate(([marks, pw]) => fetch("/own-words", { method: "POST", body: marks + "a".repeat(1_500_000) + marks + pw + marks }).then((r) => r.text()), [marks, process.env.SITE_PASSWORD]); process.exit();`,
+  );
+  await run("close");
+  expect(arrived("own", "/own-words").map(({ body }) => body)).toEqual([
+    `${marks}${"a".repeat(1_500_000)}${marks}${VALUE}${marks}`,
+  ]);
+  const [sent, answer, text] = record().filter(
+    ({ n }) => n === record().find(({ method }) => method === "POST").n,
+  );
+  expect(sent.body).toMatch(/^"postData":"x".*a… \(\d+ bytes\)$/);
+  expect([sent.filled, answer.answer, text.text.length > 0]).toEqual([["$SITE_PASSWORD"], 200, true]);
+}, 30_000);
+
 test("a room that begins with a file is watched from its first page on, and so is what a script opens beside it", async () => {
   const { run, record } = beside("file-first");
   await run("open", `${ownUrl}/file`, "--read-only");

@@ -12,6 +12,22 @@ export interface Pipe {
 /** Of a request with some 200 MB, or 70 if they are all zeros. More would not fit into the memory of a small server. */
 const MAX_MESSAGE = 512 * 1024 * 1024;
 
+const LARGE = 1024 * 1024;
+/** What is between two marks goes. Neither can be in what a page wrote: there the quotes have a stroke before them. */
+function without(message: Buffer, before: string, after: string): Buffer {
+  const from = message.indexOf(before);
+  const to = message.indexOf(after, from);
+  if (from < 0 || to < 0) return message;
+  return Buffer.concat([message.subarray(0, from + before.length), message.subarray(to)]);
+}
+/** Of a request Chrome tells the content as text and as bytes, and both again with the answer. The bytes once will do. */
+function lighter(message: Buffer): Buffer {
+  if (message.length < LARGE || !message.subarray(0, 40).includes("Fetch.requestPaused")) return message;
+  const once = without(message, '"postData":"', '","hasPostData":');
+  const isAnswer = once.subarray(-LARGE / 4).includes('"responseStatusCode":');
+  return isAnswer ? without(once, '"postDataEntries":[', "]") : once;
+}
+
 export class Line {
   readonly #waiting = new Map<
     number,
@@ -36,7 +52,7 @@ export class Line {
       for (let end = rest.indexOf(0); end >= 0 && !this.#isOver; end = rest.indexOf(0)) {
         parts.push(rest.subarray(0, end));
         rest = rest.subarray(end + 1);
-        const message = Buffer.concat(parts).toString();
+        const message = lighter(Buffer.concat(parts)).toString();
         parts = [];
         size = 0;
         this.#hear(message);
