@@ -2,7 +2,7 @@
 // A server as its callers see it: over HTTP and CDP only, from a process of its own.
 import { afterAll, afterEach, expect, test } from "bun:test";
 import { mkdirSync, readdirSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { chromium } from "playwright-core";
 import { CLI, newBase } from "./help.ts";
 
@@ -20,6 +20,10 @@ const site = Bun.serve({
   async fetch(request) {
     const { pathname } = new URL(request.url);
     if (request.method === "POST") got.push(await request.text());
+    if (pathname === "/report")
+      return new Response("a,b\n1,2\n", {
+        headers: { "content-disposition": 'attachment; filename="report.csv"' },
+      });
     return new Response(`<title>Site ${pathname}</title><p>hello</p>`, {
       headers: { "content-type": "text/html" },
     });
@@ -108,6 +112,26 @@ test("a program elsewhere drives the room's browser with Playwright, and its sec
   const again = await run(link, `bun -e 'import { page } from "belljar"; console.log(await page.title())'`);
   expect(again.out).toBe("Site /\n");
   expect(again.exit).toBe(0);
+  await end(link);
+}, 30_000);
+
+test("a script elsewhere uploads its files and gets what the browser downloaded", async () => {
+  const { link, browser } = await opened();
+  const far = await chromium.connectOverCDP(browser);
+  const page = far.contexts()[0]?.pages()[0];
+  if (!page) throw new Error("The room has no page");
+  await page.setContent(`<input type=file><a href="${start}report">report</a>`);
+  const mine = join(base, "mine.txt");
+  writeFileSync(mine, "from here");
+  await page.setInputFiles("input", mine);
+  expect(await page.locator("input").evaluate((input: HTMLInputElement) => input.files?.[0]?.text())).toBe(
+    "from here",
+  );
+  const [download] = await Promise.all([page.waitForEvent("download"), page.click("a")]);
+  expect(download.suggestedFilename()).toBe("report.csv");
+  const answer = await fetch(`${link}/files/downloads/${basename(await download.path())}`);
+  expect(await answer.text()).toBe("a,b\n1,2\n");
+  await far.close();
   await end(link);
 }, 30_000);
 
