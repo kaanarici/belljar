@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
-import { endChromeOf } from "./chrome.ts";
+import { removeProfile, stopChromeOf } from "./chrome.ts";
 import type { FirstPage } from "./first-page.ts";
 import { checkNames, isBeingOpened, lockFile, lockOpening, RECORD } from "./folder.ts";
 import { HOME } from "./home.ts";
@@ -34,6 +34,8 @@ export interface RoomState {
   readonly person: string;
   /** Where the browser was when the room opened, unless the page took too long. */
   readonly page?: FirstPage;
+  /** How many requests opening it took. */
+  readonly opening: number;
   readonly note?: string;
   readonly shell: ShellOptions;
 }
@@ -79,6 +81,8 @@ export function findRoom(home: string): RoomState | undefined {
  * its place: it is whoever gets it out of the way first, and a new one is put back. */
 function clear(home: string, id = readId(home)): void {
   const gone = `${home}${GONE}${process.pid}`;
+  // First its Chrome, which would make its folder anew where it was. A new room has another id before it has a Chrome.
+  stopChromeOf(home, home, () => readId(home) === id);
   try {
     renameSync(home, gone);
     if (readId(gone) !== id) return void renameSync(gone, home);
@@ -89,7 +93,8 @@ function clear(home: string, id = readId(home)): void {
 }
 function finish(gone: string, home: string): void {
   stopPrograms(gone);
-  endChromeOf(gone, home);
+  stopChromeOf(home, gone);
+  removeProfile(gone);
 }
 
 /** Where rooms that had this place were moved to and still are. */
@@ -224,9 +229,9 @@ async function live(): Promise<void> {
         end(`nobody used it for ${options.idle} minutes`);
     }, 250);
   }
-  const { chromePid, until, browser, person, page, shell } = room;
+  const { chromePid, until, browser, person, page, opening, shell } = room;
   const state: RoomState = {
-    ...{ pid: process.pid, chromePid, home, until, browser, person, page, note, shell },
+    ...{ pid: process.pid, chromePid, home, until, browser, person, page, opening, note, shell },
   };
   writeFileSync(`${stateFile(home)}.new`, JSON.stringify(state), { mode: 0o600 });
   renameSync(`${stateFile(home)}.new`, stateFile(home));

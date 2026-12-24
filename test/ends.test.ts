@@ -32,7 +32,9 @@ test("when its time is up", async () => {
   const { pid, chromePid } = state();
   expect(await until(() => !isAlive(pid) && !isAlive(chromePid) && !rooms().length)).toBe(true);
   expect(record().at(-1)).toMatchObject({ room: "closed", why: "its minutes are over" });
-  expect((await cli("run", "true")).err).toContain("No room is open");
+  expect((await cli("run", "true")).err).toContain(
+    "The room of this folder is closed: its minutes are over.",
+  );
 }, 20_000);
 
 test("when its process is told to stop, or is killed outright", async () => {
@@ -46,7 +48,7 @@ test("when its process is told to stop, or is killed outright", async () => {
   process.kill(second.pid, "SIGKILL");
   await until(() => !isAlive(second.pid));
   // Nobody could tidy up then. Whoever looks next does.
-  expect((await cli("run", "true")).err).toContain("No room is open");
+  expect((await cli("run", "true")).err).toContain("`belljar open <url>` opens one.");
   expect(await until(() => !isAlive(second.chromePid) && !rooms().length)).toBe(true);
   await run("open", start);
   await run("close");

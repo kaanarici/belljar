@@ -120,14 +120,18 @@ export async function openRoom(options: RoomOptions) {
     readOnly: ownPlaces(folder),
     env: secrets.env,
   };
+  /** Done by a program in the room, which reaches nothing else, whatever leads out of the folder by now. */
+  const inside = (command: string[], alsoWrites?: string) => {
+    const { command: whole, env } = inRoom({ ...shell, alsoWrites }, command);
+    return Bun.spawnSync(whole, { env, cwd: folder, stderr: "pipe" });
+  };
   let copies = 0;
   const stage = async (path: string) => {
     copies += 1;
     const place = join(home, "staged", String(copies));
     mkdirSync(place);
     const copy = join(place, basename(path));
-    const { command, env } = inRoom({ ...shell, alsoWrites: place }, ["/bin/cp", path, copy]);
-    const { exitCode, stderr } = Bun.spawnSync(command, { env, cwd: folder, stderr: "pipe" });
+    const { exitCode, stderr } = inside(["/bin/cp", path, copy], place);
     if (exitCode) throw new Error(`${path} cannot be read in the room: ${stderr.toString().trim()}`);
     return copy;
   };
@@ -184,6 +188,8 @@ export async function openRoom(options: RoomOptions) {
     ...relay.outside,
     lastUse: () => Math.max(relay.lastUse(), lastRun(home)),
     page,
+    /** How many requests that took. */
+    opening: record.sent,
     until,
     shell: {
       ...shell,
@@ -202,6 +208,8 @@ export async function openRoom(options: RoomOptions) {
       );
       door?.end();
       record.closed(why, kept);
+      // Not the locks in there, which are the room's.
+      inside(["/bin/sh", "-c", "/bin/rm -rf .tmp/* .tmp/.[!.]*"]);
       drop(why);
     },
   };

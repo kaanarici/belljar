@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // belljar open | run | show | close | mcp | serve
 import { createHash } from "node:crypto";
-import { mkdirSync, realpathSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { cpus, homedir, totalmem } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
@@ -11,7 +11,7 @@ import { FILM, RECORD } from "./folder.ts";
 import { HOME } from "./home.ts";
 import { serveMcp } from "./mcp.ts";
 import { startProgram, stop } from "./programs.ts";
-import { sinceThen } from "./record.ts";
+import { readEntries, sinceThen } from "./record.ts";
 import type { RoomOptions } from "./room.ts";
 import { endRoom, findRoom, homeOf, startRoom } from "./rooms.ts";
 import { serveRooms } from "./server.ts";
@@ -60,9 +60,20 @@ const link = process.env.BELLJAR_ROOM?.replace(/\/$/, "");
 const here = realpathSync(process.cwd());
 const homeFor = (folder: string) =>
   homeOf(createHash("sha256").update(folder).digest("base64url").slice(0, 16));
+/** How the last room of a folder ended, if there was one. */
+const lastRoom = (folder: string) => {
+  const file = join(folder, RECORD);
+  return existsSync(file) ? readEntries(readFileSync(file, "utf8")).findLast(({ room }) => room) : undefined;
+};
 /** The room of this folder. */
-const mine = () =>
-  findRoom(homeFor(here)) ?? fail("No room is open in this folder. `belljar open <url>` opens one.");
+const mine = () => {
+  const state = findRoom(homeFor(here));
+  if (state) return state;
+  const { why } = lastRoom(here) ?? {};
+  return fail(
+    `${why ? `The room of this folder is closed: ${why}.` : "No room is open in this folder."} \`belljar open <url>\` opens one.`,
+  );
+};
 
 /** A room as the options of a command line describe it. */
 function readRoom(args: string[]): RoomOptions {
@@ -113,8 +124,16 @@ function readRoom(args: string[]): RoomOptions {
 
 async function open(args: string[]): Promise<void> {
   const options = readRoom(args);
-  const { page } = await startRoom(options);
-  console.log(aboutRoom(options, "`belljar run <command>`", page ?? null));
+  const { folder } = options;
+  const before = lastRoom(folder) ? [] : readdirSync(folder);
+  const room = await startRoom(options);
+  if (before.length) {
+    const more = before.length > 8 ? ` and ${before.length - 8} more` : "";
+    console.error(
+      `[room] Programs in it can read what was in this folder: ${before.slice(0, 8).join(", ")}${more}`,
+    );
+  }
+  console.log(aboutRoom(options, "`belljar run <command>`", room));
 }
 
 async function mcp(args: string[]): Promise<void> {
@@ -175,7 +194,9 @@ async function show(): Promise<void> {
 async function close(): Promise<void> {
   if (!link) {
     const trouble = await endRoom(mine());
-    return trouble ? fail(trouble) : undefined;
+    if (trouble) fail(trouble);
+    const film = existsSync(join(here, FILM)) ? `, and ${FILM}/index.html plays its film` : "";
+    return console.log(`Closed. ${RECORD} says what left the room${film}.`);
   }
   const answer = await fetch(link, { method: "DELETE" });
   if (!answer.ok) fail(`The room did not close: ${answer.status}`);

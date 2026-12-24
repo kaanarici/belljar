@@ -143,6 +143,9 @@ test("files go in and out, and only those a program in the room could reach", as
   expect(await (await fetch(`${link}/files/`)).text()).toContain("in/\n");
   expect(await (await fetch(`${link}/files/record.jsonl`)).text()).toContain(start);
   expect((await fetch(`${link}/files/none`)).status).toBe(404);
+  // Whoever sends the command as the body would otherwise hear that all went well.
+  const nothing = await fetch(`${link}/run`, { method: "POST", body: "echo hi" });
+  expect([nothing.status, await nothing.text()]).toEqual([400, expect.stringContaining("/run?command=")]);
   // Of the way to its folder a room sees the names at most.
   expect((await fetch(`${link}/files/..%2F..%2Frooms`)).status).toBe(404);
   const above = await fetch(

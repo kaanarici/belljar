@@ -4,11 +4,14 @@ import type { RoomOptions } from "./room.ts";
 import type { RoomState } from "./rooms.ts";
 
 export function aboutRoom(
-  { start, allow, readOnly, secrets = [] }: Pick<RoomOptions, "start" | "allow" | "readOnly" | "secrets">,
+  options: Pick<RoomOptions, "start" | "allow" | "readOnly" | "secrets" | "requests">,
   how: string,
-  /** Nothing before there is a room, null if its first page takes long. */
-  page?: RoomState["page"] | null,
+  /** Nothing before there is a room. */
+  room?: Pick<RoomState, "page" | "opening">,
 ): string {
+  const { start, allow, readOnly, requests, secrets = [] } = options;
+  // Null if its first page takes long.
+  const page = room && (room.page ?? null);
   const at = page
     ? `The browser is at ${page.url}${page.title && `, "${page.title}"`}${(page.status ?? 0) >= 400 ? `, which answered ${page.status}` : ""}.`
     : page === null
@@ -27,6 +30,8 @@ else. The browser stays as you leave it between runs.`,
 page.request goes nowhere, a fetch inside the page does. Files outside the folder do not exist in there.`,
     readOnly &&
       "This room only reads: a POST, PUT, PATCH or DELETE does not leave it, nor does a WebSocket open.",
+    requests &&
+      `The browser may send ${requests} requests in all.${room ? ` Opening the first page took ${room.opening} of them.` : ""}`,
     names &&
       `Secrets: ${names}. The variable holds a stand-in: use it like the real value, which is put in on its way out.`,
     `record.jsonl has every request the browser sent and what the site said to each write, also from before you came.`,

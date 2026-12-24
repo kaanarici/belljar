@@ -60,6 +60,14 @@ ${browser ? `(allow network-outbound (remote ip "localhost:${browser.port}"))` :
   return ["/usr/bin/sandbox-exec", "-p", profile];
 }
 
+/** What is of no use after the room goes where it is emptied. */
+const temporary = (folder: string) => ({
+  TMPDIR: `${folder}/.tmp`,
+  XDG_CACHE_HOME: `${folder}/.tmp/cache`,
+  BUN_INSTALL: `${folder}/.tmp/bun`,
+  BUN_RUNTIME_TRANSPILER_CACHE_PATH: `${folder}/.tmp/bun/read`,
+});
+
 export function inRoom(
   options: ShellOptions,
   command: readonly string[],
@@ -82,6 +90,6 @@ export function inRoom(
         });
   return {
     command: [...walls, ...command],
-    env: { PATH, LANG, TERM, HOME: folder, TMPDIR: `${folder}/.tmp`, ...options.env },
+    env: { PATH, LANG, TERM, HOME: folder, ...temporary(folder), ...options.env },
   };
 }

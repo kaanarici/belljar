@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // The film of a room, watched in a browser of its own, from a folder and from a server.
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { type Browser, chromium } from "playwright-core";
 import { CLI, newBase } from "./help.ts";
@@ -14,10 +22,14 @@ const env = { ...process.env, BELLJAR_HOME: join(base, "home"), BELLJAR_KEY: KEY
 const site = Bun.serve({
   port: 0,
   hostname: "127.0.0.1",
-  fetch: (request) =>
-    new Response(`<title>x</title><h1 style="font-size:90px">${new URL(request.url).pathname}</h1>`, {
-      headers: { "content-type": "text/html" },
-    }),
+  fetch(request) {
+    const { pathname } = new URL(request.url);
+    const red = Number(/^\/quick(\d)$/.exec(pathname)?.[1] ?? 10) * 25;
+    return new Response(
+      `<title>x</title>${pathname === "/again" ? "<script>sessionStorage.n = Number(sessionStorage.n ?? 0) + 1; if (sessionStorage.n < 30) setTimeout(() => location.reload(), 30)</script>" : ""}<body style="background:rgb(${red},255,255)"><h1 style="font-size:90px">${pathname}</h1>`,
+      { headers: { "content-type": "text/html" } },
+    );
+  },
 });
 const start = `http://127.0.0.1:${site.port}`;
 async function cli(...args: string[]): Promise<string> {
@@ -59,6 +71,35 @@ async function watch(address: string) {
   await page.close();
   return { listed: listed.map((line) => line.replace(/\s+/g, " ")), last, atOrder, isShown, wrong };
 }
+
+test("a page is in the film however soon the next one comes, as it looked", async () => {
+  await cli("open", `${start}/`, "--film");
+  await cli(
+    "run",
+    "bun",
+    "-e",
+    `import { page } from "belljar"; for (let i = 1; i <= 9; i++) { await page.goto("${start}/quick" + i); await page.textContent("h1"); }`,
+  );
+  await cli("close");
+  const list = readFileSync(join(folder, "film/pictures.js"), "utf8");
+  const page = await browser.newPage();
+  const seen = new Set<string>();
+  for (const [, name = "", at] of list.matchAll(/\["(\d+\.jpg)",\d+,"[^"]*\/quick(\d)"\]/g)) {
+    const bytes = readFileSync(join(folder, "film", name)).toString("base64");
+    const red = await page.evaluate(async (from) => {
+      const image = await createImageBitmap(await (await fetch(from)).blob());
+      const pen = new OffscreenCanvas(image.width, image.height).getContext("2d");
+      pen?.drawImage(image, 0, 0);
+      return pen?.getImageData(image.width - 20, image.height - 20, 1, 1).data[0] ?? -1;
+    }, `data:image/jpeg;base64,${bytes}`);
+    // Its background says which it is.
+    if (Math.abs(red - Number(at) * 25) < 6) seen.add(String(at));
+  }
+  await page.close();
+  expect([...seen].join("")).toBe("123456789");
+  rmSync(folder, { recursive: true });
+  mkdirSync(folder);
+}, 30_000);
 
 test("a film from a folder shows each page, and what was sent when", async () => {
   await cli("open", `${start}/`, "--film");
@@ -107,14 +148,14 @@ test("a film goes on after its last picture, whatever else is there", async () =
   expect(readFileSync(strange, "utf8")).toBe("a picture of yours");
 }, 30_000);
 
-test("the last picture is of the end, and no two are closer than half a second", async () => {
+test("a page has two pictures a second at most and one as it was left, and one that keeps loading again no more", async () => {
   await cli("open", `${start}/end`, "--film");
   // Something new all the time, and then a page that is there for a moment only.
   await cli(
     "run",
     "bun",
     "-e",
-    `import { page } from "belljar"; await page.evaluate(() => { setInterval(() => { document.body.style.background = "hsl(" + performance.now() + " 90% 60%)"; }, 16); }); await page.waitForTimeout(2600); await page.goto("${start}/result");`,
+    `import { page } from "belljar"; await page.evaluate(() => { setInterval(() => { document.body.style.background = "hsl(" + performance.now() + " 90% 60%)"; }, 16); }); await page.waitForTimeout(2600); await page.goto("${start}/again"); await page.waitForFunction(() => Number(sessionStorage.n) === 30); await page.waitForLoadState(); await page.goto("${start}/result");`,
   );
   await cli("close");
   const { pictures } = new Function(
@@ -122,10 +163,13 @@ test("the last picture is of the end, and no two are closer than half a second",
   )() as { pictures: [string, number, string][] };
   const mine = pictures.slice(pictures.findIndex(([, , url]) => url.endsWith("/end")));
   expect(mine.at(-1)?.[2]).toBe(`${start}/result`);
-  const gaps = mine.slice(1, -1).map(([, at], i) => at - (mine[i]?.[1] ?? 0));
+  const moving = mine.filter(([, , url]) => url.endsWith("/end"));
+  const gaps = moving.slice(1, -1).map(([, at], i) => at - (moving[i]?.[1] ?? 0));
   expect(gaps.length).toBeGreaterThan(3);
-  // The picture of the end comes when it comes, and is the only one that may be sooner.
   expect(Math.min(...gaps)).toBeGreaterThan(450);
+  const again = mine.filter(([, , url]) => url.endsWith("/again"));
+  expect(again.length).toBeGreaterThan(1);
+  expect(again.length).toBeLessThan(7);
 }, 30_000);
 
 test("a film on a server is watched while it is made and after, and no program in the room can pass for it", async () => {

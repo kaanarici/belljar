@@ -6,7 +6,7 @@ The agent gets a shell in the room and works as it likes, in Playwright, plain C
 
 - **Sites.** The browser reaches the sites you list and nothing else. The agent's own programs reach only the browser.
 - **Secrets.** A password never enters the room. The agent sees a stand-in; the real value is put in as the request leaves, for its own site only, and taken out of whatever that site sends back.
-- **Files.** Programs see the room's folder and the computer's tools, not your files.
+- **Files.** Programs see the computer's tools and what is in the room's folder, also what you had there before. None of your other files.
 - **A record.** Every request is written down before it leaves, even one that Chrome then answers from its cache, with the site's answer to each write: its status, and the beginning of its text as far as Chrome still has it, which it may not after very long answers. The record says where it is missing. A text in an old encoding that it does not name can have wrong letters there. What goes over a WebSocket is written down as it leaves. After a crash, the next run knows what was already sent.
 - **A budget.** Minutes, and requests if you like. When it is used up, nothing more leaves. With `--read-only`, nothing leaves that is meant to change something.
 
@@ -49,7 +49,7 @@ belljar open https://shop.example --secret SHOP_PASSWORD@https://shop.example --
 
 ## Seeing what happened
 
-`--film` keeps a picture whenever a page looks different, twice a second at most of each, and one of the end. `film/index.html` plays them beside the record: what was sent, when, and what the site said. Nothing in the room can change either. While a person has the browser, nothing is filmed.
+`--film` keeps a picture whenever a page looks different, twice a second at most, and one as it was left, however soon. `film/index.html` plays them beside the record: what was sent, when, and what the site said. Nothing in the room can change either. While a person has the browser, nothing is filmed.
 
 ## In an assistant without a shell
 
@@ -83,7 +83,7 @@ curl -X POST localhost:8790/rooms -H "Authorization: Bearer $BELLJAR_KEY" \
 # {"link": "http://localhost:8790/r/3v…", "browser": "ws://localhost:8790/r/3v…/browser", "about": "You have a browser…", …}
 ```
 
-- **`browser`** goes into `connectOverCDP` of Playwright (`connect_over_cdp` in Python), or `connect` of Puppeteer, from anywhere. There is no SDK to install. Playwright uploads files from your side (Puppeteer only names one, which has to be in the room); a download stays in the room, as `$LINK/files/downloads/` and the last part of `await download.path()`.
+- **`browser`** goes into `connectOverCDP` of Playwright (`connect_over_cdp` in Python), or `connect` of Puppeteer, from anywhere. There is no SDK to install. Playwright uploads files from your side (Puppeteer only names one, which has to be in the room); a download stays in the room, as `$LINK/files/downloads/` and the last part of `await download.path()` (`saveAs` looks for it on your side).
 - **`about`** is what an agent has to know about its room, for your prompt. **`secrets`** is what to type for each.
 - **`page`** is where the browser is, with the status the site answered. A site that cannot be had opens no room, and the error says why. For one that takes more than ten seconds, or is a file, it is `null`.
 - **`link`** is all of the room. Whoever has it has that room and nothing else:

@@ -44,6 +44,36 @@ test("a room is never opened over everything that is yours", async () => {
     expect(await said(folder, "open", start)).toMatch(/^2 A room in .* would have all that is yours in it/);
 }, 30_000);
 
+test("a room says what it can see, what it used and how it ended, and leaves no caches", async () => {
+  const at = join(base, "told");
+  const outside = join(base, "outside");
+  for (const folder of [at, outside]) mkdirSync(folder);
+  writeFileSync(join(outside, "theirs"), "theirs");
+  writeFileSync(join(at, ".env"), "KEY=made-up");
+  const all = async (...args: string[]) => {
+    const child = Bun.spawn(["bun", CLI, ...args], { cwd: at, env, stdout: "pipe", stderr: "pipe" });
+    const [out, err] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+    return out + err;
+  };
+  const opened = await all("open", start, "--requests", "9");
+  expect(opened).toContain("[room] Programs in it can read what was in this folder: .env");
+  expect(opened).toMatch(/may send 9 requests in all\. Opening the first page took [12] of them\./);
+  await all("run", "bun", "-e", 'import "belljar"; process.exit()');
+  await all("run", `mkdir .tmp/some; ln -s ${outside} .tmp/some/out; ln -s ${outside} .tmp/.out`);
+  expect(await all("close")).toBe("Closed. record.jsonl says what left the room.\n");
+  expect(readdirSync(join(at, ".tmp")).sort()).toEqual(["opening.lock", "room.lock"]);
+  expect(readdirSync(at).sort()).toEqual([".env", ".tmp", "downloads", "node_modules", "record.jsonl"]);
+  expect(readdirSync(outside)).toEqual(["theirs"]);
+  expect(await all("run", "true")).toBe(
+    "The room of this folder is closed: it was told to. `belljar open <url>` opens one.\n",
+  );
+  expect(await all("open", start)).not.toContain("[room]");
+  await all("close");
+}, 30_000);
+
 test("a room writes over no file of yours, and goes on with the record there is", async () => {
   const at = join(base, "yours");
   mkdirSync(at);
@@ -203,6 +233,6 @@ test("an assistant neither takes nor closes a room that is not its own, and has 
   expect(existsSync(join(at, "hasty"))).toBe(false);
   expect(await ask(["--minutes", "0.03"], "echo one", 4_500, "echo two")).toEqual([
     "one",
-    "The room is closed: its minutes are over",
+    "The room is closed: its minutes are over. --minutes in the settings gives it more",
   ]);
 }, 40_000);
