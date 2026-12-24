@@ -6,11 +6,11 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } fr
 import { join } from "node:path";
 import { aboutRoom } from "./about.ts";
 import { type Asked, readAsked } from "./asked.ts";
+import { RECORD } from "./folder.ts";
 import { HOME } from "./home.ts";
 import { forgetLogin, isLoginName, listLogins } from "./login.ts";
 import { makePlace, startProgram, stop } from "./programs.ts";
 import { readEntries, sinceThen } from "./record.ts";
-import { RECORD } from "./room.ts";
 import { endRoom, findRoom, homeOf, type RoomState, startRoom } from "./rooms.ts";
 import { type Pipe, pipes, showPage } from "./show.ts";
 

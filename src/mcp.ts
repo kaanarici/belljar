@@ -3,9 +3,9 @@
 // tool, which runs a command in the room. Whoever writes the assistant's settings decides what the room is.
 import { statSync } from "node:fs";
 import { join } from "node:path";
+import { RECORD } from "./folder.ts";
 import { startProgram, stop } from "./programs.ts";
 import { sinceThen } from "./record.ts";
-import { RECORD } from "./room.ts";
 import { endRoom, findRoom, type RoomState } from "./rooms.ts";
 
 const VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];

@@ -16,18 +16,19 @@ A room is one Chrome and one folder with a wall around both. The room keeps the 
 
 ## Where things are
 
-| File                                             | What it keeps                                                                      |
-| ------------------------------------------------ | ---------------------------------------------------------------------------------- |
-| `src/room.ts`                                    | puts a room together                                                               |
-| `src/door.ts`                                    | every HTTP request of the browser: refused or written down, and its secrets put in |
-| `src/wall.ts`                                    | the only way from Chrome to a network, by site                                     |
-| `src/relay.ts`                                   | the browser as programs in the room get it                                         |
-| `src/shell.ts`, `src/box.ts`, `src/inside.ts`    | the shell: a sandbox profile on macOS, a box of namespaces on Linux                |
-| `src/secrets.ts`                                 | stand-ins and real values                                                          |
-| `src/codes.ts`, `src/cookies.ts`, `src/login.ts` | one-time codes, HttpOnly cookies, saved logins                                     |
-| `src/show.ts`, `src/show.html`                   | the live view, and a person taking over                                            |
-| `src/film.ts`, `src/film.html`                   | a film of the browser, and the page that plays it                                  |
-| `src/record.ts`, `src/sockets.ts`                | what left                                                                          |
-| `src/rooms.ts`, `src/server.ts`, `src/cli.ts`    | rooms as processes, over HTTP, from a shell                                        |
-| `src/mcp.ts`, `src/about.ts`, `src/asked.ts`     | one tool for assistants, what an agent is told, what a server is asked             |
-| `page/`                                          | what `import { page } from "belljar"` is in a room                                 |
+| File                                                    | What it keeps                                                                       |
+| ------------------------------------------------------- | ----------------------------------------------------------------------------------- |
+| `src/room.ts`                                           | puts a room together                                                                |
+| `src/folder.ts`, `src/first-page.ts`, `src/programs.ts` | what it puts into its folder, where its browser begins, the programs that run in it |
+| `src/door.ts`                                           | every HTTP request of the browser: refused or written down, and its secrets put in  |
+| `src/wall.ts`                                           | the only way from Chrome to a network, by site                                      |
+| `src/relay.ts`                                          | the browser as programs in the room get it                                          |
+| `src/shell.ts`, `src/box.ts`, `src/inside.ts`           | the shell: a sandbox profile on macOS, a box of namespaces on Linux                 |
+| `src/secrets.ts`                                        | stand-ins and real values                                                           |
+| `src/codes.ts`, `src/cookies.ts`, `src/login.ts`        | one-time codes, HttpOnly cookies, saved logins                                      |
+| `src/show.ts`, `src/show.html`                          | the live view, and a person taking over                                             |
+| `src/film.ts`, `src/film.html`                          | a film of the browser, and the page that plays it                                   |
+| `src/record.ts`, `src/sockets.ts`                       | what left                                                                           |
+| `src/rooms.ts`, `src/server.ts`, `src/cli.ts`           | rooms as processes, over HTTP, from a shell                                         |
+| `src/mcp.ts`, `src/about.ts`, `src/asked.ts`            | one tool for assistants, what an agent is told, what a server is asked              |
+| `page/`                                                 | what `import { page } from "belljar"` is in a room                                  |

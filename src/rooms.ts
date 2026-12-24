@@ -4,10 +4,12 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { killChrome } from "./chrome.ts";
+import type { FirstPage } from "./first-page.ts";
+import { RECORD } from "./folder.ts";
 import { HOME } from "./home.ts";
 import { stopPrograms } from "./programs.ts";
 import { readEntries } from "./record.ts";
-import { type FirstPage, openRoom, RECORD, type RoomOptions } from "./room.ts";
+import { openRoom, type RoomOptions } from "./room.ts";
 import type { ShellOptions } from "./shell.ts";
 
 export interface RoomState {

@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // The record, and the budget that goes by it: what a crash, a slow site or a careless reader could make of them.
 import { afterAll, expect, test } from "bun:test";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readlinkSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { newBase, person, until } from "./help.ts";
 
@@ -110,6 +118,21 @@ test("a record goes on after a line that was cut off, or has no end", async () =
   expect(numbers).toEqual([...new Set(numbers)].sort((a, b) => a - b));
   expect(numbers.at(-1)).toBeGreaterThan(last);
 }, 60_000);
+
+test("a package of yours stays, also one that is a link, and one that leads nowhere is made new", async () => {
+  const { folder, run } = person(join(base, "packages"));
+  const packages = join(folder, "node_modules");
+  mkdirSync(join(folder, "store/playwright"), { recursive: true });
+  mkdirSync(packages);
+  symlinkSync("../store/playwright", join(packages, "playwright"));
+  symlinkSync("/nowhere", join(packages, "playwright-core"));
+  await run("open", start);
+  expect(readlinkSync(join(packages, "playwright"))).toBe("../store/playwright");
+  expect(
+    await run("run", "bun", "-e", 'import { page } from "belljar"; console.log(await page.title());'),
+  ).toBe("Shop");
+  await run("close");
+}, 30_000);
 
 test("a room writes over nothing of yours", async () => {
   const { folder, cli, rooms } = person(join(base, "yours"));
