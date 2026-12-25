@@ -157,6 +157,11 @@
       take.hidden = true;
       said.textContent = isOver ? "Handed back. You can close this page." : "The room is closed, or the connection was lost.";
     };
+    // A phone cuts the connection while its owner looks up a code in another app. When they are back, so is the page.
+    document.onvisibilitychange = async () => {
+      if (document.hidden || isOver || socket.readyState !== WebSocket.CLOSED) return;
+      if ((await fetch(location.href)).ok) location.reload();
+    };
     socket.onmessage = ({ data }) => {
       const { id, result, method, params, sessionId } = JSON.parse(data);
       if (id) {
@@ -225,8 +230,7 @@
       if (!isMine) return setMine(true);
       isOver = true;
       setMine(false);
-      // This code tells it apart from a page that was merely closed.
-      socket.close(4000, "done");
+      socket.close();
     };
     tabs.onchange = () => void show(tabs.value);
     back.onclick = () => void call("Runtime.evaluate", { expression: "history.back()" });
@@ -290,16 +294,14 @@
 
     // A plain key is sent as a key. What an input method, a dead key or a phone's keyboard produces is sent as text.
     const EDITS = { a: "selectAll", z: "undo", y: "redo" };
-    const CODES = { Enter: 13, Tab: 9, Backspace: 8, Escape: 27, Delete: 46, " ": 32, PageUp: 33, PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40 };
-    const isPlain = (event) =>
-      !event.isComposing && !["Unidentified", "Process", "Dead"].includes(event.key) && (event.key.length === 1 || event.key in CODES);
+    const NAMED = ["Enter", "Tab", "Backspace", "Escape", "Delete", "PageUp", "PageDown", "End", "Home", "ArrowLeft", "ArrowUp", "ArrowRight", "ArrowDown"];
+    const isPlain = (event) => !event.isComposing && (event.key.length === 1 || NAMED.includes(event.key));
     const press = (type, event) => {
       const isCommand = event.ctrlKey || event.metaKey;
       // Paste arrives as a separate event, with the text.
       if (!isPlain(event) || (isCommand && "vcx".includes(event.key.toLowerCase()))) return;
       event.preventDefault();
       const text = isCommand ? "" : event.key === "Enter" ? "\r" : event.key.length === 1 ? event.key : "";
-      const windowsVirtualKeyCode = CODES[event.key] ?? event.key.toUpperCase().charCodeAt(0);
       const edit = isCommand && EDITS[event.key.toLowerCase()];
       void call("Input.dispatchKeyEvent", {
         type: type === "keyUp" ? "keyUp" : text ? "keyDown" : "rawKeyDown",
@@ -307,7 +309,8 @@
         code: event.code,
         text: type === "keyUp" ? "" : text,
         modifiers: heldKeys(event),
-        windowsVirtualKeyCode,
+        // The number of the key, not of the character: 46 is a dot as a character, and Delete as a key.
+        windowsVirtualKeyCode: event.keyCode,
         commands: edit && type !== "keyUp" ? [edit] : [],
       });
     };

@@ -15,6 +15,9 @@ export const isFailure = (status: number | string) =>
 const MAX_TEXT = 2_000;
 const short = (text: string) => (text.length > MAX_TEXT ? `${text.slice(0, MAX_TEXT)}…` : text);
 
+/** Only the second one says that they are done. The third is also a phone that went to another app for a moment. */
+export type PersonEvent = "took over" | "handed back" | "was cut off";
+
 export interface Entry {
   readonly at: string;
   readonly n?: number;
@@ -34,7 +37,7 @@ export interface Entry {
   readonly download?: string;
   /** Why a download is not in the folder, although Chrome completed it. */
   readonly lost?: string;
-  readonly person?: string;
+  readonly person?: PersonEvent;
   /** Closing takes a moment, to save the login and take the last pictures. The room counts as closed from then on. */
   readonly room?: "opened" | "closing" | "closed";
   /** Whether the login was saved when the room closed. */
@@ -72,6 +75,10 @@ function lastIn(text: string, isIt: (entry: Entry) => unknown): Entry | undefine
 }
 /** The last entry about a room opening or closing; undefined if there is none. */
 export const lastRoomIn = (path: string) => lastIn(textOf(path), ({ room }) => room);
+
+/** When a person last said that they are done with the browser; undefined if nobody has. */
+export const lastHandBackIn = (path: string) =>
+  lastIn(textOf(path), ({ person }) => person === "handed back")?.at;
 
 /** Whether a file can be used as a log: it does not exist, is empty, or is one already. */
 export function isLog(path: string): boolean {
@@ -147,7 +154,7 @@ export class RequestLog {
   downloaded(download: string, url: Redacted, lost?: string): void {
     this.#write({ download, url, lost });
   }
-  person(what: "took over" | "handed back"): void {
+  person(what: PersonEvent): void {
     this.#write({ person: what });
   }
   closing(why: string): void {

@@ -9,6 +9,7 @@ import type { Endpoint } from "../network/egress-proxy.ts";
 import { hideHttpOnlyCookies } from "../policy/cookies.ts";
 import { whyRefused } from "../policy/devtools-commands.ts";
 import type { Secrets } from "../policy/secrets.ts";
+import type { PersonEvent } from "../storage/request-log.ts";
 import type { Params } from "./devtools.ts";
 import type { DownloadStart, Downloads } from "./downloads.ts";
 
@@ -30,7 +31,7 @@ interface DevToolsProxyOptions {
   readonly stage: (path: string) => Promise<string>;
   /** Called when a program sets the download folder: the room has to set it too, to keep receiving download events. */
   readonly onDownloadBehavior: (params: Params) => Promise<unknown>;
-  readonly onPerson: (what: "took over" | "handed back") => void;
+  readonly onPerson: (what: PersonEvent) => void;
   /** Called whenever a client has disconnected. */
   readonly onLeft: () => void;
 }
@@ -73,7 +74,7 @@ class Holders {
   readonly #all = new Set<object>();
   #free = Promise.withResolvers<void>();
 
-  constructor(private readonly onChange: (what: "took over" | "handed back") => void) {}
+  constructor(private readonly onChange: (what: PersonEvent) => void) {}
 
   get isHeld(): boolean {
     return this.#all.size > 0;
@@ -81,13 +82,14 @@ class Holders {
   async whenFree(): Promise<void> {
     while (this.isHeld) await this.#free.promise;
   }
-  set(person: object, isHolding: boolean): void {
+  set(person: object, what: PersonEvent): void {
+    const isHolding = what === "took over";
     if (this.#all.has(person) === isHolding) return;
     const wasHeld = this.isHeld;
     if (isHolding) this.#all.add(person);
     else this.#all.delete(person);
     if (this.isHeld === wasHeld) return;
-    this.onChange(this.isHeld ? "took over" : "handed back");
+    this.onChange(what);
     if (this.isHeld) return;
     this.#free.resolve();
     this.#free = Promise.withResolvers();
@@ -125,7 +127,7 @@ class Connection {
   }
   close(): void {
     this.#chrome.close();
-    this.holders.set(this, false);
+    this.holders.set(this, "was cut off");
   }
 
   onMessage(text: string): void {
@@ -137,7 +139,7 @@ class Connection {
         const message = JSON.parse(text);
         ({ id, sessionId } = message);
         if (this.role === "person" && message.hold !== undefined)
-          return this.holders.set(this, Boolean(message.hold));
+          return this.holders.set(this, message.hold ? "took over" : "handed back");
         if (this.role !== "person") await this.holders.whenFree();
         const { method, params = {} } = message;
         if (method === "Browser.close") return this.#reply({ id, sessionId, result: {} });

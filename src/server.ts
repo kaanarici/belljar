@@ -12,7 +12,7 @@ import { parseRequest, type RoomRequest } from "./options.ts";
 import { type RoomRecord, RoomRecords } from "./room-records.ts";
 import { makeProgramsFolder, startProgram, stop } from "./sandbox/programs.ts";
 import { HOME } from "./storage/home.ts";
-import { lastRoomIn, REQUEST_LOG, summaryFrom } from "./storage/request-log.ts";
+import { lastHandBackIn, lastRoomIn, REQUEST_LOG, summaryFrom } from "./storage/request-log.ts";
 import { endRoom, findRoom, homeOf, listRooms, type RoomState, startRoom } from "./supervision/rooms.ts";
 
 interface ServerOptions {
@@ -325,7 +325,10 @@ export function serveRooms({ keys, host, port, address, rooms, allowsPrivate, ke
     const { method } = request;
     switch (`${method} ${action ?? ""}`) {
       case "GET ":
-        return Response.json(forCallers(state));
+        return Response.json({
+          ...forCallers(state),
+          handedBack: lastHandBackIn(join(state.sandbox.folder, REQUEST_LOG)) ?? null,
+        });
       case "DELETE ":
         return end(state);
       case "GET show":
@@ -378,7 +381,7 @@ export function serveRooms({ keys, host, port, address, rooms, allowsPrivate, ke
       }
       return use(request, state, action, path, url);
     },
-    websocket: forwardWebSockets(),
+    websocket: forwardWebSockets,
     // For example, a URL with an invalid percent encoding.
     error: (error) => problem(400, error.message),
   });
