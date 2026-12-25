@@ -70,7 +70,9 @@ Over the [Model Context Protocol](https://modelcontextprotocol.io) Belljar has o
 }
 ```
 
-It takes the options of `belljar open`. If a command prints a picture, the assistant sees it. The room ends when the assistant does.
+It takes the options of `belljar open`. If a command prints a picture, the assistant sees it. When a person has to do something, run `belljar show` in the folder of the room. The room opens when the assistant first uses it, and ends when the assistant does.
+
+If an app says that it cannot find `belljar`, give it the whole path, which `which belljar` prints: apps that you do not start from a terminal often do not know where your programs are.
 
 ## On a server
 
@@ -87,7 +89,7 @@ curl -X POST localhost:8790/rooms -H "Authorization: Bearer $BELLJAR_KEY" \
 # {"link": "http://localhost:8790/r/3v…", "browser": "ws://localhost:8790/r/3v…/browser", "instructions": "You have a browser…", …}
 ```
 
-- **`browser`** goes into `connectOverCDP` of Playwright (`connect_over_cdp` in Python), or `connect` of Puppeteer, from anywhere. There is no SDK to install. Playwright uploads files from your computer. Puppeteer sends only the path of a file, which has to be in the room.
+- **`browser`** goes into `connectOverCDP` of Playwright (`connect_over_cdp` in Python), or `connect` of Puppeteer, from anywhere. There is no SDK to install. Playwright uploads files from your computer. It sends 50 MB at most: put a larger file into the room, and let a script there [connect in another way](docs/boundary.md#size). Puppeteer sends only the path of a file, which has to be in the room: **`folder`** is where the room's files are.
 - **Downloads** are at `$LINK/files/downloads/` followed by `download.suggestedFilename()`. Wait until one is complete: `await download.failure()` returns `null` then. `saveAs` does not work here, because it looks for the file on your computer.
 - **`instructions`** is what an agent has to know about its room, for your prompt. **`secrets`** has the placeholder to type for each secret.
 - **`page`** is the page that the browser is on, with the status of the response. If the site cannot be loaded, no room opens, and the error says why. If it takes more than ten seconds, or is a file, `page` is `null`. **`refused`** has the sites that the page requested but the room does not allow: if the page is empty or broken, `allow` those too.
@@ -126,15 +128,19 @@ while ((await handedBack()) === before) await new Promise((next) => setTimeout(n
 | `proxy`                          | `http://user:password@host:port`                                                                                                                                      |
 | `extension`                      | the name of a Chrome extension that the server's owner put into `~/.belljar/extensions/`, for [Stagehand 4](docs/moving.md#stagehand). No programs run in such a room |
 
+Files and recordings stay for a week after the room has ended, or for as many days as `--keep` says, and are deleted within an hour of that.
+
 With the key, `GET /rooms` lists the open rooms with their links and notes, `DELETE /rooms/<id>` ends one, and `GET /logins` and `DELETE /logins/<name>` are about saved logins. A full server answers 503.
 
 **When something went wrong,** `GET /rooms/closed` lists the rooms of the last week with their notes, why each one closed, and the links to their files and recordings. The server prints a line of JSON when a room opens, closes or cannot open, when a key is wrong, and in a container when it has crashed, for whatever collects your logs. `GET /` answers for as long as the server runs.
 
 **How many rooms fit** depends on their pages. With small ones, thirty rooms at once worked on a Linux server with four processors and 16 GB: they opened in about ten seconds and took some 200 MB each. Unless `--rooms` sets another limit, it is one room for every 700 MB of memory. All rooms share the disk. When less than 2 GB are left, a room that takes more than that itself is closed, so that the others can go on. Its files stay like those of any closed room, until you delete them.
 
-**Sites in your own network** are refused unless the server was started with `--private`. A room still has to name each one.
+**Sites in your own network** are refused unless the server was started with `--private`. A room still has to name each one. If the name could also be a public one, the room has to list the address that it leads to as well, because whoever owns such a name can point it anywhere: `{"start": "https://wiki.acme.example", "allow": ["10.0.0.5"]}`. Names such as `shop` or `wiki.internal` need no address.
 
-Each room is a separate process: you can stop, update and restart the server while rooms keep running. Remote programs then have to reconnect. Put a proxy with TLS in front of it before you open it to a network.
+Each room is a separate process: you can stop, update and restart the server while rooms keep running. Remote programs then have to reconnect.
+
+**Put a proxy with TLS in front of it** before you open it to a network. [Caddy](https://caddyserver.com) gets the certificate itself and needs no settings: `caddy reverse-proxy --from rooms.example --to localhost:8790`. Any other proxy has to pass on the `Host` header, `X-Forwarded-Proto` and WebSockets.
 
 **In a container:**
 
@@ -144,11 +150,13 @@ docker run -d --init --restart unless-stopped -p 127.0.0.1:8790:8790 -v belljar:
   --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined belljar
 ```
 
-Options for the server, such as `--private`, go at the end. Its rooms have Bun and Python 3; build your own image on this one to add more. Rooms end with their container, and `docker stop` closes them properly and saves their logins. If only the server crashes, it starts again and the rooms go on. For a new Chrome, build again with `--pull --no-cache`.
+Options for the server, such as `--private`, go at the end. Its rooms have Bun and Python 3; build your own image on this one to add more. Rooms end with their container, and `docker stop` closes them properly and saves their logins. If only the server crashes, it starts again and the rooms go on.
+
+**To update Belljar or Chrome,** build again with `--pull --no-cache`, then `docker stop` and `docker rm` the old container, and run the new one with the same volume. Saved logins, files and recordings are in there, and old links to them keep working.
 
 The three security options let the container create the sandboxes for its rooms. An Ubuntu host has to allow that once as well: the error of the first room that does not open says how. For a container, leave out its first line, `sudo install`.
 
-**Several servers** do not have to share anything. Start each with its own address, such as `--address https://rooms-1.example`, and let any load balancer distribute `POST /rooms` among them: the link leads to the server that has the room. Saved logins and the files of closed rooms are on the server that made them, so send jobs with the same `login` to the same one.
+**Several servers** do not have to share anything. Start each with its own address, such as `--address https://rooms-1.example`, and let any load balancer distribute `POST /rooms` among them: the link leads to the server that has the room. Each server knows only its own rooms, their files and saved logins. So send jobs with the same `login` to the same one, and ask every server at its own address for `/rooms` and `/logins`.
 
 ## What it does not do
 

@@ -54,7 +54,9 @@ export class RoomRecords {
   follow(record: RoomRecord): void {
     this.#open.set(record.id, record);
   }
+  /** Call this before the files of the room are deleted, because its log says why it ended. */
   forget(id: string): void {
+    this.#findClosed();
     rmSync(fileOf(id), { force: true });
   }
 

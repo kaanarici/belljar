@@ -7,10 +7,10 @@ import { join } from "node:path";
 const image = process.env.BELLJAR_IMAGE;
 const KEY = "a-key-for-these-tests";
 const headers = { authorization: `Bearer ${KEY}` };
-const names: string[] = [];
+const names = new Set<string>();
 const docker = (...args: string[]) => Bun.$`docker ${args}`.env({ ...process.env, BELLJAR_KEY: KEY }).text();
 afterAll(async () => {
-  if (names.length) await docker("rm", "--force", "--volumes", ...names);
+  if (names.size) await docker("rm", "--force", "--volumes", ...names);
 });
 
 const site = Bun.serve({
@@ -30,9 +30,11 @@ async function hasStarted(name: string, at: string) {
 }
 /** Runs the command in the README under another name and port, and with `--private`, for a site of this computer. */
 async function container(name: string, port: number, data = ["-v", `${name}:/data`]) {
-  names.push(name);
+  names.add(name);
   const gateway = await docker("network", "inspect", "bridge", "-f", "{{(index .IPAM.Config 0).Gateway}}");
-  const start = `http://${gateway.trim()}:${site.port}/`;
+  // As the name of another container is: without a dot, and leading to an address of the network.
+  const start = `http://shop:${site.port}/`;
+  const shop = ["--add-host", `shop:${gateway.trim()}`];
   const readme = readFileSync(join(import.meta.dir, "../README.md"), "utf8");
   const [, command = ""] = /^docker (run [\s\S]*? belljar)\n/m.exec(readme) ?? [];
   const [run = "", ...options] = command
@@ -40,7 +42,7 @@ async function container(name: string, port: number, data = ["-v", `${name}:/dat
     .replace("127.0.0.1:8790:", `127.0.0.1:${port}:`)
     .replace(/ belljar$/, "")
     .split(/[\s\\]+/);
-  await docker(run, ...options, ...data, "--name", name, image as string, "--private");
+  await docker(run, ...options, ...shop, ...data, "--name", name, image as string, "--private");
   const at = `http://127.0.0.1:${port}`;
   await hasStarted(name, at);
   const open = async (more: object = {}) => {
@@ -52,7 +54,7 @@ async function container(name: string, port: number, data = ["-v", `${name}:/dat
 }
 
 test.skipIf(!image)(
-  "a room has the programs that its instructions name, and is closed properly when the container stops",
+  "a room has the programs that its instructions name, and a new container on the same volume knows it",
   async () => {
     const { at, open } = await container("belljar-kept", 28_790);
     const { link = "", instructions, error } = await open({ login: "night", note: "job 1" });
@@ -66,9 +68,10 @@ test.skipIf(!image)(
     const said = await fetch(`${link}/run?command=${encodeURIComponent(command)}`, { method: "POST" });
     expect(await said.text()).toContain('"exit":0');
 
+    // The way to update it, although here to the same version.
     await docker("stop", "belljar-kept");
-    await docker("start", "belljar-kept");
-    await hasStarted("belljar-kept", at);
+    await docker("rm", "belljar-kept");
+    await container("belljar-kept", 28_790);
     const get = async (path: string) => (await fetch(`${at}/${path}`, { headers })).json();
     expect(await get("logins")).toEqual({ logins: ["night"] });
     expect(await get("rooms/closed")).toMatchObject({

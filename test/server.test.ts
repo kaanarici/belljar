@@ -53,6 +53,7 @@ interface Opened {
   readonly secrets: Record<string, string>;
   readonly link: string;
   readonly browser: string;
+  readonly folder: string;
 }
 const open = (body: object = {}) =>
   fetch(`${at}/rooms`, {
@@ -121,7 +122,7 @@ test("a remote program controls the room's browser with Playwright, and never se
 }, 30_000);
 
 test("a remote script can upload its own files and fetch what the browser downloaded", async () => {
-  const { link, browser } = await opened();
+  const { link, browser, folder } = await opened();
   const far = await chromium.connectOverCDP(browser);
   const page = far.contexts()[0]?.pages()[0];
   if (!page) throw new Error("The room has no page");
@@ -151,6 +152,26 @@ test("a remote script can upload its own files and fetch what the browser downlo
   }, `${start}report`);
   for (let i = 0; i < 100 && both.length < 2; i++) await Bun.sleep(50);
   expect(both.sort()).toEqual(["report (3).csv", "report (4).csv"]);
+
+  // A script in the room uploads what is too large for Playwright to send from elsewhere.
+  const upload = `import { chromium } from "playwright";
+const browser = await chromium.connectOverCDP(process.env.BROWSER!, { isLocal: true });
+const page = browser.contexts()[0].pages()[0];
+await Bun.write("big.bin", new Uint8Array(53e6));
+await page.setContent("<input type=file>");
+await page.setInputFiles("input", "big.bin");
+process.exit();`;
+  await fetch(`${link}/files/upload.ts`, { method: "PUT", body: upload });
+  expect(await run(link, "bun upload.ts")).toMatchObject({ exit: 0, err: "" });
+  const size = () => page.locator("input").evaluate((input: HTMLInputElement) => input.files?.[0]?.size);
+  expect(await size()).toBe(53e6);
+  // Puppeteer names a file in the room by its path.
+  await fetch(`${link}/files/small.txt`, { method: "PUT", body: "four" });
+  const cdp = await page.context().newCDPSession(page);
+  const { root } = await cdp.send("DOM.getDocument");
+  const { nodeId } = await cdp.send("DOM.querySelector", { nodeId: root.nodeId, selector: "input" });
+  await cdp.send("DOM.setFileInputFiles", { nodeId, files: [`${folder}/small.txt`] });
+  expect(await size()).toBe(4);
   await far.close();
   await end(link);
 }, 30_000);
@@ -266,6 +287,13 @@ test("the files of a closed room can be read but not changed, until they are del
   expect(await (await fetch(`${link}/files/result.csv`)).text()).toBe("1,2");
   expect((await fetch(`${link}/files`, { method: "DELETE" })).status).toBe(204);
   expect((await fetch(`${link}/files/result.csv`)).status).toBe(404);
+  // Deleted right after its end, a room is not remembered either.
+  const { link: brief } = await opened();
+  await end(brief);
+  await fetch(`${brief}/files`, { method: "DELETE" });
+  await Bun.sleep(1_500);
+  const closed = await fetch(`${at}/rooms/closed`, { headers: { authorization } });
+  expect(await closed.text()).not.toContain(brief);
   // Without a valid link, the response does not even reveal that a room existed.
   expect((await fetch(`${at}/r/none`)).status).toBe(404);
 });

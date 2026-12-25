@@ -183,8 +183,8 @@ class ClosedRooms {
     }
   }
   forget(id: string): void {
-    for (const place of [folderOf(id), recordingOf(id)]) rmSync(place, { recursive: true, force: true });
     this.records.forget(id);
+    for (const place of [folderOf(id), recordingOf(id)]) rmSync(place, { recursive: true, force: true });
   }
   /** Read-only access, whether the room is open, ending or closed. */
   read(id: string, path: string, request: Request): Promise<Response> | Response {
@@ -263,6 +263,7 @@ export function serveRooms({ keys, host, port, address, rooms, allowsPrivate, ke
         {
           link,
           browser: `${link.replace(/^http/, "ws")}/browser`,
+          folder: sandbox.folder,
           // Null if the page takes too long to load.
           page: page ?? null,
           refused,

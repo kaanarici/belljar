@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
-// Resolves a site to the addresses to connect to. A name must not lead into the network that the room runs in.
+// Resolves a site to the addresses to connect to. A name that could be public must not lead into the network that the
+// room runs in, because whoever owns it can change where it leads.
 import dns from "node:dns/promises";
 import { type Allowlist, hostName, NOT_ALLOWED } from "../policy/allowlist.ts";
-import { ipBytes, isLoopbackHost, isLoopbackIp, isPrivateOrReservedIp } from "../policy/ip.ts";
+import {
+  ipBytes,
+  isInternalName,
+  isLoopbackHost,
+  isLoopbackIp,
+  isPrivateOrReservedIp,
+} from "../policy/ip.ts";
 
 export interface Reach {
   readonly allowlist: Allowlist;
-  /** Whether a site may be this computer or in its network, provided that the address itself is listed. */
+  /** Whether a site may be this computer or in its network, provided that its address or internal name is listed. */
   readonly allowsPrivate: boolean;
 }
 
@@ -30,9 +37,10 @@ export async function resolve(
   const found = await dns.lookup(host, { all: true, verbatim: true }).catch(({ code }) => {
     throw new Error(`${host} was not found by DNS (${code})`);
   });
+  const isListed = isInternalName(host) && allowlist.listsHost(host);
   for (const { address } of found) {
     const isPrivate = isPrivateOrReservedIp(address) || isLoopbackIp(address);
-    if (isPrivate && !(allowsPrivate && allowlist.listsHost(address))) {
+    if (isPrivate && !(allowsPrivate && (isListed || allowlist.listsHost(address)))) {
       const where = address === host ? "is" : `leads to ${address},`;
       const how = allowsPrivate
         ? `Allow ${address} too, to reach it`

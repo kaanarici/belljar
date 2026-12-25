@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Which sites a room reaches, and that no spelling of a local or private address is allowed by accident.
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import dns from "node:dns/promises";
 import { networkInterfaces } from "node:os";
 import { resolve } from "../src/network/resolve.ts";
 import { Allowlist, portOf } from "../src/policy/allowlist.ts";
@@ -51,6 +52,23 @@ test("this computer and its network can be reached by an address that is listed 
     expect(await isReached([`http://${host}:8080`], `http://${host}:8081/x`, true)).toBe(false);
     expect(await isReached([`http://${host}:8080`], `http://${host}:8080/x`, false)).toBe(false);
   }
+});
+
+test("a name leads into the network only if it cannot be public, or if the address is listed too", async () => {
+  const lookup = spyOn(dns, "lookup").mockResolvedValue([{ address: "10.0.0.5", family: 4 }] as never);
+  const reaches = (site: string, ...more: string[]) => isReached([site, ...more], `http://${site}/`, true);
+  for (const name of ["shop", "wiki.internal", "printer.local", "app.test", "nas.home.arpa"]) {
+    expect(await reaches(name)).toBe(true);
+    expect(await isReached([name], `http://${name}/`, false)).toBe(false);
+    // Not listed by its name, so perhaps not known to whoever opened the room.
+    expect(await isReached(["*"], `http://${name}/`, true)).toBe(false);
+  }
+  expect(await isReached(["*.internal"], "http://wiki.internal/", true)).toBe(false);
+  for (const name of ["wiki.acme.example", "internal.example", "evil-internal.example"]) {
+    expect(await reaches(name)).toBe(false);
+    expect(await reaches(name, "10.0.0.5")).toBe(true);
+  }
+  lookup.mockRestore();
 });
 
 test.each([
