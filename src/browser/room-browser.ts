@@ -4,7 +4,7 @@ import type { Endpoint } from "../network/egress-proxy.ts";
 import type { Allowlist } from "../policy/allowlist.ts";
 import type { Secrets } from "../policy/secrets.ts";
 import type { LoginOutcome, RequestLog } from "../storage/request-log.ts";
-import { type Chrome, startChrome } from "./chrome.ts";
+import { type Chrome, type InstalledChrome, startChrome } from "./chrome.ts";
 import { DevTools } from "./devtools.ts";
 import { type DevToolsProxy, startDevToolsProxy } from "./devtools-proxy.ts";
 import { Dialogs } from "./dialogs.ts";
@@ -23,6 +23,7 @@ interface RoomBrowserOptions {
   /** The folder of the room, and the one in it for downloads. */
   readonly folder: string;
   readonly downloadFolder: string;
+  readonly installed?: InstalledChrome;
   /** Chrome's profile folder. */
   readonly profile: string;
   /** Where files are copied before they are uploaded, and the function that copies them. */
@@ -37,7 +38,7 @@ interface RoomBrowserOptions {
   readonly extensionFolder?: string;
 }
 
-/** Opens a new page and closes all others: Chrome's own first page existed before the room could monitor it. */
+/** Opens a page and closes any other: an extension may have opened one when it was loaded. */
 async function openOnlyPage(devtools: DevTools): Promise<string> {
   const pages = async () => {
     const { targetInfos } = await devtools.send<{ targetInfos: { type: string; targetId: string }[] }>(
@@ -67,10 +68,11 @@ export class RoomBrowser {
 
   /** Starts Chrome, without a page yet. */
   static async start(options: RoomBrowserOptions): Promise<RoomBrowser> {
-    const { profile, folder, stagedFolder, extensionFolder, egress } = options;
+    const { installed, profile, folder, stagedFolder, extensionFolder, egress } = options;
     const login = options.login === undefined ? undefined : new SavedLogin(options.login);
     login?.restoreStorage(profile);
     const chrome = await startChrome({
+      installed,
       profile,
       proxy: egress,
       writes: [folder],
@@ -133,10 +135,13 @@ export class RoomBrowser {
   async #prepare(): Promise<void> {
     const { allowlist, secrets, log, maxRequests, extensionFolder } = this.options;
     const gate = new RequestGate({ devtools: this.#devtools, allowlist, secrets, log, maxRequests });
-    await gate.open();
-    await this.#targets.attachToAll();
-    await this.#keepDownloads();
-    await this.login?.restoreCookies(this.#devtools);
+    // Sent together, because Chrome has no page yet that could make a request before all are answered.
+    await Promise.all([
+      gate.open(),
+      this.#targets.attachToAll(),
+      this.#keepDownloads(),
+      this.login?.restoreCookies(this.#devtools),
+    ]);
     if (extensionFolder) await this.#devtools.send("Extensions.loadUnpacked", { path: extensionFolder });
   }
   #setDownloadBehavior(params: object): Promise<unknown> {

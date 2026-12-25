@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // One Chrome with its own profile. Everything it sends goes to the egress proxy; on Linux it can reach nothing else.
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import {
   existsSync,
   mkdirSync,
@@ -29,8 +29,11 @@ export const profileIn = (home: string) => join(home, "profile");
 const CONTROL = "control.sock";
 const ADDRESS_FILE = "DevToolsActivePort";
 const START_MS = 20_000;
-/** These send requests that are never offered for interception, some of them a minute later, or rewrite addresses. */
+/** Features of Chrome that a room does without. */
 const DISABLED_FEATURES = [
+  // The list below the address bar: a page in a process of its own, which nobody sees without a window.
+  "WebUIOmniboxPopup",
+  // These send requests that are never offered for interception, some of them a minute later, or rewrite addresses.
   ...["Translate", "OptimizationHints", "MediaRouter", "DialMediaRouteProvider", "HttpsUpgrades"],
   ...["HttpsFirstBalancedMode", "WebPaymentsJustInTimePaymentApp", "BackgroundFetch"],
   // These send requests on their own when a site asks for them in a header, bypassing the request gate.
@@ -57,7 +60,16 @@ export interface Chrome {
   kill(): void;
 }
 
+/** An installed Chrome, whose version is known. */
+export interface InstalledChrome {
+  readonly program: string;
+  /** "159" for Chrome 159. */
+  readonly major: string;
+}
+
 interface ChromeOptions {
+  /** Undefined to look for it now. */
+  readonly installed?: InstalledChrome;
   readonly profile: string;
   /** Where the egress proxy listens; on Linux, a socket file. */
   readonly proxy: Endpoint;
@@ -73,11 +85,27 @@ const IN_SANDBOX = { proxyPort: 3128, controlPort: 9222, proxy: "/run/proxy.sock
 /** Chrome cannot start for a moment while it replaces itself with an update, so try again after these pauses. */
 const RETRY_PAUSES_MS = [1_000, 3_000];
 
-/** "159" for Chrome 159. */
-function majorVersionOf(program: string): string {
-  const [, major] = /(\d+)\./.exec(execFileSync(program, ["--version"], { encoding: "utf8" })) ?? [];
+/** Finds Chrome and asks it for its version. */
+export async function findChrome(): Promise<InstalledChrome> {
+  const program = process.env.BELLJAR_CHROME_PATH ?? PLACES.find((place) => existsSync(place));
+  if (!program) throw new Error("No Chrome found. Set BELLJAR_CHROME_PATH.");
+  let said = "";
+  try {
+    // Without the other variables, which may be secrets.
+    const env = { PATH: process.env.PATH, HOME: process.env.HOME };
+    const asked = Bun.spawn([program, "--version"], {
+      env,
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    said = await new Response(asked.stdout).text();
+  } catch {
+    throw new Error(`${program} cannot be run`);
+  }
+  const [, major] = /(\d+)\./.exec(said) ?? [];
   if (!major) throw new Error(`${program} is not a Chrome`);
-  return major;
+  return { program, major };
 }
 
 function argumentsOf({ profile, proxy, hasExtension }: ChromeOptions, major: string): string[] {
@@ -107,7 +135,8 @@ function argumentsOf({ profile, proxy, hasExtension }: ChromeOptions, major: str
     "--enable-features=SkipListAccountsWithoutGaiaCookies",
     // Without a window, Chrome would identify itself as HeadlessChrome.
     `--user-agent=Mozilla/5.0 (${system}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`,
-    "about:blank",
+    // Its own first page would exist before the room could monitor it.
+    "--no-startup-window",
   ];
 }
 
@@ -127,10 +156,11 @@ function sandboxFor(program: string, { profile, proxy, reads, writes }: ChromeOp
 }
 
 /** Starts Chrome once. If it exits or hangs before it can be used, returns the end of its log. */
-async function launch(program: string, options: ChromeOptions): Promise<Chrome | string> {
+async function launch(options: ChromeOptions): Promise<Chrome | string> {
   const { profile, proxy } = options;
+  const { program, major } = options.installed ?? (await findChrome());
   const isSandboxed = typeof proxy === "string";
-  const args = argumentsOf(options, majorVersionOf(program));
+  const args = argumentsOf(options, major);
   const [first = "", ...rest] = [...sandboxFor(program, options), program, ...args];
   const { PATH, HOME, USER, LANG, TZ } = process.env;
   const log = join(profile, "chrome.log");
@@ -167,14 +197,14 @@ async function launch(program: string, options: ChromeOptions): Promise<Chrome |
 
 export async function startChrome(options: ChromeOptions): Promise<Chrome> {
   const { profile } = options;
-  const program = process.env.BELLJAR_CHROME_PATH ?? PLACES.find((place) => existsSync(place));
-  if (!program) throw new Error("No Chrome found. Set BELLJAR_CHROME_PATH.");
   mkdirSync(join(profile, "Default"), { recursive: true, mode: 0o700 });
   writeFileSync(join(profile, "Default", "Preferences"), JSON.stringify(PREFERENCES));
   let why = "";
   for (const pause of [0, ...RETRY_PAUSES_MS]) {
     await Bun.sleep(pause);
-    const result = await launch(program, options).catch((error: Error) => error.message);
+    // An update may have replaced the Chrome that was found before.
+    const attempt = pause ? { ...options, installed: undefined } : options;
+    const result = await launch(attempt).catch((error: Error) => error.message);
     if (typeof result !== "string") return result;
     why = result;
     if (isSandboxRefused(why)) break;
