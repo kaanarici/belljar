@@ -80,9 +80,9 @@ async function compile(): Promise<void> {
     target: "bun",
     format: "cjs",
     bytecode: true,
-    // An error message begins with the method that failed. Playwright finds that by the names in the stack and by the
-    // folder of its own code, for which Bun would put in the folder that it was compiled from.
-    minify: { whitespace: true, syntax: true },
+    // Not minified: that saves no time, and Bun prints the lines around an error, which would be thousands of letters.
+    // An error message begins with the method that failed. Playwright finds that by the folder of its own code, for
+    // which Bun would put in the folder that it was compiled from.
     define: { __dirname: "ownFolder" },
     banner: "const ownFolder = __dirname;",
   });
