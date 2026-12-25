@@ -15,6 +15,8 @@ import type { DownloadStart, Downloads } from "./downloads.ts";
 
 const MAX_MESSAGE = 512 * 1024 * 1024;
 const MAY_BE_DOWNLOAD = /"(?:Browser|Page)\.download/;
+/** How Chrome begins the message about a new session. */
+const ATTACHED = '{"method":"Target.attachedToTarget",';
 
 interface DevToolsProxyOptions {
   /** The address of Chrome's own DevTools server. */
@@ -101,10 +103,8 @@ class Connection {
   readonly #chrome: WebSocket;
   /** Messages that arrived before the connection to Chrome was open. */
   readonly #early: string[] = [];
-  /** Sessions with the whole browser: the connection itself, which has no session ID, and those attached to it. */
-  readonly #browserSessions = new Set<string | undefined>([undefined]);
-  /** The IDs of commands that attach such a session and have no response yet. */
-  readonly #attaching = new Set<unknown>();
+  /** Sessions with a page, frame or worker. Any other is with the whole browser, as is the connection itself. */
+  readonly #pageSessions = new Set<string>();
   /** These keep messages in order in each direction, although some are handled asynchronously. */
   #toChrome = Promise.resolve();
   #fromChrome?: Promise<void>;
@@ -143,10 +143,9 @@ class Connection {
         if (this.role !== "person") await this.holders.whenFree();
         const { method, params = {} } = message;
         if (method === "Browser.close") return this.#reply({ id, sessionId, result: {} });
-        const isForBrowser = this.#browserSessions.has(sessionId);
+        const isForBrowser = !this.#pageSessions.has(sessionId ?? "");
         const why = whyRefused({ method, params, isForBrowser, hasExtension: this.options.hasExtension });
         if (why) throw new Error(why);
-        if (method === "Target.attachToBrowserTarget") this.#attaching.add(id);
         // Written anew, so that Chrome cannot read a malformed message differently from how it was checked.
         const command = { id, sessionId, method, params: await this.#adjust(method, params) };
         this.#send(JSON.stringify(command));
@@ -182,13 +181,13 @@ class Connection {
 
   /** Most messages are large and need no change here. Only those that may concern the proxy are parsed. */
   #onChromeMessage(raw: string): void {
-    if (this.#attaching.size) this.#noteAttached(raw);
+    if (raw.startsWith(ATTACHED)) this.#noteAttached(JSON.parse(raw).params);
     if (MAY_BE_DOWNLOAD.test(raw)) this.#onDownloadEvent(JSON.parse(raw), raw);
     else this.#passOn(raw);
   }
-  #noteAttached(raw: string): void {
-    const { id, result } = JSON.parse(raw);
-    if (this.#attaching.delete(id) && result) this.#browserSessions.add(result.sessionId);
+  /** Chrome announces every session, whichever command it came from, before a program can use it. */
+  #noteAttached({ sessionId, targetInfo }: Params): void {
+    if ((targetInfo as { type: string }).type !== "browser") this.#pageSessions.add(String(sessionId));
   }
   #onDownloadEvent(event: { method?: string; params?: Params }, raw: string): void {
     const { method, params = {} } = event;

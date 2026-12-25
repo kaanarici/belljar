@@ -4,6 +4,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Browser, chromium, type Page } from "playwright-core";
+import { readLog } from "../src/storage/request-log.ts";
 import { CLI, newBase } from "./help.ts";
 
 const base = newBase();
@@ -135,8 +136,8 @@ test("the live view shows the page that opened last, and programs continue when 
   await page.getByRole("button", { name: "Take over" }).click();
   await page.getByRole("button", { name: "Hand back" }).click();
   expect(await ended).toBe(0);
-  const record = readFileSync(join(folder, "requests.jsonl"), "utf8");
-  expect(record).toMatch(/"person":"took over"[^{]*{[^{]*"person":"was cut off"/);
+  const people = readLog(join(folder, "requests.jsonl")).flatMap(({ person = [] }) => person);
+  expect(people.slice(-4)).toEqual(["took over", "was cut off", "took over", "handed back"]);
   await page.close();
   await run("await context.pages().find((one) => one !== page)!.reload();");
   expect(await run("console.log(new URL(page.url()).pathname)")).toBe("/one");

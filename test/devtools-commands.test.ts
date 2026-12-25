@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Which commands programs may send to the browser: everything within a page, and nothing beyond it.
+// Which commands programs may send to the browser: everything within a page, and nothing beyond it. And what is taken
+// out of the browser's messages to them.
 import { expect, test } from "bun:test";
+import { hideHttpOnlyCookies } from "../src/policy/cookies.ts";
 import { whyRefused } from "../src/policy/devtools-commands.ts";
 
 const why = (method: string, params = {}, more = {}) =>
@@ -61,4 +63,15 @@ test("an extension can be found only in a room that has one", () => {
   expect(why("Extensions.getExtensions")).toBeDefined();
   expect(why("Target.createTarget", { url: "chrome-extension://a/b" }, inside)).toBeUndefined();
   expect(why("Extensions.loadUnpacked", {}, inside)).toBeDefined();
+});
+
+test("the value of an HttpOnly cookie is hidden however the site writes the name of the header", () => {
+  for (const name of ["set-cookie", "Set-Cookie", "SET-COOKIE"]) {
+    const line = `${name}: sid=value-of-the-session; Path=/; HttpOnly`;
+    const headers = { [name]: line.slice(name.length + 2), Server: "x" };
+    const event = { method: "Network.responseReceivedExtraInfo", params: { headers, headersText: line } };
+    const shown = hideHttpOnlyCookies(JSON.stringify(event));
+    expect(shown).not.toContain("value-of-the-session");
+    expect(shown.match(/sid=\(HttpOnly: stays in the browser\)/g)).toHaveLength(2);
+  }
 });

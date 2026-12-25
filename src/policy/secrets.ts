@@ -226,7 +226,10 @@ export class Secrets {
     const packed = [...this.#sentHeaders].flatMap(([sent, { secrets }]) =>
       text.includes(sent) ? secrets : [],
     );
-    return [...known, ...packed].find((secret) => secret.origin !== origin)?.name;
+    // The same password may be for two sites, under two names.
+    const mayHave = ({ value }: KnownSecret) =>
+      this.#all.some((secret) => secret.value === value && secret.origin === origin);
+    return [...known, ...packed].find((secret) => !mayHave(secret))?.name;
   }
 
   /** Whether a message has to be parsed to look for secrets. Most need not, and parsing takes far longer than this. */
