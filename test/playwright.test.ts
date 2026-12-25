@@ -1,10 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
-// Playwright is compiled after the first room has opened, and from then on rooms load the compiled one.
+// Playwright is compiled after the first room has opened. From then on scripts load the compiled one, and see no other
+// difference than the time it takes.
 import { afterAll, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readlinkSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
 import { compilePlaywright, newBase, person, until } from "./help.ts";
 
+const REPO = join(import.meta.dir, "..");
+const INSTALLED = realpathSync(join(REPO, "node_modules/playwright-core"));
 const base = newBase();
 const site = Bun.serve({
   port: 0,
@@ -20,49 +33,77 @@ console.log(JSON.stringify({
   title: await page.title(), error: error.message, isTheirs: error instanceof errors.TimeoutError,
   names: Object.keys(playwright).sort(), devices: Object.keys(devices).length,
 }));`;
+const linkIn = (folder: string) => join(folder, "node_modules/playwright-core");
+const compiledIn = (home: string) => {
+  const place = join(home, "playwright");
+  return existsSync(place) ? readdirSync(place).filter((name) => name.endsWith(".compiled")) : [];
+};
 
-test("the first room compiles Playwright, later rooms load it, and both behave the same", async () => {
-  const [first, second] = ["first", "second"].map((name) =>
-    person(join(base, name), { BELLJAR_HOME: join(base, "home") }),
-  ) as [ReturnType<typeof person>, ReturnType<typeof person>];
-  const placeIn = (folder: string) => realpathSync(join(folder, "node_modules/playwright-core"));
-  const say = async ({ folder, run }: typeof first) => {
+test("scripts do the same with the compiled Playwright, and a user's own link to the installed one stays", async () => {
+  const home = join(base, "home");
+  const [ours, theirs] = ["ours", "theirs"].map((name) => person(join(base, name), { BELLJAR_HOME: home }));
+  if (!ours || !theirs) throw new Error("two people");
+  mkdirSync(join(theirs.folder, "node_modules"));
+  symlinkSync(INSTALLED, linkIn(theirs.folder));
+  for (const { folder, run } of [ours, theirs]) {
     writeFileSync(join(folder, "a.mjs"), SCRIPT);
-    return [await run("run", "bun", "a.mjs"), await run("run", "node", "a.mjs")].map((said) =>
-      JSON.parse(said),
-    );
-  };
-  await first.run("open", start);
-  const compiled = join(first.home, "playwright");
-  const names = () => (existsSync(compiled) ? readdirSync(compiled) : []);
-  expect(await until(() => names().some((name) => /bun-[\d.]+$/.test(name)), 30_000)).toBe(true);
-  await second.run("open", start);
-  expect(dirname(placeIn(second.folder))).toBe(realpathSync(compiled));
-
-  const [before, after] = [await say(first), await say(second)];
-  for (const one of before)
-    expect(one).toMatchObject({
+    await run("open", start);
+  }
+  expect(await until(() => realpathSync(linkIn(ours.folder)).endsWith(".compiled"), 30_000)).toBe(true);
+  expect(readlinkSync(linkIn(theirs.folder))).toBe(INSTALLED);
+  const loaded = 'console.log(import.meta.resolve("playwright-core"))';
+  expect(await ours.run("run", "bun", "-e", loaded)).toEndWith("/lib/compiled.js");
+  expect(await theirs.run("run", "bun", "-e", loaded)).not.toContain("compiled");
+  for (const runtime of ["bun", "node"]) {
+    const [installed, compiled] = [theirs, ours].map(({ run }) => run("run", runtime, "a.mjs"));
+    const said = JSON.parse((await installed) ?? "");
+    expect(said).toMatchObject({
       title: "Shop",
       isTheirs: true,
       error: expect.stringMatching(/^(?:page\.)?click: /),
     });
-  expect(after).toEqual(before);
-  const loaded = 'console.log(require.resolve("playwright-core"))';
-  expect(await second.run("run", "bun", "-e", loaded)).toEndWith("/lib/compiled.js");
+    expect(JSON.parse((await compiled) ?? "")).toEqual(said);
+  }
+  for (const { run } of [ours, theirs]) await run("close");
+}, 90_000);
 
-  // A folder that an earlier room was in gets the compiled one too.
-  await first.run("close");
-  await first.run("open", start);
-  expect(placeIn(first.folder)).toBe(placeIn(second.folder));
-  for (const { run } of [first, second]) await run("close");
+test("two installations share a home folder, and one of them can be removed", async () => {
+  const home = join(base, "shared-home");
+  const [one = "", two = ""] = ["one", "two"].map((name) => {
+    const place = join(base, name);
+    for (const part of ["package.json", "bin", "src", "page"])
+      cpSync(join(REPO, part), join(place, part), { recursive: true });
+    cpSync(INSTALLED, join(place, "node_modules/playwright-core"), { recursive: true });
+    compilePlaywright(home, place);
+    return place;
+  });
+  expect(compiledIn(home)).toHaveLength(2);
+  rmSync(one, { recursive: true });
+  const folder = join(base, "by-two");
+  mkdirSync(folder);
+  writeFileSync(join(folder, "a.mjs"), SCRIPT);
+  const cli = async (...args: string[]) => {
+    const env = { ...process.env, BELLJAR_HOME: home };
+    const child = Bun.spawn([join(two, "bin/belljar"), ...args], { cwd: folder, env, stderr: "pipe" });
+    const [out, err] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+    if (await child.exited) throw new Error(err);
+    return out;
+  };
+  await cli("open", start);
+  expect(JSON.parse(await cli("run", "bun", "a.mjs"))).toMatchObject({ title: "Shop", isTheirs: true });
+  await cli("close");
 }, 90_000);
 
 test("what a compiler that was killed has left is replaced", () => {
-  const home = join(base, "killed");
+  const [home, other] = [join(base, "killed"), join(base, "killed-too")];
   compilePlaywright(home);
-  const [name = ""] = readdirSync(join(home, "playwright")).filter((one) => !one.endsWith(".lock"));
-  const other = join(base, "killed-too");
-  mkdirSync(join(other, "playwright", `${name}.new`, "lib/compiled.js"), { recursive: true });
+  const [name = ""] = compiledIn(home);
+  mkdirSync(join(other, "playwright", name.replace("compiled", "new"), "lib/compiled.js"), {
+    recursive: true,
+  });
   compilePlaywright(other);
-  expect(readdirSync(join(other, "playwright")).sort()).toEqual([name, `${name}.lock`]);
+  expect(readdirSync(join(other, "playwright")).sort()).toEqual(readdirSync(join(home, "playwright")).sort());
 }, 30_000);

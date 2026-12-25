@@ -1,17 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
-// Playwright for the programs in a room. Loading it takes longer than most scripts do, so it is compiled for Bun once,
-// after a first room has opened. Until then, and in Node, rooms use it as it was installed.
+// Playwright for the programs in a room. Loading it takes longer than most scripts do, so once the first room has
+// opened, a process of its own compiles it for Bun. Until then, and in Node, rooms use it as it was installed.
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { constants, setPriority } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { version } from "playwright-core/package.json";
 import { takeLock } from "../storage/file-lock.ts";
@@ -19,29 +22,46 @@ import { HOME } from "../storage/home.ts";
 
 /** Next to Belljar or below it, depending on how it was installed. Bun may keep it in a store and only link to it. */
 const INSTALLED = realpathSync(dirname(Bun.resolveSync("playwright-core/package.json", import.meta.dir)));
-const COMPILED = join(HOME, "playwright");
-/** Another version of Bun would not use what this one has compiled. */
-const PLACE = join(COMPILED, `${version}-bun-${Bun.version}`);
+const FOLDER = join(HOME, "playwright");
+/** A link to the package that rooms use: at first the installed one, later the compiled one. What is compiled is for one
+ * version of Bun, and has links to the installation that it was made from. */
+const CURRENT = join(FOLDER, `${version}-bun-${Bun.version}-${Bun.hash(INSTALLED).toString(36)}`);
+const COMPILED = `${CURRENT}.compiled`;
 
-/** Where a room's folder links to. */
-export const playwright = () => (existsSync(PLACE) ? PLACE : INSTALLED);
-/** Whether a link leads to a Playwright that Belljar put there, perhaps an earlier version. */
-export const isOurPlaywright = (path: string) => path === INSTALLED || dirname(path) === COMPILED;
-/** What programs have to be able to read: the compiled package links to the installed one. */
-export const playwrightPlaces = () => [INSTALLED, PLACE].filter((place) => existsSync(place));
+/** What programs have to be able to read. */
+export const playwrightPlaces = () => [INSTALLED, FOLDER];
+/** Whether the link at this path was made by an earlier room. */
+export const isRoomsLink = (path: string) => dirname(readlinkSync(path)) === FOLDER;
 
-/** Compiles it in a process of its own, because that needs much memory for a moment. */
+/** Replaces the link at once, so that a program always finds one of the two packages. */
+function pointTo(place: string): void {
+  const link = `${CURRENT}.${process.pid}`;
+  rmSync(link, { force: true });
+  symlinkSync(place, link);
+  renameSync(link, CURRENT);
+}
+/** Returns the path that a room's folder links to. */
+export function playwright(): string {
+  mkdirSync(FOLDER, { recursive: true, mode: 0o700 });
+  const best = existsSync(COMPILED) ? COMPILED : INSTALLED;
+  const isLinked = lstatSync(CURRENT, { throwIfNoEntry: false }) && readlinkSync(CURRENT) === best;
+  if (!isLinked) pointTo(best);
+  return CURRENT;
+}
+
+/** In a process of its own, because it needs much memory for a moment. */
 export function compileOnce(): void {
-  if (existsSync(PLACE)) return;
+  if (existsSync(COMPILED)) return;
   const command = [process.execPath, resolve(import.meta.dir, "playwright.ts")];
   Bun.spawn(command, { stdin: "ignore", stdout: "ignore", stderr: "inherit", detached: true }).unref();
 }
 
 async function compile(): Promise<void> {
-  mkdirSync(COMPILED, { recursive: true, mode: 0o700 });
   // The operating system releases the lock if this process is killed. The next one starts anew.
-  if (!takeLock(`${PLACE}.lock`) || existsSync(PLACE)) return;
-  const made = `${PLACE}.new`;
+  if (!takeLock(`${CURRENT}.lock`) || existsSync(COMPILED)) return;
+  // The room that has just opened goes first.
+  setPriority(constants.priority.PRIORITY_LOW);
+  const made = `${CURRENT}.new`;
   rmSync(made, { recursive: true, force: true });
   mkdirSync(join(made, "lib"), { recursive: true });
   // The same package, with one more file. Playwright finds its other files next to its code.
@@ -67,7 +87,11 @@ async function compile(): Promise<void> {
   });
   for (const file of outputs)
     writeFileSync(join(made, "lib", basename(file.path)), new Uint8Array(await file.arrayBuffer()));
-  renameSync(made, PLACE);
+  renameSync(made, COMPILED);
+  pointTo(COMPILED);
 }
 
-if (import.meta.main) await compile();
+if (import.meta.main) {
+  playwright();
+  await compile();
+}
