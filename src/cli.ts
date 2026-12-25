@@ -153,18 +153,19 @@ async function run([first = "", ...more]: string[]): Promise<void> {
   process.exit(code);
 }
 
-/** When a person last handed back the browser of this command's room. Throws an error if the room is closed. */
-async function lastHandBack(): Promise<string | undefined> {
-  if (!remote) return localRoom() && lastHandBackIn(join(here, REQUEST_LOG));
-  const answer = await fetch(remote);
-  const { handedBack, error } = (await answer.json()) as { handedBack?: string; error?: string };
-  if (!answer.ok) throw new UsageError(error ?? `The room did not answer: ${answer.status}`);
-  return handedBack;
+/** What a server says about its room. Throws an error if the room is closed. */
+async function askRemote(link: string): Promise<{ show: string; handedBack: string | null }> {
+  const answer = await fetch(link);
+  if (!answer.ok) throw new UsageError(`The room did not answer: ${answer.status} ${await answer.text()}`);
+  return answer.json() as Promise<{ show: string; handedBack: string | null }>;
 }
+/** When a person last handed back the browser of this command's room. Throws an error if the room is closed. */
+const lastHandBack = async () =>
+  remote ? (await askRemote(remote)).handedBack : localRoom() && lastHandBackIn(join(here, REQUEST_LOG));
 
 async function show(): Promise<void> {
   const before = await lastHandBack();
-  console.log(remote ? `${remote}/show` : serveLiveView(localRoom().personAddress));
+  console.log(remote ? (await askRemote(remote)).show : serveLiveView(localRoom().personAddress));
   while ((await lastHandBack()) === before) await Bun.sleep(LOOK_MS);
   console.log("They have handed the browser back.");
   process.exit(0);

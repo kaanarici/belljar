@@ -100,14 +100,13 @@ curl -X POST localhost:8790/rooms -H "Authorization: Bearer $BELLJAR_KEY" \
 curl -T job.ts "$LINK/files/job.ts"                       # write a file
 curl -X POST "$LINK/run?command=bun%20job.ts"             # run a command: lines of JSON with out, err, exit
 curl "$LINK/files/result.csv"                             # read a file
-open "$LINK/show"                                         # a person watches, or takes over
 curl -L "$LINK/recording"                                 # what happened, if it was opened with "recording": true
 curl "$LINK"                                              # until when it is open, when a person was done, or why it was closed
 curl -X DELETE "$LINK"                                    # end it; its files can still be read for a week
 curl -X DELETE "$LINK/files"                              # and do away with them sooner
 ```
 
-**When a person has to do something,** send them `$LINK/show`, and ask `$LINK` every second or so. Once they hand the browser back, `handedBack` has the time of that:
+**When a person has to do something,** send them `show` from the response. At that address they see the browser live, take it over and hand it back, and nothing else of the room is open to them. Ask `$LINK` every second or so: once they hand the browser back, `handedBack` has the time of that.
 
 ```ts
 const handedBack = async () => (await (await fetch(link)).json()).handedBack;
@@ -130,7 +129,7 @@ while ((await handedBack()) === before) await new Promise((next) => setTimeout(n
 
 Files and recordings stay for a week after the room has ended, or for as many days as `--keep` says, and are deleted within an hour of that.
 
-With the key, `GET /rooms` lists the open rooms with their links and notes, `DELETE /rooms/<id>` ends one, and `GET /logins` and `DELETE /logins/<name>` are about saved logins. A full server answers 503.
+With the key, `GET /rooms` lists the open rooms with their links, notes and addresses for a person, `DELETE /rooms/<id>` ends one, and `GET /logins` and `DELETE /logins/<name>` are about saved logins. A full server answers 503.
 
 **When something went wrong,** `GET /rooms/closed` lists the rooms of the last week with their notes, why each one closed, and the links to their files and recordings. The server prints a line of JSON when a room opens, closes or cannot open, when a key is wrong, and in a container when it has crashed, for whatever collects your logs. `GET /` answers for as long as the server runs.
 

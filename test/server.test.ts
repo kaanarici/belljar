@@ -54,6 +54,7 @@ interface Opened {
   readonly link: string;
   readonly browser: string;
   readonly folder: string;
+  readonly show: string;
 }
 const open = (body: object = {}) =>
   fetch(`${at}/rooms`, {
@@ -224,6 +225,22 @@ test("a link gives access to its own room only, and only the key can open new ro
   expect((await fetch(`${at}/r/none`)).status).toBe(404);
   await Promise.all([end(one.link), end(two.link)]);
   expect((await fetch(one.link)).status).toBe(410);
+}, 30_000);
+
+test("the address for a person gives them the browser, and nothing else of the room", async () => {
+  const { link, show } = await opened();
+  expect(await (await fetch(show)).text()).toContain("<title>Browser of a room</title>");
+  const secret = show.slice(show.lastIndexOf("/") + 1);
+  for (const address of [`${show}/run?command=id`, `${show}/files/requests.jsonl`, `${named}/r/${secret}`])
+    for (const method of ["GET", "POST"]) {
+      const answer = await fetch(address, { method });
+      expect([address, answer.status, await answer.text()]).toEqual([address, 404, expect.any(String)]);
+    }
+  // The id of a room is no secret, so it is not enough.
+  for (const wrong of ["", "x", secret.slice(1)])
+    expect((await fetch(show.replace(secret, wrong))).status).toBe(404);
+  await end(link);
+  expect((await fetch(show)).status).toBe(404);
 }, 30_000);
 
 test("rooms cannot reach the server's own computer or network unless it was started with --private", async () => {
@@ -461,7 +478,7 @@ test("the output of a command arrives unchanged, even if it is binary", async ()
 }, 30_000);
 
 test("the command line works with a room on a server as it does with a local one", async () => {
-  const { link } = await opened();
+  const { link, show: address } = await opened();
   const child = Bun.spawn([CLI, "run", "cat > in.txt; wc -c < in.txt; exit 4"], {
     env: { ...env, BELLJAR_ROOM: link },
     stdin: new Blob(["four"]),
@@ -478,14 +495,14 @@ test("the command line works with a room on a server as it does with a local one
   expect(await handedBack()).toBeNull();
   const show = Bun.spawn([CLI, "show"], { env: { ...env, BELLJAR_ROOM: link }, stdout: "pipe" });
   const said = new Response(show.stdout).text();
-  const them = new WebSocket(`${link.replace(/^http/, "ws")}/person`);
+  const them = new WebSocket(address.replace(/^http/, "ws"));
   await new Promise((open) => (them.onopen = open));
   them.send('{"hold": true}');
   await Bun.sleep(1_000);
   expect(await handedBack()).toBeNull();
   expect(show.exitCode).toBeNull();
   them.send('{"hold": false}');
-  expect(await said).toBe(`${link}/show\nThey have handed the browser back.\n`);
+  expect(await said).toBe(`${address}\nThey have handed the browser back.\n`);
   expect(Date.parse(await handedBack())).toBeCloseTo(Date.now(), -4);
   them.close();
   await end(link);

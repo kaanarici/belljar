@@ -128,7 +128,7 @@
     const waiting = new Map();
     let [last, session, target, size, isMine, isOver] = [0, undefined, undefined, { width: 1, height: 1 }, false, false];
 
-    const socket = new WebSocket(`${location.href.replace(/^http/, "ws").replace(/\/[^/]*$/, "")}/person`);
+    const socket = new WebSocket(location.origin.replace(/^http/, "ws") + location.pathname);
     const call = (method, params = {}, sessionId = session) =>
       new Promise((resolve) => {
         last += 1;

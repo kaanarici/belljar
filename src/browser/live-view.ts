@@ -12,7 +12,7 @@ export interface ForwardedConnection {
   room?: WebSocket;
 }
 
-export const liveViewPage = () =>
+const liveViewPage = () =>
   new Response(String(page), {
     headers: {
       "content-type": "text/html; charset=utf-8",
@@ -23,6 +23,17 @@ export const liveViewPage = () =>
         "default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self' ws: wss:",
     },
   });
+
+/** Answers whoever is at the address for a person: with the page, and at the same address with its connection to the
+ * browser. */
+export function answerPerson(
+  request: Request,
+  server: Bun.Server<ForwardedConnection>,
+  person: string,
+): Response | undefined {
+  const data: ForwardedConnection = { address: person, early: [] };
+  return server.upgrade(request, { data }) ? undefined : liveViewPage();
+}
 
 export const forwardWebSockets = {
   maxPayloadLength: MAX_FRAME,
@@ -50,18 +61,15 @@ export const forwardWebSockets = {
 
 /** For a room on this computer: serves the page at an unguessable address, which it returns. */
 export function serveLiveView(person: string): string {
-  const base = `/${randomBytes(16).toString("base64url")}`;
+  const path = `/${randomBytes(16).toString("base64url")}`;
   const server = Bun.serve<ForwardedConnection>({
     hostname: "127.0.0.1",
     port: 0,
-    fetch(request, server) {
-      const { pathname } = new URL(request.url);
-      if (pathname === `${base}/show`) return liveViewPage();
-      const data: ForwardedConnection = { address: person, early: [] };
-      if (pathname === `${base}/person` && server.upgrade(request, { data })) return undefined;
-      return new Response("Not found", { status: 404 });
-    },
+    fetch: (request, server) =>
+      new URL(request.url).pathname === path
+        ? answerPerson(request, server, person)
+        : new Response("Not found", { status: 404 }),
     websocket: forwardWebSockets,
   });
-  return `http://127.0.0.1:${server.port}${base}/show`;
+  return `http://127.0.0.1:${server.port}${path}`;
 }
