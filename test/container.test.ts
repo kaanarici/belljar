@@ -83,6 +83,31 @@ test.skipIf(!image)(
 );
 
 test.skipIf(!image)(
+  "a picture of a page shows the letters of the world's languages, and not empty boxes",
+  async () => {
+    const { open } = await container("belljar-letters", 28_794);
+    const { link = "" } = await open();
+    const script = `import { page } from "belljar";
+console.log(await page.evaluate(() => {
+  const draw = (letter) => {
+    const context = Object.assign(document.createElement("canvas"), { width: 60, height: 60 }).getContext("2d");
+    context.font = "40px sans-serif";
+    context.fillText(letter, 5, 45);
+    return context.getImageData(0, 0, 60, 60).data.join();
+  };
+  // No language has this one, so Chrome draws its empty box.
+  const box = draw("\\u0378");
+  return [..."aΩЖ漢あ한سשสकকகქԱአក🙂"].filter((letter) => draw(letter) === box).join("") || "none";
+}));
+process.exit();`;
+    await fetch(`${link}/files/letters.ts`, { method: "PUT", body: script });
+    const said = await fetch(`${link}/run?command=bun%20letters.ts`, { method: "POST" });
+    expect(JSON.parse((await said.text()).split("\n")[0] ?? "")).toEqual({ out: "none\n" });
+  },
+  120_000,
+);
+
+test.skipIf(!image)(
   "a room goes on when the server crashes, and its programs end when it is closed",
   async () => {
     const name = "belljar-crashed";
