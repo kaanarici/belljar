@@ -3,6 +3,7 @@
 import { afterAll, expect, test } from "bun:test";
 import net from "node:net";
 import { dialer, type EgressProxy, startEgressProxy } from "../src/network/egress-proxy.ts";
+import type { AllowedAddress } from "../src/network/resolve.ts";
 import { Allowlist } from "../src/policy/allowlist.ts";
 
 const heads: string[] = [];
@@ -67,7 +68,7 @@ test("sites are reached through the upstream proxy by name, and their first byte
 
 test("the error for an upstream proxy that refuses contains its response", async () => {
   const dial = dialer(`http://bob:x@127.0.0.1:${port}`);
-  await expect(dial("news.ycombinator.com", ["209.216.230.207"], 443)).rejects.toThrow(
+  await expect(dial("news.ycombinator.com", ["209.216.230.207" as AllowedAddress], 443)).rejects.toThrow(
     "the proxy answered: HTTP/1.1 407 Who are you",
   );
   expect(() => dialer("socks5://127.0.0.1:1")).toThrow("http://user:password@host:port");

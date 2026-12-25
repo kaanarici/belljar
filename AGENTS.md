@@ -25,7 +25,9 @@ A room is one Chrome and one folder with a sandbox around both. The room sets th
 
 ## Where things are
 
-`test/structure.test.ts` enforces the last column.
+`test/structure.test.ts` enforces the last column. It also lists the files that may start a process, open a connection or read environment variables.
+
+A value that has been checked says so in its type: `Redacted` for the request log, `AllowedAddress` for the egress proxy. Only the check itself may write `as Redacted` or `as AllowedAddress`.
 
 | Place in `src/`                 | Contents                                                                                                                     | What it may import  |
 | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ------------------- |
