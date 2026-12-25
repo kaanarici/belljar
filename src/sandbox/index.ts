@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import type { Endpoint } from "../network/egress-proxy.ts";
 import { linuxSandbox } from "./linux.ts";
+import { playwrightPlaces } from "./playwright.ts";
 
 /** On macOS: where programs and their libraries are installed. */
 const TOOLS = `/System /Library /usr /bin /sbin /opt/homebrew /private/etc /private/var/select
@@ -54,11 +55,6 @@ function runtimes(): string[] {
   });
   return [...programs, ...pythons()];
 }
-/** Next to Belljar or below it, depending on how it was installed. Bun may keep it in a store and only link to it. */
-export const PLAYWRIGHT = realpathSync(
-  dirname(Bun.resolveSync("playwright-core/package.json", import.meta.dir)),
-);
-
 const subpaths = (paths: readonly string[]) =>
   paths.map((path) => `(subpath ${JSON.stringify(path)})`).join(" ");
 
@@ -72,7 +68,7 @@ function macosSandbox({ folder, readOnly, browser, alsoWrites }: SandboxOptions)
 (allow ipc-posix-sem)
 (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
 (allow file-read-metadata)
-(allow file-read* (literal "/") ${subpaths([...TOOLS, ...runtimes(), PLAYWRIGHT, ...writes])})
+(allow file-read* (literal "/") ${subpaths([...TOOLS, ...runtimes(), ...playwrightPlaces(), ...writes])})
 (allow file-write* ${subpaths(writes)})
 (allow file-write-data (literal "/dev/null") (literal "/dev/tty") (literal "/dev/stdout") (literal "/dev/stderr") (subpath "/dev/fd"))
 (allow file-ioctl (literal "/dev/tty") (literal "/dev/null"))
@@ -118,7 +114,7 @@ export function sandboxed(
     process.platform === "darwin"
       ? macosSandbox({ ...options, readOnly })
       : linuxSandbox({
-          reads: [...runtimes(), PLAYWRIGHT, ...(socketFile ? [socketFile] : [])],
+          reads: [...runtimes(), ...playwrightPlaces(), ...(socketFile ? [socketFile] : [])],
           // A mount point cannot be renamed, so programs cannot move .tmp away with the room's own files in it.
           writes: [folder, `${folder}/.tmp`, ...(alsoWrites ? [alsoWrites] : [])].filter((path) =>
             existsSync(path),

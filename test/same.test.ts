@@ -4,7 +4,7 @@ import { afterAll, expect, test } from "bun:test";
 import { cpSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
-import { newBase, person } from "./help.ts";
+import { compilePlaywright, newBase, person } from "./help.ts";
 import { tryScripts } from "./script.ts";
 
 const base = newBase();
@@ -416,7 +416,8 @@ test("a script can do in a room what it can do with plain Chrome", async () => {
     return said;
   };
   const inRoom = async () => {
-    const { folder, run } = person(join(base, "script"));
+    const { folder, home, run } = person(join(base, "script"));
+    compilePlaywright(home);
     await run("open", start);
     cpSync(join(import.meta.dir, "script.ts"), join(folder, "script.ts"));
     writeFileSync(

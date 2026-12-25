@@ -34,7 +34,7 @@ A value that has been checked says so in its type: `Redacted` for the request lo
 | `policy/`                       | rules: sites, addresses, secrets, one-time codes, cookies, commands that programs may send                                   | only each other     |
 | `storage/`                      | the request log, locks between processes, where Belljar keeps things                                                         | `policy/`           |
 | `network/`                      | the egress proxy, and the lookup of a site's addresses                                                                       | `policy/`           |
-| `sandbox/`                      | a macOS profile and Linux namespaces, the programs that run in them, and copies of files out of a room                       | types of `network/` |
+| `sandbox/`                      | a macOS profile and Linux namespaces, the programs that run in them, and copies of files out of a room                       | `storage/`, types of `network/` |
 | `browser/`                      | Chrome, the room's connection to it, the request gate, the proxy for programs, downloads, recording, live view, saved logins | all of the above    |
 | `room.ts`                       | assembles a room and shuts it down                                                                                           | all of the above    |
 | `supervision/`                  | the separate process of a room, and the cleanup after one is killed                                                          | `room.ts`           |

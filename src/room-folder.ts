@@ -1,9 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // What a room writes into its folder, and how it avoids overwriting the user's own files there.
-import { cpSync, existsSync, lstatSync, mkdirSync, readFileSync, symlinkSync, unlinkSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  symlinkSync,
+  unlinkSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 import { canRecordIn } from "./browser/recorder.ts";
-import { PLAYWRIGHT } from "./sandbox/index.ts";
+import { isOurPlaywright, playwright } from "./sandbox/playwright.ts";
 import { isLocked, takeLock } from "./storage/file-lock.ts";
 import { isLog, REQUEST_LOG } from "./storage/request-log.ts";
 
@@ -65,9 +74,10 @@ export function putPackages(folder: string): void {
   cpSync(OURS, join(packages, "belljar"), { recursive: true });
   for (const name of ["playwright-core", "playwright"]) {
     const place = join(packages, name);
-    // Keep a package of the user's, even if it is a link. Replace a broken link, which an earlier room may have left.
-    if (existsSync(place)) continue;
-    if (lstatSync(place, { throwIfNoEntry: false })) unlinkSync(place);
-    symlinkSync(PLAYWRIGHT, place);
+    const isLink = lstatSync(place, { throwIfNoEntry: false })?.isSymbolicLink();
+    // Keep a package of the user's, even if it is a link. Replace a broken link, and that of an earlier room.
+    if (existsSync(place) && !(isLink && isOurPlaywright(realpathSync(place)))) continue;
+    if (isLink) unlinkSync(place);
+    symlinkSync(playwright(), place);
   }
 }

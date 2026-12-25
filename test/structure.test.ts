@@ -10,7 +10,7 @@ const MAY_IMPORT: Record<string, readonly string[]> = {
   policy: [],
   storage: ["policy"],
   network: ["policy"],
-  sandbox: ["network"],
+  sandbox: ["storage", "network"],
   browser: ["policy", "storage", "network", "sandbox"],
   "options.ts": ["policy"],
   "room-folder.ts": ["policy", "storage", "network", "sandbox", "browser"],
