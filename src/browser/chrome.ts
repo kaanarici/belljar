@@ -136,6 +136,10 @@ function argumentsOf({ profile, proxy, hasExtension }: ChromeOptions, major: str
     "--disable-component-extensions-with-background-pages",
     // Otherwise a page in the background nearly stops on a busy computer.
     ...["--disable-renderer-backgrounding", "--disable-background-timer-throttling"],
+    // Otherwise only one window opens for each click, and the 201st change of an address in ten seconds is dropped.
+    ...["--disable-popup-blocking", "--disable-ipc-flooding-protection"],
+    // Without a window, too, Chrome plays sound on the computer's speakers.
+    "--mute-audio",
     // Provides WebGL on computers without a graphics card.
     ...["--enable-unsafe-swiftshader", "--window-size=1280,800", "--enable-automation"],
     ...(hasExtension ? ["--enable-unsafe-extension-debugging"] : []),
