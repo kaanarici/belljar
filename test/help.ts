@@ -15,6 +15,13 @@ export function newBase(): string {
   return base;
 }
 
+/** Compiles Playwright in this home folder, as Belljar does after the first room, but before a test uses it. */
+export function compilePlaywright(home: string, installation = join(import.meta.dir, "..")): void {
+  const command = ["bun", join(installation, "src/sandbox/playwright.ts")];
+  const { exitCode, stderr } = Bun.spawnSync(command, { env: { ...process.env, BELLJAR_HOME: home } });
+  if (exitCode) throw new Error(stderr.toString());
+}
+
 export interface Said {
   readonly code: number;
   readonly out: string;

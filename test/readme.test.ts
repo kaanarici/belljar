@@ -3,7 +3,6 @@
 import { afterAll, expect, test } from "bun:test";
 import { chmodSync, cpSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { PLAYWRIGHT } from "../src/sandbox/index.ts";
 import { newBase } from "./help.ts";
 
 const base = newBase();
@@ -38,7 +37,7 @@ mkdirSync(bin);
 const packages = join(base, "node_modules");
 for (const name of ["package.json", "bin", "src", "page"])
   cpSync(join(import.meta.dir, "..", name), join(packages, "belljar", name), { recursive: true });
-symlinkSync(PLAYWRIGHT, join(packages, "playwright-core"));
+symlinkSync(join(import.meta.dir, "../node_modules/playwright-core"), join(packages, "playwright-core"));
 symlinkSync(join(packages, "belljar/bin/belljar"), join(bin, "belljar"));
 // The real one would open a browser window on this computer.
 writeFileSync(join(bin, "open"), '#!/bin/sh\ncurl -s "$1" | grep -o "<title>.*</title>"\n');

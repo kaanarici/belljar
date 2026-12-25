@@ -6,6 +6,7 @@ import { existsSync, renameSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { openRoom, type Room, type RoomOptions } from "../room.ts";
 import { isBeingOpened } from "../room-folder.ts";
+import { compileOnce } from "../sandbox/playwright.ts";
 import { isAlive, stop } from "../sandbox/programs.ts";
 import { takeLock } from "../storage/file-lock.ts";
 import { untilTooLarge } from "./disk.ts";
@@ -97,6 +98,7 @@ async function main(): Promise<void> {
     hasExtension: options.extensionFolder !== undefined,
     hasRecording: options.recordingFolder !== undefined,
   });
+  compileOnce();
 }
 
 await main().catch((error) => {

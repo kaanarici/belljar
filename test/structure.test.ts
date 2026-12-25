@@ -10,7 +10,7 @@ const MAY_IMPORT: Record<string, readonly string[]> = {
   policy: [],
   storage: ["policy"],
   network: ["policy"],
-  sandbox: ["network"],
+  sandbox: ["storage", "network"],
   browser: ["policy", "storage", "network", "sandbox"],
   "options.ts": ["policy"],
   "room-folder.ts": ["policy", "storage", "network", "sandbox", "browser"],
@@ -75,7 +75,7 @@ test("the rules in policy/ use neither files nor the network nor a browser", () 
 const EFFECTS: Record<string, readonly [use: RegExp, files: string]> = {
   "starts a process": [
     /\b(?:spawn|execFile|execSync)(?:Sync)?\(/,
-    `browser/chrome.ts sandbox/port-forwarder.ts sandbox/programs.ts sandbox/stage.ts
+    `browser/chrome.ts sandbox/playwright.ts sandbox/port-forwarder.ts sandbox/programs.ts sandbox/stage.ts
     supervision/disk.ts supervision/room-main.ts supervision/rooms.ts`,
   ],
   "connects or listens": [
