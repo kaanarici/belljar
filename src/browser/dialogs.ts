@@ -11,12 +11,13 @@ export class Dialogs {
     private readonly devtools: DevTools,
     private readonly isSomebodyThere: () => boolean,
   ) {
-    devtools.listen((method, { type }, sessionId) => {
-      if (method === "Page.javascriptDialogClosed") this.#open.delete(sessionId);
-      if (method !== "Page.javascriptDialogOpening") return;
-      // Accept "Leave this page?", because dismissing it would keep the page open.
-      this.#open.set(sessionId, type === "beforeunload");
-      this.answerIfAlone();
+    devtools.listen({
+      "Page.javascriptDialogClosed": (_, sessionId) => void this.#open.delete(sessionId),
+      "Page.javascriptDialogOpening": ({ type }, sessionId) => {
+        // Accept "Leave this page?", because dismissing it would keep the page open.
+        this.#open.set(sessionId, type === "beforeunload");
+        this.answerIfAlone();
+      },
     });
   }
 

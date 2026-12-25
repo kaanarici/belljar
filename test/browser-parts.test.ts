@@ -4,30 +4,31 @@
 import { expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { DevTools, Listener } from "../src/browser/devtools.ts";
+import { PassThrough } from "node:stream";
+import { DevTools, type Handlers } from "../src/browser/devtools.ts";
 import { Downloads } from "../src/browser/downloads.ts";
 import { Recorder } from "../src/browser/recorder.ts";
 import { RequestGate } from "../src/browser/request-gate.ts";
 import { Allowlist } from "../src/policy/allowlist.ts";
 import { Secrets } from "../src/policy/secrets.ts";
-import { REQUEST_LOG, RequestLog } from "../src/storage/request-log.ts";
+import { noteKilledRoom, REQUEST_LOG, RequestLog, readLog } from "../src/storage/request-log.ts";
 import { newBase } from "./help.ts";
 
 const base = newBase();
 const SITE = "https://shop.example";
 let count = 0;
 function standIn(answer: (method: string) => unknown = () => ({})) {
-  const listeners: Listener[] = [];
+  const all: Handlers[] = [];
   const sent: string[] = [];
   const devtools = {
-    listen: (listener: Listener) => void listeners.push(listener),
+    listen: (handlers: Handlers) => void all.push(handlers),
     async send(method: string) {
       sent.push(method);
       return answer(method);
     },
   } as unknown as DevTools;
   const say = async (method: string, params: object) => {
-    for (const listener of listeners) listener(method, params as Record<string, unknown>, "page");
+    for (const handlers of all) handlers[method]?.(params as Record<string, unknown>, "page");
     await Bun.sleep(20);
   };
   return { devtools, sent, say };
@@ -39,6 +40,53 @@ const newLog = () => {
 const paused = (url: string, headers = {}) => ({
   requestId: "1",
   request: { url, method: "GET", headers },
+});
+
+test("events are received whole and in order, and one that nobody asked for is not even parsed", async () => {
+  const [from, to] = [new PassThrough(), new PassThrough()];
+  const devtools = new DevTools({ from, to });
+  const got: unknown[] = [];
+  devtools.listen({ "A.b": ({ n }, sessionId) => void got.push([n, sessionId]) });
+  devtools.listen({ "A.b": () => void got.push("again") });
+  const answer = devtools.send("C.d");
+  const text = [
+    '{"method":"A.b","params":{"n":"é"},"sessionId":"s"}',
+    '{"method":"A.bc","params":this is not JSON}',
+    '{"params":{"n":2},"method":"A.b"}',
+    '{"id":1,"result":{"ok":true}}',
+  ];
+  // In pieces of three bytes, so that names, characters and ends are cut.
+  const bytes = Buffer.from(text.map((one) => `${one}\0`).join(""));
+  for (let i = 0; i < bytes.length; i += 3) from.write(bytes.subarray(i, i + 3));
+  expect(await answer).toEqual({ ok: true });
+  expect(got).toEqual([["é", "s"], "again", [2, ""], "again"]);
+});
+
+test("numbers go on from the last request of an earlier room, although its responses came in another order", () => {
+  const file = join(base, "numbers.jsonl");
+  const at = "2026-12-25T00:00:00.000Z";
+  const lines = [
+    { room: "opened" },
+    { n: 1, method: "POST" },
+    { n: 2, method: "GET" },
+    { n: 1, status: 200 },
+  ];
+  const text = lines.map((line) => JSON.stringify({ at, ...line })).join("\n");
+  // The earlier room was killed while it wrote its last line.
+  writeFileSync(file, `${text}\n{"at":"2026-12-25T00:0`);
+  const log = new RequestLog(file, SITE);
+  const redacted = new Secrets([]).redact(SITE);
+  expect(log.sent({ method: "GET", url: redacted })).toBe(3);
+  const rooms = readLog(file).flatMap(({ room, why }) => (room ? [[room, why]] : []));
+  expect(rooms).toEqual([
+    ["opened", undefined],
+    ["closed", "it was killed"],
+    ["opened", undefined],
+  ]);
+  log.closed("done");
+  log.sent({ method: "GET", url: redacted });
+  noteKilledRoom(file);
+  expect(readLog(file).filter(({ why }) => why === "it was killed")).toHaveLength(1);
 });
 
 test("a request is sent only after it has been logged", async () => {

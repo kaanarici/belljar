@@ -32,7 +32,12 @@ interface Injection {
   readonly withheld: readonly string[];
 }
 
+/** Text without the real value of any secret. Only this may be logged. */
+export type Redacted = string & { readonly isRedacted: true };
+
 type KnownSecret = Secret & {
+  /** The value in every encoding in which a site may repeat it. */
+  readonly encoded: readonly string[];
   readonly prefix: string;
   readonly origin: string;
   readonly field: string;
@@ -53,6 +58,15 @@ const count = (text: string, part: string) => text.split(part).length - 1;
 /** UTF-8 bytes read as Latin-1, which is how Chrome reports headers. */
 const inHeader: Encode = (text) => Buffer.from(text).toString("latin1");
 const ENCODINGS = [asIs, inJson, inForm, encodeURIComponent, inHeader];
+
+/** The longest run of plain letters and digits in a text. However the text is encoded or escaped, this part stays as it
+ * is, unless JSON has such a character as \u0061. */
+const coreOf = (text: string) =>
+  (text.match(/[a-z\d]+/gi) ?? []).reduce(
+    (longest, run) => (run.length > longest.length ? run : longest),
+    "",
+  );
+const ESCAPES_PLAIN = /\\u00(?:3\d|[46][1-9a-f]|[57][\da])/i;
 
 /** Matches the end of a snake_case field name that is for secrets: user[password], X-Api-Key, newPassword2. */
 const SECRET_FIELD =
@@ -114,6 +128,8 @@ export class Secrets {
   /** Sent headers with a real value, mapped to the header as the program wrote it. Basic authorization encodes the
    * value, so a search for the value itself does not find it, and Chrome reports headers as they were sent. */
   readonly #sentHeaders = new Map<string, { written: string; secrets: readonly KnownSecret[] }>();
+  /** A message that contains none of these cannot contain a secret. */
+  readonly #cores: Set<string>;
 
   constructor(secrets: readonly Secret[]) {
     const names = secrets.map(({ name }) => name);
@@ -132,8 +148,10 @@ export class Secrets {
       // Forms validate input. A numeric field needs digits; mixed case with a digit satisfies most other rules.
       const length = totp?.digits ?? (/^\d+$/.test(value) ? value.length : 0);
       const placeholder = length ? pick("123456789", length) : `${name}_${pick(LETTERS, 8)}x7`;
-      return { ...secret, prefix: place.href, origin: place.origin, field, placeholder, totp };
+      const encoded = [...new Set(ENCODINGS.map((encode) => encode(value)))];
+      return { ...secret, encoded, prefix: place.href, origin: place.origin, field, placeholder, totp };
     });
+    this.#cores = new Set(this.#all.flatMap(({ value, totp }) => (totp ? [] : [coreOf(value)])));
   }
 
   /** The placeholders that programs get, by the names of the secrets. */
@@ -169,6 +187,7 @@ export class Secrets {
       if (filled === text) return { name, value };
       const sent = write(filled);
       this.#sentHeaders.set(sent, { written: value, secrets });
+      this.#cores.add(coreOf(sent));
       return { name, value: sent };
     });
 
@@ -198,27 +217,37 @@ export class Secrets {
 
   /** Finds a secret whose real value is about to reach another site: a redirect repeats the values already inserted. */
   leakIn(origin: string, text: string): string | undefined {
-    const known = this.#all.filter(({ value }) => ENCODINGS.some((encode) => text.includes(encode(value))));
+    const known = this.#all.filter(({ encoded }) => encoded.some((one) => text.includes(one)));
     const packed = [...this.#sentHeaders].flatMap(([sent, { secrets }]) =>
       text.includes(sent) ? secrets : [],
     );
     return [...known, ...packed].find((secret) => secret.origin !== origin)?.name;
   }
 
+  /** Whether a message has to be parsed to look for secrets. Most need not, and parsing takes far longer than this. */
+  #mayHaveSecret(text: string): boolean {
+    for (const core of this.#cores) if (text.includes(core)) return true;
+    // The first search is there because it is a hundred times as fast as the pattern.
+    return this.#cores.size > 0 && text.includes("\\u00") && ESCAPES_PLAIN.test(text);
+  }
   /** Redacts a message from Chrome. JSON can escape a character in several ways, so it is parsed first. */
-  redactJson(text: string): string {
-    if (!this.#all.length) return text;
-    const redact = (_: string, value: unknown) => (typeof value === "string" ? this.redact(value) : value);
-    return JSON.stringify(JSON.parse(text, redact));
+  redactJson(text: string): Redacted {
+    if (!this.#mayHaveSecret(text)) return text as Redacted;
+    const redact = (_: string, value: unknown) => {
+      if (typeof value === "string") return this.redact(value);
+      if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+      return Object.fromEntries(Object.entries(value).map(([name, inner]) => [this.redact(name), inner]));
+    };
+    return JSON.stringify(JSON.parse(text, redact)) as Redacted;
   }
   /** Replaces the real values with their placeholders. */
-  redact(text: string): string {
+  redact(text: string): Redacted {
     let redacted = text;
     for (const [sent, { written }] of this.#sentHeaders) redacted = redacted.replaceAll(sent, written);
     // One-time codes are not redacted: they expire within a minute and are too short to be told from other numbers.
-    for (const { value, placeholder, totp } of this.#all)
-      if (!totp) for (const encode of ENCODINGS) redacted = redacted.replaceAll(encode(value), placeholder);
-    return redacted;
+    for (const { encoded, placeholder, totp } of this.#all)
+      if (!totp) for (const one of encoded) redacted = redacted.replaceAll(one, placeholder);
+    return redacted as Redacted;
   }
 }
 

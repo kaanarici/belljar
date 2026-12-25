@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
-import type { DevTools } from "./devtools.ts";
+import type { DevTools, Params } from "./devtools.ts";
 import { TIMELINE_FILE, timelineScript } from "./timeline.ts";
 
 const PAUSE_MS = 500;
@@ -61,10 +61,12 @@ export class Recorder {
     );
     const list = join(folder, "pictures.js");
     if (!existsSync(list)) writeFileSync(list, "const pictures = [];\n");
-    devtools.listen((method, params, sessionId) => {
+    const onPage = (handle: (page: Page, params: Params) => void) => (params: Params, sessionId: string) => {
       const page = this.#pages.get(sessionId);
-      if (!page) return;
-      if (method === "Page.frameNavigated") {
+      if (page) handle(page, params);
+    };
+    devtools.listen({
+      "Page.frameNavigated": onPage((page, params) => {
         const { url, parentId } = params.frame as { url: string; parentId?: string };
         // A page that only reloads is not a new page.
         if (parentId || url === page.url) return;
@@ -74,12 +76,15 @@ export class Recorder {
         clearTimeout(page.pause);
         page.pause = undefined;
         page.url = url;
-      } else if (method === "Page.navigatedWithinDocument") page.url = String(params.url);
-      else if (method === "Page.loadEventFired") this.#afterLoad(page);
-      else if (method === "Page.screencastFrame") {
-        page.unconfirmed.push(params.sessionId);
-        this.#onPicture(page, String(params.data));
-      }
+      }),
+      "Page.navigatedWithinDocument": onPage((page, { url }) => {
+        page.url = String(url);
+      }),
+      "Page.loadEventFired": onPage((page) => this.#afterLoad(page)),
+      "Page.screencastFrame": onPage((page, { sessionId, data }) => {
+        page.unconfirmed.push(sessionId);
+        this.#onPicture(page, String(data));
+      }),
     });
   }
 

@@ -160,7 +160,8 @@ export async function openRoom(options: RoomOptions): Promise<Room> {
     allowsPrivate,
     upstream: options.proxy,
     socketFile: socketFile("proxy"),
-    onRefused: (host, why) => void (CHROMES_OWN.test(host) || log.refused("CONNECT", host, why)),
+    onRefused: (host, why) =>
+      void (CHROMES_OWN.test(host) || log.refused("CONNECT", secrets.redact(host), why)),
     ownBrowser: extensionFolder ? () => browser.proxy : undefined,
   });
   const browser = await RoomBrowser.start({

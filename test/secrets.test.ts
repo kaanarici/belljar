@@ -42,7 +42,7 @@ test("a secret is encoded for its form or JSON body, and the rest of the request
   const sent = basic(`ada:${VALUE}`);
   expect(changes.headers).toEqual([{ name: "Authorization", value: sent }]);
   // The value is base64-encoded here. Chrome reports the header as it was sent, and a redirect would repeat it.
-  expect(secrets.redact(`authorization: ${sent}`)).toBe(`authorization: ${basic(`ada:${PW}`)}`);
+  expect<string>(secrets.redact(`authorization: ${sent}`)).toBe(`authorization: ${basic(`ada:${PW}`)}`);
   expect([secrets.leakIn("https://other.example", sent), secrets.leakIn(SITE, sent)]).toEqual([
     "PW",
     undefined,
@@ -100,5 +100,45 @@ test("a real value on its way to another site is detected, and is removed from w
     expect(secrets.leakIn(SITE, text)).toBeUndefined();
     expect(secrets.redact(`<${text}>`)).toContain(PW);
     expect(secrets.redact(`<${text}>`).length).toBeLessThan(PW.length + 10);
+  }
+});
+
+test("a message is searched the same whether or not it has to be parsed, however its JSON is escaped", async () => {
+  const pick = (below: number) => Math.floor(Math.random() * below);
+  /** Writes a text in one of the many ways that JSON allows. */
+  const written = (text: string, odds: number) =>
+    `"${[...Array(text.length).keys()]
+      .map((i) =>
+        Math.random() < odds
+          ? `\\u${text.charCodeAt(i).toString(16).padStart(4, "0")}`
+          : JSON.stringify(text[i])
+              .slice(1, -1)
+              .replace("/", pick(2) ? "\\/" : "/"),
+      )
+      .join("")}"`;
+  // One at a time, because a single secret without letters and digits has every message parsed.
+  for (const value of [VALUE, "correct-horse-battery", '!!"//!!']) {
+    const one = new Secrets([{ name: "PW", value, site: SITE }]);
+    const Authorization = `Basic ${Buffer.from(`ada:${one.placeholders.PW}`).toString("base64")}`;
+    const signIn = { url: new URL(SITE), body: Buffer.alloc(0), isWhole: true };
+    const { changes } = await one.inject({ ...signIn, headers: { Authorization } });
+    const inside = [value, changes.headers?.[0]?.value, encodeURIComponent(value), "correct", "\\u0063", "é"];
+    /** Without the shortcut: every name and text of the message on its own. */
+    const redacted = (inner: unknown): unknown => {
+      if (typeof inner === "string") return one.redact(inner);
+      if (Array.isArray(inner)) return inner.map(redacted);
+      if (!inner || typeof inner !== "object") return inner;
+      return Object.fromEntries(Object.entries(inner).map(([name, x]) => [one.redact(name), redacted(x)]));
+    };
+    let found = 0;
+    for (let i = 0; i < 5_000; i++) {
+      const text = () => ["a", "<b>", inside[pick(inside.length)], "z"].slice(pick(3)).join("");
+      const odds = [0, 0, 0.02, 1][pick(4)] ?? 0;
+      const message = `{"id":${i},"result":{${written(text(), odds)}:[${written(text(), odds)},{"n":null}]}}`;
+      const expected = redacted(JSON.parse(message));
+      if (!Bun.deepEquals(JSON.parse(one.redactJson(message)), expected)) throw new Error(message);
+      if (!Bun.deepEquals(expected, JSON.parse(message))) found += 1;
+    }
+    expect(found).toBeGreaterThan(1_000);
   }
 });

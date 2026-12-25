@@ -22,11 +22,12 @@ export class Targets {
   readonly pages = new Map<string, string>();
 
   constructor(private readonly options: TargetsOptions) {
-    options.devtools.listen((method, params, sessionId) => {
-      if (method === "Target.attachedToTarget") void this.#onAttached(params, !sessionId);
-      const url = String(params.url);
-      if (method === "Network.webSocketCreated" && url !== options.ownAddress()) this.#log("SOCKET", url);
-      if (method === "Network.webTransportCreated") this.#log("TRANSPORT", url);
+    options.devtools.listen({
+      "Target.attachedToTarget": (params, sessionId) => void this.#onAttached(params, !sessionId),
+      "Network.webSocketCreated": ({ url }) => {
+        if (url !== options.ownAddress()) this.#log("SOCKET", String(url));
+      },
+      "Network.webTransportCreated": ({ url }) => this.#log("TRANSPORT", String(url)),
     });
   }
 

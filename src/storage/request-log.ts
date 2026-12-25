@@ -4,6 +4,7 @@
 // or may not have arrived. A folder has one log for all its rooms, so that the next room knows what was already sent.
 import { appendFileSync, existsSync, readFileSync, statSync } from "node:fs";
 import { NOT_ALLOWED } from "../policy/allowlist.ts";
+import type { Redacted } from "../policy/secrets.ts";
 
 export const REQUEST_LOG = "requests.jsonl";
 /** Whether a request may have changed something at its site. Opening a WebSocket or WebTransport alone does not. */
@@ -56,22 +57,32 @@ export function parseLog(text: string): Entry[] {
     }
   });
 }
-export const readLog = (path: string): Entry[] =>
-  existsSync(path) ? parseLog(readFileSync(path, "utf8")) : [];
+const textOf = (path: string) => (existsSync(path) ? readFileSync(path, "utf8") : "");
+export const readLog = (path: string): Entry[] => parseLog(textOf(path));
 
+/** The last entry that `isIt` accepts; undefined if there is none. A log can be long, and most of it is not read. */
+function lastIn(text: string, isIt: (entry: Entry) => unknown): Entry | undefined {
+  for (let end = text.length; end > 0; ) {
+    const start = text.lastIndexOf("\n", end - 1);
+    const [entry] = parseLog(text.slice(start + 1, end));
+    if (entry && isIt(entry)) return entry;
+    end = start;
+  }
+  return undefined;
+}
 /** The last entry about a room opening or closing; undefined if there is none. */
-export const lastRoomIn = (path: string) => readLog(path).findLast(({ room }) => room);
+export const lastRoomIn = (path: string) => lastIn(textOf(path), ({ room }) => room);
 
 /** Whether a file can be used as a log: it does not exist, is empty, or is one already. */
 export function isLog(path: string): boolean {
-  const [first = ""] = existsSync(path) ? readFileSync(path, "utf8").split("\n") : [];
+  const [first = ""] = textOf(path).split("\n", 1);
   return !first || parseLog(first).length > 0;
 }
 
 interface SentRequest {
   readonly method: string;
-  readonly url: string;
-  readonly body?: string;
+  readonly url: Redacted;
+  readonly body?: Redacted | "(a file)";
   readonly secrets?: readonly string[];
   readonly withheld?: readonly string[];
 }
@@ -89,10 +100,11 @@ export class RequestLog {
     private readonly path: string,
     start: string,
   ) {
-    const before = existsSync(path) ? readFileSync(path, "utf8") : "";
+    const before = textOf(path);
     if (before && !before.endsWith("\n")) appendFileSync(path, "\n");
     noteKilledRoom(path);
-    this.#n = Math.max(0, ...parseLog(before).map(({ n = 0 }) => n));
+    // A status has the number of its request, which may be an earlier one, so look for the last request itself.
+    this.#n = lastIn(before, ({ n, method }) => n && method)?.n ?? 0;
     this.#write({ room: "opened", url: start });
   }
   #write(entry: Omit<Entry, "at">): void {
@@ -100,7 +112,7 @@ export class RequestLog {
   }
 
   /** Returns the number of the request in the log. */
-  sent({ method, url, body = "", secrets = [], withheld = [] }: SentRequest): number {
+  sent({ method, url, body, secrets = [], withheld = [] }: SentRequest): number {
     this.count += 1;
     this.#n += 1;
     this.#write({
@@ -116,10 +128,10 @@ export class RequestLog {
   answered(n: number, status: number | string): void {
     this.#write({ n, status });
   }
-  answerText(n: number, text: string): void {
+  answerText(n: number, text: Redacted): void {
     if (text) this.#write({ n, text: short(text) });
   }
-  refused(method: string, url: string, why: string): void {
+  refused(method: string, url: Redacted, why: string): void {
     this.lastRefused = { url, why };
     if (why === NOT_ALLOWED && /^https?:/.test(url)) {
       const { origin } = new URL(url);
@@ -127,7 +139,7 @@ export class RequestLog {
     }
     this.#write({ refused: `${method} ${url}`, why });
   }
-  downloaded(download: string, url: string, lost?: string): void {
+  downloaded(download: string, url: Redacted, lost?: string): void {
     this.#write({ download, url, lost });
   }
   person(what: "took over" | "handed back"): void {

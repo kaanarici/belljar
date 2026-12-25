@@ -4,7 +4,7 @@
 import { type Allowlist, NOT_ALLOWED } from "../policy/allowlist.ts";
 import type { Secrets } from "../policy/secrets.ts";
 import { isFailure, isWrite, type RequestLog } from "../storage/request-log.ts";
-import type { DevTools, Params } from "./devtools.ts";
+import type { DevTools } from "./devtools.ts";
 
 interface PausedRequest {
   readonly requestId: string;
@@ -47,30 +47,33 @@ export class RequestGate {
   readonly #answering = new Map<string, number>();
 
   constructor(private readonly options: RequestGateOptions) {
-    options.devtools.listen((method, params, sessionId) => this.#onEvent(method, params, sessionId));
+    options.devtools.listen({
+      "Fetch.requestPaused": (params) => {
+        const paused = params as unknown as PausedRequest;
+        // The page was closed in the meantime, or Chrome rejected the change. In both cases the request must not be sent.
+        this.#check(paused).catch(() => this.#refuse(paused.requestId).catch(() => {}));
+      },
+      "Network.requestWillBeSent": ({ requestId, redirectResponse }) => {
+        if (redirectResponse) this.#onStatus(String(requestId), (redirectResponse as Response).status);
+      },
+      "Network.responseReceived": ({ requestId, response }) => {
+        const id = String(requestId);
+        const sent = this.#onStatus(id, (response as Response).status);
+        if (sent?.isWrite) this.#answering.set(id, sent.n);
+      },
+      "Network.loadingFinished": ({ requestId }, sessionId) =>
+        void this.#keepText(String(requestId), sessionId),
+      "Network.loadingFailed": ({ requestId, canceled, errorText }) => {
+        const id = String(requestId);
+        this.#answering.delete(id);
+        if (!canceled) this.#onStatus(id, `none: ${errorText}`);
+      },
+    });
   }
 
   /** From here on, no request leaves without passing the gate. */
   open(): Promise<unknown> {
     return this.options.devtools.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
-  }
-
-  #onEvent(method: string, params: Params, sessionId: string): void {
-    const id = String(params.requestId);
-    if (method === "Fetch.requestPaused") {
-      const paused = params as unknown as PausedRequest;
-      // The page was closed in the meantime, or Chrome rejected the change. In both cases the request must not be sent.
-      this.#check(paused).catch(() => this.#refuse(paused.requestId).catch(() => {}));
-    } else if (method === "Network.requestWillBeSent" && params.redirectResponse)
-      this.#onStatus(id, (params.redirectResponse as Response).status);
-    else if (method === "Network.responseReceived") {
-      const sent = this.#onStatus(id, (params.response as Response).status);
-      if (sent?.isWrite) this.#answering.set(id, sent.n);
-    } else if (method === "Network.loadingFinished") void this.#keepText(id, sessionId);
-    else if (method === "Network.loadingFailed") {
-      this.#answering.delete(id);
-      if (!params.canceled) this.#onStatus(id, `none: ${params.errorText}`);
-    }
   }
 
   #refuse(requestId: string): Promise<unknown> {
