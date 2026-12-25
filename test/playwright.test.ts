@@ -64,6 +64,15 @@ test("scripts do the same with the compiled Playwright, and a user's own link to
     });
     expect(JSON.parse((await compiled) ?? "")).toEqual(said);
   }
+  // What a script that fails prints is what an agent reads.
+  const fail = 'import { page } from "belljar"; await page.click("nothing", { timeout: 1 });';
+  const [short, long] = [
+    await theirs.cli("run", "bun", "-e", fail),
+    await ours.cli("run", "bun", "-e", fail),
+  ];
+  expect(short.err).toContain("Timeout 1ms exceeded");
+  expect(long.err).toContain("Timeout 1ms exceeded");
+  expect(long.err.length).toBeLessThan(short.err.length + 1_000);
   for (const { run } of [ours, theirs]) await run("close");
 
   // The programs of a room with another home could not read what the link of the last room leads to.
