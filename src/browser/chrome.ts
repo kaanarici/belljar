@@ -140,6 +140,10 @@ function argumentsOf({ profile, proxy, hasExtension }: ChromeOptions, major: str
     ...["--disable-popup-blocking", "--disable-ipc-flooding-protection"],
     // Without a window, too, Chrome plays sound on the computer's speakers.
     "--mute-audio",
+    // A server has no mouse. Sites that are told so show no menus that open under one. These numbers mean "has a mouse".
+    "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4",
+    // On Linux they make the page narrower.
+    "--hide-scrollbars",
     // Provides WebGL on computers without a graphics card.
     ...["--enable-unsafe-swiftshader", "--window-size=1280,800", "--enable-automation"],
     ...(hasExtension ? ["--enable-unsafe-extension-debugging"] : []),
