@@ -9,6 +9,7 @@ import {
   readlinkSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join } from "node:path";
@@ -27,6 +28,7 @@ const PLACES = [
 /** Where the Chrome of the room at `home` has its profile. */
 export const profileIn = (home: string) => join(home, "profile");
 const CONTROL = "control.sock";
+const SOCKET_LINK = "SingletonSocket";
 const ADDRESS_FILE = "DevToolsActivePort";
 const START_MS = 20_000;
 /** Features of Chrome that a room does without. */
@@ -193,7 +195,10 @@ async function launch(options: ChromeOptions): Promise<Chrome | string> {
   const pipe = { to: child.stdio[3] as Writable, from: child.stdio[4] as Readable };
   for (const until = Date.now() + START_MS; Date.now() < until; await Bun.sleep(10)) {
     const address = isSandboxed ? await askSandboxed(join(profile, CONTROL)) : readAddress(profile);
-    if (address) return { pipe, address, pid, ended, kill };
+    if (address) {
+      copySocketLink(profile);
+      return { pipe, address, pid, ended, kill };
+    }
     if (child.exitCode !== null || child.signalCode !== null) break;
   }
   process.off("exit", kill);
@@ -252,15 +257,27 @@ export function stopChromeOf(home: string, isTheirs: () => boolean): void {
 }
 
 /** On macOS, Chrome keeps the socket that locks a profile in a folder of its own among the temporary files of the user,
- * and leaves it there when it is killed. */
-function removeSocketOf(profile: string): void {
-  if (process.platform !== "darwin") return;
+ * and leaves it there when it is killed. When Chrome ends by itself it removes its link to the folder first, and may be
+ * killed right then. So the room keeps a copy of the link. */
+const copiedLink = (profile: string) => `${profile}.socket`;
+/** Returns where Chrome's socket is; empty if Chrome has not come that far, or on Linux, where its sandbox has it. */
+function socketOf(link: string): string {
+  if (process.platform !== "darwin") return "";
   try {
-    const folder = dirname(readlinkSync(join(profile, "SingletonSocket")));
-    if (/^(?:com\.google\.Chrome|org\.chromium\.Chromium)\./.test(basename(folder)))
-      rmSync(folder, { recursive: true, force: true });
+    const socket = readlinkSync(link);
+    return /^(?:com\.google\.Chrome|org\.chromium\.Chromium)\./.test(basename(dirname(socket))) ? socket : "";
   } catch {
-    // Chrome has not come that far.
+    return "";
+  }
+}
+function copySocketLink(profile: string): void {
+  const socket = socketOf(join(profile, SOCKET_LINK));
+  if (socket) symlinkSync(socket, copiedLink(profile));
+}
+function removeSocketOf(profile: string): void {
+  for (const link of [join(profile, SOCKET_LINK), copiedLink(profile)]) {
+    const socket = socketOf(link);
+    if (socket) rmSync(dirname(socket), { recursive: true, force: true });
   }
 }
 
