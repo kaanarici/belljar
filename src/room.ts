@@ -118,9 +118,8 @@ export class Room {
     log.closing(why);
     stopPrograms(options.home);
     log.closed(why, await browser.close());
-    const emptied = runInside(sandbox, ["/bin/sh", "-c", "/bin/rm -rf .tmp/* .tmp/.[!.]*"]);
+    await runInside(sandbox, ["/bin/sh", "-c", "/bin/rm -rf .tmp/* .tmp/.[!.]*"]);
     this.terminate(why);
-    await emptied;
   }
   /** Ends the room at once and saves nothing. */
   terminate(why: string): void {

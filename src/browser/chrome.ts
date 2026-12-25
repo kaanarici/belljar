@@ -85,10 +85,14 @@ const IN_SANDBOX = { proxyPort: 3128, controlPort: 9222, proxy: "/run/proxy.sock
 /** Chrome cannot start for a moment while it replaces itself with an update, so try again after these pauses. */
 const RETRY_PAUSES_MS = [1_000, 3_000];
 
-/** Finds Chrome and asks it for its version. */
-export async function findChrome(): Promise<InstalledChrome> {
+function programPath(): string {
   const program = process.env.BELLJAR_CHROME_PATH ?? PLACES.find((place) => existsSync(place));
   if (!program) throw new Error("No Chrome found. Set BELLJAR_CHROME_PATH.");
+  return program;
+}
+/** Finds Chrome and asks it for its version. */
+export async function findChrome(): Promise<InstalledChrome> {
+  const program = programPath();
   let said = "";
   try {
     // Without the other variables, which may be secrets.
@@ -199,6 +203,8 @@ async function launch(options: ChromeOptions): Promise<Chrome | string> {
 
 export async function startChrome(options: ChromeOptions): Promise<Chrome> {
   const { profile } = options;
+  // Trying again does not help if there is none.
+  programPath();
   mkdirSync(join(profile, "Default"), { recursive: true, mode: 0o700 });
   writeFileSync(join(profile, "Default", "Preferences"), JSON.stringify(PREFERENCES));
   let why = "";

@@ -379,9 +379,16 @@ test("a server knows how each room ended, even if that was while the server was 
   });
   expect((await fetch(`${at}/rooms/closed`)).status).toBe(401);
   const said = new TextDecoder().decode((await server.stdout.getReader().read()).value);
-  // The first line is for people.
-  const [, line = ""] = said.split("\n");
-  expect(JSON.parse(line)).toMatchObject({ event: "closed", note: "night job", why: "its minutes are over" });
+  // The first line is for people. There may be another for the room of the test before, if it ended just as recently.
+  const events = said
+    .split("\n")
+    .slice(1)
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+  expect(events.find(({ note }) => note === "night job")).toMatchObject({
+    event: "closed",
+    why: "its minutes are over",
+  });
   // The log can go anywhere, so it must not have what gives access to a room.
   expect(said).not.toContain(link.split("/").at(-1));
   expect((await fetch(`${link}/files`, { method: "DELETE" })).status).toBe(204);

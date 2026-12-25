@@ -2,7 +2,7 @@
 // The parts around Chrome, tested without Chrome: a fake returns and rejects whatever a test needs, including what the
 // real one does only rarely.
 import { expect, test } from "bun:test";
-import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { DevTools, type Handlers } from "../src/browser/devtools.ts";
@@ -83,10 +83,16 @@ test("numbers go on from the last request of an earlier room, although its respo
     ["closed", "it was killed"],
     ["opened", undefined],
   ]);
-  log.closed("done");
-  log.sent({ method: "GET", url: redacted });
+  // Another program wrote into the line of request 4, but that of its status is whole.
+  appendFileSync(file, `{"at":"2026oops\n${JSON.stringify({ at, n: 4, status: 500 })}\n`);
+  const next = new RequestLog(file, SITE);
+  expect(next.sent({ method: "GET", url: redacted })).toBe(5);
+  const killed = () => readLog(file).filter(({ why }) => why === "it was killed").length;
+  expect(killed()).toBe(2);
+  next.closed("done");
+  next.answered(5, 200);
   noteKilledRoom(file);
-  expect(readLog(file).filter(({ why }) => why === "it was killed")).toHaveLength(1);
+  expect(killed()).toBe(2);
 });
 
 test("a request is sent only after it has been logged", async () => {

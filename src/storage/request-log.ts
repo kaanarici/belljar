@@ -103,8 +103,13 @@ export class RequestLog {
     const before = textOf(path);
     if (before && !before.endsWith("\n")) appendFileSync(path, "\n");
     noteKilledRoom(path);
-    // A status has the number of its request, which may be an earlier one, so look for the last request itself.
-    this.#n = lastIn(before, ({ n, method }) => n && method)?.n ?? 0;
+    // A status has the number of its request, which may be an earlier one. So go back to the last request itself, and
+    // take the highest number on the way, as the line of a later request may be damaged.
+    this.#n = 0;
+    lastIn(before, ({ n = 0, method }) => {
+      this.#n = Math.max(this.#n, n);
+      return n && method;
+    });
     this.#write({ room: "opened", url: start });
   }
   #write(entry: Omit<Entry, "at">): void {
