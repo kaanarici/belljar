@@ -76,6 +76,8 @@ export class Recorder {
         clearTimeout(page.pause);
         page.pause = undefined;
         page.url = url;
+        // A stream that begins while Chrome moves the page to another process can stop without a word.
+        void this.#startStream(page);
       }),
       "Page.navigatedWithinDocument": onPage((page, { url }) => {
         page.url = String(url);
@@ -98,7 +100,10 @@ export class Recorder {
       sessionId,
     );
     page.url ||= frameTree.frame.url;
-    await this.devtools.send("Page.startScreencast", { ...PICTURE, ...MAX_SIZE }, sessionId);
+    await this.#startStream(page);
+  }
+  async #startStream({ sessionId }: Page): Promise<void> {
+    await this.devtools.send("Page.startScreencast", { ...PICTURE, ...MAX_SIZE }, sessionId).catch(() => {});
   }
 
   #onPicture(page: Page, data: string): void {
