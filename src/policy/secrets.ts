@@ -123,6 +123,9 @@ function readHeader(value: string): { text: string; write: Encode } {
   };
 }
 
+/** A secret's placeholder is in the variable of its name, and programs need these for something else. */
+const TAKEN = ["BROWSER", "PATH", "HOME", "TMPDIR"];
+
 export class Secrets {
   readonly #all: readonly KnownSecret[];
   /** Sent headers with a real value, mapped to the header as the program wrote it. Basic authorization encodes the
@@ -135,6 +138,8 @@ export class Secrets {
     const names = secrets.map(({ name }) => name);
     const twice = names.find((name, i) => names.indexOf(name) !== i);
     if (twice) throw new Error(`There are two secrets with the name ${twice}`);
+    const taken = names.find((name) => TAKEN.includes(name));
+    if (taken) throw new Error(`A room has its own variable ${taken}: give the secret another name`);
     this.#all = secrets.map((secret) => {
       const { name, value } = secret;
       const place = new URL(secret.site);

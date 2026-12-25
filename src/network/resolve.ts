@@ -2,14 +2,9 @@
 // Resolves a site to the addresses to connect to. A name that could be public must not lead into the network that the
 // room runs in, because whoever owns it can change where it leads.
 import dns from "node:dns/promises";
+import os from "node:os";
 import { type Allowlist, hostName, NOT_ALLOWED } from "../policy/allowlist.ts";
-import {
-  ipBytes,
-  isInternalName,
-  isLoopbackHost,
-  isLoopbackIp,
-  isPrivateOrReservedIp,
-} from "../policy/ip.ts";
+import { addresses, ipBytes, isInternalName, isLoopbackHost, isPrivateOrReservedIp } from "../policy/ip.ts";
 
 export interface Reach {
   readonly allowlist: Allowlist;
@@ -19,6 +14,12 @@ export interface Reach {
 
 /** An address that a room may connect to. Only `resolve` makes one, and the egress proxy connects to nothing else. */
 export type AllowedAddress = string & { readonly isAllowed: true };
+
+/** The addresses of this computer. A server often has a public one, and its firewall does not see what comes from it. */
+const ownAddresses = () =>
+  addresses(
+    ...Object.values(os.networkInterfaces()).flatMap((all = []) => all.map(({ address }) => address)),
+  );
 
 /** Returns the addresses to try, in this order. Throws an error with the reason if there are none. */
 export async function resolve(
@@ -37,10 +38,14 @@ export async function resolve(
   const found = await dns.lookup(host, { all: true, verbatim: true }).catch(({ code }) => {
     throw new Error(`${host} was not found by DNS (${code})`);
   });
-  const isListed = isInternalName(host) && allowlist.listsHost(host);
+  const isListed = allowlist.listsHost(host);
+  const isOwn = ownAddresses();
   for (const { address } of found) {
-    const isPrivate = isPrivateOrReservedIp(address) || isLoopbackIp(address);
-    if (isPrivate && !(allowsPrivate && (isListed || allowlist.listsHost(address)))) {
+    const mayEnter = allowsPrivate && ((isListed && isInternalName(host)) || allowlist.listsHost(address));
+    if (!isPrivateOrReservedIp(address)) {
+      if (isOwn(address) && !isListed)
+        throw new Error(`${host} is on this computer. Allow it by its own name`);
+    } else if (!mayEnter) {
       const where = address === host ? "is" : `leads to ${address},`;
       const how = allowsPrivate
         ? `Allow ${address} too, to reach it`

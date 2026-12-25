@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 // Attaches the room to every page, frame and worker before any script runs in it, so that the room receives its events.
-// WebSockets are only seen here, as they bypass the request gate. The egress proxy limits them to the room's sites.
-import type { Secrets } from "../policy/secrets.ts";
-import type { RequestLog } from "../storage/request-log.ts";
 import type { DevTools, Params } from "./devtools.ts";
 
 /** How much of the responses Chrome keeps for a while, so that the text of responses to writes can be logged. */
@@ -10,10 +7,6 @@ const KEEP = { maxTotalBufferSize: 10_000_000, maxResourceBufferSize: 5_000_000,
 
 interface TargetsOptions {
   readonly devtools: DevTools;
-  readonly secrets: Secrets;
-  readonly log: RequestLog;
-  /** The address of the room's own browser. An extension's connection to it stays in the room and is not logged. */
-  readonly ownAddress: () => string;
   readonly onPage: (sessionId: string) => void;
 }
 
@@ -24,16 +17,7 @@ export class Targets {
   constructor(private readonly options: TargetsOptions) {
     options.devtools.listen({
       "Target.attachedToTarget": (params, sessionId) => void this.#onAttached(params, !sessionId),
-      "Network.webSocketCreated": ({ url }) => {
-        if (url !== options.ownAddress()) this.#log("SOCKET", String(url));
-      },
-      "Network.webTransportCreated": ({ url }) => this.#log("TRANSPORT", String(url)),
     });
-  }
-
-  #log(method: string, url: string): void {
-    const { log, secrets } = this.options;
-    log.sent({ method, url: secrets.redact(url) });
   }
 
   /** Attaches to the targets of the browser, or to those of another target: a page has its own frames and workers. */

@@ -175,12 +175,12 @@ export async function openRoom(options: RoomOptions): Promise<Room> {
     installed: options.chrome,
     profile: profileIn(home),
     egress: egress.endpoint,
+    cutOff: () => egress.close(),
     socketFile: socketFile("browser"),
     login: options.login,
     recordingFolder,
     extensionFolder,
   });
-  void browser.unwatched.then(() => egress.close());
   try {
     const page = await browser.open(start);
     return new Room({ options, log, logFile, egress, browser, sandbox }, page);

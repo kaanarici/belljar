@@ -98,7 +98,7 @@ curl -X POST localhost:8790/rooms -H "Authorization: Bearer $BELLJAR_KEY" \
 
 ```bash
 curl -T job.ts "$LINK/files/job.ts"                       # write a file
-curl -X POST "$LINK/run?command=bun%20job.ts"             # run a command: lines of JSON with out, err, exit
+curl -X POST "$LINK/run?command=bun%20job.ts"             # run a command: lines of JSON with out, err, exit; "base64": true if out or err is not text
 curl "$LINK/files/result.csv"                             # read a file
 curl -L "$LINK/recording"                                 # what happened, if it was opened with "recording": true
 curl "$LINK"                                              # until when it is open, when a person was done, or why it was closed
@@ -133,7 +133,7 @@ With the key, `GET /rooms` lists the open rooms with their links, notes and addr
 
 **When something went wrong,** `GET /rooms/closed` lists the rooms of the last week with their notes, why each one closed, and the links to their files and recordings. The server prints a line of JSON when a room opens, closes or cannot open, when a key is wrong, and in a container when it has crashed, for whatever collects your logs. `GET /` answers for as long as the server runs.
 
-**How many rooms fit** depends on their pages. With small ones, thirty rooms at once worked on a Linux server with four processors and 16 GB: they opened in about ten seconds and took some 200 MB each. Unless `--rooms` sets another limit, it is one room for every 700 MB of memory. All rooms share the disk. When less than 2 GB are left, a room that takes more than that itself is closed, so that the others can go on. Its files stay like those of any closed room, until you delete them.
+**How many rooms fit** depends on their pages. With small ones, thirty rooms at once worked on a Linux server with four processors and 16 GB: they opened in about ten seconds and took some 200 MB each. Unless `--rooms` sets another limit, it is one room for every 700 MB of memory, and at most eight for each processor. All rooms share the disk. When less than 2 GB are left, a room that takes more than that itself is closed, so that the others can go on. Its files stay like those of any closed room, until you delete them.
 
 **Sites in your own network** are refused unless the server was started with `--private`. A room still has to name each one. If the name could also be a public one, the room has to list the address that it leads to as well, because whoever owns such a name can point it anywhere: `{"start": "https://wiki.acme.example", "allow": ["10.0.0.5"]}`. Names such as `shop` or `wiki.internal` need no address.
 

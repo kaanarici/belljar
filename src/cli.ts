@@ -73,6 +73,10 @@ function checkFolder(folder: string): void {
   for (const [what, places] of Object.entries(kept))
     if (places.some((place) => `${place}/`.startsWith(folder === "/" ? folder : `${folder}/`)))
       throw new UsageError(`A room in ${folder} would ${what}. Create a folder for it and open it there.`);
+  // Folders inside it can be on the PATH, as they are read-only in the room.
+  const onPath = (process.env.PATH ?? "").split(":").filter((place) => existsSync(place));
+  if (onPath.some((place) => realpathSync(place) === folder))
+    throw new UsageError(`${folder} is on your PATH, so your shell would run what a room leaves there.`);
 }
 function localOptions({ recording, extension, ...request }: RoomRequest, folder: string): RoomOptions {
   checkFolder(folder);

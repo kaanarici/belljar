@@ -34,6 +34,10 @@ interface RequestGateOptions {
   readonly log: RequestLog;
   /** How many requests the room may send in all. */
   readonly maxRequests: number;
+  /** Closes the room's way to the network for good. */
+  readonly cutOff: () => void;
+  /** The address of the room's own browser. An extension's connection to it stays in the room and is not logged. */
+  readonly ownAddress: () => string;
 }
 interface UnansweredRequest {
   readonly n: number;
@@ -45,6 +49,8 @@ export class RequestGate {
   readonly #unanswered = new Map<string, UnansweredRequest[]>();
   /** Writes whose response body is still arriving, with their numbers in the log. */
   readonly #answering = new Map<string, number>();
+  /** Chrome's IDs of the WebSockets that lead out of the room. */
+  readonly #sockets = new Set<unknown>();
 
   constructor(private readonly options: RequestGateOptions) {
     options.devtools.listen({
@@ -68,6 +74,15 @@ export class RequestGate {
         this.#answering.delete(id);
         if (!canceled) this.#onStatus(id, `none: ${errorText}`);
       },
+      "Network.webSocketCreated": ({ requestId, url }) => {
+        if (url === options.ownAddress()) return;
+        this.#sockets.add(requestId);
+        this.#onSocket("SOCKET", String(url));
+      },
+      "Network.webSocketFrameSent": ({ requestId }) => {
+        if (this.#sockets.has(requestId) && this.#whyUsedUp()) options.cutOff();
+      },
+      "Network.webTransportCreated": ({ url }) => this.#onSocket("TRANSPORT", String(url)),
     });
   }
 
@@ -76,12 +91,28 @@ export class RequestGate {
     return this.options.devtools.send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
   }
 
+  /** Why no more requests may be sent; undefined if they may. */
+  #whyUsedUp(): string | undefined {
+    const { log, maxRequests } = this.options;
+    return log.count >= maxRequests ? `all ${maxRequests} requests are used` : undefined;
+  }
+  /** Chrome does not pause these but only reports them. The egress proxy limits them to the room's sites, and once all
+   * requests are used only a cut stops them. */
+  #onSocket(method: string, address: string): void {
+    const { log, secrets, cutOff } = this.options;
+    const url = secrets.redact(address);
+    const why = this.#whyUsedUp();
+    if (!why) return void log.sent({ method, url });
+    log.refused(method, url, why);
+    cutOff();
+  }
+
   #refuse(requestId: string): Promise<unknown> {
     return this.options.devtools.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" });
   }
 
   async #check(paused: PausedRequest): Promise<void> {
-    const { devtools, allowlist, secrets, log, maxRequests } = this.options;
+    const { devtools, allowlist, secrets, log } = this.options;
     const { requestId, networkId = requestId, request, redirectedRequestId } = paused;
     const { method, headers, postDataEntries = [] } = request;
     if (LOCAL.test(request.url)) return void (await devtools.send("Fetch.continueRequest", { requestId }));
@@ -93,7 +124,7 @@ export class RequestGate {
     const why =
       (allowlist.allowsUrl(url) ? undefined : NOT_ALLOWED) ??
       (leaked && `$${leaked} may not go there`) ??
-      (log.count >= maxRequests ? `all ${maxRequests} requests are used` : undefined);
+      this.#whyUsedUp();
     if (why) {
       log.refused(method, secrets.redact(url.href), why);
       return void (await this.#refuse(requestId));

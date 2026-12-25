@@ -2,10 +2,11 @@
 // Which addresses are public. Everything that opens a connection checks each resolved address here.
 import { BlockList, isIP, isIPv4 } from "node:net";
 
-function addresses(...ranges: readonly string[]): (ip: string) => boolean {
+/** Returns a function that says whether an address is in one of these ranges, or is one of these addresses. */
+export function addresses(...ranges: readonly string[]): (ip: string) => boolean {
   const list = new BlockList();
   for (const range of ranges) {
-    const [start = "", bits] = range.split("/");
+    const [start = "", bits = isIPv4(range) ? 32 : 128] = range.split("/");
     list.addSubnet(start, Number(bits), isIPv4(start) ? "ipv4" : "ipv6");
   }
   // BlockList checks an IPv4-mapped IPv6 address against the IPv4 ranges.
