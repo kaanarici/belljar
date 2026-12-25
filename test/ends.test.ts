@@ -3,7 +3,7 @@
 
 import { Database } from "bun:sqlite";
 import { afterAll, expect, test } from "bun:test";
-import { existsSync, readFileSync, readlinkSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readlinkSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isAlive, newBase, person, until } from "./help.ts";
 
@@ -74,6 +74,19 @@ test("a room that fails to open leaves nothing behind, and the next one opens", 
   await run("open", start);
   await run("close");
   expect(rooms()).toEqual([]);
+}, 30_000);
+
+test("a Chrome that ends whenever it is started is given up after the last try, and what it said is shown", async () => {
+  const chrome = join(base, "broken-chrome", "chrome");
+  mkdirSync(join(base, "broken-chrome"));
+  const script =
+    '#!/bin/sh\n[ "$1" = --version ] && echo "Chrome 159.0" && exit\necho "no such luck" >&2\nexit 9\n';
+  writeFileSync(chrome, script, { mode: 0o755 });
+  const began = Date.now();
+  const none = await place("broken", { BELLJAR_CHROME_PATH: chrome }).cli("open", start);
+  expect([none.code, none.err]).toEqual([2, "The room did not open: Chrome did not start.\nno such luck"]);
+  // The pauses between the three tries take 4 seconds. A try that hangs takes 20.
+  expect(Date.now() - began).toBeLessThan(15_000);
 }, 30_000);
 
 // On Linux the sandbox has only the real Chrome in it, and not a script in its place.

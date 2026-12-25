@@ -99,7 +99,9 @@ export async function findChrome(): Promise<InstalledChrome> {
       stdout: "pipe",
       stderr: "ignore",
     });
-    said = await new Response(asked.stdout).text();
+    const text = await new Response(asked.stdout).text();
+    // Other programs print a version too, and one that is damaged may still print it.
+    if ((await asked.exited) === 0) said = text;
   } catch {
     throw new Error(`${program} cannot be run`);
   }
@@ -164,8 +166,8 @@ async function launch(options: ChromeOptions): Promise<Chrome | string> {
   const [first = "", ...rest] = [...sandboxFor(program, options), program, ...args];
   const { PATH, HOME, USER, LANG, TZ } = process.env;
   const log = join(profile, "chrome.log");
-  // What an earlier attempt left: the file has an address that no longer exists.
-  rmSync(join(profile, ADDRESS_FILE), { force: true });
+  // What an earlier attempt left: an address that no longer exists, and a socket file that this one has to create.
+  for (const name of [ADDRESS_FILE, CONTROL]) rmSync(join(profile, name), { force: true });
   removeSocketOf(profile);
   const child = spawn(first, rest, {
     stdio: ["ignore", "ignore", openSync(log, "w"), "pipe", "pipe"],
