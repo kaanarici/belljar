@@ -32,7 +32,9 @@ async function hasStarted(name: string, at: string) {
 async function container(name: string, port: number, data = ["-v", `${name}:/data`]) {
   names.push(name);
   const gateway = await docker("network", "inspect", "bridge", "-f", "{{(index .IPAM.Config 0).Gateway}}");
-  const start = `http://${gateway.trim()}:${site.port}/`;
+  // As the name of another container is: without a dot, and leading to an address of the network.
+  const start = `http://shop:${site.port}/`;
+  const shop = ["--add-host", `shop:${gateway.trim()}`];
   const readme = readFileSync(join(import.meta.dir, "../README.md"), "utf8");
   const [, command = ""] = /^docker (run [\s\S]*? belljar)\n/m.exec(readme) ?? [];
   const [run = "", ...options] = command
@@ -40,7 +42,7 @@ async function container(name: string, port: number, data = ["-v", `${name}:/dat
     .replace("127.0.0.1:8790:", `127.0.0.1:${port}:`)
     .replace(/ belljar$/, "")
     .split(/[\s\\]+/);
-  await docker(run, ...options, ...data, "--name", name, image as string, "--private");
+  await docker(run, ...options, ...shop, ...data, "--name", name, image as string, "--private");
   const at = `http://127.0.0.1:${port}`;
   await hasStarted(name, at);
   const open = async (more: object = {}) => {

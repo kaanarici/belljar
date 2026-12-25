@@ -63,6 +63,10 @@ export const isLoopbackIp = (raw: string): boolean => isIpLiteral(raw) && loopba
 export const isLoopbackHost = (host: string): boolean =>
   /^(?:.+\.)?localhost\.?$/i.test(host.trim()) || isLoopbackIp(host.replace(/\.$/, ""));
 
+/** Whether only a network's own DNS can answer for this name: a public one of this kind is never registered. */
+export const isInternalName = (host: string): boolean =>
+  /^[^.:]+$|\.(?:internal|local|test|home\.arpa)$/.test(host);
+
 /** True for every address that is not public, and for text that is not an address at all. */
 export function isPrivateOrReservedIp(raw: string): boolean {
   const bytes = ipBytes(raw);

@@ -26,7 +26,7 @@ export interface RoomOptions extends Omit<RoomRequest, "recording" | "extension"
   readonly recordingFolder?: string;
   /** The folder of a browser extension. No programs run in such a room, as they could use all of its permissions. */
   readonly extensionFolder?: string;
-  /** Whether a site may be this computer or in its network. A name that merely resolves to one is always refused. */
+  /** Whether a site may be this computer or in its network. A name that could be public needs its address listed too. */
   readonly allowsPrivate: boolean;
   /** Whether other rooms depend on the same disk: this one ends when it takes more than what is left. */
   readonly sharesDisk?: boolean;

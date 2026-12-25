@@ -12,7 +12,7 @@ The [README](../README.md) says what a room protects. This page has the exact li
 
 - **A site is an origin or a host**, not the company behind it. Belljar does not see what a listed site forwards elsewhere.
 - **WebSockets** reach the room's sites like any other request. The log has the address of each, but not its messages.
-- **An address of this computer or its network** is reached only if that address itself is listed, and on a server only with `--private`. A name that merely resolves to one is refused.
+- **An address of this computer or its network** is reached only if that address itself is listed, and on a server only with `--private`. This includes a public name that leads to one, because whoever owns it can change where it leads. A name that cannot be public is enough by itself, if exactly that name is listed: one without a dot, or one that ends in `.internal`, `.local`, `.test` or `.home.arpa`.
 
 ## Secrets
 
@@ -29,6 +29,14 @@ The [README](../README.md) says what a room protects. This page has the exact li
 - **Chrome checks on its own** now and then whether the script of a service worker has changed. These requests are not in the log.
 
 ## Size
+
+Playwright gives a browser no more than 50 MB of files, unless it is told that both are on the same computer. A script in the room can do that:
+
+```ts
+const browser = await chromium.connectOverCDP(process.env.BROWSER!, { isLocal: true });
+```
+
+Chrome then does not report the bytes of the file, so a form with it gets no secrets.
 
 An upload of more than some 200 MB is too large to be checked. It is not sent, and it closes the room. While an upload is checked, it takes some twelve times its size in memory.
 

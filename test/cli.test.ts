@@ -114,6 +114,14 @@ test("a room does not overwrite the user's files, and continues a log that is al
   expect(numbers().length).toBeGreaterThan(before.length);
 }, 30_000);
 
+test("a desktop app can start it by its path, without the PATH of a shell", async () => {
+  const bun = join(base, "bun");
+  mkdirSync(join(bun, "bin"), { recursive: true });
+  symlinkSync(process.execPath, join(bun, "bin/bun"));
+  const { cli } = person(join(base, "app"), { BUN_INSTALL: bun, PATH: "/usr/bin:/bin" });
+  expect(await cli("--help")).toMatchObject({ code: 0, err: "" });
+});
+
 test("an invalid command gets an error that says what is wrong", async () => {
   const at = join(base, "wrong");
   mkdirSync(at);
