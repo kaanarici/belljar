@@ -69,6 +69,8 @@ async function watch(address: string) {
 
 test("a recording that is opened from a folder shows each page, and what was sent at what time", async () => {
   await cli("open", `${start}/`, "--recording");
+  // However soon the first program leaves the page, there is a picture of it.
+  expect(existsSync(join(folder, "recording", "000001.jpg"))).toBe(true);
   await cli("run", "bun", "-e", WORK);
   await expect(cli("run", "echo mine > recording/index.html")).rejects.toThrow();
   await cli("close");

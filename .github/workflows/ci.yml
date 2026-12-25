@@ -64,7 +64,8 @@ jobs:
         with:
           bun-version: "1.4.4"
       - run: bun install --frozen-lockfile
-      - run: docker build -t belljar .
+      # Like `docker build -t belljar .`, but that takes half a minute to compress an image that stays here.
+      - run: docker build --output type=image,name=belljar,compression=zstd,compression-level=1 .
       - name: The message for an Ubuntu host, and doing what it says without its first line
         run: |
           options="--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined"

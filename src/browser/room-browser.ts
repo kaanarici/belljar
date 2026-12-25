@@ -160,7 +160,10 @@ export class RoomBrowser {
   /** Returns once the page can be read, or undefined if that takes too long. Throws an error if it cannot be loaded. */
   async open(start: string): Promise<FirstPage | undefined> {
     const targetId = await openOnlyPage(this.#devtools);
-    return goToFirst(this.#devtools, this.#targets.pages.get(targetId), start, this.options.log);
+    const page = await goToFirst(this.#devtools, this.#targets.pages.get(targetId), start, this.options.log);
+    // The first program may leave the page before Chrome has sent a picture of it.
+    await this.#recorder?.takeAll();
+    return page;
   }
 
   /** Resolves with the reason if the browser ends without having been closed. */
@@ -179,7 +182,7 @@ export class RoomBrowser {
   /** Closes the browser properly: takes the last pictures and saves the login. */
   async close(): Promise<LoginOutcome | undefined> {
     this.proxy.close();
-    await this.#recorder?.takeLast();
+    await this.#recorder?.takeAll();
     return this.login?.save(this.#devtools, this.options.profile, this.#chrome.ended);
   }
   /** Ends the browser at once. `logFile` is included in the recording. */
