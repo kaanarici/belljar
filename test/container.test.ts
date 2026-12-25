@@ -7,10 +7,10 @@ import { join } from "node:path";
 const image = process.env.BELLJAR_IMAGE;
 const KEY = "a-key-for-these-tests";
 const headers = { authorization: `Bearer ${KEY}` };
-const names: string[] = [];
+const names = new Set<string>();
 const docker = (...args: string[]) => Bun.$`docker ${args}`.env({ ...process.env, BELLJAR_KEY: KEY }).text();
 afterAll(async () => {
-  if (names.length) await docker("rm", "--force", "--volumes", ...names);
+  if (names.size) await docker("rm", "--force", "--volumes", ...names);
 });
 
 const site = Bun.serve({
@@ -30,7 +30,7 @@ async function hasStarted(name: string, at: string) {
 }
 /** Runs the command in the README under another name and port, and with `--private`, for a site of this computer. */
 async function container(name: string, port: number, data = ["-v", `${name}:/data`]) {
-  names.push(name);
+  names.add(name);
   const gateway = await docker("network", "inspect", "bridge", "-f", "{{(index .IPAM.Config 0).Gateway}}");
   // As the name of another container is: without a dot, and leading to an address of the network.
   const start = `http://shop:${site.port}/`;
