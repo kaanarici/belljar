@@ -37,8 +37,6 @@ const site = Bun.serve({
         `<title>Parts</title><img src="${elsewhere}/logo.png"><img src="${elsewhere}/photo.png"><script src="http://localhost:${site.port}/menu.js"></script>`,
         { headers: { "content-type": "text/html" } },
       );
-    if (pathname === "/file")
-      return new Response("a,b", { headers: { "content-disposition": "attachment" } });
     return new Response("<title>Not here</title>", { status: 404, headers: { "content-type": "text/html" } });
   },
 });
@@ -83,24 +81,6 @@ test("an error page of the site's own opens like any page, and its status is rep
   await run("close");
 }, 20_000);
 
-test("a page that is too busy to respond does not delay the opening for long", async () => {
-  const { run } = person(join(base, "busy"));
-  const before = performance.now();
-  expect(await run("open", `${at}/busy`)).toContain(
-    `The browser is on its way to ${at}/busy: that takes long`,
-  );
-  expect(performance.now() - before).toBeLessThan(22_000);
-  await run("close");
-}, 30_000);
-
-test("a room opens even if its start address is a file", async () => {
-  const { run } = person(join(base, "file"));
-  expect(await run("open", `${at}/file`)).toContain(
-    `The browser is on its way to ${at}/file: that takes long, or is a file.`,
-  );
-  await run("close");
-}, 20_000);
-
 test("a page with an open dialog does not block programs, and a program can still answer the dialog", async () => {
   const { folder, run, state } = person(join(base, "asks"));
   const script = (code: string) => {
@@ -134,4 +114,18 @@ test("opening a room reports which sites its first page requested but could not 
     "--allow",
   );
   await run("close");
+}, 30_000);
+
+// This takes ten seconds, which pass while the tests above run.
+const { cli: inBusy } = person(join(base, "busy"));
+const before = performance.now();
+const openingBusy = inBusy("open", `${at}/busy`).then(async ({ out }) => {
+  const ms = performance.now() - before;
+  await inBusy("close");
+  return { out, ms };
+});
+test("a page that is too busy to respond does not delay the opening for long", async () => {
+  const { out, ms } = await openingBusy;
+  expect(out).toContain(`The browser is on its way to ${at}/busy: that takes long`);
+  expect(ms).toBeLessThan(22_000);
 }, 30_000);

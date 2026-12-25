@@ -21,39 +21,51 @@ writeFileSync(
 );
 chmodSync(chrome, 0o755);
 
-let arrived: string[] = [];
-const site = Bun.serve({
-  port: 0,
-  // Like many local servers, this one listens on only one of the two addresses of localhost.
-  hostname: "::1",
-  tls: { key: Bun.file(key), cert: Bun.file(cert) },
-  fetch(request) {
-    const { pathname, origin } = new URL(request.url);
-    arrived.push(`${request.method} ${pathname}`);
-    if (pathname === "/.well-known/web-identity")
-      return Response.json({ provider_urls: [`${origin}/who.json`] });
-    if (pathname === "/who.json")
-      return Response.json({ accounts_endpoint: "/who", id_assertion_endpoint: "/who", login_url: "/who" });
-    return new Response(
-      "<title>Site</title><script>const old = document.createEvent('MutationEvents')</script>",
-      {
-        headers: {
-          "content-type": "text/html",
-          "reporting-endpoints": `main="${origin}/report", default="${origin}/report"`,
-          "report-to": JSON.stringify({ group: "net", max_age: 1000, endpoints: [{ url: `${origin}/net` }] }),
-          nel: JSON.stringify({ report_to: "net", max_age: 1000, success_fraction: 1, failure_fraction: 1 }),
-          "content-security-policy": "img-src 'none'; report-to main",
-          "content-security-policy-report-only": "img-src 'none'; report-uri /report-uri",
-          "secure-session-registration": '(ES256 RS256);path="/bound";challenge="c"',
+/** Returns the address of a new site, and what arrives there. */
+function serve() {
+  const arrived: string[] = [];
+  const site = Bun.serve({
+    port: 0,
+    // Like many local servers, this one listens on only one of the two addresses of localhost.
+    hostname: "::1",
+    tls: { key: Bun.file(key), cert: Bun.file(cert) },
+    fetch(request) {
+      const { pathname, origin } = new URL(request.url);
+      arrived.push(`${request.method} ${pathname}`);
+      if (pathname === "/.well-known/web-identity")
+        return Response.json({ provider_urls: [`${origin}/who.json`] });
+      if (pathname === "/who.json")
+        return Response.json({ accounts_endpoint: "/who", id_assertion_endpoint: "/who", login_url: "/who" });
+      return new Response(
+        "<title>Site</title><script>const old = document.createEvent('MutationEvents')</script>",
+        {
+          headers: {
+            "content-type": "text/html",
+            "reporting-endpoints": `main="${origin}/report", default="${origin}/report"`,
+            "report-to": JSON.stringify({
+              group: "net",
+              max_age: 1000,
+              endpoints: [{ url: `${origin}/net` }],
+            }),
+            nel: JSON.stringify({
+              report_to: "net",
+              max_age: 1000,
+              success_fraction: 1,
+              failure_fraction: 1,
+            }),
+            "content-security-policy": "img-src 'none'; report-to main",
+            "content-security-policy-report-only": "img-src 'none'; report-uri /report-uri",
+            "secure-session-registration": '(ES256 RS256);path="/bound";challenge="c"',
+          },
         },
-      },
-    );
-  },
-});
-const start = `https://localhost:${site.port}/`;
-afterAll(() => void site.stop(true));
+      );
+    },
+  });
+  afterAll(() => void site.stop(true));
+  return { start: `https://localhost:${site.port}/`, arrived };
+}
 
-const DOES = `await page.goto("${start}"); await page.evaluate(async () => {
+const does = (start: string) => `await page.goto("${start}"); await page.evaluate(async () => {
   new Image().src = "/picture";
   const wait = new Promise((done) => setTimeout(done, 1500));
   await Promise.race([wait, navigator.credentials.get({ identity: { providers: [{ configURL: location.origin + "/who.json", clientId: "1" }] } }).catch(() => {})]);
@@ -65,20 +77,26 @@ const writes = (all: readonly string[]) => all.filter((one) => !/^(?:GET|HEAD) /
 test.skipIf(process.platform === "linux")(
   "a request that Chrome sends on its own is in the log, or is not sent",
   async () => {
-    const plain = await chromium.launch({ executablePath: chrome });
-    const page = await plain.newPage();
-    await new Function("page", `return (async () => {${DOES}})()`)(page);
-    await plain.close();
+    const inPlain = async () => {
+      const { start, arrived } = serve();
+      const plain = await chromium.launch({ executablePath: chrome });
+      const page = await plain.newPage();
+      await new Function("page", `return (async () => {${does(start)}})()`)(page);
+      await plain.close();
+      return arrived;
+    };
+    const { start, arrived } = serve();
+    const { folder, run, record } = person(join(base, "room"), { BELLJAR_CHROME_PATH: chrome });
+    const inRoom = async () => {
+      await run("open", start);
+      writeFileSync(join(folder, "a.mjs"), `import { page } from "belljar"; ${does(start)} process.exit();`);
+      await run("run", "bun", "a.mjs");
+      await run("close");
+    };
+    const [sentByPlain] = await Promise.all([inPlain(), inRoom()]);
     // If plain Chrome did not send these, the rest would prove nothing.
     for (const one of ["POST /net", "POST /report", "POST /report-uri", "GET /who.json", "HEAD /pay"])
-      expect(arrived).toContain(one);
-
-    arrived = [];
-    const { folder, run, record } = person(join(base, "room"), { BELLJAR_CHROME_PATH: chrome });
-    await run("open", start);
-    writeFileSync(join(folder, "a.mjs"), `import { page } from "belljar"; ${DOES} process.exit();`);
-    await run("run", "bun", "a.mjs");
-    await run("close");
+      expect(sentByPlain).toContain(one);
     const left = record().flatMap(({ method, url }) =>
       method ? [`${method} ${new URL(url).pathname}`] : [],
     );
