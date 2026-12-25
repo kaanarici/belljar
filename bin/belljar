@@ -3,5 +3,5 @@
 # Starts Belljar outside the folder it is about. Where Bun starts, it reads bunfig.toml, tsconfig.json and .env, which
 # can make it run other code. In a room's folder, the programs of the room could have written them.
 folder=$(pwd -P) || exit
-bin=$(dirname "$(readlink -f "$0")")
-cd / && exec bun "$bin/../src/cli.ts" "$folder" "$@"
+bin=$(readlink -f "$0")
+cd / && exec bun "${bin%/*}/../src/cli.ts" "$folder" "$@"
