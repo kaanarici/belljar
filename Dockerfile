@@ -2,7 +2,7 @@
 # A server of rooms. Google Chrome is installed when you build this, under Google's terms: do not publish the image.
 FROM debian:trixie-slim
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends bubblewrap ca-certificates curl fonts-liberation fonts-noto-cjk fonts-noto-color-emoji python3 unzip \
+  && apt-get install -y --no-install-recommends bubblewrap ca-certificates curl fonts-liberation fonts-noto-cjk fonts-noto-color-emoji fonts-noto-core python3 unzip \
   && curl -fsSL -o /tmp/chrome.deb "https://dl.google.com/linux/direct/google-chrome-stable_current_$(dpkg --print-architecture).deb" \
   && apt-get install -y --no-install-recommends /tmp/chrome.deb \
   && rm -rf /tmp/chrome.deb /var/lib/apt/lists/* \
