@@ -71,10 +71,11 @@ test("the placeholder stays in a comment, next to a comment and outside any fiel
   expect(changes.body).toBeDefined();
 });
 
-test("a secret that is too short to be told from other text is rejected, and so are two with the same name", () => {
+test("a secret that is too short to be told from other text is rejected, and so is a name that is taken", () => {
   expect(() => new Secrets([{ name: "PIN", value: "12345", site: SITE }])).toThrow("PIN is shorter than 6");
   const twice = ["one-password", "another-one"].map((value) => ({ name: "PW", value, site: SITE }));
   expect(() => new Secrets(twice)).toThrow("There are two secrets with the name PW");
+  expect(() => new Secrets([{ name: "BROWSER", value: VALUE, site: SITE }])).toThrow("another name");
 });
 
 test("a path cannot use .. to get out of the address that a secret is for", async () => {

@@ -26,7 +26,9 @@ function parseSite(entry: string): Site {
   if (entry === EVERY) return { host: EVERY, isWild: true };
   const isOrigin = /^https?:\/\//.test(entry);
   const url = URL.parse(isOrigin ? entry : `http://${entry.replace(/^\*\./, "")}`);
-  if (!url?.hostname || !/^\/?$/.test(url.pathname)) throw new Error(`Not a site: ${entry}`);
+  // "https://*" would otherwise look like EVERY, and allow more than it says.
+  if (!url?.hostname || url.hostname.includes(EVERY) || !/^\/?$/.test(url.pathname))
+    throw new Error(`Not a site: ${entry}`);
   return {
     host: hostName(url.hostname),
     isWild: entry.startsWith("*."),

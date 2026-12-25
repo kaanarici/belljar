@@ -474,6 +474,10 @@ test("the output of a command arrives unchanged, even if it is binary", async ()
   };
   expect(Buffer.compare(await printed("cat a.png"), picture)).toBe(0);
   expect(Buffer.from(await printed("cat a.txt")).toString()).toBe(text);
+  const lines = await (
+    await fetch(`${link}/run?command=printf%20'caf%5C303%5C251'`, { method: "POST" })
+  ).text();
+  expect(lines).not.toContain("base64");
   await end(link);
 }, 30_000);
 

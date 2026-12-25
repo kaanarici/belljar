@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Rooms over HTTP. Whoever has a key can open rooms. Each room has a link, which gives access to that room and to
-// nothing else. The server itself has no state: rooms are separate processes and outlive it.
+// nothing else. Rooms are separate processes and outlive the server.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -80,7 +80,9 @@ async function* encodeOutput(name: "out" | "err", from: ReadableStream<Uint8Arra
     if (!isText) yield { [name]: bytes.toString("base64"), base64: true };
     else if (whole) yield { [name]: whole };
   }
-  if (rest.length) yield { [name]: rest.toString("base64"), base64: true };
+  const text = rest.toString();
+  if (text.includes("\ufffd")) yield { [name]: rest.toString("base64"), base64: true };
+  else if (text) yield { [name]: text };
 }
 
 /** Responds with lines of JSON: the output of the command as it arrives, and {"exit", "room"} last. */

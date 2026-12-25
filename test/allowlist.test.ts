@@ -2,11 +2,11 @@
 // Which sites a room reaches, and that no spelling of a local or private address is allowed by accident.
 import { expect, spyOn, test } from "bun:test";
 import dns from "node:dns/promises";
-import { networkInterfaces } from "node:os";
+import os from "node:os";
 import { resolve } from "../src/network/resolve.ts";
 import { Allowlist, portOf } from "../src/policy/allowlist.ts";
 
-const lan = Object.values(networkInterfaces())
+const lan = Object.values(os.networkInterfaces())
   .flat()
   .find((one) => one?.family === "IPv4" && !one.internal)?.address;
 const HERE = [
@@ -54,6 +54,19 @@ test("this computer and its network can be reached by an address that is listed 
   }
 });
 
+test("a public address of this computer is reached only by a name or an address that is listed", async () => {
+  const own = { address: "8.8.4.4", family: "IPv4" };
+  const interfaces = spyOn(os, "networkInterfaces").mockReturnValue({ eth0: [own] } as never);
+  for (const host of ["8.8.4.4", "[::ffff:8.8.4.4]"])
+    expect(await isReached(["*"], `http://${host}/`, true)).toBe(false);
+  expect(await isReached(["*"], "http://8.8.8.8/", true)).toBe(true);
+  const lookup = spyOn(dns, "lookup").mockResolvedValue([{ address: "8.8.4.4", family: 4 }] as never);
+  expect(await isReached(["*"], "http://mine.example/", true)).toBe(false);
+  expect(await isReached(["mine.example"], "http://mine.example/", false)).toBe(true);
+  lookup.mockRestore();
+  interfaces.mockRestore();
+});
+
 test("a name leads into the network only if it cannot be public, or if the address is listed too", async () => {
   const lookup = spyOn(dns, "lookup").mockResolvedValue([{ address: "10.0.0.5", family: 4 }] as never);
   const reaches = (site: string, ...more: string[]) => isReached([site, ...more], `http://${site}/`, true);
@@ -89,6 +102,9 @@ test.each([
   expect(new Allowlist([site]).allowsUrl(new URL(address))).toBe(isAllowed);
 });
 
-test.each(["%p is not a valid site", "", "http://"])("%p is not a site", (entry) => {
-  expect(() => new Allowlist([entry])).toThrow("Not a site");
-});
+test.each(["%p is not a valid site", "", "http://", "https://*", "*:8443", "*.*", "https://*.shop.example"])(
+  "%p is not a site",
+  (entry) => {
+    expect(() => new Allowlist([entry])).toThrow("Not a site");
+  },
+);

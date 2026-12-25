@@ -29,8 +29,9 @@ interface RoomBrowserOptions {
   /** Where files are copied before they are uploaded, and the function that copies them. */
   readonly stagedFolder: string;
   readonly stage: (path: string) => Promise<string>;
-  /** The egress proxy, the only way to a network. */
+  /** The egress proxy, the only way to a network, and the function that closes it. */
   readonly egress: Endpoint;
+  readonly cutOff: () => void;
   /** The socket file for connections of programs; any free port if left out. */
   readonly socketFile?: string;
   readonly login?: string;
@@ -90,18 +91,17 @@ export class RoomBrowser {
     chrome: Chrome,
     login?: SavedLogin,
   ) {
-    const { secrets, log, folder, downloadFolder, stage, recordingFolder } = options;
+    const { secrets, log, folder, downloadFolder, stage, recordingFolder, cutOff } = options;
     const devtools = new DevTools(chrome.pipe);
     this.pid = chrome.pid;
     this.login = login;
     this.#chrome = chrome;
     this.#devtools = devtools;
     this.#recorder = recordingFolder ? new Recorder(recordingFolder, devtools) : undefined;
+    // Chrome lets every request pass that nobody checks any more.
+    void devtools.ended.then(cutOff);
     this.#targets = new Targets({
       devtools,
-      secrets,
-      log,
-      ownAddress: () => this.proxy.address,
       onPage: (sessionId) => void this.#recorder?.addPage(sessionId).catch(() => {}),
     });
     const downloads = new Downloads({
@@ -133,8 +133,8 @@ export class RoomBrowser {
   }
 
   async #prepare(): Promise<void> {
-    const { allowlist, secrets, log, maxRequests, extensionFolder } = this.options;
-    const gate = new RequestGate({ devtools: this.#devtools, allowlist, secrets, log, maxRequests });
+    const ownAddress = () => this.proxy.address;
+    const gate = new RequestGate({ ...this.options, devtools: this.#devtools, ownAddress });
     // Sent together, because Chrome has no page yet that could make a request before all are answered.
     await Promise.all([
       gate.open(),
@@ -142,7 +142,8 @@ export class RoomBrowser {
       this.#keepDownloads(),
       this.login?.restoreCookies(this.#devtools),
     ]);
-    if (extensionFolder) await this.#devtools.send("Extensions.loadUnpacked", { path: extensionFolder });
+    const { extensionFolder: path } = this.options;
+    if (path) await this.#devtools.send("Extensions.loadUnpacked", { path });
   }
   #setDownloadBehavior(params: object): Promise<unknown> {
     const all = { ...params, eventsEnabled: true };
@@ -162,10 +163,6 @@ export class RoomBrowser {
     return goToFirst(this.#devtools, this.#targets.pages.get(targetId), start, this.options.log);
   }
 
-  /** Resolves when the room no longer monitors Chrome. Chrome then lets every request pass: cut off its network. */
-  get unwatched(): Promise<unknown> {
-    return this.#devtools.ended;
-  }
   /** Resolves with the reason if the browser ends without having been closed. */
   get ended(): Promise<string> {
     return Promise.race([

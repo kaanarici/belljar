@@ -11,8 +11,8 @@ The [README](../README.md) says what a room protects. This page has the exact li
 ## Sites
 
 - **A site is an origin or a host**, not the company behind it. Belljar does not see what a listed site forwards elsewhere.
-- **WebSockets** reach the room's sites like any other request. The log has the address of each, but not its messages.
-- **An address of this computer or its network** is reached only if that address itself is listed, and on a server only with `--private`. This includes a public name that leads to one, because whoever owns it can change where it leads. A name that cannot be public is enough by itself, if exactly that name is listed: one without a dot, or one that ends in `.internal`, `.local`, `.test` or `.home.arpa`.
+- **WebSockets** reach the room's sites like any other request. The log has the address of each, but not its messages. Chrome does not let Belljar hold back a message: once all `requests` are used, one more can leave before the room's network is cut off.
+- **An address of this computer or its network** is reached only if that address itself is listed, and on a server only with `--private`. This includes a public name that leads to one, because whoever owns it can change where it leads. A name that cannot be public is enough by itself, if exactly that name is listed: one without a dot, or one that ends in `.internal`, `.local`, `.test` or `.home.arpa`. A site on a public address of this computer has to be listed by its name: `"*"` does not include it, because a firewall does not see what a computer sends to itself.
 
 ## Secrets
 

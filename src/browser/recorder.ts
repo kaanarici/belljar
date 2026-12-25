@@ -100,7 +100,8 @@ export class Recorder {
 
   #onPicture(page: Page, data: string): void {
     if (page.pause) {
-      page.held = data;
+      // It would be saved later, when the person may have handed the browser back.
+      page.held = this.isPaused ? undefined : data;
       return;
     }
     this.#keep(page, data);
@@ -123,6 +124,7 @@ export class Recorder {
   }
   async #take(page: Page): Promise<void> {
     const { url, sessionId } = page;
+    if (this.isPaused) return;
     const taken = await this.devtools
       .send<{ data: string }>("Page.captureScreenshot", PICTURE, sessionId)
       .catch(() => undefined);

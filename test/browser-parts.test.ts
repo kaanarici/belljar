@@ -95,6 +95,7 @@ test("numbers go on from the last request of an earlier room, although its respo
   expect(killed()).toBe(2);
 });
 
+const open = { maxRequests: 9, cutOff: () => {}, ownAddress: () => "" };
 test("a request is sent only after it has been logged", async () => {
   const { log, read } = newLog();
   let logged = "";
@@ -107,7 +108,7 @@ test("a request is sent only after it has been logged", async () => {
     log,
     allowlist: new Allowlist([SITE]),
     secrets: new Secrets([]),
-    maxRequests: 9,
+    ...open,
   });
   await say("Fetch.requestPaused", paused(`${SITE}/order`));
   expect(sent).toEqual(["Fetch.continueRequest"]);
@@ -119,7 +120,7 @@ test("a request is not sent if checking it fails", async () => {
   const { devtools, sent, say } = standIn();
   const secrets = new Secrets([]);
   secrets.inject = () => Promise.reject(new Error("a fault of ours"));
-  new RequestGate({ devtools, log, allowlist: new Allowlist([SITE]), secrets, maxRequests: 9 });
+  new RequestGate({ devtools, log, allowlist: new Allowlist([SITE]), secrets, ...open });
   await say("Fetch.requestPaused", paused(`${SITE}/order`));
   expect(sent).toEqual(["Fetch.failRequest"]);
 });
@@ -135,7 +136,7 @@ test("a request is not sent if Chrome rejects the changes to it", async () => {
     log,
     allowlist: new Allowlist([SITE]),
     secrets: new Secrets([]),
-    maxRequests: 9,
+    ...open,
   });
   await say("Fetch.requestPaused", paused(`${SITE}/order`));
   expect(sent).toEqual(["Fetch.continueRequest", "Fetch.failRequest"]);
@@ -148,11 +149,11 @@ test("a paused recorder saves no pictures", async () => {
   await recorder.addPage("page");
   const pictures = () => readdirSync(folder).filter((name) => name.endsWith(".jpg")).length;
   recorder.isPaused = true;
-  await say("Page.screencastFrame", { data: "", sessionId: 1 });
-  expect(pictures()).toBe(0);
+  // The first picture begins the pause between two, and the second one arrives in it.
+  for (const sessionId of [1, 2]) await say("Page.screencastFrame", { data: "aa", sessionId });
   recorder.isPaused = false;
-  // Wait for the pause between two pictures, so that the next one is no longer from the person's time.
   await Bun.sleep(600);
+  expect(pictures()).toBe(0);
   await say("Page.screencastFrame", { data: "", sessionId: 2 });
   expect(pictures()).toBe(1);
 });

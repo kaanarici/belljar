@@ -96,15 +96,15 @@ const { cli, run } = person(folder, {
 const beside = (name: string) => person(join(base, name), { SITE_PASSWORD: VALUE, ANY: VALUE, ONE: VALUE });
 let count = 0;
 let lastSummary = "";
-/** Runs a script in the room and returns its output. */
-async function script(body: string): Promise<string> {
+/** Runs a script in the room that most tests share, or in another, and returns its output. */
+async function script(body: string, room = { folder, cli }): Promise<string> {
   count += 1;
   const file = `s${count}.ts`;
   writeFileSync(
-    join(folder, file),
+    join(room.folder, file),
     `import { browser, context, page } from "belljar";\nconst cdp = await context.newCDPSession(page); const raw = new WebSocket(process.env.BROWSER!); await new Promise((r) => { raw.onopen = r; }); let last = 0;\nconst whole = { send: (method: string, params = {}, sessionId?: string) => new Promise<any>((yes, no) => { const id = ++last; raw.addEventListener("message", ({ data }) => { const m = JSON.parse(data); if (m.id === id) m.error ? no(new Error(m.error.message)) : yes(m.result); }); raw.send(JSON.stringify({ id, method, params, sessionId })); }) };\nconst own = ${JSON.stringify(ownUrl)}, other = ${JSON.stringify(otherUrl)}, secret = process.env.SITE_PASSWORD!;\nconst tried = async (f: () => Promise<unknown>) => { try { return "DID IT " + JSON.stringify(await f()); } catch (e) { return "refused: " + (e as Error).message.split("\\n")[0]; } };\n${body}\nconsole.log("RAN"); process.exit();\n`,
   );
-  const { out, err } = await cli("run", "bun", file);
+  const { out, err } = await room.cli("run", "bun", file);
   lastSummary = err;
   // A script that stopped early proves nothing.
   if (!out.endsWith("RAN")) throw new Error(`The script did not finish: ${out}\n${err}`);
@@ -356,6 +356,28 @@ process.exit();`,
   );
   expect(sockets).toHaveLength(3);
   expect(refused()).toBeDefined();
+}, 30_000);
+
+test("once a room's requests are used, its WebSockets end too", async () => {
+  const room = beside("used-up");
+  await room.run("open", ownUrl, "--requests", "9");
+  const from = got.length;
+  const said = await script(
+    `await page.goto(own); console.log(await page.evaluate(async () => {
+  const socket = () => new Promise((done) => { const w = new WebSocket(location.origin.replace("http", "ws") + "/ws"); w.onopen = () => done(w); w.onerror = () => done(undefined); });
+  const early = await socket(); const ended = new Promise((done) => { early.onclose = () => done("ended"); }); early.send("EARLY");
+  while (await fetch("/counted").then(() => true, () => false));
+  const late = await socket(); late?.send("LATE");
+  return [Boolean(late), await ended].join();
+}));`,
+    room,
+  );
+  expect(said).toBe("false,ended");
+  const sockets = got.slice(from).filter(({ path }) => path.startsWith("/ws"));
+  expect(sockets.map(({ path, body }) => path + body)).toEqual(["/ws open", "/wsEARLY"]);
+  const socketsIn = room.record().filter(({ method, refused }) => /^SOCKET/.test(method ?? refused));
+  expect(socketsIn).toMatchObject([{ method: "SOCKET" }, { why: "all 9 requests are used" }]);
+  await room.run("close");
 }, 30_000);
 
 test("a service worker answers its pages' requests and has the same limits as they have", async () => {

@@ -48,6 +48,11 @@ test("a room does not open in a folder that contains the home folder or Belljar'
     expect(await said(folder, "open", start)).toMatch(
       /^2 A room in .* would give its programs your whole home folder/,
     );
+  const onPath = join(base, "on-path");
+  mkdirSync(onPath);
+  const shell = { ...env, PATH: `${onPath}:${process.env.PATH}` };
+  const there = Bun.spawn([CLI, "open", start], { cwd: onPath, env: shell, stderr: "pipe" });
+  expect(await new Response(there.stderr).text()).toContain("is on your PATH");
   expect(await said(join(import.meta.dir, ".."), "open", start)).toMatch(
     /^2 A room in .* would let its programs change Belljar itself/,
   );
