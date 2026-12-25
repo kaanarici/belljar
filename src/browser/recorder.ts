@@ -76,8 +76,6 @@ export class Recorder {
         clearTimeout(page.pause);
         page.pause = undefined;
         page.url = url;
-        // A stream that begins while Chrome moves the page to another process can stop without a word.
-        void this.#startStream(page);
       }),
       "Page.navigatedWithinDocument": onPage((page, { url }) => {
         page.url = String(url);
@@ -90,8 +88,14 @@ export class Recorder {
     });
   }
 
+  /** Begins with the pages that are open, and takes a picture of each, as the first program may leave it at once. */
+  async begin(sessionIds: readonly string[]): Promise<void> {
+    const begun = Promise.allSettled(sessionIds.map((sessionId) => this.addPage(sessionId)));
+    // A page that is busy does not respond.
+    await Promise.race([begun.then(() => this.takeAll()), Bun.sleep(PAUSE_MS * 2)]);
+  }
   async addPage(sessionId: string): Promise<void> {
-    // Known at once, as the page may load before the first command is answered.
+    if (this.#pages.has(sessionId)) return;
     const page: Page = { sessionId, url: "", at: 0, unconfirmed: [] };
     this.#pages.set(sessionId, page);
     const { frameTree } = await this.devtools.send<{ frameTree: { frame: { url: string } } }>(
@@ -100,10 +104,7 @@ export class Recorder {
       sessionId,
     );
     page.url ||= frameTree.frame.url;
-    await this.#startStream(page);
-  }
-  async #startStream({ sessionId }: Page): Promise<void> {
-    await this.devtools.send("Page.startScreencast", { ...PICTURE, ...MAX_SIZE }, sessionId).catch(() => {});
+    await this.devtools.send("Page.startScreencast", { ...PICTURE, ...MAX_SIZE }, sessionId);
   }
 
   #onPicture(page: Page, data: string): void {
@@ -149,7 +150,7 @@ export class Recorder {
     appendFileSync(join(this.folder, "pictures.js"), `pictures.push(${entry});\n`);
   }
 
-  /** Takes a picture of every page now, whether or not Chrome sends one. A page that does not respond goes without. */
+  /** Takes a picture of every page now, whether or not Chrome sends one. A page that is busy goes without. */
   async takeAll(): Promise<void> {
     const all = [...this.#pages.values()].map((page) => this.#take(page));
     await Promise.race([Promise.all(all), Bun.sleep(PAUSE_MS * 2)]);
