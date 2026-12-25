@@ -2,7 +2,7 @@
 // A room: one browser and one folder, with a sandbox around both. This file assembles the parts and shuts them down.
 import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { profileIn } from "./browser/chrome.ts";
+import { type InstalledChrome, profileIn } from "./browser/chrome.ts";
 import type { FirstPage } from "./browser/first-page.ts";
 import { RoomBrowser } from "./browser/room-browser.ts";
 import { type EgressProxy, startEgressProxy } from "./network/egress-proxy.ts";
@@ -32,6 +32,8 @@ export interface RoomOptions extends Omit<RoomRequest, "recording" | "extension"
   readonly sharesDisk?: boolean;
   /** The process that the room belongs to, if the room has to end with it. */
   readonly owner?: number;
+  /** Found while the process of the room was starting; undefined to look for it now. */
+  readonly chrome?: InstalledChrome;
 }
 
 const MAX_MINUTES = 30_000;
@@ -157,7 +159,8 @@ export async function openRoom(options: RoomOptions): Promise<Room> {
     allowsPrivate,
     upstream: options.proxy,
     socketFile: socketFile("proxy"),
-    onRefused: (host, why) => void (CHROMES_OWN.test(host) || log.refused("CONNECT", host, why)),
+    onRefused: (host, why) =>
+      void (CHROMES_OWN.test(host) || log.refused("CONNECT", secrets.redact(host), why)),
     ownBrowser: extensionFolder ? () => browser.proxy : undefined,
   });
   const browser = await RoomBrowser.start({
@@ -169,6 +172,7 @@ export async function openRoom(options: RoomOptions): Promise<Room> {
     downloadFolder,
     stagedFolder,
     stage: stager(sandbox, stagedFolder),
+    installed: options.chrome,
     profile: profileIn(home),
     egress: egress.endpoint,
     socketFile: socketFile("browser"),

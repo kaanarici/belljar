@@ -4,7 +4,8 @@
 import type { Readable, Writable } from "node:stream";
 
 export type Params = Record<string, unknown>;
-export type Listener = (method: string, params: Params, sessionId: string) => void;
+/** What a part of the room does on each event that it needs, by the name of the event. */
+export type Handlers = Readonly<Record<string, (params: Params, sessionId: string) => void>>;
 export interface Pipe {
   readonly to: Writable;
   readonly from: Readable;
@@ -29,8 +30,15 @@ function withoutText(message: Buffer): Buffer {
   return Buffer.concat([message.subarray(0, from + before.length), message.subarray(to)]);
 }
 
+const EVENT = Buffer.from('{"method":"');
+/** The name of the event in a message, without parsing the rest; undefined for the response to a command. */
+function eventIn(message: Buffer): string | undefined {
+  if (!message.subarray(0, EVENT.length).equals(EVENT)) return undefined;
+  return message.toString("latin1", EVENT.length, message.indexOf('"', EVENT.length));
+}
+
 export class DevTools {
-  readonly #listeners: Listener[] = [];
+  readonly #handlers = new Map<string, Handlers[string][]>();
   readonly #waiting = new Map<number, Waiting>();
   readonly #ended = Promise.withResolvers<string | undefined>();
   /** Resolves when the connection ends, with the reason if that is not the end of Chrome. */
@@ -49,7 +57,7 @@ export class DevTools {
         rest = rest.subarray(end + 1);
         parts = [];
         size = 0;
-        this.#onMessage(withoutText(message).toString());
+        this.#onMessage(message);
       }
       if (rest.length) parts.push(rest);
       size += rest.length;
@@ -61,9 +69,10 @@ export class DevTools {
     }
   }
 
-  /** Receives every event of the browser and of each target that the room is attached to. */
-  listen(listener: Listener): void {
-    this.#listeners.push(listener);
+  /** Receives these events of the browser and of each target that the room is attached to. */
+  listen(handlers: Handlers): void {
+    for (const [event, handler] of Object.entries(handlers))
+      this.#handlers.set(event, [...(this.#handlers.get(event) ?? []), handler]);
   }
 
   send<Result = Params>(method: string, params: Params = {}, sessionId?: string): Promise<Result> {
@@ -76,10 +85,13 @@ export class DevTools {
     });
   }
 
-  #onMessage(text: string): void {
-    const { id, method, params, result, error, sessionId = "" } = JSON.parse(text);
+  #onMessage(message: Buffer): void {
+    const event = eventIn(message);
+    // Chrome sends many events that nobody here needs, for example one for every piece of a response.
+    if (event && !this.#handlers.has(event)) return;
+    const { id, method, params, result, error, sessionId = "" } = JSON.parse(withoutText(message).toString());
     if (id === undefined) {
-      for (const listener of this.#listeners) listener(method, params, sessionId);
+      for (const handler of this.#handlers.get(method) ?? []) handler(params, sessionId);
       return;
     }
     const waiting = this.#waiting.get(id);

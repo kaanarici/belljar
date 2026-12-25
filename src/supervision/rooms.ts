@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { profileIn, removeProfile, stopChromeOf } from "../browser/chrome.ts";
+import { findChrome, profileIn, removeProfile, stopChromeOf } from "../browser/chrome.ts";
 import type { Room, RoomOptions } from "../room.ts";
 import { checkNames, lockFile, lockOpening } from "../room-folder.ts";
 import { isAlive, stopPrograms } from "../sandbox/programs.ts";
@@ -136,15 +136,19 @@ export async function startRoom(options: RoomOptions): Promise<RoomState> {
     removeRoom(home);
     mkdirSync(home, { recursive: true, mode: 0o700 });
     const log = Bun.file(join(home, "room.log"));
+    // Meanwhile the process of the room starts. If this fails, that process looks for itself, and reports what is wrong.
+    const finding = findChrome().catch(() => undefined);
     const isSecret = (value = "") => secrets.some((secret) => secret.value === value);
     const child = Bun.spawn([process.execPath, resolve(import.meta.dir, "room-main.ts")], {
       // Through a pipe, because other processes can read the arguments and environment variables of a process.
-      stdin: new Blob([JSON.stringify(options)]),
+      stdin: "pipe",
       stdout: log,
       stderr: log,
       env: Object.fromEntries(Object.entries(process.env).filter(([, value]) => !isSecret(value))),
       detached: true,
     });
+    child.stdin.write(JSON.stringify({ ...options, chrome: await finding }));
+    await child.stdin.end();
     let hasEnded = false;
     void child.exited.then(() => {
       hasEnded = true;

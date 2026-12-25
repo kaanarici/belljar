@@ -42,11 +42,13 @@ export class Downloads {
   readonly #reserved = new Set<string>();
 
   constructor(private readonly options: DownloadsOptions) {
-    options.devtools.listen((method, params) => {
-      const { guid = "", state, filePath } = params as Record<string, string>;
-      if (method === "Browser.downloadWillBegin") this.nameOf(params as unknown as DownloadStart);
-      if (method === "Browser.downloadProgress" && state !== "inProgress")
+    options.devtools.listen({
+      "Browser.downloadWillBegin": (params) => void this.nameOf(params as unknown as DownloadStart),
+      "Browser.downloadProgress": (params) => {
+        const { guid = "", state, filePath } = params as Record<string, string>;
+        if (state === "inProgress") return;
         void this.#onEnd(guid, state === "completed" ? (filePath ?? join(options.folder, guid)) : undefined);
+      },
     });
   }
   #pathOf(name: string): string {

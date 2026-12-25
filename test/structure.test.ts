@@ -69,3 +69,33 @@ test("the rules in policy/ use neither files nor the network nor a browser", () 
   // node:net only tells an IP address from a name.
   expect([...new Set(from)].sort()).toEqual(["node:crypto", "node:net"]);
 });
+
+/** What a file may do to the world outside this program, and the only files that do it. Whoever adds one decides here
+ * whether it can get past the sandbox, the request gate or the end of a room. */
+const EFFECTS: Record<string, readonly [use: RegExp, files: string]> = {
+  "starts a process": [
+    /\b(?:spawn|execFile|execSync)(?:Sync)?\(/,
+    `browser/chrome.ts sandbox/port-forwarder.ts sandbox/programs.ts sandbox/stage.ts
+    supervision/disk.ts supervision/room-main.ts supervision/rooms.ts`,
+  ],
+  "connects or listens": [
+    /\bnet\.(?:connect|createServer)\(|\bBun\.serve\b|\bnew WebSocket\(|\bawait fetch\(|\bdns\.\w+\(/,
+    `browser/chrome.ts browser/devtools-proxy.ts browser/live-view.ts cli.ts
+    network/egress-proxy.ts network/resolve.ts sandbox/port-forwarder.ts server.ts`,
+  ],
+  "reads environment variables, which may be secrets": [
+    /\bprocess\.env\b/,
+    "browser/chrome.ts cli.ts sandbox/index.ts storage/home.ts supervision/rooms.ts",
+  ],
+};
+for (const [effect, [use, allowed]] of Object.entries(EFFECTS))
+  test(`a file that ${effect} is on the list for that`, () => {
+    const found = files.filter((file) => use.test(readFileSync(join(SRC, file), "utf8")));
+    expect(found.sort()).toEqual(allowed.split(/\s+/));
+  });
+
+test("of the rules in policy/, only one-time codes depend on the time", () => {
+  const isTimed = (file: string) =>
+    /\bDate\b|\bperformance\b|\bsetTimeout\b/.test(readFileSync(join(SRC, file), "utf8"));
+  expect(files.filter((file) => file.startsWith("policy/") && isTimed(file))).toEqual(["policy/totp.ts"]);
+});

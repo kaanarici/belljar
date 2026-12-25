@@ -3,7 +3,7 @@
 // hosts, not contents. It takes one plain-HTTP request per connection, so that it does not have to parse more of HTTP.
 import net from "node:net";
 import { isLoopbackIp, isPrivateOrReservedIp } from "../policy/ip.ts";
-import { type Reach, resolve } from "./resolve.ts";
+import { type AllowedAddress, type Reach, resolve } from "./resolve.ts";
 
 const MAX_HEAD = 64 * 1024;
 const CONNECT_MS = 8_000;
@@ -54,7 +54,7 @@ function connect(host: string, port: number): Promise<net.Socket> {
   return promise;
 }
 /** Connects to the first address that answers: a local server often listens on only one of 127.0.0.1 and ::1. */
-async function connectToAny(addresses: readonly string[], port: number): Promise<net.Socket> {
+async function connectToAny(addresses: readonly AllowedAddress[], port: number): Promise<net.Socket> {
   let trouble: unknown;
   for (const address of addresses)
     try {
@@ -65,7 +65,7 @@ async function connectToAny(addresses: readonly string[], port: number): Promise
   throw trouble ?? new Error("it has no address");
 }
 
-type Dial = (host: string, addresses: readonly string[], port: number) => Promise<net.Socket>;
+type Dial = (host: string, addresses: readonly AllowedAddress[], port: number) => Promise<net.Socket>;
 
 /** Connects to a site directly, or through an upstream proxy, which resolves the name itself. */
 export function dialer(upstream?: string): Dial {
