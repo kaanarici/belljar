@@ -2,18 +2,18 @@
 
 A room takes the place of a session. `POST /rooms` opens it, and `browser` in the answer is the address to connect to.
 
-| You have                                | Here                                                             |
-| --------------------------------------- | ---------------------------------------------------------------- |
-| a session and its connect URL           | `POST /rooms` and `browser`                                      |
-| a context, to stay signed in            | `"login": "a-name"`                                              |
-| a password in your code, a TOTP library | `"secrets"`, and in the code the placeholders from the answer    |
-| the live view                           | `$LINK/show`, where a person can take over                       |
-| the session's recording and inspector   | `"recording": true`, and `$LINK/files/requests.jsonl`            |
-| the downloads API                       | `$LINK/files/downloads/`                                         |
-| a timeout and keep-alive                | `"minutes"` and `"idle"`                                         |
-| managed proxies                         | `"proxy"`, one of your own                                       |
-| solved CAPTCHAs, disguised browsers     | not here: a person does it in `$LINK/show`, and `login` keeps it |
-| a model behind an API, hosted agents    | not here: bring your own, in the room or outside                 |
+| You have                                | Here                                                          |
+| --------------------------------------- | ------------------------------------------------------------- |
+| a session and its connect URL           | `POST /rooms` and `browser`                                   |
+| a context, to stay signed in            | `"login": "a-name"`                                           |
+| a password in your code, a TOTP library | `"secrets"`, and in the code the placeholders from the answer |
+| the live view                           | `show` in the answer, where a person can take over            |
+| the session's recording and inspector   | `"recording": true`, and `$LINK/files/requests.jsonl`         |
+| the downloads API                       | `$LINK/files/downloads/`                                      |
+| a timeout and keep-alive                | `"minutes"` and `"idle"`                                      |
+| managed proxies                         | `"proxy"`, one of your own                                    |
+| solved CAPTCHAs, disguised browsers     | not here: a person does it at `show`, and `login` keeps it    |
+| a model behind an API, hosted agents    | not here: bring your own, in the room or outside              |
 
 ## Playwright and Puppeteer
 

@@ -4,7 +4,7 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { type ForwardedConnection, forwardWebSockets, liveViewPage } from "./browser/live-view.ts";
+import { answerPerson, type ForwardedConnection, forwardWebSockets } from "./browser/live-view.ts";
 import { forgetLogin, isLoginName, listLogins } from "./browser/saved-login.ts";
 import { TIMELINE_FILE, timelineScript } from "./browser/timeline.ts";
 import { instructions } from "./instructions.ts";
@@ -153,7 +153,11 @@ function recording(id: string, name: string, url: URL): Response {
   return new Response(Bun.file(join(recordingOf(id), name || "index.html")));
 }
 
-const forCallers = ({ note, until }: RoomState) => ({ note, until: new Date(until).toISOString() });
+/** The part of an address that is a secret of the room: the one for a person gives them the browser and nothing else. */
+const secretForPerson = ({ personAddress }: RoomState) =>
+  personAddress.slice(personAddress.lastIndexOf("/") + 1);
+const isSame = (one: string, other: string) =>
+  timingSafeEqual(Buffer.from(digest(one)), Buffer.from(digest(other)));
 async function end(state: RoomState): Promise<Response> {
   const trouble = await endRoom(state);
   return trouble ? Response.json({ trouble }) : done();
@@ -212,13 +216,18 @@ export function serveRooms({ keys, host, port, address, rooms, allowsPrivate, ke
   /** Rooms that are still opening, which are not in the list yet. */
   const opening = new Set<string>();
   const isKey = (request: Request) => {
-    const given = digest(request.headers.get("authorization")?.replace(/^Bearer /i, "") ?? "");
-    return keys.some((key) => timingSafeEqual(Buffer.from(given), Buffer.from(digest(key))));
+    const given = request.headers.get("authorization")?.replace(/^Bearer /i, "") ?? "";
+    return keys.some((key) => isSame(given, key));
   };
   /** A reverse proxy in front of this server may have terminated TLS. */
   const publicOrigin = ({ headers }: Request) =>
-    `${headers.get("x-forwarded-proto") ?? "http"}://${headers.get("host")}`;
-  const linkOf = (token: string, request: Request) => `${address ?? publicOrigin(request)}/r/${token}`;
+    address ?? `${headers.get("x-forwarded-proto") ?? "http"}://${headers.get("host")}`;
+  const linkOf = (token: string, request: Request) => `${publicOrigin(request)}/r/${token}`;
+  const forCallers = (id: string, state: RoomState, request: Request) => ({
+    note: state.note,
+    until: new Date(state.until).toISOString(),
+    show: `${publicOrigin(request)}/show/${id}/${secretForPerson(state)}`,
+  });
 
   const open = async (request: Request): Promise<Response> => {
     const isFull = new Set([...listRooms().map(([id]) => id), ...opening]).size >= rooms;
@@ -274,7 +283,7 @@ export function serveRooms({ keys, host, port, address, rooms, allowsPrivate, ke
           ...(extension
             ? { inside: sandbox.env.BROWSER }
             : { instructions: instructions(asked, "The run command", room) }),
-          until: forCallers(room).until,
+          ...forCallers(id, room, request),
         },
         { status: 201 },
       );
@@ -300,7 +309,7 @@ export function serveRooms({ keys, host, port, address, rooms, allowsPrivate, ke
       if (method === "POST") return open(request);
       const all = listRooms().map(([id, state]) => {
         const token = records.tokenOf(id);
-        return { id, link: token && linkOf(token, request), ...forCallers(state) };
+        return { id, link: token && linkOf(token, request), ...forCallers(id, state, request) };
       });
       return method === "GET" ? Response.json({ rooms: all, most: rooms }) : notFound();
     }
@@ -322,18 +331,16 @@ export function serveRooms({ keys, host, port, address, rooms, allowsPrivate, ke
   };
 
   /** Handles requests to an open room, for clients with its link. */
-  const use = (request: Request, state: RoomState, action: string | undefined, path: string, url: URL) => {
+  const use = (request: Request, id: string, state: RoomState, action = "", path: string, url: URL) => {
     const { method } = request;
-    switch (`${method} ${action ?? ""}`) {
+    switch (`${method} ${action}`) {
       case "GET ":
         return Response.json({
-          ...forCallers(state),
+          ...forCallers(id, state, request),
           handedBack: lastHandBackIn(join(state.sandbox.folder, REQUEST_LOG)) ?? null,
         });
       case "DELETE ":
         return end(state);
-      case "GET show":
-        return liveViewPage();
       case "PUT files":
         // Without the browser, because writing a file does not need it.
         return writeFile({ ...state, sandbox: { ...state.sandbox, browser: undefined } }, path, request);
@@ -364,6 +371,12 @@ export function serveRooms({ keys, host, port, address, rooms, allowsPrivate, ke
       const [area, name, action, ...rest] = url.pathname.split("/").slice(1).map(decodeURIComponent);
       if (!area) return new Response("Belljar\n");
       if (area === "rooms" || area === "logins") return action ? notFound() : manage(request, area, name);
+      if (area === "show") {
+        const state = /^[\w-]+$/.test(name ?? "") && findRoom(homeOf(name ?? ""));
+        if (state && !rest.length && isSame(action ?? "", secretForPerson(state)))
+          return answerPerson(request, server, state.personAddress);
+        return problem(404, "This room is closed, or this is not its address");
+      }
       if (area !== "r" || !name) return notFound();
       const id = idOf(name);
       if (action === "recording") return recording(id, rest.join("/"), url);
@@ -372,15 +385,12 @@ export function serveRooms({ keys, host, port, address, rooms, allowsPrivate, ke
       const state = findRoom(homeOf(id));
       if (!state) return closedRooms.answer(id, action, path, request);
       if (rest.length && action !== "files") return notFound();
-      if (action === "browser" || action === "person") {
-        const data: ForwardedConnection = {
-          address: action === "browser" ? state.ownerAddress : state.personAddress,
-          early: [],
-        };
+      if (action === "browser") {
+        const data: ForwardedConnection = { address: state.ownerAddress, early: [] };
         if (server.upgrade(request, { data })) return undefined;
         return problem(426, "Connect to this with Playwright or Puppeteer, over CDP");
       }
-      return use(request, state, action, path, url);
+      return use(request, id, state, action, path, url);
     },
     websocket: forwardWebSockets,
     // For example, a URL with an invalid percent encoding.

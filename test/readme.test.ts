@@ -98,8 +98,9 @@ test("the commands for a server work", async () => {
     await shell("server", at([block("belljar serve &"), wait, block("-X POST localhost")].join("\n"))),
   );
   expect(Object.keys(opened)).toEqual(
-    expect.arrayContaining(["link", "browser", "instructions", "secrets", "page", "until"]),
+    expect.arrayContaining(["link", "browser", "folder", "show", "instructions", "secrets", "page", "until"]),
   );
+  expect(await (await fetch(opened.show)).text()).toContain("<title>Browser of a room</title>");
   const script = 'import { page } from "belljar"; await Bun.write("result.csv", await page.title());';
   const said = await shell(
     "server",
@@ -107,7 +108,6 @@ test("the commands for a server work", async () => {
   );
   expect(said).toContain('"exit":0');
   expect(said).toContain("News");
-  expect(said).toContain("<title>Browser of a room</title>");
   expect((await fetch(`${opened.link}/files/result.csv`)).status).toBe(404);
   await shell("server", "kill $(cat pid)");
 }, 30_000);
