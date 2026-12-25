@@ -16,7 +16,7 @@ export class Targets {
 
   constructor(private readonly options: TargetsOptions) {
     options.devtools.listen({
-      "Target.attachedToTarget": (params, sessionId) => void this.#onAttached(params, !sessionId),
+      "Target.attachedToTarget": (params, sessionId) => this.#onAttached(params, !sessionId),
     });
   }
 
@@ -26,7 +26,7 @@ export class Targets {
     return this.options.devtools.send("Target.setAutoAttach", how, sessionId);
   }
 
-  async #onAttached(params: Params, isByBrowser: boolean): Promise<void> {
+  #onAttached(params: Params, isByBrowser: boolean): void {
     const { devtools, onPage } = this.options;
     const sessionId = String(params.sessionId);
     const { type, targetId } = params.targetInfo as { type: string; targetId: string };
@@ -34,7 +34,7 @@ export class Targets {
     // The browser has reported this service worker already, and each of its pages reports it again.
     const isKnown = type === "service_worker" && !isByBrowser;
     // Send all at once: a service worker or a popup answers only after it runs. Some targets reject some commands.
-    await Promise.allSettled([
+    void Promise.allSettled([
       ...(isKnown
         ? []
         : [
