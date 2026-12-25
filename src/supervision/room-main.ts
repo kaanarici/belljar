@@ -8,6 +8,7 @@ import { openRoom, type Room, type RoomOptions } from "../room.ts";
 import { isBeingOpened } from "../room-folder.ts";
 import { isAlive, stop } from "../sandbox/programs.ts";
 import { takeLock } from "../storage/file-lock.ts";
+import { untilTooLarge } from "./disk.ts";
 import { acknowledgedFile, idFile, lockOf, type RoomState, stateFile } from "./rooms.ts";
 
 /** If this process is killed, another one has to end the browser and the programs. The guard notices because its stdin
@@ -28,7 +29,8 @@ function startGuard(home: string, folder: string): void {
 const OPENER_EXITED = "the process that opened it has exited";
 
 /** Closes the room when it is no longer needed. */
-function watch(room: Room, { owner, home, folder, idle }: RoomOptions, end: (why: string) => void): void {
+function watch(room: Room, options: RoomOptions, end: (why: string) => void): void {
+  const { owner, home, folder, idle, recordingFolder = [], sharesDisk } = options;
   setTimeout(end, room.until - Date.now(), "its minutes are over");
   let isAcknowledged = false;
   setInterval(() => {
@@ -40,6 +42,7 @@ function watch(room: Room, { owner, home, folder, idle }: RoomOptions, end: (why
     }
     if (owner && !isAlive(owner)) end(OPENER_EXITED);
   }, 500);
+  if (sharesDisk) void untilTooLarge([home, folder].concat(recordingFolder)).then(end);
   if (!idle) return;
   const opened = Date.now();
   setInterval(() => {

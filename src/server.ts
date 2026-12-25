@@ -252,6 +252,7 @@ export function serveRooms({ keys, host, port, address, rooms, allowsPrivate, ke
         folder,
         home: homeOf(id),
         allowsPrivate,
+        sharesDisk: true,
       });
       records.follow(record);
       say("opened", record);
