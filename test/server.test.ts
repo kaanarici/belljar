@@ -445,5 +445,20 @@ test("the command line works with a room on a server as it does with a local one
   expect(await new Response(child.stderr).text()).toMatch(
     /^\[room\] While this ran, the browser sent \d requests/,
   );
+
+  const handedBack = async () => ((await (await fetch(link)).json()) as { handedBack: string }).handedBack;
+  expect(await handedBack()).toBeNull();
+  const show = Bun.spawn([CLI, "show"], { env: { ...env, BELLJAR_ROOM: link }, stdout: "pipe" });
+  const said = new Response(show.stdout).text();
+  const them = new WebSocket(`${link.replace(/^http/, "ws")}/person`);
+  await new Promise((open) => (them.onopen = open));
+  them.send('{"hold": true}');
+  await Bun.sleep(1_000);
+  expect(await handedBack()).toBeNull();
+  expect(show.exitCode).toBeNull();
+  them.send('{"hold": false}');
+  expect(await said).toBe(`${link}/show\nThey have handed the browser back.\n`);
+  expect(Date.parse(await handedBack())).toBeCloseTo(Date.now(), -4);
+  them.close();
   await end(link);
 }, 30_000);

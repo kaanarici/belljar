@@ -49,7 +49,7 @@ belljar open https://shop.example --secret SHOP_PASSWORD@https://shop.example --
 - **A one-time code** works the same way. Give the variable the `otpauth://` address from the site's QR code: programs in the room get a placeholder number, and the current code replaces it as the request leaves.
 - **`--login shop`** starts from the saved login of that name, if there is one, and saves it when the room ends. If several rooms use one login at the same time, the first saves it, and the others say when they open that they do not. Whoever can read `~/.belljar/logins` is signed in, so protect it as you would a browser profile.
 - **Session cookies** stay in the browser. The ones a site marks HttpOnly are sent as always, but no program in the room can read their value.
-- **What only a person can do**, such as a CAPTCHA or a code sent to their phone: `belljar show` prints an address where they see the browser live, take it over while programs wait, and hand it back.
+- **What only a person can do**, such as a CAPTCHA or a code sent to their phone: `belljar show` prints an address where they see the browser live, take it over and hand it back, and then ends. Let your script end first and start the next one afterwards. A program that uses the browser meanwhile waits too, but Playwright gives up on what takes longer than its timeout.
 
 ## Seeing what happened
 
@@ -100,12 +100,20 @@ curl -X POST "$LINK/run?command=bun%20job.ts"             # run a command: lines
 curl "$LINK/files/result.csv"                             # read a file
 open "$LINK/show"                                         # a person watches, or takes over
 curl -L "$LINK/recording"                                 # what happened, if it was opened with "recording": true
-curl "$LINK"                                              # until when it is open, or why it was closed
+curl "$LINK"                                              # until when it is open, when a person was done, or why it was closed
 curl -X DELETE "$LINK"                                    # end it; its files can still be read for a week
 curl -X DELETE "$LINK/files"                              # and do away with them sooner
 ```
 
-`BELLJAR_ROOM=$LINK belljar run bun job.ts` does the same from a shell. In the room, Bun and Node have Playwright ready; Python has it if the environment that was active when you started the server has it.
+**When a person has to do something,** send them `$LINK/show`, and ask `$LINK` every second or so. Once they hand the browser back, `handedBack` has the time of that:
+
+```ts
+const handedBack = async () => (await (await fetch(link)).json()).handedBack;
+const before = await handedBack();
+while ((await handedBack()) === before) await new Promise((next) => setTimeout(next, 1000));
+```
+
+`BELLJAR_ROOM=$LINK belljar run bun job.ts` runs a command from a shell, and `belljar show` waits for a person there too. In the room, Bun and Node have Playwright ready; Python has it if the environment that was active when you started the server has it.
 
 | When it opens, a room also takes |                                                                                                                                                                       |
 | -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

@@ -13,7 +13,10 @@ async function connect(address) {
     const made = request(...args);
     return made.path === pathname ? made.once("upgrade", (_, upgraded) => (socket = upgraded)) : made;
   };
-  const browser = await chromium.connectOverCDP(address).finally(() => (http.request = request));
+  // While a person has the browser this waits for them, however long they take.
+  const browser = await chromium
+    .connectOverCDP(address, { timeout: 0 })
+    .finally(() => (http.request = request));
   const { _connection: connection } = browser;
   if (!socket?.unref || !connection?.sendMessageToServer) return browser;
   // The connection keeps the script running only while Playwright is waiting for a response.

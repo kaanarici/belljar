@@ -12,10 +12,10 @@ import { serveMcp } from "./mcp.ts";
 import { FLAGS_HELP, parseCommandLine, type RoomRequest } from "./options.ts";
 import type { RoomOptions } from "./room.ts";
 import { RECORDING } from "./room-folder.ts";
-import { isAlive, startProgram, stop } from "./sandbox/programs.ts";
+import { startProgram, stop } from "./sandbox/programs.ts";
 import { serveRooms } from "./server.ts";
 import { HOME } from "./storage/home.ts";
-import { lastRoomIn, REQUEST_LOG, summaryFrom } from "./storage/request-log.ts";
+import { lastHandBackIn, lastRoomIn, REQUEST_LOG, summaryFrom } from "./storage/request-log.ts";
 import { endRoom, findRoom, homeOf, listRooms, startRoom } from "./supervision/rooms.ts";
 
 const HELP = `belljar open <url> [options]
@@ -43,6 +43,8 @@ const DEFAULTS = { port: 8790, host: "127.0.0.1", keep: 7 };
 const MIN_KEY = 16;
 /** Memory for one room: with six well-known pages, rooms used 320 to 680 MB. */
 const ROOM_BYTES = 700e6;
+/** How often `show` looks whether the person is done. */
+const LOOK_MS = 500;
 
 const note = (text: string) => console.error(`[room] ${text}`);
 /** The link to a room on a server, if the command is about one. */
@@ -151,19 +153,19 @@ async function run([first = "", ...more]: string[]): Promise<void> {
   process.exit(code);
 }
 
+/** When a person last handed back the browser of this command's room. Throws an error if the room is closed. */
+async function lastHandBack(): Promise<string | undefined> {
+  if (!remote) return localRoom() && lastHandBackIn(join(here, REQUEST_LOG));
+  const answer = await fetch(remote);
+  const { handedBack, error } = (await answer.json()) as { handedBack?: string; error?: string };
+  if (!answer.ok) throw new UsageError(error ?? `The room did not answer: ${answer.status}`);
+  return handedBack;
+}
+
 async function show(): Promise<void> {
-  if (remote) return console.log(`${remote}/show`);
-  const { personAddress, pid } = localRoom();
-  const { url, done } = serveLiveView(personAddress);
-  console.log(url);
-  // Once the room is gone there is nothing left to see, so do not wait for the person any longer.
-  const closed = async () => {
-    while (isAlive(pid)) await Bun.sleep(250);
-    throw new UsageError(
-      `The room is closed: ${lastRoomIn(join(here, REQUEST_LOG))?.why ?? "it was killed"}`,
-    );
-  };
-  await Promise.race([done, closed()]);
+  const before = await lastHandBack();
+  console.log(remote ? `${remote}/show` : serveLiveView(localRoom().personAddress));
+  while ((await lastHandBack()) === before) await Bun.sleep(LOOK_MS);
   console.log("They have handed the browser back.");
   process.exit(0);
 }

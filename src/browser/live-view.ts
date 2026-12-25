@@ -4,8 +4,6 @@ import { randomBytes } from "node:crypto";
 import page from "./live-view.html" with { type: "text" };
 
 const MAX_FRAME = 512 * 1024 * 1024;
-/** The WebSocket close code that the page sends once the person has handed the browser back. */
-const DONE = 4000;
 
 /** A WebSocket from outside that is forwarded to a room's browser. */
 export interface ForwardedConnection {
@@ -26,7 +24,7 @@ export const liveViewPage = () =>
     },
   });
 
-export const forwardWebSockets = (onDone?: () => void) => ({
+export const forwardWebSockets = {
   maxPayloadLength: MAX_FRAME,
   backpressureLimit: MAX_FRAME,
   // Seconds without even a ping response. A person whose computer went to sleep must not keep the browser.
@@ -45,16 +43,14 @@ export const forwardWebSockets = (onDone?: () => void) => ({
     if (data.room?.readyState === WebSocket.OPEN) data.room.send(String(message));
     else data.early.push(String(message));
   },
-  close({ data }: Bun.ServerWebSocket<ForwardedConnection>, code: number) {
+  close({ data }: Bun.ServerWebSocket<ForwardedConnection>) {
     data.room?.close();
-    if (code === DONE) onDone?.();
   },
-});
+};
 
-/** For a room on this computer: serves the page at an unguessable address until the person hands the browser back. */
-export function serveLiveView(person: string): { url: string; done: Promise<void> } {
+/** For a room on this computer: serves the page at an unguessable address, which it returns. */
+export function serveLiveView(person: string): string {
   const base = `/${randomBytes(16).toString("base64url")}`;
-  const { promise: done, resolve } = Promise.withResolvers<void>();
   const server = Bun.serve<ForwardedConnection>({
     hostname: "127.0.0.1",
     port: 0,
@@ -65,7 +61,7 @@ export function serveLiveView(person: string): { url: string; done: Promise<void
       if (pathname === `${base}/person` && server.upgrade(request, { data })) return undefined;
       return new Response("Not found", { status: 404 });
     },
-    websocket: forwardWebSockets(resolve),
+    websocket: forwardWebSockets,
   });
-  return { url: `http://127.0.0.1:${server.port}${base}/show`, done };
+  return `http://127.0.0.1:${server.port}${base}/show`;
 }
