@@ -65,6 +65,12 @@ test("scripts do the same with the compiled Playwright, and a user's own link to
     expect(JSON.parse((await compiled) ?? "")).toEqual(said);
   }
   for (const { run } of [ours, theirs]) await run("close");
+
+  // The programs of a room with another home could not read what the link of the last room leads to.
+  const elsewhere = person(ours.folder, { BELLJAR_HOME: join(base, "another-home") });
+  await elsewhere.run("open", start);
+  expect(JSON.parse(await elsewhere.run("run", "bun", "a.mjs"))).toMatchObject({ title: "Shop" });
+  await elsewhere.run("close");
 }, 90_000);
 
 test("two installations share a home folder, and one of them can be removed", async () => {

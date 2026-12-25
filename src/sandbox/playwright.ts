@@ -26,12 +26,13 @@ const FOLDER = join(HOME, "playwright");
 /** A link to the package that rooms use: at first the installed one, later the compiled one. What is compiled is for one
  * version of Bun, and has links to the installation that it was made from. */
 const CURRENT = join(FOLDER, `${version}-bun-${Bun.version}-${Bun.hash(INSTALLED).toString(36)}`);
+const LINKED = /\/playwright\/[^/]+-bun-[^/]+$/;
 const COMPILED = `${CURRENT}.compiled`;
 
 /** What programs have to be able to read. */
 export const playwrightPlaces = () => [INSTALLED, FOLDER];
-/** Whether the link at this path was made by an earlier room. */
-export const isRoomsLink = (path: string) => dirname(readlinkSync(path)) === FOLDER;
+/** Whether the link at this path was made by an earlier room, perhaps one with another BELLJAR_HOME. */
+export const isRoomsLink = (path: string) => LINKED.test(readlinkSync(path));
 
 /** Replaces the link at once, so that a program always finds one of the two packages. */
 function pointTo(place: string): void {
@@ -85,8 +86,11 @@ async function compile(): Promise<void> {
     define: { __dirname: "ownFolder" },
     banner: "const ownFolder = __dirname;",
   });
+  // On the disk before the folder gets its name: after a power failure an empty file would be taken for the whole.
   for (const file of outputs)
-    writeFileSync(join(made, "lib", basename(file.path)), new Uint8Array(await file.arrayBuffer()));
+    writeFileSync(join(made, "lib", basename(file.path)), new Uint8Array(await file.arrayBuffer()), {
+      flush: true,
+    });
   renameSync(made, COMPILED);
   pointTo(COMPILED);
 }

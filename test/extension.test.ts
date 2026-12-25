@@ -14,7 +14,9 @@ const site = Bun.serve({
   async fetch(request) {
     const { method, headers } = request;
     const said = [await request.text(), headers.get("authorization") ?? ""].filter(Boolean).join(" ");
-    got.push(`${method} ${new URL(request.url).pathname} ${said}`.trim());
+    const { pathname } = new URL(request.url);
+    // Chrome asks for it at any time.
+    if (pathname !== "/favicon.ico") got.push(`${method} ${pathname} ${said}`.trim());
     return new Response("<title>Shop</title>", { headers: { "content-type": "text/html" } });
   },
 });
