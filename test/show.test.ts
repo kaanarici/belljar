@@ -47,7 +47,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await Promise.all([theirs.close(), spawn("close").exited]);
   site.stop(true);
-});
+}, 30_000);
 
 async function visit(): Promise<{
   page: Page;

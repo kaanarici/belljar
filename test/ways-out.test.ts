@@ -107,7 +107,7 @@ afterAll(async () => {
   await cli("close");
   own.stop(true);
   other.stop(true);
-});
+}, 30_000);
 
 test("a page cannot send any kind of request to a site that is not allowed", async () => {
   await script(`await page.goto(own);

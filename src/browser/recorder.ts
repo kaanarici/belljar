@@ -15,6 +15,8 @@ import type { DevTools, Params } from "./devtools.ts";
 import { TIMELINE_FILE, timelineScript } from "./timeline.ts";
 
 const PAUSE_MS = 500;
+/** On a busy computer, the first picture of a new browser can take some seconds. */
+const TAKE_MS = 5_000;
 const PICTURE = { format: "jpeg", quality: 55 };
 const MAX_SIZE = { maxWidth: 1280, maxHeight: 1280 };
 const PLAYER = resolve(import.meta.dir, "recording.html");
@@ -141,10 +143,10 @@ export class Recorder {
     appendFileSync(join(this.folder, "pictures.js"), `pictures.push(${entry});\n`);
   }
 
-  /** Takes a picture of every page now, whether or not Chrome sends one. A page that is busy goes without. */
+  /** Takes a picture of every page now, whether or not Chrome sends one. A page that does not respond goes without. */
   async takeAll(): Promise<void> {
     const all = [...this.#pages.values()].map((page) => this.#take(page));
-    await Promise.race([Promise.all(all), Bun.sleep(PAUSE_MS * 2)]);
+    await Promise.race([Promise.all(all), Bun.sleep(TAKE_MS)]);
   }
   end(logFile: string): void {
     for (const page of this.#pages.values()) if (page.held) this.#keep(page, page.held);

@@ -162,7 +162,7 @@ export class RoomBrowser {
     const targetId = await openOnlyPage(this.#devtools);
     const page = await goToFirst(this.#devtools, this.#targets.pages.get(targetId), start, this.options.log);
     // The first program may leave the page before Chrome has sent a picture of it.
-    await this.#recorder?.takeAll();
+    if (page) await this.#recorder?.takeAll();
     return page;
   }
 

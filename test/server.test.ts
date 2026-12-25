@@ -97,7 +97,7 @@ afterEach(async () => {
   const headers = { authorization };
   const { rooms } = (await (await fetch(`${at}/rooms`, { headers })).json()) as { rooms: { id: string }[] };
   await Promise.all(rooms.map(({ id }) => fetch(`${at}/rooms/${id}`, { method: "DELETE", headers })));
-});
+}, 30_000);
 afterAll(() => {
   server.kill();
   site.stop(true);
