@@ -3,7 +3,15 @@
 
 import { Database } from "bun:sqlite";
 import { afterAll, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, readlinkSync, renameSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readlinkSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { isAlive, newBase, person, until } from "./help.ts";
 
@@ -54,6 +62,8 @@ test("a room ends when its process receives a signal to stop, and when it is kil
   await run("open", start);
   const second = state();
   sockets.push(socketFolder(second.home));
+  // Chrome notices that the room is gone and begins to tidy up. The guard may end it when only this link is removed.
+  unlinkSync(join(second.home, "profile/SingletonSocket"));
   process.kill(second.pid, "SIGKILL");
   await until(() => !isAlive(second.pid));
   // A killed process cannot clean up. Its guard does, whether or not another command looks for the room.
