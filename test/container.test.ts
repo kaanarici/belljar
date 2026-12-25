@@ -54,7 +54,7 @@ async function container(name: string, port: number, data = ["-v", `${name}:/dat
 }
 
 test.skipIf(!image)(
-  "a room has the programs that its instructions name, and is closed properly when the container stops",
+  "a room has the programs that its instructions name, and a new container on the same volume knows it",
   async () => {
     const { at, open } = await container("belljar-kept", 28_790);
     const { link = "", instructions, error } = await open({ login: "night", note: "job 1" });
@@ -68,9 +68,10 @@ test.skipIf(!image)(
     const said = await fetch(`${link}/run?command=${encodeURIComponent(command)}`, { method: "POST" });
     expect(await said.text()).toContain('"exit":0');
 
+    // The way to update it, although here to the same version.
     await docker("stop", "belljar-kept");
-    await docker("start", "belljar-kept");
-    await hasStarted("belljar-kept", at);
+    await docker("rm", "belljar-kept");
+    await container("belljar-kept", 28_790);
     const get = async (path: string) => (await fetch(`${at}/${path}`, { headers })).json();
     expect(await get("logins")).toEqual({ logins: ["night"] });
     expect(await get("rooms/closed")).toMatchObject({
