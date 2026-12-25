@@ -25,6 +25,9 @@ interface EgressProxyOptions extends Reach {
 }
 export interface EgressProxy {
   readonly endpoint: Endpoint;
+  /** Accepts no more connections. Those that are open go on. */
+  closeToNew(): void;
+  /** Ends all connections too. */
   close(): void;
 }
 
@@ -145,6 +148,7 @@ export async function startEgressProxy(options: EgressProxyOptions): Promise<Egr
   );
   return {
     endpoint: socketFile ?? (server.address() as net.AddressInfo).port,
+    closeToNew: () => void server.close(),
     close() {
       server.close();
       for (const socket of open) socket.destroy();

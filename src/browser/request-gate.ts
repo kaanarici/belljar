@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // The last checkpoint before the network for every HTTP request of the browser, whether from a page, worker, frame or
 // beacon. A request is either refused, or logged and sent on with its secrets.
+import type { EgressProxy } from "../network/egress-proxy.ts";
 import { type Allowlist, NOT_ALLOWED } from "../policy/allowlist.ts";
 import type { Secrets } from "../policy/secrets.ts";
 import { isFailure, isWrite, type RequestLog } from "../storage/request-log.ts";
@@ -34,8 +35,8 @@ interface RequestGateOptions {
   readonly log: RequestLog;
   /** How many requests the room may send in all. */
   readonly maxRequests: number;
-  /** Closes the room's way to the network for good. */
-  readonly cutOff: () => void;
+  /** The room's only way to the network. */
+  readonly egress: Pick<EgressProxy, "closeToNew" | "close">;
   /** The address of the room's own browser. An extension's connection to it stays in the room and is not logged. */
   readonly ownAddress: () => string;
 }
@@ -80,7 +81,7 @@ export class RequestGate {
         this.#onSocket("SOCKET", String(url));
       },
       "Network.webSocketFrameSent": ({ requestId }) => {
-        if (this.#sockets.has(requestId) && this.#whyUsedUp()) options.cutOff();
+        if (this.#sockets.has(requestId) && this.#whyUsedUp()) options.egress.close();
       },
       "Network.webTransportCreated": ({ url }) => this.#onSocket("TRANSPORT", String(url)),
     });
@@ -99,12 +100,16 @@ export class RequestGate {
   /** Chrome does not pause these but only reports them. The egress proxy limits them to the room's sites, and once all
    * requests are used only a cut stops them. */
   #onSocket(method: string, address: string): void {
-    const { log, secrets, cutOff } = this.options;
+    const { log, secrets, egress } = this.options;
     const url = secrets.redact(address);
     const why = this.#whyUsedUp();
     if (!why) return void log.sent({ method, url });
     log.refused(method, url, why);
-    cutOff();
+    egress.close();
+  }
+  /** Once all requests are used and answered, none needs a new connection, and a WebSocket must not get one. */
+  #closeIfUsedUp(): void {
+    if (this.#whyUsedUp() && !this.#unanswered.size) this.options.egress.closeToNew();
   }
 
   #refuse(requestId: string): Promise<unknown> {
@@ -126,6 +131,7 @@ export class RequestGate {
       (leaked && `$${leaked} may not go there`) ??
       this.#whyUsedUp();
     if (why) {
+      this.#closeIfUsedUp();
       log.refused(method, secrets.redact(url.href), why);
       return void (await this.#refuse(requestId));
     }
@@ -156,6 +162,7 @@ export class RequestGate {
     const [request, ...later] = this.#unanswered.get(id) ?? [];
     if (later.length) this.#unanswered.set(id, later);
     else this.#unanswered.delete(id);
+    this.#closeIfUsedUp();
     if (!request) return undefined;
     if (isFailure(status) || request.isWrite) this.options.log.answered(request.n, status);
     return request;
