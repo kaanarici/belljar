@@ -120,6 +120,7 @@ test("a page with an open dialog does not block programs, and a program can stil
   const ends = `page.on("dialog", () => process.exit()); await page.evaluate(() => { document.title = "open"; setTimeout(ask); }); await page.waitForTimeout(5000);`;
   await script(ends);
   expect(await script("console.log(await page.title());")).toBe("said false");
+  await run("close");
 }, 40_000);
 
 test("opening a room reports which sites its first page requested but could not reach", async () => {

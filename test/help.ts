@@ -1,8 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // What the tests share: temporary folders, and the command line as people use it.
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { takeLock } from "../src/storage/file-lock.ts";
 import type { RoomState } from "../src/supervision/rooms.ts";
 
 export const CLI = join(import.meta.dir, "../bin/belljar");
@@ -22,6 +32,35 @@ export function compilePlaywright(home: string, installation = join(import.meta.
   if (exitCode) throw new Error(stderr.toString());
 }
 
+const REPO = join(import.meta.dir, "..");
+/** Where Playwright is compiled for the tests: again only when something changes that has an influence on it. */
+const COMPILED = join(
+  ...[REPO, "node_modules/.cache/belljar-tests"],
+  Bun.hash(
+    [
+      REPO,
+      Bun.version,
+      ...["src/sandbox/playwright.ts", "bun.lock"].map((name) => readFileSync(join(REPO, name))),
+    ].join(),
+  ).toString(36),
+);
+/** Prepares a home folder as the first room leaves it, with a compiled Playwright. Compiling it takes more of the
+ * processor than most tests do, and every room in a new home would do it again. */
+export function newHome(home: string): string {
+  if (existsSync(join(home, "playwright"))) return home;
+  mkdirSync(COMPILED, { recursive: true });
+  // Another test file may be compiling it at this moment.
+  const release = takeLock(join(COMPILED, "lock"), 60_000);
+  if (!release) throw new Error("Playwright is still being compiled");
+  if (!existsSync(join(COMPILED, "done"))) {
+    compilePlaywright(COMPILED);
+    writeFileSync(join(COMPILED, "done"), "");
+  }
+  release();
+  cpSync(join(COMPILED, "playwright"), join(home, "playwright"), { recursive: true });
+  return home;
+}
+
 export interface Said {
   readonly code: number;
   readonly out: string;
@@ -31,7 +70,7 @@ export interface Said {
 /** The command line in a folder. Unless `env` sets BELLJAR_HOME, the folder gets its own. */
 export function person(folder: string, env: Record<string, string> = {}) {
   mkdirSync(folder, { recursive: true });
-  const home = env.BELLJAR_HOME ?? `${folder}-home`;
+  const home = env.BELLJAR_HOME ?? newHome(`${folder}-home`);
   const all = { ...process.env, BELLJAR_HOME: home, ...env };
   const start = (...args: string[]) =>
     Bun.spawn([CLI, ...args], { cwd: folder, env: all, stdout: "pipe", stderr: "pipe" });

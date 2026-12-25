@@ -3,10 +3,14 @@
 import { afterAll, expect, test } from "bun:test";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { CLI, newBase } from "./help.ts";
+import { CLI, newBase, newHome } from "./help.ts";
 
 const base = newBase();
-const env = { ...process.env, BELLJAR_HOME: join(base, "home"), BELLJAR_KEY: "a-key-for-these-tests" };
+const env = {
+  ...process.env,
+  BELLJAR_HOME: newHome(join(base, "home")),
+  BELLJAR_KEY: "a-key-for-these-tests",
+};
 const got: string[] = [];
 const site = Bun.serve({
   port: 0,

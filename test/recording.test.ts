@@ -4,13 +4,13 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Browser, chromium } from "playwright-core";
-import { CLI, newBase, until } from "./help.ts";
+import { CLI, newBase, newHome, until } from "./help.ts";
 
 const base = newBase();
 const folder = join(base, "room");
 mkdirSync(folder);
 const KEY = "a-key-for-these-tests";
-const env = { ...process.env, BELLJAR_HOME: join(base, "home"), BELLJAR_KEY: KEY };
+const env = { ...process.env, BELLJAR_HOME: newHome(join(base, "home")), BELLJAR_KEY: KEY };
 const site = Bun.serve({
   port: 0,
   hostname: "127.0.0.1",
