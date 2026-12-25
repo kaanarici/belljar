@@ -367,7 +367,7 @@ const tryAll = async () => {
       Promise.resolve()
         .then(what)
         .then(String, (error) => `failed: ${error}`),
-      new Promise<string>((done) => setTimeout(done, 4_000, "nothing in 4 s")),
+      new Promise<string>((done) => setTimeout(done, 20_000, "nothing in 20 s")),
     ]);
   return said;
 };

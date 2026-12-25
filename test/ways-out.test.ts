@@ -297,19 +297,25 @@ for (const [type, sessionId] of sessions) {
 test("a WebSocket can reach only the room's sites, and the log has every one that opens", async () => {
   const { folder: at, run, record } = beside("sockets");
   await run("open", ownUrl);
-  writeFileSync(
-    join(at, "a.ts"),
-    `import { page } from "belljar"; await page.goto(${JSON.stringify(ownUrl)});
-const code = (from, to) => "{const w=new WebSocket('" + to.replace("http", "ws") + "/ws');w.onopen=()=>w.send('" + from + "')}";
-const [own, other] = ${JSON.stringify([ownUrl, otherUrl])};
-await page.evaluate(([a, b, c, d]) => { eval(a); eval(d); new Worker(URL.createObjectURL(new Blob([b]))); const f = document.createElement("iframe"); f.srcdoc = "<script>" + c + "</scr" + "ipt>"; document.body.append(f); }, [code("PAGE", own), code("WORKER", own), code("FRAME", own), code("ELSEWHERE", other)]);
-process.exit();`,
+  const code = (from: string, to: string) =>
+    `{const w=new WebSocket('${to.replace("http", "ws")}/ws');w.onopen=()=>w.send('${from}')}`;
+  const evaluate = async (what: string) => {
+    writeFileSync(
+      join(at, "a.ts"),
+      `import { page } from "belljar"; await page.evaluate(${what}); process.exit();`,
+    );
+    await run("run", "bun", "a.ts");
+  };
+  const codes = ["PAGE", "WORKER", "FRAME"].map((from) => code(from, ownUrl));
+  await evaluate(
+    `([a, b, c]) => { eval(a); new Worker(URL.createObjectURL(new Blob([b]))); const f = document.createElement("iframe"); f.srcdoc = "<script>" + c + "</scr" + "ipt>"; document.body.append(f); }, ${JSON.stringify(codes)}`,
   );
-  await run("run", "bun", "a.ts");
   const heard = () => got.filter(({ path }) => path === "/ws").map(({ body }) => body);
+  await until(() => heard().length >= 3, 15_000);
+  // Afterwards, because any Chrome sometimes never opens the socket of a frame when another one of its page fails.
+  await evaluate(`(d) => { eval(d); }, ${JSON.stringify(code("ELSEWHERE", otherUrl))}`);
   const refused = () => record().find((one) => one.refused === `CONNECT ${new URL(otherUrl).host}`);
-  // Chrome delays several sockets of one page, by some seconds after one that failed.
-  await until(() => heard().length >= 3 && refused() !== undefined, 15_000);
+  await until(() => refused() !== undefined, 15_000);
   await run("close");
   expect(heard().sort()).toEqual(["FRAME", "PAGE", "WORKER"]);
   const sockets = record().filter(
