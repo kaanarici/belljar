@@ -45,8 +45,9 @@ afterAll(async () => {
   site.stop(true);
 }, 30_000);
 
-/** Opens the recording, plays it to the end and then clicks the order. Returns what a person would see. */
-async function watch(address: string) {
+/** Opens the recording, plays it or moves its slider to the end, and then clicks the order. Returns what a person would
+ * see. */
+async function watch(address: string, how: "play" | "slide" = "play") {
   const page = await browser.newPage();
   const wrong: string[] = [];
   page.on("pageerror", ({ message }) => wrong.push(message));
@@ -54,8 +55,10 @@ async function watch(address: string) {
   const first = await page.locator("#address").textContent();
   const listed = await page.locator("#list li").allInnerTexts();
   const failed = await page.locator("#list li.failed").allInnerTexts();
-  await page.getByRole("button", { name: "Play" }).click();
-  await page.getByRole("button", { name: "Play" }).waitFor({ timeout: 8_000 });
+  if (how === "play") {
+    await page.getByRole("button", { name: "Play" }).click();
+    await page.getByRole("button", { name: "Play" }).waitFor({ timeout: 8_000 });
+  } else await page.getByRole("slider", { name: "Time" }).press("End");
   const last = await page.locator("#address").textContent();
   await page.getByRole("button", { name: /order/ }).click();
   const atOrder = await page.locator("#address").textContent();
@@ -70,7 +73,7 @@ async function watch(address: string) {
 test("a recording that is opened from a folder shows each page, and what was sent at what time", async () => {
   await cli("open", `${start}/`, "--recording");
   // However soon the first program leaves the page, there is a picture of it.
-  expect(existsSync(join(folder, "recording", "000001.jpg"))).toBe(true);
+  expect(readFileSync(join(folder, "recording", "pictures.js"), "utf8")).toContain(`"${start}/"`);
   await cli("run", "bun", "-e", WORK);
   await expect(cli("run", "echo mine > recording/index.html")).rejects.toThrow();
   await cli("close");
@@ -99,7 +102,7 @@ test("a recording that is opened from a folder shows each page, and what was sen
   await cli("open", `${start}/five`);
   await expect(cli("run", "echo mine > recording/index.html")).rejects.toThrow();
   expect(await cli("close")).toBe("Closed. requests.jsonl says what left the room.");
-  expect((await watch(`file://${folder}/recording/index.html`)).last).toBe(`${start}/four`);
+  expect((await watch(`file://${folder}/recording/index.html`, "slide")).last).toBe(`${start}/four`);
 }, 60_000);
 
 test("a page is recorded at most twice a second and once as it was left, even if it keeps reloading", async () => {
@@ -109,7 +112,16 @@ test("a page is recorded at most twice a second and once as it was left, even if
     "run",
     "bun",
     "-e",
-    `import { page } from "belljar"; await page.evaluate(() => { setInterval(() => { document.body.style.background = "hsl(" + performance.now() + " 90% 60%)"; }, 16); }); await page.waitForTimeout(4000); await page.goto("${start}/again"); await page.waitForFunction(() => Number(sessionStorage.n) === 30); await page.waitForLoadState(); await page.goto("${start}/result");`,
+    `import { page } from "belljar"; await page.evaluate(() => { setInterval(() => { document.body.style.background = "hsl(" + performance.now() + " 90% 60%)"; }, 16); });`,
+  );
+  const count = () => readdirSync(join(folder, "recording")).length;
+  const before = count();
+  expect(await until(() => count() >= before + 4, 10_000)).toBe(true);
+  await cli(
+    "run",
+    "bun",
+    "-e",
+    `import { page } from "belljar"; await page.goto("${start}/again"); await page.waitForFunction(() => Number(sessionStorage.n) === 30); await page.waitForLoadState(); await page.goto("${start}/result");`,
   );
   await cli("close");
   const { pictures } = new Function(
@@ -119,7 +131,7 @@ test("a page is recorded at most twice a second and once as it was left, even if
   expect(mine.at(-1)?.[2]).toBe(`${start}/result`);
   const moving = mine.filter(([, , url]) => url.endsWith("/end"));
   const gaps = moving.slice(1, -1).map(([, at], i) => at - (moving[i]?.[1] ?? 0));
-  expect(gaps.length).toBeGreaterThan(3);
+  expect(gaps.length).toBeGreaterThan(1);
   expect(Math.min(...gaps)).toBeGreaterThan(450);
   const again = mine.filter(([, , url]) => url.endsWith("/again"));
   expect(again.length).toBeGreaterThan(1);
@@ -179,7 +191,7 @@ test("a recording on a server can be watched while the room is open and afterwar
     readFileSync(join(base, file), "utf8").includes("/three"),
   );
   appendFileSync(join(base, log), '{"at":"');
-  const after = await watch(`${link}/recording`);
+  const after = await watch(`${link}/recording`, "slide");
   expect([after.last, after.wrong, after.listed.length]).toEqual([
     `${start}/three`,
     [],

@@ -66,6 +66,7 @@ export class RoomBrowser {
   readonly #devtools: DevTools;
   readonly #recorder?: Recorder;
   readonly #targets: Targets;
+  #isOpen = false;
 
   /** Starts Chrome, without a page yet. */
   static async start(options: RoomBrowserOptions): Promise<RoomBrowser> {
@@ -102,7 +103,9 @@ export class RoomBrowser {
     void devtools.ended.then(cutOff);
     this.#targets = new Targets({
       devtools,
-      onPage: (sessionId) => void this.#recorder?.addPage(sessionId).catch(() => {}),
+      onPage: (sessionId) => {
+        if (this.#isOpen) void this.#recorder?.addPage(sessionId).catch(() => {});
+      },
     });
     const downloads = new Downloads({
       devtools,
@@ -161,8 +164,11 @@ export class RoomBrowser {
   async open(start: string): Promise<FirstPage | undefined> {
     const targetId = await openOnlyPage(this.#devtools);
     const page = await goToFirst(this.#devtools, this.#targets.pages.get(targetId), start, this.options.log);
-    // The first program may leave the page before Chrome has sent a picture of it.
-    await this.#recorder?.takeAll();
+    // Not before: Chrome moves the page to another process while it loads, and pictures that begin then may stop.
+    this.#isOpen = true;
+    const begun = this.#recorder?.begin([...this.#targets.pages.values()]);
+    // A page that did not respond until now has no picture yet either.
+    if (page) await begun;
     return page;
   }
 
@@ -182,7 +188,7 @@ export class RoomBrowser {
   /** Closes the browser properly: takes the last pictures and saves the login. */
   async close(): Promise<LoginOutcome | undefined> {
     this.proxy.close();
-    await this.#recorder?.takeAll();
+    await this.#recorder?.takeLast();
     return this.login?.save(this.#devtools, this.options.profile, this.#chrome.ended);
   }
   /** Ends the browser at once. `logFile` is included in the recording. */

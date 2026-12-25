@@ -4,7 +4,7 @@ import { afterAll, afterEach, expect, test } from "bun:test";
 import { mkdirSync, readdirSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { chromium } from "playwright-core";
-import { CLI, newBase, newHome } from "./help.ts";
+import { CLI, hasBegun, newBase, newHome, newSleep } from "./help.ts";
 
 const KEY = "a-key-for-these-tests";
 const VALUE = "correct-horse-7";
@@ -82,6 +82,14 @@ async function run(link: string, command: string, body?: string) {
   };
 }
 const end = (link: string) => fetch(link, { method: "DELETE" });
+/** Waits until a room has ended by itself, and returns what the server says about it then. */
+async function ended(link: string): Promise<unknown> {
+  for (const until = Date.now() + 10_000; Date.now() < until; await Bun.sleep(50)) {
+    const answer = await fetch(link);
+    if (answer.status === 410) return answer.json();
+  }
+  throw new Error("The room is still open");
+}
 
 let server = await serve(port, "--private", "--address", `${named}/`);
 /** Closes all rooms, so that a test that failed does not leave the next one without free rooms. */
@@ -89,7 +97,7 @@ afterEach(async () => {
   const headers = { authorization };
   const { rooms } = (await (await fetch(`${at}/rooms`, { headers })).json()) as { rooms: { id: string }[] };
   await Promise.all(rooms.map(({ id }) => fetch(`${at}/rooms/${id}`, { method: "DELETE", headers })));
-});
+}, 30_000);
 afterAll(() => {
   server.kill();
   site.stop(true);
@@ -211,11 +219,14 @@ test("a link gives access to its own room only, and only the key can open new ro
   expect((await fetch(`${two.link}/files/mine.txt`)).status).toBe(404);
   const id = one.link.split("/").at(-1);
   // Programs in the other room can see neither the files nor the processes of this one.
+  const sleep = newSleep();
+  const sleeping = run(one.link, sleep).catch(() => "cut off");
+  expect(await hasBegun(sleep)).toBe(true);
   const { out } = await run(
     two.link,
-    `ls -R ${base}/home 2>&1 | grep -c mine.txt; ps ax 2>/dev/null | grep -c ${id}x`,
+    `ls -R ${base}/home 2>&1 | grep -c mine.txt; ps -axww -o command= 2>/dev/null | grep -cx "${sleep}"`,
   );
-  expect(out.trim().split("\n")[0]).toBe("0");
+  expect(out).toBe("0\n0\n");
   const refused = await Promise.all([
     fetch(`${at}/rooms`),
     fetch(`${at}/rooms`, { method: "POST", headers: { authorization: "Bearer wrong" }, body: "{}" }),
@@ -223,7 +234,7 @@ test("a link gives access to its own room only, and only the key can open new ro
   ]);
   expect(refused.map(({ status }) => status)).toEqual([401, 401, 401]);
   expect((await fetch(`${at}/r/none`)).status).toBe(404);
-  await Promise.all([end(one.link), end(two.link)]);
+  await Promise.all([end(one.link), end(two.link), sleeping]);
   expect((await fetch(one.link)).status).toBe(410);
 }, 30_000);
 
@@ -308,7 +319,6 @@ test("the files of a closed room can be read but not changed, until they are del
   const { link: brief } = await opened();
   await end(brief);
   await fetch(`${brief}/files`, { method: "DELETE" });
-  await Bun.sleep(1_500);
   const closed = await fetch(`${at}/rooms/closed`, { headers: { authorization } });
   expect(await closed.text()).not.toContain(brief);
   // Without a valid link, the response does not even reveal that a room existed.
@@ -329,33 +339,29 @@ test("open rooms can be found by their notes, and a closed one says why it ended
   const { id } = rooms.find(({ note }) => note === "job 17")!;
   expect((await fetch(`${at}/rooms/${id}`, { method: "DELETE", headers })).status).toBe(204);
   expect((await fetch(mine.link)).status).toBe(410);
-  await Bun.sleep(2_500);
-  expect(await (await fetch(late.link)).json()).toEqual({
+  expect(await ended(late.link)).toEqual({
     error: "This room is closed: its minutes are over. Its files can still be read",
   });
   expect((await fetch(at)).status).toBe(200);
 }, 30_000);
 
 test("an unused room ends, and one that is in use does not", async () => {
-  // A command that takes longer than the idle limit.
-  const { link: busy } = await opened({ idle: 0.02 });
-  expect((await run(busy, "sleep 3; echo through")).out).toBe("through\n");
-  await end(busy);
   const [used, left] = await Promise.all([opened({ idle: 0.02 }), opened({ idle: 0.02 })]);
+  // A command that takes longer than the idle limit.
+  expect((await run(used.link, "sleep 2; echo through")).out).toBe("through\n");
   // Commands that are too short to be seen running count as use too.
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 3; i++) {
     await run(used.link, "true");
     await Bun.sleep(700);
   }
   const browser = await chromium.connectOverCDP(used.browser);
   await Bun.sleep(1_600);
-  expect(await (await fetch(left.link)).json()).toEqual({
+  expect(await ended(left.link)).toEqual({
     error: "This room is closed: nobody used it for 0.02 minutes. Its files can still be read",
   });
   expect((await fetch(used.link)).status).toBe(200);
   await browser.close();
-  await Bun.sleep(2_600);
-  expect((await fetch(used.link)).status).toBe(410);
+  await ended(used.link);
 }, 30_000);
 
 test("saved logins can be listed and deleted only with the key, and not deleted while a room will save them again", async () => {

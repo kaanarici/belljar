@@ -353,7 +353,7 @@ export async function tryScripts(page: Page, start: string, folder: string): Pro
     if (page.url() !== `${start}/`) await page.goto(start);
     said[name] = await Promise.race([
       what().then(JSON.stringify, (error) => `failed: ${String(error).split("\n")[0]}`),
-      new Promise<string>((done) => setTimeout(done, 8_000, "nothing in 8 s")),
+      new Promise<string>((done) => setTimeout(done, 20_000, "nothing in 20 s")),
     ]);
   }
   return said;

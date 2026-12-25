@@ -125,3 +125,11 @@ export async function until(what: () => boolean, ms = 5_000): Promise<boolean> {
   for (const end = Date.now() + ms; Date.now() < end; await Bun.sleep(20)) if (what()) return true;
   return what();
 }
+
+/** A shell command that takes longer than the end of a room, and that no other process on this computer has. */
+export const newSleep = () => `sleep ${20 + Math.random()}`;
+const commands = () => Bun.spawnSync(["ps", "-axww", "-o", "command="]).stdout.toString().split("\n");
+/** Waits until a program's sleep is really running: one that never started proves nothing about how it ends. */
+export const hasBegun = (sleep: string) => until(() => commands().includes(sleep), 10_000);
+/** Waits until neither the sleep is left nor a shell that has it in its command. */
+export const isGone = (sleep: string) => until(() => !commands().some((one) => one.includes(sleep)), 2_000);

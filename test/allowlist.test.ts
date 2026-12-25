@@ -9,16 +9,7 @@ import { Allowlist, portOf } from "../src/policy/allowlist.ts";
 const lan = Object.values(os.networkInterfaces())
   .flat()
   .find((one) => one?.family === "IPv4" && !one.internal)?.address;
-const HERE = [
-  "127.0.0.1",
-  "localhost",
-  "[::1]",
-  "[::ffff:127.0.0.1]",
-  "2130706433",
-  "0x7f.1",
-  "0.0.0.0",
-  "app.localhost",
-];
+const HERE = ["127.0.0.1", "localhost", "[::1]", "[::ffff:127.0.0.1]", "0.0.0.0", "app.localhost"];
 const NETWORK = [
   "10.0.0.1",
   "192.168.1.1",

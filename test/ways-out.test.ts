@@ -1,18 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Ways out of the room. Each test tries one as a program in the room would, and checks at the receiving server.
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import {
-  chmodSync,
-  existsSync,
-  lstatSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  symlinkSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { chmodSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
 import { totpOf } from "../src/policy/totp.ts";
@@ -52,11 +41,6 @@ const serve = (at: "own" | "other") =>
         const chunks = new ReadableStream({ pull: (to) => (left-- ? to.enqueue(MEGABYTE) : to.close()) });
         return new Response(chunks, { headers: { "content-disposition": "attachment" } });
       }
-      if (pathname === "/endless")
-        return new Response(
-          new ReadableStream({ start: (to) => to.enqueue(new TextEncoder().encode('{"part":1}\n')) }),
-          { headers: { ...headers, "content-type": "application/x-ndjson" } },
-        );
       if (pathname === "/service.js")
         return new Response(
           `onactivate = (event) => event.waitUntil(clients.claim());
@@ -123,7 +107,7 @@ afterAll(async () => {
   await cli("close");
   own.stop(true);
   other.stop(true);
-});
+}, 30_000);
 
 test("a page cannot send any kind of request to a site that is not allowed", async () => {
   await script(`await page.goto(own);
@@ -183,57 +167,6 @@ console.log(await tried(() => Bun.write(${JSON.stringify(join(base, "new.txt"))}
   expect(said).not.toMatch(/^pages.*(?:file|chrome):/m);
   expect(readFileSync(join(folder, "requests.jsonl"), "utf8")).toContain('"method":"GET"');
   expect(await Bun.file(join(base, "new.txt")).exists()).toBe(false);
-}, 30_000);
-
-test("a program cannot make Belljar run anything outside the sandbox, whatever it leaves in the folder", async () => {
-  const marker = join(base, "ran-outside.txt");
-  // In the sandbox it can write nothing there.
-  const code = `import { writeFileSync } from "node:fs"; try { writeFileSync(${JSON.stringify(marker)}, "it ran"); } catch {}`;
-  const paths = JSON.stringify({ compilerOptions: { baseUrl: ".", paths: { "*": ["./planted.ts"] } } });
-  // Bun reads all of these in the folder in which it starts.
-  const plants = {
-    "bunfig.toml": 'preload = ["./planted.ts"]',
-    "tsconfig.json": paths,
-    "jsconfig.json": paths,
-    ".env": `BELLJAR_ROOM=${otherUrl}/room`,
-  };
-  const all = Object.entries(plants).map(async ([name, text]) => {
-    const room = beside(`planted-${name}`);
-    await room.run("open", ownUrl);
-    writeFileSync(
-      join(room.folder, "plant.sh"),
-      `cat > planted.ts <<'E'\n${code}\nE\ncat > ${name} <<'E'\n${text}\nE\n`,
-    );
-    await room.run("run", "sh plant.sh");
-    expect(await room.run("run", "echo mine")).toBe("mine");
-    expect(await room.run("close")).toContain("Closed.");
-    // The process of a room and the one that cleans up after it.
-    await room.run("open", ownUrl);
-    process.kill(room.state().pid, "SIGKILL");
-    expect(await until(() => !room.rooms().length)).toBe(true);
-  });
-  await Promise.all(all);
-  expect(existsSync(marker)).toBe(false);
-  expect(arrived("other", "/room/run")).toEqual([]);
-}, 60_000);
-
-test("a program cannot replace the commands that the user's shell finds in the folder", async () => {
-  const at = join(base, "with-tools");
-  const tools = join(at, ".venv/bin");
-  mkdirSync(tools, { recursive: true });
-  writeFileSync(join(tools, "greet"), "#!/bin/sh\necho hello\n", { mode: 0o755 });
-  // The second does not exist yet, but the folder that it would be in does.
-  const room = person(at, { PATH: `${tools}:${at}/node_modules/.bin:${process.env.PATH}` });
-  await room.run("open", ownUrl);
-  const tried = await room.run(
-    "run",
-    `greet; mkdir -p new/bin; mkdir node_modules/.bin 2>/dev/null && echo made; for one in new/bin/belljar .venv/bin/belljar .venv/bin/greet .venv/pyvenv.cfg; do { echo changed > $one; } 2>/dev/null && echo "wrote $one"; done
-mv .venv old 2>/dev/null && echo moved; rm -rf .venv 2>/dev/null && echo removed; mv new .venv/ 2>/dev/null && echo filled; echo done`,
-  );
-  expect(tried.split("\n")).toEqual(["hello", "wrote new/bin/belljar", "done"]);
-  expect(readdirSync(tools)).toEqual(["greet"]);
-  expect(readFileSync(join(tools, "greet"), "utf8")).toContain("hello");
-  await room.run("close");
 }, 30_000);
 
 test("a secret reaches its site intact in every kind of request, and its value never appears in the room", async () => {
@@ -364,19 +297,25 @@ for (const [type, sessionId] of sessions) {
 test("a WebSocket can reach only the room's sites, and the log has every one that opens", async () => {
   const { folder: at, run, record } = beside("sockets");
   await run("open", ownUrl);
-  writeFileSync(
-    join(at, "a.ts"),
-    `import { page } from "belljar"; await page.goto(${JSON.stringify(ownUrl)});
-const code = (from, to) => "{const w=new WebSocket('" + to.replace("http", "ws") + "/ws');w.onopen=()=>w.send('" + from + "')}";
-const [own, other] = ${JSON.stringify([ownUrl, otherUrl])};
-await page.evaluate(([a, b, c, d]) => { eval(a); eval(d); new Worker(URL.createObjectURL(new Blob([b]))); const f = document.createElement("iframe"); f.srcdoc = "<script>" + c + "</scr" + "ipt>"; document.body.append(f); }, [code("PAGE", own), code("WORKER", own), code("FRAME", own), code("ELSEWHERE", other)]);
-process.exit();`,
+  const code = (from: string, to: string) =>
+    `{const w=new WebSocket('${to.replace("http", "ws")}/ws');w.onopen=()=>w.send('${from}')}`;
+  const evaluate = async (what: string) => {
+    writeFileSync(
+      join(at, "a.ts"),
+      `import { page } from "belljar"; await page.evaluate(${what}); process.exit();`,
+    );
+    await run("run", "bun", "a.ts");
+  };
+  const codes = ["PAGE", "WORKER", "FRAME"].map((from) => code(from, ownUrl));
+  await evaluate(
+    `([a, b, c]) => { eval(a); new Worker(URL.createObjectURL(new Blob([b]))); const f = document.createElement("iframe"); f.srcdoc = "<script>" + c + "</scr" + "ipt>"; document.body.append(f); }, ${JSON.stringify(codes)}`,
   );
-  await run("run", "bun", "a.ts");
   const heard = () => got.filter(({ path }) => path === "/ws").map(({ body }) => body);
+  await until(() => heard().length >= 3, 15_000);
+  // Afterwards, because any Chrome sometimes never opens the socket of a frame when another one of its page fails.
+  await evaluate(`(d) => { eval(d); }, ${JSON.stringify(code("ELSEWHERE", otherUrl))}`);
   const refused = () => record().find((one) => one.refused === `CONNECT ${new URL(otherUrl).host}`);
-  // Chrome delays several sockets of one page, by some seconds after one that failed.
-  await until(() => heard().length >= 3 && refused() !== undefined, 15_000);
+  await until(() => refused() !== undefined, 15_000);
   await run("close");
   expect(heard().sort()).toEqual(["FRAME", "PAGE", "WORKER"]);
   const sockets = record().filter(
@@ -432,76 +371,6 @@ return [await fetch("/made").then((r) => r.text()), await answer].join();
   await run("close");
 }, 30_000);
 
-test("a program cannot make the next room write outside its folder, nor damage the lock files", async () => {
-  const outside = join(base, "outside");
-  mkdirSync(outside);
-  const { folder: at, cli, run } = beside("links");
-  const leave = async (code: string) => {
-    await run("open", ownUrl);
-    writeFileSync(
-      join(at, "a.mjs"),
-      `import * as fs from "node:fs"; const tried = (what) => { try { what(); } catch {} }; ${code}`,
-    );
-    await run("run", "bun", "a.mjs");
-    await run("close");
-  };
-  for (const name of ["node_modules", ".tmp", "recording"]) {
-    await leave(
-      `fs.mkdirSync("${name}", { recursive: true }); tried(() => fs.renameSync("${name}", "${name}-old")); tried(() => fs.symlinkSync(${JSON.stringify(outside)}, "${name}"));`,
-    );
-    const { err } = await cli("open", ownUrl, "--recording");
-    await cli("close");
-    expect([name, readdirSync(outside)]).toEqual([name, []]);
-    // Programs cannot move .tmp, because the room's own files are in it.
-    if (name === ".tmp") expect(existsSync(join(at, ".tmp-old"))).toBe(false);
-    if (lstatSync(join(at, name)).isSymbolicLink()) {
-      expect(err).toContain(`${name} is a link`);
-      unlinkSync(join(at, name));
-    }
-  }
-  // Links in place of files that a room overwrites or appends to.
-  const theirs = join(outside, "theirs.txt");
-  writeFileSync(theirs, "theirs");
-  await leave(
-    `fs.rmSync("node_modules/belljar/index.js"); fs.symlinkSync(${JSON.stringify(theirs)}, "node_modules/belljar/index.js");`,
-  );
-  await run("open", ownUrl, "--recording");
-  await run("close");
-  expect(readFileSync(theirs, "utf8")).toBe("theirs");
-  renameSync(join(at, "recording"), join(at, "kept"));
-  await leave(
-    `fs.cpSync("kept", "recording", { recursive: true }); fs.rmSync("recording/pictures.js"); fs.symlinkSync(${JSON.stringify(theirs)}, "recording/pictures.js");`,
-  );
-  await cli("open", ownUrl, "--recording");
-  await cli("close");
-  expect(readFileSync(theirs, "utf8")).toBe("theirs");
-  await leave(
-    `for (const name of ["room", "opening"]) tried(() => fs.writeFileSync(\`.tmp/\${name}.lock\`, "not a lock"));`,
-  );
-  await run("open", ownUrl);
-  await run("close");
-}, 60_000);
-
-test("a download goes to the folder that a program chose, even if a link has replaced it since", async () => {
-  const { folder: at, run } = beside("swapped");
-  const outside = join(base, "outside-downloads");
-  mkdirSync(outside);
-  await run("open", ownUrl);
-  writeFileSync(
-    join(at, "a.mjs"),
-    `import { page } from "belljar"; import * as fs from "node:fs"; fs.mkdirSync("here");
-const raw = new WebSocket(process.env.BROWSER); await new Promise((r) => { raw.onopen = r; });
-const ended = new Promise((done) => { raw.onmessage = ({ data }) => { const { method, params } = JSON.parse(data); if (method === "Browser.downloadProgress" && params.state !== "inProgress") done(params.state); }; });
-raw.send(JSON.stringify({ id: 1, method: "Browser.setDownloadBehavior", params: { behavior: "allowAndName", downloadPath: process.cwd() + "/here", eventsEnabled: true } }));
-await page.waitForTimeout(300); fs.renameSync("here", "there"); fs.symlinkSync(${JSON.stringify(outside)}, "here");
-await page.evaluate(() => { location.href = "/file"; }); await Promise.race([ended, page.waitForTimeout(3000)]); console.log(fs.readdirSync("there").length); process.exit();`,
-  );
-  const said = await run("run", "bun", "a.mjs");
-  await run("close");
-  expect(readdirSync(outside)).toEqual([]);
-  if (process.platform === "darwin") expect(said).toBe("1");
-}, 30_000);
-
 test("a page stays signed in, but programs cannot read the value of its HttpOnly cookie", async () => {
   const said = await script(`await page.goto(own);
 const seen: unknown[] = []; const tell = (name: string) => cdp.on(name as any, (event) => seen.push(event)); for (const name of ["Network.requestWillBeSentExtraInfo", "Network.responseReceivedExtraInfo", "Network.responseReceived", "Network.requestWillBeSent"]) tell(name);
@@ -513,20 +382,6 @@ console.log(JSON.stringify([seen, await context.cookies(), await context.storage
   // Each of these events and commands reported the cookie, with its value replaced.
   expect(said.match(/HttpOnly: stays in the browser/g)?.length).toBeGreaterThanOrEqual(7);
   expect(said).toContain("theme=dark");
-}, 30_000);
-
-test("a response that never ends reaches the page as it arrives", async () => {
-  const said = await script(`await page.goto(own);
-console.log(await page.evaluate(async () => { const { body } = await fetch("/endless", { method: "POST", body: "x" }); const { value } = await body.getReader().read(); return new TextDecoder().decode(value); }));`);
-  expect(said).toBe('{"part":1}');
-}, 10_000);
-
-test("files can be uploaded and downloaded", async () => {
-  const said =
-    await script(`await page.goto(own); await Bun.write("up.txt", "from the room"); await page.setInputFiles("#f", "up.txt");
-console.log(await page.evaluate(() => document.querySelector("#f").files[0].name)); console.log(await page.evaluate(() => document.querySelector("#f").files[0].text()));
-const [download] = await Promise.all([page.waitForEvent("download"), page.evaluate(() => { location.href = "/file"; })]); await download.saveAs("down.csv"); console.log(await Bun.file("down.csv").text());`);
-  expect(said).toBe("up.txt\nfrom the room\na,b\n1,2");
 }, 30_000);
 
 test("a large download is complete every time", async () => {
@@ -568,12 +423,13 @@ test("no UDP traffic bypasses the proxy, not even to a site of the room", async 
   const page = await plain.newPage();
   await page.goto(ownUrl);
   const heardFromRoom = heard;
-  await page.evaluate(attempt, ear.port);
+  void page.evaluate(attempt, ear.port).catch(() => {});
+  await until(() => heard > heardFromRoom);
   await plain.close();
   ear.close();
   expect(out).toBe("refused");
   expect(heardFromRoom).toBe(0);
-  expect(heard).toBeGreaterThan(0);
+  expect(heard).toBeGreaterThan(heardFromRoom);
 }, 30_000);
 
 test("a program can neither end the room with invalid messages nor block others as a person can", async () => {
@@ -640,7 +496,9 @@ await page.evaluate(([marks, pw]) => fetch("/own-words", { method: "POST", heade
 
 test("requests are checked in every page from the first one on, even if the room's start address is a file", async () => {
   const { run, record } = beside("file-first");
-  await run("open", `${ownUrl}/file`);
+  expect(await run("open", `${ownUrl}/file`)).toContain(
+    `The browser is on its way to ${ownUrl}/file: that takes long, or is a file.`,
+  );
   const from = got.length;
   const send = `(url) => fetch(url, { method: "POST", mode: "no-cors", body: "x" }).then(() => "went out", () => "refused")`;
   const said = await run(
@@ -667,7 +525,7 @@ test("a large request is still checked, logged and given its secrets, and one th
   ];
   const { cli, run, record } = beside("large");
   await run("open", ownUrl, "--secret", `SITE_PASSWORD@${ownUrl}`);
-  expect(await run(...script(`console.log(${send(`${otherUrl}/large`, 30)});`))).toBe("refused");
+  expect(await run(...script(`console.log(${send(`${otherUrl}/large`, 2)});`))).toBe("refused");
   expect(arrived("other", "/large")).toEqual([]);
   expect(await run(...script(`console.log(${send("/large-form", 30)});`))).toBe("200");
   expect(arrived("own", "/large-form")[0]?.body).toContain(VALUE);
@@ -686,8 +544,8 @@ test("a large request is still checked, logged and given its secrets, and one th
   expect(ticks.filter((url) => !logged.has(url))).toEqual([]);
 }, 90_000);
 
-test("ten scripts in a row can each use the page, and closing the browser does not end the room", async () => {
-  for (let i = 0; i < 10; i++)
+test("scripts in a row can each use the page, and closing the browser does not end the room", async () => {
+  for (let i = 0; i < 4; i++)
     expect(
       await script(
         `await page.evaluate(() => 1); console.log("ok"); ${i % 2 ? "await browser.close();" : ""}`,

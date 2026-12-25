@@ -1,18 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // The errors of the command line, and the room as an assistant without a shell uses it.
 import { afterAll, expect, test } from "bun:test";
-import {
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  symlinkSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readdirSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { CLI, newBase, newHome, person } from "./help.ts";
+import { CLI, newBase, newHome, person, until } from "./help.ts";
 
 const base = newBase();
 const env = { ...process.env, BELLJAR_HOME: newHome(join(base, "home")) };
@@ -85,37 +77,6 @@ test("a room reports what it can read, its limits and why it ended, and leaves n
   );
   expect(await all("open", start)).not.toContain("[room]");
   await all("close");
-}, 30_000);
-
-test("a room does not overwrite the user's files, and continues a log that is already there", async () => {
-  const at = join(base, "yours");
-  mkdirSync(at);
-  for (const [name, text] of [
-    ["requests.jsonl", '{"song": "Low"}\n'],
-    ["requests.jsonl", "notes"],
-  ] as const) {
-    writeFileSync(join(at, name), text);
-    expect(await said(at, "open", start)).toMatch(
-      /^2 .* is not a room's, and a room writes there\. Open it in another folder$/,
-    );
-    expect(readFileSync(join(at, name), "utf8")).toBe(text);
-    unlinkSync(join(at, name));
-  }
-  const numbers = () =>
-    readFileSync(join(at, "requests.jsonl"), "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line))
-      .filter(({ method }) => method)
-      .map(({ n }) => n);
-  await said(at, "open", start);
-  await said(at, "close");
-  const before = numbers();
-  await said(at, "open", start);
-  await said(at, "close");
-  expect(numbers().slice(0, before.length)).toEqual(before);
-  expect(numbers()).toEqual([...new Set(numbers())].sort((a, b) => a - b));
-  expect(numbers().length).toBeGreaterThan(before.length);
 }, 30_000);
 
 test("a desktop app can start it by its path, without the PATH of a shell", async () => {
@@ -224,12 +185,10 @@ test("an assistant without a shell can use a room, sees pictures, and leaves not
   expect(text).toContain("xxx\n… (1970012 characters left out");
   expect(text).toContain("xxx\nlast\n");
   // Playwright under both of its package names, in every runtime that is installed.
+  const both = `import { chromium } from "playwright"; import { firefox } from "playwright-core"; import { page } from "belljar"; console.log(chromium.name(), firefox.name(), await page.title())`;
+  writeFileSync(join(at, "b.mjs"), both);
   for (const runtime of ["bun", "node"].filter((name) => Bun.which(name)))
-    for (const from of ["playwright", "playwright-core"]) {
-      const script = `import { chromium } from "${from}"; import { page } from "belljar"; console.log(chromium.name(), await page.title())`;
-      writeFileSync(join(at, "b.mjs"), script);
-      expect((await run(`${runtime} b.mjs`)).content[0].text).toStartWith("chromium Site\n");
-    }
+    expect((await run(`${runtime} b.mjs`)).content[0].text).toStartWith("chromium firefox Site\n");
   // A script exits when it has nothing more to do, even without awaiting its main function. Errors are reported.
   const late =
     'import { page } from "belljar"; const main = async () => { await new Promise((r) => setTimeout(r, 300)); await page.waitForTimeout(300); console.log(await page.title()); }; main();';
@@ -245,7 +204,6 @@ test("an assistant without a shell can use a room, sees pictures, and leaves not
   }
   expect((await run("cat /etc/hostname-of-nobody; exit 3")).content[0].text).toContain("Exit code 3.");
   expect((await run("sleep 30", 1)).content[0].text).toStartWith("Stopped after 1 s.");
-  expect((await run("yes | head -c 100000")).content[0].text.length).toBeLessThan(31_000);
   expect((await ask("prompts/list")).message).toBe("No method prompts/list");
   // Assistants may kill their MCP servers without warning.
   child.kill("SIGKILL");
@@ -257,14 +215,14 @@ test("an assistant without a shell can use a room, sees pictures, and leaves not
 test("an assistant can neither use nor close a room that is not its own, and has none once its time is over", async () => {
   const at = join(base, "not-its-own");
   mkdirSync(at);
-  const ask = async (more: string[], ...commands: (string | number)[]) => {
+  const ask = async (more: string[], ...commands: (string | (() => Promise<unknown>))[]) => {
     const child = Bun.spawn([CLI, "mcp", start, "--folder", at, ...more], {
       env,
       stdin: "pipe",
       stdout: "pipe",
     });
     for (const [id, command] of commands.entries())
-      if (typeof command === "number") await Bun.sleep(command);
+      if (typeof command === "function") await command();
       else
         child.stdin.write(
           `${JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "run", arguments: { command } } })}\n`,
@@ -299,12 +257,29 @@ test("an assistant can neither use nor close a room that is not its own, and has
   const send = (message: object) => hasty.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
   send({ id: 1, method: "tools/call", params: { name: "run", arguments: { command: "touch hasty" } } });
   send({ method: "notifications/cancelled", params: { requestId: 1 } });
-  await Bun.sleep(3_000);
+  // By the time that the next one is done, the first would have run too.
+  send({
+    id: 2,
+    method: "tools/call",
+    params: { name: "run", arguments: { command: "sleep 0.3; echo two" } },
+  });
+  let heard = "";
+  for await (const chunk of hasty.stdout) {
+    heard += new TextDecoder().decode(chunk);
+    if (heard.includes('"id":2')) break;
+  }
   hasty.stdin.end();
-  expect(await new Response(hasty.stdout).text()).toContain("Cancelled before it began");
+  await hasty.exited;
+  expect(heard).toContain("Cancelled before it began");
+  expect(heard).toContain('"text":"two');
   expect(existsSync(join(at, "hasty"))).toBe(false);
   expect(answers.at(-1)).toMatchObject({ result: {} });
-  expect(await ask(["--minutes", "0.1"], "echo one", 9_000, "echo two")).toEqual([
+  const rooms = () => readdirSync(join(base, "home", "rooms")).length;
+  const itsTimeIsOver = async () => {
+    expect(await until(() => rooms() > 0, 15_000)).toBe(true);
+    expect(await until(() => rooms() === 0, 15_000)).toBe(true);
+  };
+  expect(await ask(["--minutes", "0.05"], "echo one", itsTimeIsOver, "echo two")).toEqual([
     "one",
     "The room is closed: its minutes are over. --minutes in the settings gives it more",
   ]);

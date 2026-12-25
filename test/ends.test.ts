@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { isAlive, newBase, newHome, person, until } from "./help.ts";
+import { hasBegun, isAlive, isGone, newBase, newHome, newSleep, person, until } from "./help.ts";
 
 const base = newBase();
 const CHROME =
@@ -36,10 +36,6 @@ const place = (name: string, env = {}) => person(join(base, name), env);
 
 /** The folder that Chrome creates among the temporary files, outside its profile. */
 const socketFolder = (home: string) => dirname(readlinkSync(join(home, "profile/SingletonSocket")));
-
-/** Waits until a test's program is really running: one that never started proves nothing about how it ends. */
-const begun = async (folder: string) =>
-  expect(await until(() => existsSync(join(folder, "begun")), 10_000)).toBe(true);
 
 test("a room ends when its time is over", async () => {
   const { cli, run, rooms, state, record } = place("time");
@@ -70,33 +66,32 @@ test("a room ends when its process receives a signal to stop, and when it is kil
   expect((await cli("run", "true")).err).toContain("`belljar open <url>` opens one.");
   expect(await until(() => !isAlive(second.chromePid) && !rooms().length)).toBe(true);
   expect(sockets.filter((folder) => existsSync(folder))).toEqual([]);
-  await run("open", start);
-  await run("close");
 }, 30_000);
 
-test("a room that fails to open leaves nothing behind, and the next one opens", async () => {
-  const none = await place("never", { BELLJAR_CHROME_PATH: "/usr/bin/false" }).cli("open", start);
-  expect(none.code).toBe(2);
-  expect(none.err).toStartWith("The room did not open: ");
-  expect(none.err).not.toContain(".ts:");
-  const { run, rooms } = place("never");
-  expect(rooms()).toEqual([]);
-  await run("open", start);
-  await run("close");
-  expect(rooms()).toEqual([]);
-}, 30_000);
-
-test("a Chrome that ends whenever it is started is given up after the last try, and what it said is shown", async () => {
+test("a Chrome that never starts is given up after the last try, with what it said and nothing left behind, and the next one opens", async () => {
   const chrome = join(base, "broken-chrome", "chrome");
   mkdirSync(join(base, "broken-chrome"));
   const script =
     '#!/bin/sh\n[ "$1" = --version ] && echo "Chrome 159.0" && exit\necho "no such luck" >&2\nexit 9\n';
   writeFileSync(chrome, script, { mode: 0o755 });
   const began = Date.now();
-  const none = await place("broken", { BELLJAR_CHROME_PATH: chrome }).cli("open", start);
+  // The second is not even a Chrome.
+  const [none, never] = await Promise.all([
+    place("broken", { BELLJAR_CHROME_PATH: chrome }).cli("open", start),
+    place("never", { BELLJAR_CHROME_PATH: "/usr/bin/false" }).cli("open", start),
+  ]);
   expect([none.code, none.err]).toEqual([2, "The room did not open: Chrome did not start.\nno such luck"]);
+  expect(never.code).toBe(2);
+  expect(never.err).toStartWith("The room did not open: ");
+  expect(never.err).not.toContain(".ts:");
   // The pauses between the three tries take 4 seconds. A try that hangs takes 20.
   expect(Date.now() - began).toBeLessThan(15_000);
+  expect(place("broken").rooms()).toEqual([]);
+  const { run, rooms } = place("never");
+  expect(rooms()).toEqual([]);
+  await run("open", start);
+  await run("close");
+  expect(rooms()).toEqual([]);
 }, 30_000);
 
 // On Linux the sandbox has only the real Chrome in it, and not a script in its place.
@@ -132,35 +127,44 @@ test("a room's programs end with it, and so do their child processes", async () 
   const { folder, start: begin, run } = place("programs");
   // With a login the room takes a moment to close, in which its programs have ended already.
   await run("open", start, "--login", "programs");
-  const child = begin("run", "(sleep 3; touch late-child) & touch begun; sleep 3; touch late");
-  await begun(folder);
+  const [own, childs] = [newSleep(), newSleep()];
+  const child = begin("run", `(${childs}; touch late-child) & ${own}; touch late`);
+  expect([await hasBegun(own), await hasBegun(childs)]).toEqual([true, true]);
   await run("close");
   expect(await child.exited).not.toBe(0);
   expect(await new Response(child.stderr).text()).toContain(
     "[room] The room is closed: it was asked to close.",
   );
-  await Bun.sleep(3_000);
+  expect([await isGone(own), await isGone(childs)]).toEqual([true, true]);
   expect(["late", "late-child"].filter((name) => existsSync(join(folder, name)))).toEqual([]);
 }, 30_000);
 
 test("a signal to a program ends the program but not the room", async () => {
   const { folder, start: begin, run } = place("signal");
   await run("open", start);
-  const child = begin("run", "touch begun; sleep 2; touch late");
-  await begun(folder);
+  const sleep = newSleep();
+  const child = begin("run", `${sleep}; touch late`);
+  expect(await hasBegun(sleep)).toBe(true);
   child.kill("SIGINT");
   await child.exited;
-  await Bun.sleep(2_000);
+  expect(await isGone(sleep)).toBe(true);
   expect(existsSync(join(folder, "late"))).toBe(false);
   expect(await run("run", "echo still here")).toBe("still here");
   await run("close");
 }, 30_000);
 
 test("background processes that a command leaves running end with the command", async () => {
-  const { folder, run } = place("background");
+  const { folder, start: begin, run } = place("background");
   await run("open", start);
-  await run("run", "(sleep 1; touch late) > /dev/null 2>&1 & echo done");
-  await Bun.sleep(1_300);
+  const sleep = newSleep();
+  const child = begin(
+    "run",
+    `(${sleep}; touch late) > /dev/null 2>&1 & until [ -e go ]; do sleep 0.01; done`,
+  );
+  expect(await hasBegun(sleep)).toBe(true);
+  writeFileSync(join(folder, "go"), "");
+  expect(await child.exited).toBe(0);
+  expect(await isGone(sleep)).toBe(true);
   expect(existsSync(join(folder, "late"))).toBe(false);
   await run("close");
 }, 30_000);
@@ -214,12 +218,13 @@ test("when a room is killed, its browser and programs end even if no other comma
   const { folder, start: begin, run, rooms, state, record } = place("outright");
   await run("open", start);
   const { pid, chromePid } = state();
-  const child = begin("run", "touch begun; sleep 3; touch late");
-  await begun(folder);
+  const sleep = newSleep();
+  const child = begin("run", `${sleep}; touch late`);
+  expect(await hasBegun(sleep)).toBe(true);
   process.kill(pid, "SIGKILL");
   expect(await until(() => !isAlive(chromePid) && !rooms().length)).toBe(true);
   expect(await child.exited).not.toBe(0);
-  await Bun.sleep(3_000);
+  expect(await isGone(sleep)).toBe(true);
   expect(existsSync(join(folder, "late"))).toBe(false);
   expect(record().at(-1)).toMatchObject({ room: "closed", why: "it was killed" });
 }, 30_000);
@@ -233,8 +238,9 @@ test("a killed room is cleaned up even while others open the folder, and their r
         : one;
     await one.run("open", start);
     const { pid, chromePid } = one.state();
-    const child = one.start("run", "touch begun; sleep 4; touch late");
-    await begun(one.folder);
+    const sleep = newSleep();
+    const child = one.start("run", `${sleep}; touch late`);
+    expect(await hasBegun(sleep)).toBe(true);
     process.kill(pid, "SIGKILL");
     // Retry, as someone would whose room has disappeared, and with a slow page, so that opening takes a while.
     let opened = await next.cli("open", `${start}slow`);
@@ -242,7 +248,7 @@ test("a killed room is cleaned up even while others open the folder, and their r
     expect([opened.code, opened.err]).toEqual([0, ""]);
     expect(await until(() => !isAlive(chromePid), 2_000)).toBe(true);
     expect(await child.exited).not.toBe(0);
-    await Bun.sleep(3_000);
+    expect(await isGone(sleep)).toBe(true);
     expect(existsSync(join(one.folder, "late"))).toBe(false);
     expect(await next.run("run", "echo mine")).toBe("mine");
     await next.run("close");
@@ -259,8 +265,9 @@ test("a killed room is cleaned up even if the process that began the cleanup is 
   const { folder, start: begin, run, rooms, state } = place("half-cleared");
   await run("open", start);
   const { pid, chromePid, home } = state();
-  const child = begin("run", "touch begun; sleep 3; touch late");
-  await begun(folder);
+  const sleep = newSleep();
+  const child = begin("run", `${sleep}; touch late`);
+  expect(await hasBegun(sleep)).toBe(true);
   // The state that such a process leaves: Chrome has ended, and the home is renamed as in supervision/rooms.ts.
   process.kill(pid, "SIGSTOP");
   process.kill(-chromePid, "SIGKILL");
@@ -269,7 +276,7 @@ test("a killed room is cleaned up even if the process that began the cleanup is 
   process.kill(pid, "SIGKILL");
   expect(await until(() => !isAlive(chromePid) && !rooms().length)).toBe(true);
   expect(await child.exited).not.toBe(0);
-  await Bun.sleep(3_000);
+  expect(await isGone(sleep)).toBe(true);
   expect(existsSync(join(folder, "late"))).toBe(false);
 }, 30_000);
 

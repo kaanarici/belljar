@@ -64,11 +64,10 @@ test("the commands under Start work", async () => {
   expect(await shell("start", block("cat > top.ts"))).toBe("First story\n");
   // An editor knows the type of `page`.
   const tsc = `${join(import.meta.dir, "../node_modules/.bin/tsc")} --noEmit --strict --skipLibCheck --module esnext --moduleResolution bundler --target esnext --lib esnext,dom`;
-  await shell("start", `${tsc} top.ts`);
   await shell("start", `echo 'import { page } from "belljar"; page.noSuchThing();' > wrong.ts`);
-  await expect(shell("start", `${tsc} wrong.ts`)).rejects.toThrow(
-    "'noSuchThing' does not exist on type 'Page'",
-  );
+  const errors = await shell("start", `! ${tsc} top.ts wrong.ts`);
+  expect(errors).toMatch(/^wrong\.ts.*'noSuchThing' does not exist on type 'Page'/);
+  expect(errors.match(/error TS/g)).toHaveLength(1);
   await shell("start", "belljar close");
 }, 30_000);
 

@@ -43,14 +43,20 @@ test("scripts do the same with the compiled Playwright, and a user's own link to
   const home = join(base, "home");
   const [ours, theirs] = ["ours", "theirs"].map((name) => person(join(base, name), { BELLJAR_HOME: home }));
   if (!ours || !theirs) throw new Error("two people");
-  mkdirSync(join(theirs.folder, "node_modules"));
+  for (const { folder } of [ours, theirs]) mkdirSync(join(folder, "node_modules"));
   symlinkSync(INSTALLED, linkIn(theirs.folder));
+  // Another link of the user's, and a broken one, which is replaced.
+  const theirStore = join(theirs.folder, "node_modules/playwright");
+  mkdirSync(join(theirs.folder, "store/playwright"), { recursive: true });
+  symlinkSync("../store/playwright", theirStore);
+  symlinkSync("/nowhere", linkIn(ours.folder));
   for (const { folder, run } of [ours, theirs]) {
     writeFileSync(join(folder, "a.mjs"), SCRIPT);
     await run("open", start);
   }
   expect(await until(() => realpathSync(linkIn(ours.folder)).endsWith(".compiled"), 30_000)).toBe(true);
   expect(readlinkSync(linkIn(theirs.folder))).toBe(INSTALLED);
+  expect(readlinkSync(theirStore)).toBe("../store/playwright");
   const loaded = 'console.log(import.meta.resolve("playwright-core"))';
   expect(await ours.run("run", "bun", "-e", loaded)).toEndWith("/lib/compiled.js");
   expect(await theirs.run("run", "bun", "-e", loaded)).not.toContain("compiled");
@@ -82,16 +88,27 @@ test("scripts do the same with the compiled Playwright, and a user's own link to
   await elsewhere.run("close");
 }, 90_000);
 
-test("two installations share a home folder, and one of them can be removed", async () => {
+test("two installations share a home folder, what a compiler that was killed has left is replaced, and one can be removed", async () => {
   const home = join(base, "shared-home");
-  const [one = "", two = ""] = ["one", "two"].map((name) => {
+  const install = (name: string) => {
     const place = join(base, name);
     for (const part of ["package.json", "bin", "src", "page"])
       cpSync(join(REPO, part), join(place, part), { recursive: true });
     cpSync(INSTALLED, join(place, "node_modules/playwright-core"), { recursive: true });
     compilePlaywright(home, place);
     return place;
+  };
+  const one = install("one");
+  const files = () => readdirSync(join(home, "playwright")).sort();
+  const whole = files();
+  const [name = ""] = compiledIn(home);
+  rmSync(join(home, "playwright", name), { recursive: true });
+  mkdirSync(join(home, "playwright", name.replace("compiled", "new"), "lib/compiled.js"), {
+    recursive: true,
   });
+  compilePlaywright(home, one);
+  expect(files()).toEqual(whole);
+  const two = install("two");
   expect(compiledIn(home)).toHaveLength(2);
   rmSync(one, { recursive: true });
   const folder = join(base, "by-two");
@@ -111,14 +128,3 @@ test("two installations share a home folder, and one of them can be removed", as
   expect(JSON.parse(await cli("run", "bun", "a.mjs"))).toMatchObject({ title: "Shop", isTheirs: true });
   await cli("close");
 }, 90_000);
-
-test("what a compiler that was killed has left is replaced", () => {
-  const [home, other] = [join(base, "killed"), join(base, "killed-too")];
-  compilePlaywright(home);
-  const [name = ""] = compiledIn(home);
-  mkdirSync(join(other, "playwright", name.replace("compiled", "new"), "lib/compiled.js"), {
-    recursive: true,
-  });
-  compilePlaywright(other);
-  expect(readdirSync(join(other, "playwright")).sort()).toEqual(readdirSync(join(home, "playwright")).sort());
-}, 30_000);

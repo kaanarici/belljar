@@ -23,7 +23,7 @@ const site = Bun.serve({
 const start = `http://127.0.0.1:${site.port}/one`;
 const spawn = (...args: string[]) =>
   Bun.spawn([CLI, ...args], { cwd: folder, env, stdout: "pipe", stderr: "pipe" });
-async function run(script: string): Promise<string> {
+async function ran(script: string): Promise<{ out: string; err: string }> {
   const file = `s${Bun.randomUUIDv7()}.ts`;
   writeFileSync(join(folder, file), `import { context, page } from "belljar";\n${script}\nprocess.exit();`);
   const child = spawn("run", "bun", file);
@@ -32,12 +32,13 @@ async function run(script: string): Promise<string> {
     new Response(child.stderr).text(),
   ]);
   if (await child.exited) throw new Error(err);
-  return out.trim();
+  return { out: out.trim(), err };
 }
+const run = async (script: string) => (await ran(script)).out;
 /** Every character of an English keyboard. The codes of some are also the numbers of keys such as Delete. */
 const ASCII = String.fromCharCode(...Array.from({ length: 95 }, (_, i) => 32 + i));
-const values = () =>
-  run(`console.log(await page.evaluate(() => [a.value, b.textContent, Math.round(scrollY)].join("|")))`);
+const VALUES = `console.log(await page.evaluate(() => [a.value, b.textContent, Math.round(scrollY)].join("|")))`;
+const values = () => run(VALUES);
 
 let theirs: Browser;
 beforeAll(async () => {
@@ -46,7 +47,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await Promise.all([theirs.close(), spawn("close").exited]);
   site.stop(true);
-});
+}, 30_000);
 
 async function visit(): Promise<{
   page: Page;
@@ -88,7 +89,7 @@ test("a person watches without affecting the page, takes over while programs wai
 
   await page.getByRole("button", { name: "Take over" }).click();
   let isBack = false;
-  const program = values().then((seen) => {
+  const program = ran(VALUES).then((seen) => {
     expect(isBack).toBe(true);
     return seen;
   });
@@ -108,7 +109,10 @@ test("a person watches without affecting the page, takes over while programs wai
   await Bun.sleep(1_000);
   isBack = true;
   await page.getByRole("button", { name: "Hand back" }).click();
-  expect(await program).toBe(`Zoë ${ASCII}@日本|pressed|400`);
+  const { out, err } = await program;
+  expect(out).toBe(`Zoë ${ASCII}@日本|pressed|400`);
+  expect(err).toContain("[room] A person had the browser meanwhile.");
+  expect((await ran(VALUES)).err).not.toContain("A person");
   expect(await said).toBe("They have handed the browser back.");
   expect(await ended).toBe(0);
   const record = readFileSync(join(folder, "requests.jsonl"), "utf8");

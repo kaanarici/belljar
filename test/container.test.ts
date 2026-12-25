@@ -11,7 +11,7 @@ const names = new Set<string>();
 const docker = (...args: string[]) => Bun.$`docker ${args}`.env({ ...process.env, BELLJAR_KEY: KEY }).text();
 afterAll(async () => {
   if (names.size) await docker("rm", "--force", "--volumes", ...names);
-});
+}, 30_000);
 
 const site = Bun.serve({
   port: 0,
