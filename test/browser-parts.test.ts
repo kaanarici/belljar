@@ -101,7 +101,7 @@ test("numbers go on from the last request of an earlier room, although its respo
   expect(readLog(file).slice(-2)).toMatchObject([{ room: "opened" }, { n: 6 }]);
 });
 
-const open = { maxRequests: 9, cutOff: () => {}, ownAddress: () => "" };
+const open = { maxRequests: 9, egress: { closeToNew: () => {}, close: () => {} }, ownAddress: () => "" };
 test("a request is sent only after it has been logged", async () => {
   const { log, read } = newLog();
   let logged = "";

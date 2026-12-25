@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // The browser of a room: Chrome, and the parts that monitor it, control access to it or store what it produces.
-import type { Endpoint } from "../network/egress-proxy.ts";
+import type { EgressProxy } from "../network/egress-proxy.ts";
 import type { Allowlist } from "../policy/allowlist.ts";
 import type { Secrets } from "../policy/secrets.ts";
 import type { LoginOutcome, RequestLog } from "../storage/request-log.ts";
@@ -29,9 +29,8 @@ interface RoomBrowserOptions {
   /** Where files are copied before they are uploaded, and the function that copies them. */
   readonly stagedFolder: string;
   readonly stage: (path: string) => Promise<string>;
-  /** The egress proxy, the only way to a network, and the function that closes it. */
-  readonly egress: Endpoint;
-  readonly cutOff: () => void;
+  /** The only way to a network. */
+  readonly egress: EgressProxy;
   /** The socket file for connections of programs; any free port if left out. */
   readonly socketFile?: string;
   readonly login?: string;
@@ -76,7 +75,7 @@ export class RoomBrowser {
     const chrome = await startChrome({
       installed,
       profile,
-      proxy: egress,
+      proxy: egress.endpoint,
       writes: [folder],
       hasExtension: extensionFolder !== undefined,
       reads: [stagedFolder, ...(extensionFolder ? [extensionFolder] : [])],
@@ -92,7 +91,7 @@ export class RoomBrowser {
     chrome: Chrome,
     login?: SavedLogin,
   ) {
-    const { secrets, log, folder, downloadFolder, stage, recordingFolder, cutOff } = options;
+    const { secrets, log, folder, downloadFolder, stage, recordingFolder, egress } = options;
     const devtools = new DevTools(chrome.pipe);
     this.pid = chrome.pid;
     this.login = login;
@@ -100,7 +99,7 @@ export class RoomBrowser {
     this.#devtools = devtools;
     this.#recorder = recordingFolder ? new Recorder(recordingFolder, devtools) : undefined;
     // Chrome lets every request pass that nobody checks any more.
-    void devtools.ended.then(cutOff);
+    void devtools.ended.then(() => egress.close());
     this.#targets = new Targets({
       devtools,
       onPage: (sessionId) => {
