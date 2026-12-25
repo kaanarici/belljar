@@ -107,7 +107,7 @@ test("a page is recorded at most twice a second and once as it was left, even if
     "run",
     "bun",
     "-e",
-    `import { page } from "belljar"; await page.evaluate(() => { setInterval(() => { document.body.style.background = "hsl(" + performance.now() + " 90% 60%)"; }, 16); }); await page.waitForTimeout(2600); await page.goto("${start}/again"); await page.waitForFunction(() => Number(sessionStorage.n) === 30); await page.waitForLoadState(); await page.goto("${start}/result");`,
+    `import { page } from "belljar"; await page.evaluate(() => { setInterval(() => { document.body.style.background = "hsl(" + performance.now() + " 90% 60%)"; }, 16); }); await page.waitForTimeout(4000); await page.goto("${start}/again"); await page.waitForFunction(() => Number(sessionStorage.n) === 30); await page.waitForLoadState(); await page.goto("${start}/result");`,
   );
   await cli("close");
   const { pictures } = new Function(
