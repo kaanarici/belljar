@@ -15,6 +15,8 @@ import type { DevTools, Params } from "./devtools.ts";
 import { TIMELINE_FILE, timelineScript } from "./timeline.ts";
 
 const PAUSE_MS = 500;
+/** The first picture of a new Chrome took up to 2.4 seconds on slow Macs. */
+const FIRST_PICTURE_MS = 5_000;
 const PICTURE = { format: "jpeg", quality: 55 };
 const MAX_SIZE = { maxWidth: 1280, maxHeight: 1280 };
 const PLAYER = resolve(import.meta.dir, "recording.html");
@@ -91,8 +93,7 @@ export class Recorder {
   /** Begins with the pages that are open, and takes a picture of each, as the first program may leave it at once. */
   async begin(sessionIds: readonly string[]): Promise<void> {
     const begun = Promise.allSettled(sessionIds.map((sessionId) => this.addPage(sessionId)));
-    // A page that is busy does not respond.
-    await Promise.race([begun.then(() => this.takeAll()), Bun.sleep(PAUSE_MS * 2)]);
+    await Promise.race([begun.then(() => this.#takeAll()), Bun.sleep(FIRST_PICTURE_MS)]);
   }
   async addPage(sessionId: string): Promise<void> {
     if (this.#pages.has(sessionId)) return;
@@ -150,10 +151,12 @@ export class Recorder {
     appendFileSync(join(this.folder, "pictures.js"), `pictures.push(${entry});\n`);
   }
 
-  /** Takes a picture of every page now, whether or not Chrome sends one. A page that is busy goes without. */
-  async takeAll(): Promise<void> {
-    const all = [...this.#pages.values()].map((page) => this.#take(page));
-    await Promise.race([Promise.all(all), Bun.sleep(PAUSE_MS * 2)]);
+  #takeAll(): Promise<unknown> {
+    return Promise.all([...this.#pages.values()].map((page) => this.#take(page)));
+  }
+  /** Takes a last picture of every page. One that is busy does not respond, and goes without. */
+  async takeLast(): Promise<void> {
+    await Promise.race([this.#takeAll(), Bun.sleep(PAUSE_MS * 2)]);
   }
   end(logFile: string): void {
     for (const page of this.#pages.values()) if (page.held) this.#keep(page, page.held);
