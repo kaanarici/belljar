@@ -301,6 +301,22 @@ export async function tryScripts(page: Page, start: string, folder: string): Pro
       await popup.close();
       return "opened";
     },
+    /** Chrome's popup blocker allows one window for each click. */
+    windows: () => page.evaluate(() => [1, 2, 3].map(() => window.open("/popup") !== null)),
+    async entries() {
+      await page.evaluate(() => {
+        for (let i = 1; i <= 300; i += 1) history.pushState(i, "", `#${i}`);
+      });
+      return page.evaluate(() => [history.state, location.hash]);
+    },
+    mouse: () =>
+      page.evaluate(() => ["(hover: hover)", "(pointer: fine)"].map((query) => matchMedia(query).matches)),
+    width: () => page.evaluate(() => innerWidth - document.documentElement.clientWidth),
+    async colour() {
+      await page.setContent('<div style="position: fixed; inset: 0; background: rgb(200 30 90)"></div>');
+      const picture = await page.screenshot({ clip: { x: 0, y: 0, width: 8, height: 8 } });
+      return picture.toString("base64");
+    },
     async behind() {
       const front = await page.context().newPage();
       await front.goto(start);
