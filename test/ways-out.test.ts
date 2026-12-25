@@ -96,15 +96,15 @@ const { cli, run } = person(folder, {
 const beside = (name: string) => person(join(base, name), { SITE_PASSWORD: VALUE, ANY: VALUE, ONE: VALUE });
 let count = 0;
 let lastSummary = "";
-/** Runs a script in the room and returns its output. */
-async function script(body: string): Promise<string> {
+/** Runs a script in the room that most tests share, or in another, and returns its output. */
+async function script(body: string, room = { folder, cli }): Promise<string> {
   count += 1;
   const file = `s${count}.ts`;
   writeFileSync(
-    join(folder, file),
+    join(room.folder, file),
     `import { browser, context, page } from "belljar";\nconst cdp = await context.newCDPSession(page); const raw = new WebSocket(process.env.BROWSER!); await new Promise((r) => { raw.onopen = r; }); let last = 0;\nconst whole = { send: (method: string, params = {}, sessionId?: string) => new Promise<any>((yes, no) => { const id = ++last; raw.addEventListener("message", ({ data }) => { const m = JSON.parse(data); if (m.id === id) m.error ? no(new Error(m.error.message)) : yes(m.result); }); raw.send(JSON.stringify({ id, method, params, sessionId })); }) };\nconst own = ${JSON.stringify(ownUrl)}, other = ${JSON.stringify(otherUrl)}, secret = process.env.SITE_PASSWORD!;\nconst tried = async (f: () => Promise<unknown>) => { try { return "DID IT " + JSON.stringify(await f()); } catch (e) { return "refused: " + (e as Error).message.split("\\n")[0]; } };\n${body}\nconsole.log("RAN"); process.exit();\n`,
   );
-  const { out, err } = await cli("run", "bun", file);
+  const { out, err } = await room.cli("run", "bun", file);
   lastSummary = err;
   // A script that stopped early proves nothing.
   if (!out.endsWith("RAN")) throw new Error(`The script did not finish: ${out}\n${err}`);
@@ -331,6 +331,34 @@ await page.evaluate(async ([password, other]) => { const send = (url) => fetch(u
   expect(new URLSearchParams(arrived("own", "/away").at(-1)?.body).get("password")).toBe(VALUE);
   expect(arrived("other", "/direct").at(-1)?.body).toMatch(/^password=SITE_PASSWORD_/);
   expect(arrived("other", "/caught")).toEqual([]);
+}, 30_000);
+
+test("a secret is not sent to another site of the room by a program that redirects the request", async () => {
+  const room = beside("redirected");
+  await room.run("open", ownUrl, "--allow", otherUrl, "--secret", `SITE_PASSWORD@${ownUrl}`);
+  const from = got.length;
+  // Every way to get a session with a target, also with the one that stands for the whole browser.
+  const said = await script(
+    `const all = { filter: [{}] }; const { targetInfos } = await whole.send("Target.getTargets", all);
+const targets = [...targetInfos, (await whole.send("Target.getTargetInfo")).targetInfo];
+raw.addEventListener("message", ({ data }) => { const { method, params, sessionId } = JSON.parse(data); if (method === "Fetch.requestPaused") whole.send("Fetch.continueRequest", { requestId: params.requestId, url: other + "/redirected" }, sessionId).catch(() => {}); });
+const sessions = [["whole", (await whole.send("Target.attachToBrowserTarget")).sessionId]];
+for (const { type, targetId } of targets) sessions.push([type, (await whole.send("Target.attachToTarget", { targetId, flatten: true })).sessionId]);
+for (const [type, sessionId] of sessions) {
+  console.log(type, await tried(() => whole.send("Fetch.enable", { patterns: [{ urlPattern: "*/sign-in" }] }, sessionId)));
+  await page.evaluate((key) => fetch("/sign-in", { headers: { "x-key": key } }).catch(() => {}), secret);
+  await whole.send("Target.detachFromTarget", { sessionId });
+}`,
+    room,
+  );
+  for (const type of ["whole", "browser"])
+    expect(said).toContain(`${type} refused: Fetch.enable is not allowed in a room`);
+  const keys = (at: "own" | "other") =>
+    got.slice(from).flatMap((one) => (one.at === at ? (one.headers.get("x-key") ?? []) : []));
+  expect(new Set(keys("own"))).toEqual(new Set([Buffer.from(VALUE).toString("latin1")]));
+  // From the session with the page it does get there, but with the placeholder.
+  expect(keys("other")).toEqual([expect.stringMatching(/^SITE_PASSWORD_\w+$/)]);
+  await room.run("close");
 }, 30_000);
 
 test("a WebSocket can reach only the room's sites, and the log has every one that opens", async () => {

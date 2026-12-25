@@ -3,7 +3,7 @@
 // scripts, usually because whoever has it is signed in. The browser still sends these cookies with its requests.
 const HIDDEN = "(HttpOnly: stays in the browser)";
 /** Matches messages in which Chrome reports cookies: lists of cookies, and request or response headers. */
-const REPORTS_COOKIES = /"httpOnly":true|[Ss]et-[Cc]ookie|[Cc]ookie":"/;
+const REPORTS_COOKIES = /"httpOnly":true|set-cookie|cookie":"/i;
 
 type Json = Record<string, unknown>;
 

@@ -103,6 +103,15 @@ test("a real value on its way to another site is detected, and is removed from w
   }
 });
 
+test("one password for two sites can go to both, and to no third one", () => {
+  const both = new Secrets([
+    { name: "HERE", value: VALUE, site: SITE },
+    { name: "THERE", value: VALUE, site: "https://other.example" },
+  ]);
+  for (const site of [SITE, "https://other.example"]) expect(both.leakIn(site, VALUE)).toBeUndefined();
+  expect(both.leakIn("https://third.example", VALUE)).toBe("HERE");
+});
+
 test("a message is searched the same whether or not it has to be parsed, however its JSON is escaped", async () => {
   const pick = (below: number) => Math.floor(Math.random() * below);
   /** Writes a text in one of the many ways that JSON allows. */
