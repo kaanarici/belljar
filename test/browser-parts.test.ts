@@ -93,6 +93,12 @@ test("numbers go on from the last request of an earlier room, although its respo
   next.answered(5, 200);
   noteKilledRoom(file);
   expect(killed()).toBe(2);
+  // A whole line without a line break stays whole.
+  const whole = `{"at":"${at}","person":"no end"}`;
+  appendFileSync(file, whole);
+  expect(new RequestLog(file, SITE).sent({ method: "GET", url: redacted })).toBe(6);
+  expect(readFileSync(file, "utf8").split("\n")).toContain(whole);
+  expect(readLog(file).slice(-2)).toMatchObject([{ room: "opened" }, { n: 6 }]);
 });
 
 const open = { maxRequests: 9, cutOff: () => {}, ownAddress: () => "" };

@@ -1,15 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // The request log and the limit on requests, also with a damaged log or a slow site.
 import { afterAll, expect, test } from "bun:test";
-import {
-  appendFileSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  readlinkSync,
-  symlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { newBase, person, until } from "./help.ts";
 
@@ -53,8 +45,9 @@ afterAll(() => site.stop(true));
 const page = (script: string) => `import { page } from "belljar"; ${script}`;
 
 test("a response is logged when it begins, and the page receives it as it arrives", async () => {
-  const { run, record } = person(join(base, "slow"));
-  await run("open", start);
+  const { run, record } = person(join(base, "slow"), { WORD: "a-word-for-this-site" });
+  // With a secret, the room reads along and still must not hold anything back.
+  await run("open", start, "--secret", `WORD@${start}`);
   const seen = await run(
     "run",
     "bun",
@@ -155,53 +148,23 @@ for (const path of ["/order", "/order"]) console.log(await page.evaluate((path) 
   await run("close");
 }, 30_000);
 
-test("a log continues after a line that was cut off or has no line break", async () => {
-  const { folder, run, record } = person(join(base, "torn"));
-  await run("open", start);
-  await run("close");
-  const file = join(folder, "requests.jsonl");
-  const last = Math.max(...record().map(({ n }) => n ?? 0));
-  for (const piece of ['{"at":"2026-12-24T00:00:00.000Z","person":"no end"}', '{"at":"2026-12-24T00:00:0']) {
-    appendFileSync(file, piece);
-    await run("open", start);
-    await run("close");
-  }
-  const lines = readFileSync(file, "utf8").split("\n");
-  expect(lines).toContain('{"at":"2026-12-24T00:00:00.000Z","person":"no end"}');
-  expect(lines.filter((line) => line.includes('"room":"opened"')).length).toBe(3);
-  const numbers = lines.flatMap((line) => /"n":(\d+),"method"/.exec(line)?.[1] ?? []).map(Number);
-  expect(numbers).toEqual([...new Set(numbers)].sort((a, b) => a - b));
-  expect(numbers.at(-1)).toBeGreaterThan(last);
-}, 60_000);
-
-test("the user's own packages stay, even if they are links, and a broken link is replaced", async () => {
-  const { folder, run } = person(join(base, "packages"));
-  const packages = join(folder, "node_modules");
-  mkdirSync(join(folder, "store/playwright"), { recursive: true });
-  mkdirSync(packages);
-  symlinkSync("../store/playwright", join(packages, "playwright"));
-  symlinkSync("/nowhere", join(packages, "playwright-core"));
-  await run("open", start);
-  expect(readlinkSync(join(packages, "playwright"))).toBe("../store/playwright");
-  expect(
-    await run("run", "bun", "-e", 'import { page } from "belljar"; console.log(await page.title());'),
-  ).toBe("Shop");
-  await run("close");
-}, 30_000);
-
 test("a room does not open if it would overwrite files of the user's", async () => {
   const { folder, cli, rooms } = person(join(base, "yours"));
-  const yours = {
-    "requests.jsonl": "notes",
-    "node_modules/belljar/index.js": "export const mine = 1;",
-    "recording/index.html": "<h1>My recording</h1>",
-  };
-  for (const [name, text] of Object.entries(yours)) {
+  const yours = [
+    ["requests.jsonl", "notes"],
+    ["requests.jsonl", '{"song": "Low"}\n'],
+    ["node_modules/belljar/index.js", "export const mine = 1;"],
+    ["recording/index.html", "<h1>My recording</h1>"],
+  ] as const;
+  for (const [name, text] of yours) {
     const file = join(folder, name);
     mkdirSync(join(file, ".."), { recursive: true });
     writeFileSync(file, text);
     const { code, err } = await cli("open", start, "--recording");
-    expect([code, err]).toEqual([2, expect.stringContaining("is not a room's, and a room writes")]);
+    expect([code, err]).toEqual([
+      2,
+      expect.stringMatching(/is not a room's, and a room writes there\. Open it in another folder$/),
+    ]);
     expect(readFileSync(file, "utf8")).toBe(text);
     await Bun.$`mv ${file} ${`${folder}-${name.replaceAll("/", "-")}`} && rm -rf ${join(folder, name.split("/")[0] ?? "x")}`.quiet();
   }

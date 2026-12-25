@@ -372,39 +372,34 @@ const tryAll = async () => {
   return said;
 };
 
-for (const [name, options] of [
-  ["a page", []],
-  ["a page of a site that has a secret", ["--secret", `WORD@${start}`]],
-] as const)
-  test(`${name} can do in a room what it can do in plain Chrome`, async () => {
-    const { folder, run } = person(join(base, options.length ? "secret" : "plain"), {
-      WORD: "a-word-for-this-site",
-    });
-    const tryBoth = `const said = await page.evaluate(${tryAll});
+test("a page of a site that has a secret can do in a room what it can do in plain Chrome", async () => {
+  const { folder, run } = person(join(base, "secret"), { WORD: "a-word-for-this-site" });
+  const tryBoth = `const said = await page.evaluate(${tryAll});
 await page.goto("${start}/?isolated"); said.isolated = await page.evaluate(() => String(crossOriginIsolated));`;
-    const inPlain = async () => {
-      const browser = await chromium.launch({ channel: "chrome" });
-      const page = await browser.newPage();
-      await page.goto(start);
-      const AsyncFunction = tryAll.constructor as FunctionConstructor;
-      const said = await new AsyncFunction("page", `${tryBoth} return said;`)(page);
-      await browser.close();
-      return said;
-    };
-    const inRoom = async () => {
-      await run("open", start, "--allow", start.replace("127.0.0.1", "localhost"), ...options);
-      writeFileSync(
-        join(folder, "all.mjs"),
-        `import { page } from "belljar"; ${tryBoth} console.log(JSON.stringify(said)); process.exit();`,
-      );
-      const said = JSON.parse(await run("run", "bun", "all.mjs"));
-      await run("close");
-      return said;
-    };
-    const [plain, room] = await Promise.all([inPlain(), inRoom()]);
-    expect(room).toEqual(plain);
-    expect(failures(plain)).toEqual([]);
-  }, 60_000);
+  const inPlain = async () => {
+    const browser = await chromium.launch({ channel: "chrome" });
+    const page = await browser.newPage();
+    await page.goto(start);
+    const AsyncFunction = tryAll.constructor as FunctionConstructor;
+    const said = await new AsyncFunction("page", `${tryBoth} return said;`)(page);
+    await browser.close();
+    return said;
+  };
+  const inRoom = async () => {
+    const localhost = start.replace("127.0.0.1", "localhost");
+    await run("open", start, "--allow", localhost, "--secret", `WORD@${start}`);
+    writeFileSync(
+      join(folder, "all.mjs"),
+      `import { page } from "belljar"; ${tryBoth} console.log(JSON.stringify(said)); process.exit();`,
+    );
+    const said = JSON.parse(await run("run", "bun", "all.mjs"));
+    await run("close");
+    return said;
+  };
+  const [plain, room] = await Promise.all([inPlain(), inRoom()]);
+  expect(room).toEqual(plain);
+  expect(failures(plain)).toEqual([]);
+}, 60_000);
 
 test("a script can do in a room what it can do with plain Chrome", async () => {
   const inPlain = async () => {

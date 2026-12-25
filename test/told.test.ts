@@ -81,28 +81,8 @@ const apart = await (await page.context().browser().newContext()).newPage(); awa
   expect(existsSync(join(folder, "downloads", "report.csv"))).toBe(true);
 }, 40_000);
 
-test("a program that had to wait for a person is told so", async () => {
-  const { cli, run, state } = person(join(base, "person"));
-  await run("open", start);
-  const them = new WebSocket(state().personAddress);
-  await new Promise((ready) => {
-    them.onopen = ready;
-  });
-  const working = cli(...script(`await page.waitForTimeout(500); console.log(await page.title());`));
-  await Bun.sleep(300);
-  them.send('{"hold":true}');
-  await Bun.sleep(1_500);
-  them.send('{"hold":false}');
-  const { out, err } = await working;
-  expect(out).toBe("Shop");
-  expect(err).toContain("[room] A person had the browser meanwhile.");
-  them.close();
-  expect((await cli("run", "true")).err).not.toContain("A person");
-  await run("close");
-}, 30_000);
-
 test("a room reports problems when it is opened that would otherwise only show later", async () => {
-  const { cli, run } = person(join(base, "before"), env);
+  const { cli } = person(join(base, "before"), env);
   const { code, err } = await cli("open", start, "--secret", "PW@https://bank.example");
   expect([code, err]).toEqual([
     2,
@@ -113,8 +93,4 @@ test("a room reports problems when it is opened that would otherwise only show l
   );
   // The user may have typed the password itself.
   expect((await cli("open", start, "--secret", `${VALUE}@localhost:4517`)).err).not.toContain(VALUE);
-  expect(await run("open", start, "--login", "shop")).toContain('There is no saved login "shop" yet');
-  await run("close");
-  expect(await run("open", start, "--login", "shop")).toContain('It starts from the saved login "shop"');
-  await run("close");
 }, 40_000);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Staying signed in: one room signs in, and later rooms are signed in too, like a browser that is closed and reopened.
 import { afterAll, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { CLI, newBase, newHome } from "./help.ts";
 
@@ -48,13 +48,18 @@ function folder(name: string) {
 const SEE = `bun -e 'import { page } from "belljar"; console.log(await page.evaluate(async () => [await (await fetch("/who")).text(), localStorage.who, await get()].join(" | ")))'`;
 const SIGN_IN = `bun -e 'import { page } from "belljar"; await page.goto("${start}sign-in"); await page.evaluate(async () => { localStorage.who = "ada"; await put("ada"); })'`;
 
+/** Saves the login of the first test under another name, without a room that signs in once more. */
+const copyLogin = (name: string) =>
+  cpSync(join(base, "home/logins/ada"), join(base, "home/logins", name), { recursive: true });
+
 test("a login is passed on to later rooms, but only to those that ask for it", async () => {
   const [one, two, three] = [folder("one"), folder("two"), folder("three")];
   await one("open", start, "--login", "ada");
   expect(await one("run", SEE)).toBe("nobody |  |");
   await one("run", SIGN_IN);
   await one("close");
-  await Promise.all([two("open", start, "--login", "ada"), three("open", start)]);
+  const [opened] = await Promise.all([two("open", start, "--login", "ada"), three("open", start)]);
+  expect(opened).toContain('It starts from the saved login "ada"');
   expect(await two("run", SEE)).toBe("session=ada; remember=ada | ada | ada");
   expect(await three("run", SEE)).toBe("nobody |  |");
   await Promise.all([two("close"), three("close")]);
@@ -66,23 +71,21 @@ test("a login is passed on to later rooms, but only to those that ask for it", a
 }, 60_000);
 
 test("a room ends when its browser is killed, and the saved login does not change", async () => {
-  const [one, two] = [folder("dies"), folder("after")];
-  await one("open", start, "--login", "ben");
-  await one("run", SIGN_IN);
-  await one("close");
-  await two("open", start, "--login", "ben");
+  copyLogin("ben");
+  const room = folder("after");
+  await room("open", start, "--login", "ben");
   writeFileSync(
     join(base, "after", "a.ts"),
     `import { context, page } from "belljar"; await context.clearCookies()`,
   );
-  await two("run", "bun a.ts");
+  await room("run", "bun a.ts");
   const { chromePid } = JSON.parse(await Bun.$`cat ${join(base, "home", "rooms")}/*/room.json`.text());
   process.kill(chromePid, "SIGKILL");
-  for (let i = 0; i < 200 && (await two("run", "true").catch(() => undefined)) !== undefined; i++)
+  for (let i = 0; i < 200 && (await room("run", "true").catch(() => undefined)) !== undefined; i++)
     await Bun.sleep(20);
-  await two("open", start, "--login", "ben");
-  expect(await two("run", SEE)).toBe("session=ada; remember=ada | ada | ada");
-  await two("close");
+  await room("open", start, "--login", "ben");
+  expect(await room("run", SEE)).toBe("session=ada; remember=ada | ada | ada");
+  await room("close");
 }, 60_000);
 
 test("if several rooms use one login, the first saves it, and the others say when they open that they do not", async () => {
@@ -107,10 +110,8 @@ test("if several rooms use one login, the first saves it, and the others say whe
 }, 60_000);
 
 test("a login is restored if saving it was interrupted between the old and the new version", async () => {
+  copyLogin("zoe");
   const one = folder("cut");
-  await one("open", start, "--login", "zoe");
-  await one("run", SIGN_IN);
-  await one("close");
   const place = join(base, "home", "logins", "zoe");
   renameSync(place, `${place}.old~`);
   await one("open", start, "--login", "zoe");
@@ -119,10 +120,8 @@ test("a login is restored if saving it was interrupted between the old and the n
 }, 60_000);
 
 test("a login that could not be saved is reported, and the previous version stays", async () => {
+  copyLogin("kim");
   const one = folder("full");
-  await one("open", start, "--login", "kim");
-  await one("run", SIGN_IN);
-  await one("close");
   await one("open", start, "--login", "kim");
   const logins = join(base, "home", "logins");
   chmodSync(logins, 0o500);
