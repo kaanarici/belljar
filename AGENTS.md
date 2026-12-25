@@ -29,17 +29,17 @@ A room is one Chrome and one folder with a sandbox around both. The room sets th
 
 A value that has been checked says so in its type: `Redacted` for the request log, `AllowedAddress` for the egress proxy. Only the check itself may write `as Redacted` or `as AllowedAddress`.
 
-| Place in `src/`                 | Contents                                                                                                                     | What it may import  |
-| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ------------------- |
-| `policy/`                       | rules: sites, addresses, secrets, one-time codes, cookies, commands that programs may send                                   | only each other     |
-| `storage/`                      | the request log, locks between processes, where Belljar keeps things                                                         | `policy/`           |
-| `network/`                      | the egress proxy, and the lookup of a site's addresses                                                                       | `policy/`           |
+| Place in `src/`                 | Contents                                                                                                                     | What it may import              |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- | ------------------------------- |
+| `policy/`                       | rules: sites, addresses, secrets, one-time codes, cookies, commands that programs may send                                   | only each other                 |
+| `storage/`                      | the request log, locks between processes, where Belljar keeps things                                                         | `policy/`                       |
+| `network/`                      | the egress proxy, and the lookup of a site's addresses                                                                       | `policy/`                       |
 | `sandbox/`                      | a macOS profile and Linux namespaces, the programs that run in them, and copies of files out of a room                       | `storage/`, types of `network/` |
-| `browser/`                      | Chrome, the room's connection to it, the request gate, the proxy for programs, downloads, recording, live view, saved logins | all of the above    |
-| `room.ts`                       | assembles a room and shuts it down                                                                                           | all of the above    |
-| `supervision/`                  | the separate process of a room, and the cleanup after one is killed                                                          | `room.ts`           |
-| `options.ts`                    | the options for opening a room, shared by all entry points                                                                   | `policy/`           |
-| `cli.ts`, `server.ts`, `mcp.ts` | the three entry points; `instructions.ts` is the text that an agent gets, `room-records.ts` what a server knows of its rooms | everything          |
+| `browser/`                      | Chrome, the room's connection to it, the request gate, the proxy for programs, downloads, recording, live view, saved logins | all of the above                |
+| `room.ts`                       | assembles a room and shuts it down                                                                                           | all of the above                |
+| `supervision/`                  | the separate process of a room, and the cleanup after one is killed                                                          | `room.ts`                       |
+| `options.ts`                    | the options for opening a room, shared by all entry points                                                                   | `policy/`                       |
+| `cli.ts`, `server.ts`, `mcp.ts` | the three entry points; `instructions.ts` is the text that an agent gets, `room-records.ts` what a server knows of its rooms | everything                      |
 
 `bin/belljar` starts all of it in `/`, because Bun runs what the settings in its folder name, and a room's folder is not to be trusted. Start no process outside the sandbox in a room's folder.
 
