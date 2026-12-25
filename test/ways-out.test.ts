@@ -16,7 +16,7 @@ import {
 import { join } from "node:path";
 import { chromium } from "playwright-core";
 import { totpOf } from "../src/policy/totp.ts";
-import { newBase, person, until } from "./help.ts";
+import { newBase, newHome, person, until } from "./help.ts";
 
 const AUTHENTICATOR = "otpauth://totp/Shop:me?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
 const VALUE = 'Tr0ub4dor&3 "é"';
@@ -90,7 +90,7 @@ const { cli, run } = person(folder, {
   SITE_PASSWORD: VALUE,
   SITE_CODE: AUTHENTICATOR,
   OF_THE_OPENER: "PRIVATE",
-  BELLJAR_HOME: join(base, "home"),
+  BELLJAR_HOME: newHome(join(base, "home")),
 });
 /** Another room, separate from the one that most tests share. */
 const beside = (name: string) => person(join(base, name), { SITE_PASSWORD: VALUE, ANY: VALUE, ONE: VALUE });
@@ -548,7 +548,11 @@ test("no UDP traffic bypasses the proxy, not even to a site of the room", async 
       () => "through",
       () => "refused",
     );
-    const peer = new RTCPeerConnection({ iceServers: [{ urls: `stun:127.0.0.1:${port}` }] });
+    // Chrome makes one itself, but on a busy computer it sometimes needs it before it is ready.
+    const how = { name: "ECDSA", namedCurve: "P-256" };
+    const certificate = await RTCPeerConnection.generateCertificate(how);
+    const iceServers = [{ urls: `stun:127.0.0.1:${port}` }];
+    const peer = new RTCPeerConnection({ certificates: [certificate], iceServers });
     peer.createDataChannel("x");
     await peer.setLocalDescription();
     return Promise.race([answer, new Promise((done) => setTimeout(done, 1500, "waits"))]);

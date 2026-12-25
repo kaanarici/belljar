@@ -4,7 +4,7 @@ import { afterAll, afterEach, expect, test } from "bun:test";
 import { mkdirSync, readdirSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { chromium } from "playwright-core";
-import { CLI, newBase } from "./help.ts";
+import { CLI, newBase, newHome } from "./help.ts";
 
 const KEY = "a-key-for-these-tests";
 const VALUE = "correct-horse-7";
@@ -12,7 +12,7 @@ const base = newBase();
 // Through a symbolic link, as a home folder can be one: the sandbox works with real paths.
 mkdirSync(join(base, "real"));
 symlinkSync(join(base, "real"), join(base, "home"));
-const env = { ...process.env, BELLJAR_HOME: join(base, "home"), BELLJAR_KEY: KEY };
+const env = { ...process.env, BELLJAR_HOME: newHome(join(base, "home")), BELLJAR_KEY: KEY };
 const got: string[] = [];
 let reports = 0;
 const site = Bun.serve({
@@ -279,7 +279,7 @@ test("an invalid request for a room gets an error that says what is wrong", asyn
   expect(await said({ requests: 1.5 })).toBe('"requests" has to be a whole number above 0');
   expect(await said({ secrets: [null] })).toBe('Each of "secrets" needs a "name" of letters, digits and _');
   expect(await said({ allowsPrivate: true })).toStartWith('A room has no "allowsPrivate"');
-});
+}, 30_000);
 
 test("the files of a closed room can be read but not changed, until they are deleted", async () => {
   const { link } = await opened();
@@ -313,7 +313,7 @@ test("the files of a closed room can be read but not changed, until they are del
   expect(await closed.text()).not.toContain(brief);
   // Without a valid link, the response does not even reveal that a room existed.
   expect((await fetch(`${at}/r/none`)).status).toBe(404);
-});
+}, 30_000);
 
 test("open rooms can be found by their notes, and a closed one says why it ended", async () => {
   const headers = { authorization };

@@ -10,12 +10,12 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { join } from "node:path";
-import { CLI, newBase, person } from "./help.ts";
+import { CLI, newBase, newHome, person } from "./help.ts";
 
 const base = newBase();
-const env = { ...process.env, BELLJAR_HOME: join(base, "home") };
+const env = { ...process.env, BELLJAR_HOME: newHome(join(base, "home")) };
 const elsewhere = "http://elsewhere.example";
 const site = Bun.serve({
   port: 0,
@@ -36,11 +36,10 @@ async function said(cwd: string, ...args: string[]): Promise<string> {
 }
 
 test("a room does not open in a folder that contains the home folder or Belljar's own data", async () => {
-  mkdirSync(join(base, "home"));
   // The home folder may be reached through a symbolic link, as /tmp is on macOS.
   const link = `${base}-link`;
   symlinkSync(base, link);
-  const linked = { ...env, HOME: link, BELLJAR_HOME: join(tmpdir(), "belljar-elsewhere") };
+  const linked = { ...env, HOME: link, BELLJAR_HOME: newBase() };
   const child = Bun.spawn([CLI, "open", start], { cwd: base, env: linked, stderr: "pipe" });
   expect(await new Response(child.stderr).text()).toContain("would give its programs your whole home folder");
   unlinkSync(link);
@@ -125,7 +124,7 @@ test("a desktop app can start it by its path, without the PATH of a shell", asyn
   symlinkSync(process.execPath, join(bun, "bin/bun"));
   const { cli } = person(join(base, "app"), { BUN_INSTALL: bun, PATH: "/usr/bin:/bin" });
   expect(await cli("--help")).toMatchObject({ code: 0, err: "" });
-});
+}, 30_000);
 
 test("an invalid command gets an error that says what is wrong", async () => {
   const at = join(base, "wrong");

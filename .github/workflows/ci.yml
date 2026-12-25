@@ -10,10 +10,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  linux:
-    name: Checks and tests on Linux with Google Chrome
+  static:
+    name: Types, lint and docs
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -21,6 +21,23 @@ jobs:
           bun-version: "1.4.4"
       - run: bun install --frozen-lockfile
       - run: bun run check:static
+
+  # The tests wait less than they compute. More files at a time than here fill the processor, and then some tests time
+  # out. The times of the files divide them evenly: `bun test --timings=test/timings.json --update-timings` measures them.
+  linux:
+    name: Tests on Linux with Google Chrome (${{ matrix.part }} of 2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - run: bun install --frozen-lockfile
       - name: Bubblewrap
         run: |
           # A package mirror that stalls does so every time: go on with the next ones.
@@ -35,7 +52,7 @@ jobs:
           echo "$said"
           echo "$said" | grep -A9 "allow it once" | grep -E "^ +(printf|sudo) " > allow.sh
           bash -e allow.sh
-      - run: bun test
+      - run: bun test --parallel=3 --shard=${{ matrix.part }}/2 --timings=test/timings.json
 
   container:
     name: The container, as the README starts it
@@ -47,7 +64,8 @@ jobs:
         with:
           bun-version: "1.4.4"
       - run: bun install --frozen-lockfile
-      - run: docker build -t belljar .
+      # Like `docker build -t belljar .`, but that takes half a minute to compress an image that stays here.
+      - run: docker build --output type=image,name=belljar,compression=zstd,compression-level=1 .
       - name: The message for an Ubuntu host, and doing what it says without its first line
         run: |
           options="--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined"
@@ -58,13 +76,17 @@ jobs:
       - run: BELLJAR_IMAGE=belljar bun test test/container.test.ts
 
   macos:
-    name: Tests on macOS with Google Chrome
+    name: Tests on macOS with Google Chrome (${{ matrix.part }} of 3)
     runs-on: macos-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.4.4"
       - run: bun install --frozen-lockfile
-      - run: bun test
+      - run: bun test --parallel=2 --shard=${{ matrix.part }}/3 --timings=test/timings.json

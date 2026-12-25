@@ -5,12 +5,12 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Browser, chromium, type Page } from "playwright-core";
 import { readLog } from "../src/storage/request-log.ts";
-import { CLI, newBase } from "./help.ts";
+import { CLI, newBase, newHome } from "./help.ts";
 
 const base = newBase();
 const folder = join(base, "room");
 mkdirSync(folder);
-const env = { ...process.env, BELLJAR_HOME: join(base, "home") };
+const env = { ...process.env, BELLJAR_HOME: newHome(join(base, "home")) };
 const site = Bun.serve({
   port: 0,
   hostname: "127.0.0.1",

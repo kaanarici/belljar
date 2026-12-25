@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, join } from "node:path";
-import { isAlive, newBase, person, until } from "./help.ts";
+import { isAlive, newBase, newHome, person, until } from "./help.ts";
 
 const base = newBase();
 const CHROME =
@@ -166,7 +166,10 @@ test("background processes that a command leaves running end with the command", 
 }, 30_000);
 
 test("a folder can have only one room, even with another BELLJAR_HOME", async () => {
-  const [one, two] = [place("shared"), place("shared", { BELLJAR_HOME: join(base, "another-home") })];
+  const [one, two] = [
+    place("shared"),
+    place("shared", { BELLJAR_HOME: newHome(join(base, "another-home")) }),
+  ];
   await one.run("open", start);
   expect((await two.cli("open", start)).err).toContain(
     "This folder has a room already, under another BELLJAR_HOME",
@@ -179,7 +182,7 @@ test("a folder can have only one room, even with another BELLJAR_HOME", async ()
 
 test("when several processes with different homes open a room in one folder at once, exactly one succeeds", async () => {
   const all = Array.from({ length: 6 }, (_, i) =>
-    place("race", { BELLJAR_HOME: join(base, `race-home-${i}`) }),
+    place("race", { BELLJAR_HOME: newHome(join(base, `race-home-${i}`)) }),
   );
   for (let round = 0; round < 3; round++) {
     const opened = await Promise.all(all.map(({ cli }) => cli("open", start)));
@@ -226,7 +229,7 @@ test("a killed room is cleaned up even while others open the folder, and their r
     const one = place(`overlap-${round}`);
     const next =
       home === "another"
-        ? place(`overlap-${round}`, { BELLJAR_HOME: join(base, `overlap-home-${round}`) })
+        ? place(`overlap-${round}`, { BELLJAR_HOME: newHome(join(base, `overlap-home-${round}`)) })
         : one;
     await one.run("open", start);
     const { pid, chromePid } = one.state();

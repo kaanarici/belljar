@@ -141,8 +141,8 @@ export class Recorder {
     appendFileSync(join(this.folder, "pictures.js"), `pictures.push(${entry});\n`);
   }
 
-  /** Takes a last picture of every page. */
-  async takeLast(): Promise<void> {
+  /** Takes a picture of every page now, whether or not Chrome sends one. A page that is busy goes without. */
+  async takeAll(): Promise<void> {
     const all = [...this.#pages.values()].map((page) => this.#take(page));
     await Promise.race([Promise.all(all), Bun.sleep(PAUSE_MS * 2)]);
   }

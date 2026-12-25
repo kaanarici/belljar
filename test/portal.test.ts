@@ -4,11 +4,15 @@
 import { afterAll, expect, test } from "bun:test";
 import { join } from "node:path";
 import { chromium, type Page } from "playwright-core";
-import { CLI, newBase } from "./help.ts";
+import { CLI, newBase, newHome } from "./help.ts";
 
 const PASSWORD = "correct-horse-7";
 const base = newBase();
-const env = { ...process.env, BELLJAR_HOME: join(base, "home"), BELLJAR_KEY: "a-key-for-these-tests" };
+const env = {
+  ...process.env,
+  BELLJAR_HOME: newHome(join(base, "home")),
+  BELLJAR_KEY: "a-key-for-these-tests",
+};
 
 /** The state of the portal. Every statement has new content, but its file is always called "Q4#1.csv". */
 const portal = {

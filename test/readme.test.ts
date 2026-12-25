@@ -3,7 +3,7 @@
 import { afterAll, expect, test } from "bun:test";
 import { chmodSync, cpSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { newBase } from "./help.ts";
+import { newBase, newHome } from "./help.ts";
 
 const base = newBase();
 const signedIn: string[] = [];
@@ -42,7 +42,7 @@ symlinkSync(join(packages, "belljar/bin/belljar"), join(bin, "belljar"));
 // The real one would open a browser window on this computer.
 writeFileSync(join(bin, "open"), '#!/bin/sh\ncurl -s "$1" | grep -o "<title>.*</title>"\n');
 chmodSync(join(bin, "open"), 0o755);
-const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, BELLJAR_HOME: join(base, "home") };
+const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, BELLJAR_HOME: newHome(join(base, "home")) };
 
 async function shell(name: string, script: string): Promise<string> {
   const cwd = join(base, name);

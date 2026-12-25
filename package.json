@@ -20,7 +20,7 @@
   "scripts": {
     "belljar": "bin/belljar",
     "check:static": "tsc && biome check . && bun scripts/check-docs.ts",
-    "check": "bun run check:static && bun test"
+    "check": "bun run check:static && bun test --parallel=4 --timings=test/timings.json"
   },
   "dependencies": {
     "playwright-core": "1.66.1"
